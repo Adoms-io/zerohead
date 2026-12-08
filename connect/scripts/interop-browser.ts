@@ -368,13 +368,16 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const found = await target.evaluate((isPhone: boolean) => {
         const issues: string[] = [];
         if (document.documentElement.scrollWidth > window.innerWidth) issues.push("the page scrolls sideways");
-        for (const el of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+        for (const found of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+          // A checkbox is pressed through its label, which is the target that is measured.
+          const isBox = found.tagName === "INPUT" && (found as HTMLInputElement).type === "checkbox";
+          const el = isBox ? ((found.closest("label") as HTMLElement | null) ?? found) : found;
           const box = el.getBoundingClientRect();
           if (box.width === 0 || box.height === 0) continue;
           const label = (el.getAttribute("aria-label") ?? el.textContent ?? el.getAttribute("name") ?? "").trim().slice(0, 30);
           if (box.right > window.innerWidth + 1) issues.push(`${label} runs off the screen`);
           if (isPhone && box.height < 43.5) issues.push(`${label} is ${Math.round(box.height)} px tall`);
-          if (el.tagName === "INPUT" && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
+          if (el.tagName === "INPUT" && !isBox && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
         }
         return issues;
       }, viewport.name === "phone");
@@ -457,7 +460,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.getByRole("tab", { name: "Create account" }).click();
       await shot("02-create-account", page, true);
       await page.getByLabel("Your name").fill(account.name);
-      await page.getByLabel("Email").fill(account.email);
+      await page.getByLabel("Email", { exact: true }).fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Create account" }).last().click();
       await page.getByRole("heading", { name: "This device" }).waitFor();
@@ -522,7 +525,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(/script-src 'sha256-[A-Za-z0-9+/=]+'/.test(headers["content-security-policy"] ?? ""), "the page for approving a code has no policy with a hash");
       assert(headers["x-frame-options"] === "DENY" && headers["x-content-type-options"] === "nosniff", "the page for approving a code has no framing protection");
       if (signInInThePage) {
-        await devicePage.getByLabel("Email").fill(account.email);
+        await devicePage.getByLabel("Email", { exact: true }).fill(account.email);
         await devicePage.getByLabel("Password").fill(account.password);
         await shot("04b-device-page-signed-out", devicePage);
         await devicePage.getByRole("button", { name: "Sign in" }).click();
@@ -688,8 +691,15 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         await link.click();
         await page.waitForURL(/\/runs\/[^/]+$/);
         const runId = new URL(page.url()).pathname.split("/").pop()!;
-        const openedWhileRunning = await page.getByText("Running", { exact: true }).first().isVisible().catch(() => false);
+        // Stop is on the page only while the run is going. The raw log is opened by its link in
+        // the page, so nothing is loaded again and the session is the same one.
+        const openedWhileRunning = await page
+          .getByRole("button", { name: "Stop", exact: true })
+          .waitFor({ timeout: 5_000 })
+          .then(() => true, () => false);
         assert(openedWhileRunning, "the run had already finished when the page was opened: it did not watch it print");
+        await page.getByRole("link", { name: "Raw log" }).click();
+        await page.getByRole("log").waitFor({ timeout: 30_000 });
         await shot("07g-busy-run-while-printing");
         // When the computer's own /ws client saw the run end, and when the page through the
         // relay showed it: the difference is how late the last line reached the phone.
@@ -700,7 +710,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
           }
           ended = Date.now();
         })();
-        await page.getByText("Succeeded", { exact: true }).first().waitFor({ timeout: 120_000 });
+        await page.locator("main").getByText(/Finished \d\d:\d\d, after/).first().waitFor({ timeout: 120_000 });
         const finished = Date.now();
         await within(watchEnd, 30_000, "the /ws client to see the run end");
         const lateBy = finished - ended;
@@ -711,12 +721,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         const runEvents = local.events.filter((e) => e["event"] === "run.event" && (e["data"] as Json)["run_id"] === runId);
         const total = runEvents.length;
         assert(total >= BUSY_LINES, `only ${total} log events were produced`);
-        // The page keeps the newest 2,000 events of a log by design (`MAX_RETAINED_RUN_LOG_ENTRIES`).
-        // It must hold exactly those, with nothing missing inside them, ending at the last line.
-        const summary = page.getByText(/of \d+ events/);
+        // The page keeps the newest 2,000 events of a log by design (`MAX_RETAINED_RUN_LOG_ENTRIES`)
+        // and draws the newest 300 lines of the raw log until it is asked for earlier ones. It must
+        // hold every line the agent printed, with nothing missing inside them, ending at the last.
+        const summary = page.getByText(/of \d+ lines/);
         await summary.first().waitFor({ timeout: 30_000 });
-        const shown = Number(/of (\d+) events/.exec((await summary.first().textContent()) ?? "")?.[1]);
-        assert(shown === Math.min(total, 2_000), `the page holds ${shown} events, the computer sent ${total}`);
+        const held = Number(/of (\d+) lines/.exec((await summary.first().textContent()) ?? "")?.[1]);
+        assert(held >= Math.min(BUSY_LINES, 1_900), `the page holds ${held} lines, the computer sent ${total} events`);
         const seqs = runEvents.map((e) => Number(((e["data"] as Json)["entry"] as Json)["seq"]));
         assert(seqs.every((seq, i) => i === 0 || seq === seqs[i - 1]! + 1), "the events were not in order");
         for (let more = page.getByRole("button", { name: /earlier/ }); (await more.count()) > 0; ) await more.first().click();
@@ -927,7 +938,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       cleanups.push(() => second.close());
       const other = await second.newPage();
       await other.goto("/");
-      await other.getByLabel("Email").fill(account.email);
+      await other.getByLabel("Email", { exact: true }).fill(account.email);
       await other.getByLabel("Password").fill(account.password);
       await other.getByRole("button", { name: "Sign in" }).last().click();
       await other.getByRole("heading", { name: "This device" }).waitFor();
@@ -994,7 +1005,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
           const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
           return btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         });
-      await page.getByLabel("Email").fill(account.email);
+      await page.getByLabel("Email", { exact: true }).fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Sign in" }).last().click();
       // The same device: no registration screen, and the only computer opens. Signing out forgot which

@@ -21,3 +21,12 @@ VAPID_SUBJECT=mailto:push@zerohead.example
 
 # Optional comma-separated extra push service hosts (exact or .suffix) for local testing only
 # PUSH_ALLOWED_EXTRA_HOSTS=push.test.local
+
+# Email about zerohead (plan/18, PROTOCOL.md §13). All four, or the feature is dormant: choices
+# are stored, no email is sent and /webhooks/resend answers 404. Leave them out for local work.
+# RESEND_API_KEY=            # a Resend API key with full access (a sending-only key cannot manage contacts)
+# RESEND_WEBHOOK_SECRET=     # the webhook's signing secret, as Resend shows it
+# RESEND_FROM=zerohead <news@your-verified-domain.example>
+# RESEND_SEGMENT_ID=         # the id of the Resend segment broadcasts are sent to
+# For a local run against a stand-in only: a loopback http address in place of https://api.resend.com.
+# RESEND_API_URL=http://127.0.0.1:8799

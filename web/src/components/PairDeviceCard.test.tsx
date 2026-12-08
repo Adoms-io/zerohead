@@ -64,7 +64,7 @@ async function mount(world: World) {
     },
   });
   lastClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const view = render(
     <QueryClientProvider client={lastClient}>
       <ApiProvider client={client}>
         <PairDeviceCard />
@@ -74,7 +74,7 @@ async function mount(world: World) {
   await act(async () => {
     sockets[0]!.triggerOpen();
   });
-  return sockets;
+  return Object.assign(sockets, { unmount: view.unmount });
 }
 
 function secure(value: boolean) {
@@ -109,6 +109,59 @@ describe("Pair a device, in the app the computer serves", () => {
     expect(document.body.textContent).not.toContain(PASSWORD);
     expect(window.localStorage.getItem("zerohead.device_token")).toBe("tok-1");
     expect(JSON.stringify(Object.entries(window.localStorage))).not.toContain(PASSWORD);
+  });
+
+  it("offers news by email only to a computer that can pass it on, unticked, and sends it only when ticked", async () => {
+    // An older computer: no box, and the sign-up says nothing of email.
+    const older: World = { status: NOT_LINKED, server: { ...SERVER, api_level: 14 } };
+    const sent: SentFrame[] = [];
+    const answer = (world: World) => (frame: SentFrame, socket: FakeWebSocket) => {
+      if (frame.method !== "connect.account") return false;
+      sent.push(frame);
+      world.status = LINKED;
+      socket.replyOk(frame.id, { status: LINKED });
+      return true;
+    };
+    older.handler = answer(older);
+    const first = await mount(older);
+    const user = userEvent.setup();
+    await screen.findByLabelText("Email");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: /Create account and continue/ }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]!.params).not.toHaveProperty("marketing_opt_in");
+    first.unmount();
+
+    // A computer of level 15: the box is there and unticked. Left alone, nothing is sent.
+    for (const tick of [false, true]) {
+      const world: World = { status: NOT_LINKED, server: { ...SERVER, api_level: 15 } };
+      world.handler = answer(world);
+      sent.length = 0;
+      const view = await mount(world);
+      const box = await screen.findByRole("checkbox", { name: "Email me news about zerohead" });
+      expect(box).not.toBeChecked();
+      // Signing in changes nobody's choice: no box there.
+      await user.click(screen.getByRole("tab", { name: "Sign in" }));
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      await user.click(screen.getByRole("tab", { name: "Create account" }));
+      if (tick) await user.click(screen.getByRole("checkbox", { name: "Email me news about zerohead" }));
+      await user.type(screen.getByLabelText("Email"), "owner@example.com");
+      await user.type(screen.getByLabelText("Password"), PASSWORD);
+      await user.click(screen.getByRole("button", { name: /Create account and continue/ }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      if (tick) expect(sent[0]!.params).toMatchObject({ marketing_opt_in: true });
+      else expect(sent[0]!.params).not.toHaveProperty("marketing_opt_in");
+      view.unmount();
+    }
+  });
+
+  it("once linked, says in one line where news by email is changed", async () => {
+    await mount({ status: LINKED, server: SERVER });
+    expect(await screen.findByText("News by email is set in Settings at connect.test.")).toBeInTheDocument();
+    // The computer keeps no account session, so it offers no box of its own.
+    expect(screen.queryByRole("checkbox")).toBeNull();
   });
 
   it("a refused sign-in says why in the computer's words and empties the password, keeping the email", async () => {

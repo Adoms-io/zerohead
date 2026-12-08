@@ -46,6 +46,17 @@ import {
   sealHook,
   type HookHeaders,
 } from "./hooks/seal.js";
+import { confirmLink, getChoice, isLinkToken, optOut, tick, writeSignUpChoice } from "./marketing/record.js";
+import {
+  applyWebhook,
+  resendSettings,
+  sendConfirmation,
+  syncOutbox,
+  verifyWebhook,
+  WEBHOOK_MAX_BODY_BYTES,
+  type Confirmation,
+  type ResendFetch,
+} from "./marketing/resend.js";
 import { devicePageHeaders, renderDeviceApprovalPage } from "./pages/device.js";
 import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
@@ -53,6 +64,8 @@ import type { PushFetch } from "./push/relay.js";
 
 export interface AppOptions {
   pushFetch?: PushFetch;
+  /** Calls to Resend (plan/18). Tests give a stand-in; the service uses `fetch`. */
+  resendFetch?: ResendFetch;
 }
 
 interface AuthenticatedUser {
@@ -361,7 +374,52 @@ async function readCappedBody(request: Request, max: number): Promise<Uint8Array
   return out;
 }
 
+/**
+ * A sign-up may carry `marketing_opt_in` (PROTOCOL.md §13). The field is the service's own: it is
+ * taken out here, so Better Auth never reads it, and only `true` is a ticked box. The request is
+ * handed on with the rest of its body as it was.
+ */
+async function takeMarketingChoice(request: Request): Promise<{ request: Request; ticked: boolean }> {
+  const text = await request.text();
+  let body = text;
+  let ticked = false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "marketing_opt_in" in parsed) {
+      const { marketing_opt_in: choice, ...rest } = parsed as Record<string, unknown>;
+      ticked = choice === true;
+      body = JSON.stringify(rest);
+    }
+  } catch {
+    // Not JSON: Better Auth says so.
+  }
+  const headers = new Headers(request.headers);
+  headers.delete("content-length");
+  return { request: new Request(request.url, { method: request.method, headers, body }), ticked };
+}
+
+/** What an account sees of its choice. `can_send` is false while the email service is not set up. */
+async function marketingView(env: Env, userId: string) {
+  return { ...(await getChoice(env.DB, userId)), can_send: resendSettings(env) !== null };
+}
+
+/** Work that goes on after the answer: the request does not wait for the email service. */
+function later(c: Context<{ Bindings: Env }>, work: Promise<unknown>): void {
+  const quiet = work.catch(() => console.error(JSON.stringify({ event: "marketing.later_failed" })));
+  try {
+    c.executionCtx.waitUntil(quiet);
+  } catch {
+    // No execution context (a test calling the app directly): the work runs on by itself.
+  }
+}
+
+/** The network address a request came from, as the platform reports it. */
+function clientAddress(c: Context<{ Bindings: Env }>): string {
+  return c.req.header("cf-connecting-ip") ?? "unknown";
+}
+
 export function createApp(options: AppOptions = {}) {
+  const resendFetch: ResendFetch = options.resendFetch ?? ((url, init) => fetch(url, init));
   // Not strict about a trailing slash: `/device/` and `/health/` are the service's routes too, and
   // must never fall through to the app's page.
   const app = new Hono<{ Bindings: Env }>({ strict: false });
@@ -502,9 +560,115 @@ export function createApp(options: AppOptions = {}) {
     if (normalizedPath === "/api/auth/device") {
       return rejectDirectDeviceEndpoint();
     }
-    const auth = createAuth(c.env);
-    const answer = await auth.handler(c.req.raw);
+    // A sign-up writes the new account's choice about email in the same request (plan/18 §3).
+    const signUp = c.req.method === "POST" && normalizedPath === "/api/auth/sign-up/email";
+    const taken = signUp ? await takeMarketingChoice(c.req.raw) : { request: c.req.raw, ticked: false };
+    let created: { id: string; email: string } | null = null;
+    const auth = createAuth(
+      c.env,
+      signUp
+        ? {
+            onUserCreated: async (user) => {
+              await writeSignUpChoice(c.env.DB, user.id, taken.ticked, Date.now());
+              created = user;
+            },
+          }
+        : {},
+    );
+    const answer = await auth.handler(taken.request);
+    // A ticked box is pending until the address confirms it: one email, sent after the answer.
+    const pending = created as { id: string; email: string } | null;
+    if (taken.ticked && pending && answer.ok) {
+      later(c, sendConfirmation(c.env, resendFetch, pending, clientAddress(c)));
+    }
     return fromBrowser(c.req.raw) ? withoutSessionToken(answer) : answer;
+  });
+
+  // --- Email about zerohead: the account's own choice (PROTOCOL.md §13) ---
+
+  app.get("/v1/me/marketing", async (c) => {
+    const user = await requireUserSession(c);
+    return c.json({ marketing: await marketingView(c.env, user.id) }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.put("/v1/me/marketing", async (c) => {
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const optIn = body["opt_in"];
+    if (typeof optIn !== "boolean") {
+      throw new ConnectError(400, "invalid_request", "opt_in must be true or false");
+    }
+    const now = Date.now();
+    let confirmation: Confirmation | null = null;
+    if (optIn) {
+      // A tick is only ever pending: the address confirms it from an email (plan/18 §4).
+      if (await tick(c.env.DB, user.id, now)) {
+        const sent = (await sendConfirmation(c.env, resendFetch, user, clientAddress(c), now)).confirmation;
+        // Opted out again before the email was made: none was due, and the answer shows the choice.
+        confirmation = sent === "not_pending" ? null : sent;
+      }
+    } else if (await optOut(c.env.DB, user.id, now)) {
+      // Opting out is done; telling the email service is tried now and again until it takes it.
+      later(c, syncOutbox(c.env, resendFetch, { email: user.email.toLowerCase(), now }));
+    }
+    return c.json({ marketing: await marketingView(c.env, user.id), confirmation }, 200, {
+      "Cache-Control": "no-store",
+    });
+  });
+
+  // "Send it again": a new link for a choice that is still pending, under the same limits.
+  app.post("/v1/me/marketing/resend", async (c) => {
+    const user = await requireUserSession(c);
+    if ((await getChoice(c.env.DB, user.id)).status !== "pending") {
+      throw new ConnectError(409, "not_pending", "There is nothing to confirm");
+    }
+    const sent = await sendConfirmation(c.env, resendFetch, user, clientAddress(c));
+    if (sent.confirmation === "not_pending") {
+      throw new ConnectError(409, "not_pending", "There is nothing to confirm");
+    }
+    if (sent.confirmation === "limited") {
+      throw new ConnectError(429, "rate_limited", "Too many confirmation emails. Try again later.", {
+        retry_after_s: Math.ceil((sent.retryAfterMs ?? 0) / 1000),
+      });
+    }
+    return c.json(
+      { marketing: await marketingView(c.env, user.id), confirmation: sent.confirmation },
+      200,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  // The press on a confirmation link. The token is the link's own; no session is needed. Always
+  // 200 with the outcome in words, so the page that asks logs no failed request.
+  app.post("/v1/marketing/confirm", async (c) => {
+    const token = (await parseJsonBody(c))["token"];
+    if (!isLinkToken(token)) {
+      throw new ConnectError(400, "invalid_request", "token is required");
+    }
+    const now = Date.now();
+    const pressed = await confirmLink(c.env.DB, token, now);
+    if (pressed.result === "confirmed" && pressed.email) {
+      later(c, syncOutbox(c.env, resendFetch, { email: pressed.email, now }));
+    }
+    return c.json({ result: pressed.result }, 200, { "Cache-Control": "no-store" });
+  });
+
+  // Resend's webhook (PROTOCOL.md §13.4). Public and signed: nothing is read before the
+  // signature holds, and it can only turn a choice off.
+  app.post("/webhooks/resend", async (c) => {
+    const settings = resendSettings(c.env);
+    if (!settings) throw new ConnectError(404, "not_found", "Not found");
+    const body = await readCappedBody(c.req.raw, WEBHOOK_MAX_BODY_BYTES);
+    if (!body) throw new ConnectError(413, "payload_too_large", "The body is larger than the limit");
+    const now = Date.now();
+    const message = await verifyWebhook(settings.webhookSecret, c.req.raw.headers, body, now);
+    if (!message) throw new ConnectError(401, "invalid_signature", "The signature or its time is not valid");
+    const applied = await applyWebhook(c.env.DB, message.id, body, now);
+    if (applied.email) later(c, syncOutbox(c.env, resendFetch, { email: applied.email, now }));
+    return c.json({ received: true, ...(applied.duplicate ? { duplicate: true } : {}) });
+  });
+  app.all("/webhooks/*", () => {
+    throw new ConnectError(404, "not_found", "Not found");
   });
 
   // --- Account & plan info ---

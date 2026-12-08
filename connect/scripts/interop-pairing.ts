@@ -184,13 +184,16 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const found = await page.evaluate((isPhone: boolean) => {
         const issues: string[] = [];
         if (document.documentElement.scrollWidth > window.innerWidth) issues.push("the page scrolls sideways");
-        for (const el of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+        for (const found of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+          // A checkbox is pressed through its label, which is the target that is measured.
+          const isBox = found.tagName === "INPUT" && (found as HTMLInputElement).type === "checkbox";
+          const el = isBox ? ((found.closest("label") as HTMLElement | null) ?? found) : found;
           const box = el.getBoundingClientRect();
           if (box.width === 0 || box.height === 0) continue;
           const label = (el.getAttribute("aria-label") ?? el.textContent ?? el.getAttribute("name") ?? "").trim().slice(0, 30);
           if (box.right > window.innerWidth + 1) issues.push(`${label} runs off the screen`);
           if (isPhone && box.height < 43.5) issues.push(`${label} is ${Math.round(box.height)} px tall`);
-          if (el.tagName === "INPUT" && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
+          if (el.tagName === "INPUT" && !isBox && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
         }
         return issues;
       }, viewport.name === "phone");
@@ -223,7 +226,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await shot(computerPage, "computer-sign-up");
       await audit(computerPage, "the computer's sign-up");
       await card.getByLabel("Your name").fill(owner.name);
-      await card.getByLabel("Email").fill(owner.email);
+      await card.getByLabel("Email", { exact: true }).fill(owner.email);
       await card.getByLabel("Password").fill(owner.password);
       await card.getByRole("button", { name: /Create account and continue/ }).click();
       await card.getByRole("button", { name: "Pair a device" }).waitFor({ timeout: 30_000 });

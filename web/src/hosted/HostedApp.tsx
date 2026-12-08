@@ -7,6 +7,7 @@ import { setStoredCompanyId } from "../api/storage";
 import { ZeroheadClient } from "../api/ws";
 import { Button, ErrorState, LoadingState } from "../components/ui";
 import { HostedContext, type HostedSession } from "./context";
+import { ConfirmEmailScreen } from "./marketing";
 import { base64UrlEncode, type DeviceClient } from "./device";
 import { hostedPushServer } from "./pushServer";
 import { FramePacer, RelaySocket } from "./relaySocket";
@@ -114,11 +115,43 @@ async function dropBrowserPushSubscription(beforeDropping?: () => Promise<void>)
   }
 }
 
+/** Where the link of a confirmation email opens (plan/18 §4). */
+const CONFIRM_EMAIL_PATH = "/confirm-email";
+
+/**
+ * The token a confirmation link carries, `#t=<token>`: a fragment, as a pairing code is, so the
+ * service's logs never see it. Reading it changes nothing, so a render that React makes twice or
+ * throws away and makes again reads the same token; `HostedApp` takes it out of the address.
+ */
+function confirmTokenInAddress(): string | null {
+  try {
+    if (window.location.pathname !== CONFIRM_EMAIL_PATH) return null;
+    return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("t")?.slice(0, 64) ?? "";
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The hosted app: sign in, register this browser, pick the computer, and then the same app the
- * computer serves, reached through the encrypted relay.
+ * computer serves, reached through the encrypted relay. A confirmation link opens its own small
+ * screen instead, which needs no session and asks nothing about one.
  */
 export default function HostedApp() {
+  const [confirmToken] = useState(confirmTokenInAddress);
+  // Once the screen holds the token it leaves the address bar, the history and any bookmark.
+  useEffect(() => {
+    if (confirmToken === null) return;
+    try {
+      window.history.replaceState(null, "", window.location.pathname);
+    } catch {
+      // Not a page that can change its address.
+    }
+  }, [confirmToken]);
+  return confirmToken === null ? <HostedSessionApp /> : <ConfirmEmailScreen token={confirmToken} />;
+}
+
+function HostedSessionApp() {
   const queryClient = useQueryClient();
   // The device library keeps the key pair in memory once it has it. After "forget this device" the
   // key is gone from the browser, so the next one has to start from nothing.

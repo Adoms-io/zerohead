@@ -1042,8 +1042,62 @@ sealed    = 0x01 || enc (65 bytes) || Seal(aad = 0x01, plaintext)
 
 ---
 
+## 13. Email About zerohead (revision 4)
+
+An account may ask for news about zerohead by email (`plan/18`). Nobody is emailed who did not ask, and asking is confirmed from the address itself (double opt-in). The choice is `off`, `pending` (asked, not confirmed) or `on`, kept with the time it last changed (D1 `marketing_choices`, migration `0006_marketing.sql`). **An account with no row is `off`.**
+
+### 13.1 At sign-up
+
+`POST /api/auth/sign-up/email` takes one more optional field, `marketing_opt_in`. Only the boolean `true` asks; a missing field, `false` and any other value are `off`. The service takes the field out of the body before the account library reads it and writes the choice for the account that request made: `pending` or `off`, never `on`. A client that does not know the field sends none, and a service that does not know it ignores it.
+
+### 13.2 The account's own choice (User Session)
+
+All three answer `401 unauthenticated` without an account session; a Device Credential (§10.3) is not one.
+
+#### `GET /v1/me/marketing`
+- **Response `200`** (`Cache-Control: no-store`): `{"marketing": {"status": "off"|"pending"|"on", "changed_at": 1764350000000|null, "can_send": true|false}}`. `changed_at` is `null` for an account that never chose. `can_send` is `false` while the service has no email settings (§13.5).
+
+#### `PUT /v1/me/marketing`
+- **Request body:** `{"opt_in": true|false}` (anything else is `400 invalid_request`).
+- `true` makes `off` into `pending` and sends one confirmation email (§13.3); an account that is already `pending` or `on` is left as it is and no email is sent. `false` is immediate from any state: the choice is `off`, every confirmation link of the account stops working, and an account that was `on` is removed from the email service (§13.5).
+- **Response `200`:** `{"marketing": {...}, "confirmation": "sent"|"limited"|"unavailable"|"failed"|null}`. `confirmation` is `null` when no email was due (also when the account opted out again before the email was made, §13.3); `limited` when a limit of §13.3 refused it; `unavailable` when the service cannot send email; `failed` when the email service did not take it. In all four the choice is stored.
+
+#### `POST /v1/me/marketing/resend`
+- A new confirmation email for a choice that is `pending`, under the same limits. **Response `200`:** as `PUT`. **Errors:** `409 not_pending`; `429 rate_limited` with `Retry-After` and `retry_after_s`.
+
+### 13.3 The confirmation email and its link
+
+- The email carries one link, `<service>/confirm-email#t=<token>`. `token` is 32 random bytes, `base64url` (43 characters). The service keeps only its SHA-256 (D1 `marketing_confirmations`). It works **once**, for **48 hours**. A newer link, or opting out, ends the account's older ones. The email holds nothing a person typed.
+- The token is in the fragment, so no request carries it until the person acts. `/confirm-email` is a screen of the hosted app (§ "The hosted app" in `plan/05`), under its Content-Security-Policy, that needs no session. **Opening the link changes nothing** (mail scanners open links): the screen's one button posts the token.
+- **Limits:** for one account, 1 confirmation email in 5 minutes and 3 in 24 hours; for one network address (§10.4's rule: a keyed hash of `CF-Connecting-IP`, an IPv6 /64 as one), 5 in 24 hours, sign-ups included. An email the email service did not take does not count.
+- **A link is made, and its email sent, only for a choice that is `pending` at that moment.** The statement that stores the link checks the choice, so an opt-out that came first (a sign-up's email goes after the answer) leaves no link and no email, and counts for no limit. An opt-out that comes while the email is on its way deletes the link, so that email's link is `not_valid`.
+- The email is tried once and never again by itself: the link's token is not kept, and a late email is worse than none.
+
+#### `POST /v1/marketing/confirm` (public)
+- **Request body:** `{"token": "<43 characters>"}` (`400 invalid_request` for any other shape).
+- **Response `200`** (`Cache-Control: no-store`): `{"result": "confirmed"|"already_confirmed"|"expired"|"not_valid"}`. `confirmed`: in one transaction the link is used up, the choice goes from `pending` to `on` with the time, and the address is queued for the email service. `already_confirmed`: this link was used and the account is still `on`. `expired`: the link ran out. `not_valid`: anything else (an unknown or replaced link, or an account that has opted out since). Only `confirmed` changes anything.
+
+### 13.4 `POST /webhooks/resend` (public, signed)
+
+The email service calls this when a contact changes there, which is how an unsubscribe link in an email reaches the account's choice.
+
+- Without the email settings the route is `404 not_found`.
+- The body is read raw, at most **256 KiB** (`413 payload_too_large`), and the signature is checked before anything is parsed: headers `svix-id`, `svix-timestamp` (seconds) and `svix-signature` (space-separated `v1,<base64>` entries); a valid entry is HMAC-SHA256 of `<svix-id>.<svix-timestamp>.<raw body>` under the base64 part of the signing secret. A missing header, a signature that does not match or a time more than **5 minutes** from now is `401 invalid_signature`.
+- **It can only turn a choice off.** `contact.updated` with `data.unsubscribed: true`, `contact.deleted`, and `contact.topics.updated` with any topic `opt_out`, for an account whose address is `data.email` (compared in lower case), whose choice is `on` and did not change after the event's `created_at`: the choice becomes `off`, the account's links end and the address is queued for removal. Every other message is answered and does nothing, the echoes of the service's own calls included.
+- A message is acted on once: its `svix-id` is recorded in the same transaction as the change. **Response `200`:** `{"received": true}`, with `"duplicate": true` for a message seen before (a refusal would make the sender try again and, in the end, switch the endpoint off).
+
+### 13.5 The email service
+
+- Email is sent, and contacts kept, at Resend (`https://api.resend.com`). The service needs four settings, **all or none**: `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `RESEND_FROM` and `RESEND_SEGMENT_ID`. With any missing it is dormant: choices are stored, a tick stays `pending`, nothing is sent, the queue waits and the webhook is `404`.
+- **Only an account that is `on` is ever a contact.** A change that must reach Resend is a row in D1 `marketing_outbox`, one per address, which says only "sync this address". When it is tried the choice is read again: `on` → the contact is created with the account's name in the segment (or, when it is already there, set subscribed and added to the segment); anything else, a deleted account included → the contact is deleted (`404` is success). So a late try of an old opt-in can never undo a newer opt-out.
+- A row is tried at once and by a Cron Trigger every 5 minutes, with a wait that doubles from 1 minute to 6 hours. It is removed only when Resend took the call and the row did not change meanwhile. It is never dropped, so **an opt-out always arrives**.
+- Deleting a `user` row whose choice is `on` queues its address (a D1 trigger), so the contact goes with the account.
+
+---
+
 ## 11. Revisions
 
 - **Revision 1:** the protocol as of §1–§9: accounts, device-code linking, devices registered from an account session, access passes, the relay, end-to-end encryption, Web Push.
 - **Revision 2:** pairing by code (§10). Only additions: the Device Credential, the routes of §10, a `computer_id` field on device records (always `null` for a device an account session registered), the codes `invalid_pairing_code`, `pairing_not_found`, `too_many_paired_devices` and `rate_limited`, and the device cookie. Nothing a revision-1 client sends or reads changes: it ignores `computer_id`, never meets a credential, and `GET /v1/devices` and plan counts are what they were for its devices. The service reports no revision number; a client finds out by calling the route (a service without it answers `404`). The computer's `API_LEVEL` 5 (the server's own, not this protocol's) is what tells an app that the computer can show a code.
 - **Revision 3:** hook deliveries (§12). Only additions: the routes of §12.1 and §12.2, the codes `hook_not_found`, `payload_too_large` and `queue_full`, the `X-Zerohead-Hooks` header and the frame types `HOOK` and `HOOK_ACK`, which only a computer that sent that header ever sees. A revision 1 or 2 computer sends no such header and sees nothing new.
+- **Revision 4:** email about zerohead (§13). Only additions: the optional `marketing_opt_in` on the sign-up, the routes of §13.2–§13.4, and the codes `not_pending` and `invalid_signature`. A client of an earlier revision sends no such field and calls no such route, and its accounts are `off`. The computer's `API_LEVEL` 15 (the server's own) tells an app that the computer passes the field on.

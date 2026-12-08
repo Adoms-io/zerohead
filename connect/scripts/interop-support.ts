@@ -100,6 +100,8 @@ export interface RunningService {
 export async function startService(
   tmp: string,
   cleanups: Array<() => Promise<void>>,
+  /** More `NAME=value` lines for the service's environment (the email stage's Resend settings). */
+  extraEnv: string[] = [],
 ): Promise<RunningService> {
   const wranglerBin = path.join(
     path.dirname(createRequire(import.meta.url).resolve("wrangler/package.json")),
@@ -122,6 +124,7 @@ export async function startService(
       "VAPID_SUBJECT=mailto:interop@zerohead.example",
       "DEVICE_AUTH_POLL_INTERVAL=1s",
       "PUSH_ALLOW_LOOPBACK=1",
+      ...extraEnv,
       "",
     ].join("\n"),
     { mode: 0o600 },

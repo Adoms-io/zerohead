@@ -937,7 +937,10 @@ pub fn render_form(frame: &mut Frame, form: &Form<AddKind>, palette: &Palette) {
             Some(hint) => format!("{} ({hint})", field.label),
             None => field.label.to_owned(),
         };
-        lines.push(field_label(&label, focused, palette));
+        // Wrapped here, so the rows of the form are counted as they are drawn.
+        for part in wrap_plain(&label, w.max(1)) {
+            lines.push(field_label(&part, focused, palette));
+        }
         lines.push(match &field.kind {
             FieldKind::Text { value, .. } => {
                 input_value(&fit(value, w.saturating_sub(4)), "", focused, palette)
@@ -973,5 +976,13 @@ pub fn render_form(frame: &mut Frame, form: &Form<AddKind>, palette: &Palette) {
         }
     }
     let _ = (muted_style, secondary_style);
-    paint_on(frame, inner, lines, 0, palette.raised_bg);
+    // What the service answered is the last thing in the form. On a terminal too short for all
+    // of it the top rows give way, so the answer is never the part that is cut off.
+    let over = lines.len().saturating_sub(usize::from(inner.height));
+    let scroll = if form.error.is_some() {
+        u16::try_from(over).unwrap_or(u16::MAX)
+    } else {
+        0
+    };
+    paint_on(frame, inner, lines, scroll, palette.raised_bg);
 }

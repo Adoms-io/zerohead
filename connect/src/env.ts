@@ -54,6 +54,23 @@ export interface Env {
   HOOK_QUEUE_TTL_MS?: string;
   HOOK_IN_FLIGHT?: string;
 
+  /**
+   * Email about zerohead (plan/18, PROTOCOL.md §13), through Resend. All four are needed; with
+   * any of them missing the feature is dormant: choices are stored, nothing is sent, the outbox
+   * waits and the webhook route answers 404. The key and the webhook's signing secret are
+   * secrets (`wrangler secret put`). `RESEND_FROM` is the sender, on a domain verified in
+   * Resend. `RESEND_SEGMENT_ID` is the segment the broadcasts are sent to.
+   */
+  RESEND_API_KEY?: string;
+  RESEND_WEBHOOK_SECRET?: string;
+  RESEND_FROM?: string;
+  RESEND_SEGMENT_ID?: string;
+  /**
+   * Local runs only: a loopback `http` address that stands in for `https://api.resend.com`.
+   * Any other value is ignored. Leave unset in production.
+   */
+  RESEND_API_URL?: string;
+
   /** Optional upper bound on relay conn_id allocation (default 0xffffffff; for testing exhaustion). */
   RELAY_MAX_CONN_ID?: string;
 }

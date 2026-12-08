@@ -85,8 +85,61 @@ export async function signIn(email: string, password: string): Promise<void> {
   await call("POST", "/api/auth/sign-in/email", { email, password });
 }
 
-export async function signUp(name: string, email: string, password: string): Promise<void> {
-  await call("POST", "/api/auth/sign-up/email", { name, email, password });
+/**
+ * `newsByEmail` is the box "Email me news about zerohead". It is sent only when ticked, and a
+ * tick only asks: the service sends a confirmation email first (PROTOCOL.md §13).
+ */
+export async function signUp(name: string, email: string, password: string, newsByEmail = false): Promise<void> {
+  await call("POST", "/api/auth/sign-up/email", {
+    name,
+    email,
+    password,
+    ...(newsByEmail ? { marketing_opt_in: true } : {}),
+  });
+}
+
+// Email about zerohead: the signed-in account's own choice (PROTOCOL.md §13).
+
+export interface MarketingView {
+  /** `pending`: the box was ticked and the address has not confirmed it yet. */
+  status: "off" | "pending" | "on";
+  changed_at: number | null;
+  /** Whether the service can send a confirmation email at all. */
+  can_send: boolean;
+}
+
+/** What became of the confirmation email a tick asks for. `null`: none was due. */
+export type Confirmation = "sent" | "limited" | "unavailable" | "failed";
+export type ConfirmResult = "confirmed" | "already_confirmed" | "expired" | "not_valid";
+
+interface MarketingAnswer {
+  marketing: MarketingView;
+  confirmation: Confirmation | null;
+}
+
+export async function getMarketing(): Promise<MarketingView> {
+  return (await call<{ marketing: MarketingView }>("GET", "/v1/me/marketing")).marketing;
+}
+
+export async function setMarketing(optIn: boolean): Promise<MarketingAnswer> {
+  const answer = await call<MarketingAnswer>("PUT", "/v1/me/marketing", { opt_in: optIn });
+  return { marketing: answer.marketing, confirmation: answer.confirmation ?? null };
+}
+
+export async function resendMarketingConfirmation(): Promise<MarketingAnswer> {
+  const answer = await call<MarketingAnswer>("POST", "/v1/me/marketing/resend", {});
+  return { marketing: answer.marketing, confirmation: answer.confirmation ?? null };
+}
+
+/** The press on a confirmation link. The token is the link's own; no session is needed. */
+export async function confirmMarketing(token: string): Promise<ConfirmResult> {
+  try {
+    return (await call<{ result: ConfirmResult }>("POST", "/v1/marketing/confirm", { token })).result;
+  } catch (error) {
+    // A token of the wrong shape is a link that does not work.
+    if (error instanceof DeviceRequestError && error.status === 400) return "not_valid";
+    throw error;
+  }
 }
 
 /** Ends the account session at the service. The device and its key stay. */

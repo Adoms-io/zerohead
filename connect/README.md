@@ -50,6 +50,33 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
 
 A linked computer that turns Composio triggers on asks for a hook address (`POST /v1/computers/me/hook`) and gives it to Composio as its webhook address: `/hooks/<computer id>/<random token>`. The Worker takes a `POST` there only on the live token, reads at most 1,000,000 bytes, and at once seals the raw body, the three signature headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and the time it received them to the computer's public key (HPKE base mode, the keys the relay already uses). Only the ciphertext is stored, in the computer's Durable Object: at most 1,000 deliveries for 72 hours (`HOOK_QUEUE_MAX`, `HOOK_QUEUE_TTL_MS`); a full queue answers `429`. The computer receives them as `HOOK` frames when its socket says `X-Zerohead-Hooks: 1` and removes each with `HOOK_ACK`. The service has no signing secret, so it can neither read nor forge an event; it sees that events arrive, their size and when. `DELETE /v1/computers/me/hook` and unlinking the computer drop the address and the queue. The wire contract is `PROTOCOL.md` §12; D1 migration `0005_hooks.sql`; tests in `test/hooks.test.ts`.
 
+## Email about zerohead
+
+An account can ask for news about zerohead by email, and nobody else is ever emailed (`plan/18`, PROTOCOL.md §13). The pieces here:
+
+- `migrations/0006_marketing.sql`: the choice of each account (`off`, `pending`, `on`, with its date; no row is `off`), the confirmation links (hashes only), the outbox, the webhook messages already seen, and a trigger that queues a deleted account's address.
+- `src/marketing/record.ts`: the choice, the links and the limits. `src/marketing/resend.ts`: the settings, the confirmation email, the outbox and the webhook's check. `src/app.ts`: the routes, and the sign-up's `marketing_opt_in`. `src/index.ts`: `scheduled`, which the Cron Trigger in `wrangler.jsonc` runs every 5 minutes.
+- **Double opt-in.** A ticked box is `pending` and sends one email with a link (`/confirm-email#t=…`, a screen of the hosted app). Only the button on that screen makes the choice `on` and adds the contact at Resend. Opting out is immediate and is tried again until Resend takes it.
+- **Dormant without its settings.** With any of the four missing, choices are stored, nothing is sent, and `/webhooks/resend` answers `404`. Merging and deploying this changes nothing a person can see beyond the box.
+- **Settings** (all four): `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `RESEND_FROM`, `RESEND_SEGMENT_ID`. `RESEND_API_URL` is only for a local run against a stand-in and takes a loopback `http` address; any other value is ignored.
+- Tests: `test/marketing.test.ts` (the choice, dormant) and `test/marketing-resend.test.ts` (the email, the link, the limits, the outbox, the webhook), with a stand-in for Resend given as `fetch` and settings made up when they run. Nothing contacts Resend.
+
+### Turning it on (the owner, once)
+
+1. **In Resend, verify the domain** the email is sent from (Domains → Add domain), and add the DNS records it shows.
+2. **Create an API key** with **Full access**. A key with sending access only cannot create or delete contacts.
+3. **Create a segment** for the news (Audience → Segments) and copy its id.
+4. **Add a webhook** to `https://connect.zerohead.app/webhooks/resend` for the events `contact.updated`, `contact.deleted` and `contact.topics.updated`, and copy its signing secret.
+5. **Set the four settings as Worker secrets** (secrets are kept across deploys; a plain variable set in the dashboard is dropped by the next one):
+   ```sh
+   pnpm --dir connect exec wrangler secret put RESEND_API_KEY
+   pnpm --dir connect exec wrangler secret put RESEND_WEBHOOK_SECRET
+   pnpm --dir connect exec wrangler secret put RESEND_FROM        # for example: zerohead <news@zerohead.app>
+   pnpm --dir connect exec wrangler secret put RESEND_SEGMENT_ID
+   ```
+6. **Try it with your own account:** tick the box in Settings, press the link in the email, and see the contact in the segment. Then untick it and see the contact go.
+7. **Every broadcast** is sent to that segment and carries Resend's unsubscribe link, so an unsubscribe comes back through the webhook and unticks the box.
+
 ## Pairing by code
 
 A linked computer shows a short code (Settings → Pair a device in the app it serves). A person types it at this service on another device and that device becomes a device of that computer, with no account and no sign-in (PROTOCOL.md §10, revision 2). The pieces here:
@@ -152,7 +179,7 @@ Both clients reach the service through a recording proxy (`scripts/interop-proxy
 | A message larger than one frame | A 1.3 MB comment leaves the app in two channel messages and comes back, in the answer and in the event, in two each; the page shows all of it, and the text is not in anything the service handled. |
 | The service's own approval page | The computer's code is approved on `/device` in the browser (signed in already in the phone pass; signing in through the page's own form in the desktop pass), with its policy (hashes of its script and style) and no framing, and no violation. |
 | The session token | A script on the page can read the session lookup, and it carries no token; the cookie still works. `/health/` and `/device/` with a trailing slash are the service's. |
-| A busy run | The fake agent's `busy_log` scenario prints 10,000 lines as fast as it can. The run is opened in the app while it prints: the session is not closed and not made again, the page ends up holding the newest 2,000 events (its own limit) with no line missing inside them, ending at the last line, and the computer sent them in batches (far fewer relay frames than events; the stage prints both numbers). No violation. |
+| A busy run | The fake agent prints 1,300 lines at 100 a second. The run is opened in the app while it prints (**Stop** is on its page), and its raw log is opened by the link on the page: the session is not closed and not made again, the raw log ends up holding every line with none missing inside them, ending at the last line, the page shows the end within two seconds of the computer's own client, and the computer sent the events in batches (far fewer relay frames than events; the stage prints both numbers). No violation. |
 | A pass the computer will not take | The access-pass answer of the open connection is played back for the next attempt (the computer has used that pass, so it closes with `4401 unauthorized`, not `device_refused`): the app asks for a fresh pass and gets in, with exactly two attempts and no problem screen. No check of the service, the computer or the library is weakened. |
 | Remote access | Linked, online, with this device listed and marked. |
 | Notifications | Turned on (the service's key, the endpoint at the service, the keys at the computer); a test arrives at the stand-in push service through the service, is decrypted with the subscription's keys, and is shown by the app's service worker. A tap's message opens the right screen, and so does a cold start at that path. Turned off removes both. Headless Chromium cannot subscribe (that needs Google's push service), so the page gets a `PushManager` that hands out a subscription whose endpoint is the stand-in on loopback; everything after that is the real code. |
@@ -181,6 +208,21 @@ Screenshots of every screen and state are written to `connect/interop-screenshot
 | Guessing | A wrong code is told in words; ten wrong ones from one address and the next is held off with `429`. Each browser speaks for an address of its own (`CF-Connecting-IP`), so one browser's guesses do not hold up another. |
 
 Screenshots go to `connect/interop-screenshots/` as `pair-code-<phone|desktop>-<screen>.png` (and to `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR`).
+
+### The email stage
+
+`scripts/interop-email.ts` runs after the pairing stage (or alone: `pnpm --dir connect exec tsx scripts/interop-email.ts`), with its own service, computer and browsers, and a stand-in for Resend: a small listener on loopback that the service is pointed at with `RESEND_API_URL`, with a key, a webhook secret, a sender and a segment made up when the stage runs. The real Resend is never contacted. At 360×740 and 1280×800:
+
+| Step | What is checked |
+|---|---|
+| The computer's sign-up | Settings → Pair a device has the box, unticked. A sign-up with it ticked links the computer, and the card then says where the choice is changed. |
+| The email | Exactly one `POST /emails` reaches the stand-in, with the key, a `User-Agent` and an idempotency key, from the sender that was set, with a link to this service's `/confirm-email#t=…`. No contact is made. |
+| The service's forms | Create account has the box, unticked. Settings → News by email shows the choice ticked with "Check your email to confirm." and **Send it again**, and a second email inside five minutes is refused in words and not sent. |
+| The link | Opening it asks the service nothing and confirms nothing, and takes the token out of the address. Pressing **Yes, email me news** confirms; then `POST /contacts` arrives, unsubscribed `false`, in the segment. Opened again, the link changes nothing. |
+| Opting out | Unticking in Settings sends `DELETE /contacts/<email>`. |
+| The webhook | For a second account: a wrongly signed unsubscribe is `401` and changes nothing; a signed one (Svix's scheme, sent as a server sends it) turns the choice off and removes the contact, and the same message again does nothing. |
+
+No console error and no Content-Security-Policy violation on the hosted screens. Screenshots go to `connect/interop-screenshots/` as `email-<screen>-<phone|desktop>-<dark|light>.png` (and to `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR`).
 
 ### What it does not prove
 

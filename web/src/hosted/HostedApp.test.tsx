@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode, Suspense, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeChannel } from "../test/fakeChannel";
 import { DeviceClosed, DeviceRequestError } from "./device";
@@ -52,6 +53,8 @@ const world = vi.hoisted(() => ({
   pushRemoved: [] as string[],
   /** Every device client the app made: a new key needs a new one. */
   clients: [] as unknown[],
+  /** The press on a confirmation link: the token it was given. */
+  confirm: vi.fn(),
 }));
 
 vi.mock("./service", async (original) => ({
@@ -91,6 +94,7 @@ vi.mock("./service", async (original) => ({
     world.pushRemoved.push(id);
   },
   vapidPublicKey: async () => "key",
+  confirmMarketing: (token: string) => world.confirm(token),
 }));
 
 import HostedApp from "./HostedApp";
@@ -115,13 +119,13 @@ function computerBehind(channel: FakeChannel, answers: Record<string, unknown> =
   return channel;
 }
 
-function mountApp() {
+function mountApp(around: (app: ReactNode) => ReactNode = (app) => app) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  return render(around(
     <QueryClientProvider client={queryClient}>
       <HostedApp />
     </QueryClientProvider>,
-  );
+  ));
 }
 
 beforeEach(() => {
@@ -138,6 +142,7 @@ beforeEach(() => {
   world.connect.mockReset();
   world.listComputers.mockReset().mockResolvedValue([COMPUTER]);
   world.register.mockReset().mockResolvedValue(DEVICE);
+  world.confirm.mockReset().mockResolvedValue("confirmed");
   window.localStorage.clear();
   window.history.replaceState(null, "", "/");
 });
@@ -146,6 +151,63 @@ afterEach(() => {
 });
 
 describe("the hosted app", () => {
+  it("opens a confirmation link on its own screen, takes the token out of the address, and asks for no session", async () => {
+    const token = ["made", "up", "link", "token"].join("-");
+    window.history.replaceState(null, "", `/confirm-email#t=${token}`);
+    world.failAccount = true;
+    mountApp();
+    expect(screen.getByRole("heading", { name: "Email me news about zerohead?" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Yes, email me news" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("");
+    expect(window.location.pathname).toBe("/confirm-email");
+    // Nothing was confirmed by opening it, and the account was never asked for.
+    expect(screen.queryByText("Cannot reach the service")).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Sign in" })).toBeNull();
+  });
+
+  it("keeps a confirmation link's token through a second render in StrictMode, and still takes it out of the address", async () => {
+    const token = ["made", "up", "strict", "token"].join("-");
+    window.history.replaceState(null, "", `/confirm-email#t=${token}`);
+    mountApp((app) => <StrictMode>{app}</StrictMode>);
+    expect(window.location.hash).toBe("");
+    expect(window.location.pathname).toBe("/confirm-email");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Yes, email me news" }));
+    expect(world.confirm.mock.calls).toEqual([[token]]);
+  });
+
+  it("keeps a confirmation link's token when the first render is thrown away before it is shown", async () => {
+    const token = ["made", "up", "retried", "token"].join("-");
+    window.history.replaceState(null, "", `/confirm-email#t=${token}`);
+    // Something beside the app is not ready at the first render, so React drops that render
+    // and makes the app again from nothing once it is.
+    let ready = false;
+    let release = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      release = () => {
+        ready = true;
+        resolve();
+      };
+    });
+    function NotReadyAtFirst() {
+      if (!ready) throw waiting;
+      return null;
+    }
+    mountApp((app) => (
+      <Suspense fallback={null}>
+        {app}
+        <NotReadyAtFirst />
+      </Suspense>
+    ));
+    expect(screen.queryByRole("button", { name: "Yes, email me news" })).toBeNull();
+    await act(async () => {
+      release();
+      await waiting;
+    });
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Yes, email me news" }));
+    expect(world.confirm.mock.calls).toEqual([[token]]);
+    expect(window.location.hash).toBe("");
+  });
+
   it("starts at sign in when there is no account session", async () => {
     mountApp();
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();

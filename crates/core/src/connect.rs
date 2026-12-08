@@ -36,7 +36,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// `openrouter.changed` event; an agent on OpenRouter with no key waits).
 /// 14: `paused` on `agents.create` (the agent is made paused; with `introduce`, its
 /// introduction waits for the owner to resume it).
-pub const API_LEVEL: u32 = 14;
+/// 15: `marketing_opt_in` on `connect.account` (the sign-up's "Email me news about zerohead";
+/// the service asks the address to confirm before anyone is opted in).
+pub const API_LEVEL: u32 = 15;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
