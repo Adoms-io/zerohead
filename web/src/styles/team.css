@@ -746,6 +746,11 @@ textarea.line-long {
   .secret-new > input:first-child {
     grid-column: 1 / -1;
   }
+  /* The remove button is an icon alone: as wide as it is tall. */
+  .secret-new .line-link {
+    min-width: 44px;
+    justify-content: center;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

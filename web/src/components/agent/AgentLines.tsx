@@ -74,8 +74,10 @@ interface LineProps<T> {
   clean?: (draft: T) => T;
   /** Sends the one call. */
   save: (value: T) => Promise<unknown>;
-  /** Loads the agent again, for when the computer says a kept value is gone. */
-  reload?: () => Promise<unknown>;
+  /** Asks the computer for the agent again, for when it says a kept value is gone. What it
+   * resolves with is this line's saved value, to start over from; with nothing, the line keeps
+   * what was typed. */
+  reload?: () => Promise<T | void>;
   /** A long field: Enter is a new line there. */
   long?: boolean;
   /** Several fields under one name (a list, a switch): the name is not a label of one field. */
@@ -175,28 +177,27 @@ function OpenLine<T>({
     setError(null);
   }
 
-  // The saved list was asked for again after a refusal; it arrives with a later render.
-  const [reloaded, setReloaded] = useState(false);
-  useEffect(() => {
-    if (!reloaded || same(saved, base)) return;
-    setBase(saved);
-    setDraft(saved);
-    setRefused(false);
-    setReloaded(false);
-  }, [reloaded, saved, base]);
-
   async function loadSaved() {
-    if (refused) {
-      // What this line kept is gone, so ask the computer. A list starts again from what is
-      // saved; any other line keeps what was typed and can be saved again.
-      await reload?.();
-      if (mustReload) setReloaded(true);
-      else setRefused(false);
+    if (!refused) {
+      setBase(latest.current);
+      setDraft(latest.current);
+      setError(null);
       return;
     }
-    setBase(latest.current);
-    setDraft(latest.current);
-    setError(null);
+    // What this line kept is gone, so ask the computer. A list starts again from what it
+    // answers, the same names as before or not; any other line keeps what was typed and can be
+    // saved again. An answer that does not come is said here, and can be asked for again.
+    try {
+      const fresh = await reload?.();
+      if (fresh !== undefined) {
+        setBase(fresh);
+        setDraft(fresh);
+      }
+      setRefused(false);
+      setError(null);
+    } catch {
+      setError("Could not load the saved value. Try again.");
+    }
   }
 
   async function submit(e?: FormEvent) {
@@ -364,6 +365,17 @@ export function savedSettings(agent: Agent): Record<string, JsonValue> {
   return out;
 }
 
+/** The names in the tool's saved list (its environment or its headers). */
+function savedNames(agent: Agent): string[] {
+  const spec = specFor(agent.adapter);
+  const list = spec ? getAdapterConfigRecord(agent.adapter_config)[spec.list.key] : null;
+  return typeof list === "object" && list !== null ? Object.keys(list) : [];
+}
+
+/** Saved names as the list's rows. Only the names are known: a saved value is never sent to the app. */
+const keptRows = (names: string[]): SecretRow[] =>
+  names.map((name, i) => ({ id: -1 - i, name, saved: true, replacing: false, value: "" }));
+
 /** The saved command and model of an agent whose kind has no adapter: shown, never edited. */
 function UnavailableSettings({ config }: { config: Record<string, unknown> }) {
   const shown = (["command", "model"] as const).flatMap((key) =>
@@ -402,8 +414,8 @@ export interface AgentLinesProps {
   openRouter?: { keySet: boolean | undefined } | undefined;
   /** One `agents.update` for this agent. */
   onUpdate: (patch: AgentPatch) => Promise<unknown>;
-  /** Asks the computer for the agent again. */
-  onReload: () => Promise<unknown>;
+  /** Asks the computer for the agent again and resolves with it; rejects when it cannot. */
+  onReload: () => Promise<Agent>;
   /** What the instructions box says while there are none. */
   noInstructions: ReactNode;
   writtenBy: { name: string; date: string } | null;
@@ -467,7 +479,13 @@ export function AgentLines({
   const config = getAdapterConfigRecord(agent.adapter_config);
   const toolName = ADAPTER_LABELS[agent.adapter];
   const trust = trustWords(agent.trust);
-  const line = { editor, readOnly, reload: onReload };
+  const line = {
+    editor,
+    readOnly,
+    reload: async () => {
+      await onReload();
+    },
+  };
 
   // Who it can report to: nobody below it, nobody on their own (and nobody archived: they are
   // not in the team's list).
@@ -482,17 +500,23 @@ export function AgentLines({
     resolve: (value: unknown) => void;
     reject: (reason: unknown) => void;
   } | null>(null);
+  // Nor is there anything left to ask once the agent is archived: the question goes, unanswered.
+  useEffect(() => {
+    if (!readOnly || !asking) return;
+    asking.reject(KEPT);
+    setAsking(null);
+  }, [readOnly, asking]);
 
   // OpenRouter (`plan/15`): a switch over Pi's and OpenCode's own model settings.
   const offersOpenRouter = openRouter !== undefined && OPENROUTER_ADAPTERS.includes(agent.adapter);
   const slug = modelSlug(agent.adapter, config);
   const plainModel = typeof config.model === "string" ? config.model : "";
+  // The model the OpenRouter line starts from: its slug, or the tool's own model.
+  const savedModel =
+    slug ?? (plainModel.startsWith("openrouter/") ? plainModel.slice(11) : plainModel);
   const ownKey = typeof config.env === "object" && config.env !== null && KEY_VAR in config.env;
 
-  const names =
-    spec && typeof config[spec.list.key] === "object" && config[spec.list.key] !== null
-      ? Object.keys(config[spec.list.key] as Record<string, unknown>)
-      : [];
+  const names = savedNames(agent);
 
   function setting(field: SettingField) {
     const stored = config[field.key];
@@ -888,10 +912,7 @@ export function AgentLines({
               label="Use OpenRouter"
               group
               shown={slug !== null ? <>On {quiet(slug)}</> : quiet("Off")}
-              saved={{
-                on: slug !== null,
-                model: slug ?? (plainModel.startsWith("openrouter/") ? plainModel.slice(11) : plainModel),
-              }}
+              saved={{ on: slug !== null, model: savedModel }}
               clean={(draft) => ({ on: draft.on, model: draft.model.trim() })}
               check={(draft) => (draft.on ? slugProblem(draft.model.trim()) : null)}
               field={({ draft, set, id, busy }) => (
@@ -900,7 +921,9 @@ export function AgentLines({
                     id={id}
                     label="Use OpenRouter"
                     checked={draft.on}
-                    onChange={(on) => set({ ...draft, on })}
+                    // Off hides the model, and a hidden field holds nothing: what was typed
+                    // there is neither saved nor counted as a change.
+                    onChange={(on) => set(on ? { ...draft, on } : { on, model: savedModel })}
                     disabled={busy}
                   />
                   {draft.on ? (
@@ -968,8 +991,8 @@ export function AgentLines({
                   </span>
                 )
               }
-              // Only the names are known: a saved value is never sent to the app.
-              saved={names.map((name, i) => ({ id: -1 - i, name, saved: true, replacing: false, value: "" }))}
+              saved={keptRows(names)}
+              reload={async () => keptRows(savedNames(await onReload()))}
               check={(rows) => {
                 const built = rowsToConfig(rows, spec.list);
                 return built.ok ? null : built.error;
@@ -979,9 +1002,7 @@ export function AgentLines({
                 const built = rowsToConfig(rows, spec.list);
                 const kept =
                   built.ok && Object.values(built.value).every((value) => typeof value !== "string");
-                return kept
-                  ? Object.keys(built.value).map((name, i) => ({ id: -1 - i, name, saved: true, replacing: false, value: "" }))
-                  : rows;
+                return kept ? keptRows(Object.keys(built.value)) : rows;
               }}
               field={({ draft, set, busy }) => (
                 <SecretListEditor spec={spec.list} rows={draft} onChange={set} disabled={busy} />

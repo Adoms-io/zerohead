@@ -8,6 +8,7 @@ import {
   LIGHT_PAGES,
   VIEWPORTS,
   assertScreenLayout,
+  assertToolNamesWhole,
   createAgent,
   ensureScreenshotDirs,
   saveScreenshot,
@@ -74,7 +75,9 @@ async function shoot(page: Page, vp: Viewport, name: string) {
       "background-color",
       scheme === "light" ? LIGHT_PAGES : DARK_PAGES,
     );
-    await assertScreenLayout(page, `${vp.name}-${name}-${scheme}`, vp);
+    // On a phone every target is at least 44 px both ways, and no tool card cuts its name.
+    await assertScreenLayout(page, `${vp.name}-${name}-${scheme}`, vp, { targetWidth: true });
+    await assertToolNamesWhole(page, `${vp.name}-${name}-${scheme}`);
     await saveScreenshot(page, `${name}-${vp.name}-${scheme}.png`);
   }
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });

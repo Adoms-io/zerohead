@@ -15,6 +15,7 @@ import {
   useMemoryProposals,
   useOpenRouterStatus,
   useProjects,
+  useReloadAgent,
   useRunAgentNow,
   useRuns,
   useTasks,
@@ -89,6 +90,7 @@ export function AgentDetailPage() {
   );
 
   const updateAgent = useUpdateAgent();
+  const reloadAgent = useReloadAgent();
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
@@ -424,7 +426,7 @@ export function AgentDetailPage() {
             onUpdate={(patch) =>
               updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
             }
-            onReload={() => agentQuery.refetch()}
+            onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
             writtenBy={writtenByAgent}
             noInstructions={
               introducing

@@ -384,6 +384,7 @@
   .more-filters > summary,
   .task-details > summary {
     min-height: 44px;
+    min-width: 44px;
   }
   .raw a,
   .raw button {

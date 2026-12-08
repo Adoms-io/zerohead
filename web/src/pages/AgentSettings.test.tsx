@@ -609,6 +609,68 @@ describe("when the agent changes underneath an open line", () => {
     expect(await screen.findByText("OTHER")).toBeInTheDocument();
     expect(screen.queryByText("API_KEY")).toBeNull();
   });
+
+  /** Opens Environment, adds a variable and saves; the computer refuses the kept value once. */
+  async function refusedOnce(get: () => unknown) {
+    let refuse = true;
+    const result = await page({
+      agent: CODER,
+      update: () => {
+        if (!refuse) return { agent: CODER };
+        refuse = false;
+        throw new RpcFailure("invalid", "adapter_config.env.API_KEY: no saved value to keep");
+      },
+      extra: { "agents.get": get },
+    });
+    await result.user.click(await findLine("Environment"));
+    await result.user.click(screen.getByRole("button", { name: "Add variable" }));
+    await result.user.type(screen.getByLabelText("Variable name 2"), "MINE");
+    await result.user.type(screen.getByLabelText("Value 2"), typed("mine"));
+    await result.user.click(save());
+    expect(await screen.findByText(/This changed on another device\./)).toBeInTheDocument();
+    expect(save()).toBeDisabled();
+    return result;
+  }
+
+  it("after that refusal, a saved list with the same names as before is loaded too, and can be saved", async () => {
+    // Another device removed the variable and added it again: the names are what they were.
+    const { user, sent } = await refusedOnce(() => ({ agent: CODER }));
+    await user.click(screen.getByRole("button", { name: "Load the saved value" }));
+    await waitFor(() => expect(screen.queryByText(/This changed on another device\./)).toBeNull());
+    // The list starts again from what is saved.
+    expect(screen.queryByLabelText("Variable name 2")).toBeNull();
+    expect(screen.getByText("API_KEY")).toBeInTheDocument();
+    expect(save()).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByLabelText("Variable name 2"), "MINE");
+    await user.type(screen.getByLabelText("Value 2"), typed("mine"));
+    await user.click(save());
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({
+      ...IDS,
+      adapter_config: { model: "sonnet", env: { API_KEY: { set: true }, MINE: typed("mine") } },
+    });
+  });
+
+  it("says so on the line when the saved list could not be loaded, keeps the page, and loads it on the next press", async () => {
+    let down = false;
+    const { user } = await refusedOnce(() => {
+      if (down) throw new RpcFailure("internal", "boom");
+      return { agent: CODER };
+    });
+    down = true;
+    await user.click(screen.getByRole("button", { name: "Load the saved value" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the saved value. Try again.");
+    // The page and the open line are still there, with what was typed.
+    expect(screen.getByRole("heading", { level: 1, name: "Ada" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Variable name 2")).toHaveValue("MINE");
+    expect(save()).toBeDisabled();
+    down = false;
+    await user.click(screen.getByRole("button", { name: "Load the saved value" }));
+    await waitFor(() => expect(screen.queryByText(/This changed on another device\./)).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(save()).toBeEnabled();
+  });
 });
 
 describe("leaving a changed line", () => {
@@ -718,6 +780,18 @@ describe("changing what it runs on", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(sent).toHaveLength(0);
   });
+
+  it("an agent archived while the question is open: the question goes and nothing is sent", async () => {
+    const { user, sent, changedElsewhere } = await page({ agent: CODER });
+    await user.click(await findLine("Runs on"));
+    await user.selectOptions(screen.getByLabelText("Runs on"), "codex");
+    await user.click(save());
+    await screen.findByRole("dialog", { name: "Change what Ada runs on?" });
+    await changedElsewhere({ ...CODER, archived_at: 5 });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("button", { name: /^Runs on\b/ })).toBeNull();
+    expect(sent).toHaveLength(0);
+  });
 });
 
 describe("OpenRouter on the page", () => {
@@ -751,6 +825,34 @@ describe("OpenRouter on the page", () => {
       ...IDS,
       adapter_config: { thinking: "low", model: "anthropic/claude-sonnet-4-5" },
     });
+  });
+
+  it("turned on and off again without a save changes nothing: the tool's own provider and model stay", async () => {
+    const OWN: Agent = { ...ADA, adapter: "pi", adapter_config: { provider: "openai", model: "gpt-4o" } };
+    const { user, sent } = await page({
+      agent: OWN,
+      extra: { "openrouter.status": () => ({ key: { set: true } }) },
+    });
+    const onTypeOff = async () => {
+      await user.click(await findLine("Use OpenRouter"));
+      await user.click(screen.getByRole("switch", { name: "Use OpenRouter" }));
+      const model = screen.getByLabelText("OpenRouter model");
+      await user.clear(model);
+      await user.type(model, "anthropic/claude-sonnet-4-5");
+      await user.click(screen.getByRole("switch", { name: "Use OpenRouter" }));
+      expect(screen.queryByLabelText("OpenRouter model")).toBeNull();
+    };
+    // Off, as it is saved: Save sends nothing and closes the line.
+    await onTypeOff();
+    await user.click(save());
+    expect(await findLine("Use OpenRouter")).toHaveTextContent("Off");
+    expect(sent).toHaveLength(0);
+    // Nor is there anything to lose: another line opens without the question.
+    await onTypeOff();
+    await user.click(line("Name"));
+    expect(await screen.findByLabelText("Name")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sent).toHaveLength(0);
   });
 
   it("is not offered below level 13 or for another tool", async () => {

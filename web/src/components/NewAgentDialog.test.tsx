@@ -1114,6 +1114,55 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
     expect(cards(failed.dialog)).toEqual(["A program", "A web service"]);
   });
 
+  it("the keyboard reaches A program and A web service while no card is chosen", async () => {
+    // Nothing connected: the focus starts on the link above the cards, and Tab goes on to them.
+    const none = await openSteps({ agents: [], harnesses: NONE_CONNECTED });
+    await none.next();
+    await waitFor(() =>
+      expect(within(none.dialog).getByRole("link", { name: "Open Agent tools" })).toHaveFocus(),
+    );
+    await none.user.tab();
+    const program = within(none.dialog).getByRole("radio", { name: "A program" });
+    expect(program).toHaveFocus();
+    // Reaching a card chooses nothing; Space does.
+    expect(program).not.toBeChecked();
+    await none.user.keyboard(" ");
+    expect(program).toBeChecked();
+    expect(within(none.dialog).getByLabelText("Command")).toBeInTheDocument();
+    // An arrow key goes on to the other card and chooses it.
+    await none.user.keyboard("{ArrowRight}");
+    const service = within(none.dialog).getByRole("radio", { name: "A web service" });
+    expect(service).toHaveFocus();
+    expect(service).toBeChecked();
+    expect(within(none.dialog).getByLabelText("Address")).toBeInTheDocument();
+    cleanup();
+
+    // The tools could not be checked: the agent would run on Claude Code, which is not a card.
+    const failed = await openSteps({
+      agents: [],
+      harnessList: () => {
+        throw new RpcFailure("internal", "boom");
+      },
+    });
+    await failed.next();
+    (await within(failed.dialog).findByRole("button", { name: "Try again" })).focus();
+    await failed.user.tab();
+    expect(within(failed.dialog).getByRole("radio", { name: "A program" })).toHaveFocus();
+    cleanup();
+
+    // The tools are still being checked: the cards are one stop, there and back.
+    const pending = await openSteps({ agents: [], harnessList: () => NEVER_ANSWERED });
+    await pending.next();
+    const first = within(pending.dialog).getByRole("radio", { name: "A program" });
+    await waitFor(() => expect(first).toHaveFocus());
+    await pending.user.tab({ shift: true });
+    expect(first).not.toHaveFocus();
+    await pending.user.tab();
+    expect(first).toHaveFocus();
+    await pending.user.tab();
+    expect(within(pending.dialog).getByRole("radio", { name: "A web service" })).not.toHaveFocus();
+  });
+
   describe("Wait before its first run", () => {
     it("is a switch on the last step at level 14, off by default, with what it means under it", async () => {
       const { user, dialog, next } = await openSteps({ level: 14, harnesses: ONE_CONNECTED });

@@ -8,6 +8,7 @@ import {
   LIGHT_PAGES,
   VIEWPORTS,
   assertScreenLayout,
+  assertToolNamesWhole,
   ensureScreenshotDirs,
   openSection,
   rpc,
@@ -26,7 +27,9 @@ async function shoot(page: Page, vp: Viewport, name: string) {
       "background-color",
       scheme === "light" ? LIGHT_PAGES : DARK_PAGES,
     );
-    await assertScreenLayout(page, `${vp.name}-${name}-${scheme}`, vp);
+    // On a phone every target is at least 44 px both ways, and no tool card cuts its name.
+    await assertScreenLayout(page, `${vp.name}-${name}-${scheme}`, vp, { targetWidth: true });
+    await assertToolNamesWhole(page, `${vp.name}-${name}-${scheme}`);
     await saveScreenshot(page, `${name}-${vp.name}-${scheme}.png`);
   }
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
@@ -342,7 +345,18 @@ for (const vp of VIEWPORTS) {
       await expect(noneDialog.getByRole("link", { name: "Open Agent tools" })).toBeVisible();
       await expect(noneDialog.getByRole("button", { name: "Next" })).toBeDisabled();
       await shoot(page, vp, "onboard-none");
-      await noneDialog.getByRole("radio", { name: "A program" }).click();
+      // The keyboard reaches the cards although none is chosen: Tab from the link above them.
+      const program = noneDialog.getByRole("radio", { name: "A program" });
+      await noneDialog.getByRole("link", { name: "Open Agent tools" }).focus();
+      await page.keyboard.press("Tab");
+      await expect(program).toBeFocused();
+      await page.keyboard.press("Space");
+      await expect(program).toBeChecked();
+      await page.keyboard.press("ArrowRight");
+      await expect(noneDialog.getByRole("radio", { name: "A web service" })).toBeChecked();
+      await expect(noneDialog.getByLabel("Address")).toBeVisible();
+      await page.keyboard.press("ArrowLeft");
+      await expect(program).toBeChecked();
       await noneDialog.getByLabel("Command").fill("./agents/reviewer.sh");
       await expect(noneDialog.getByRole("button", { name: "Next" })).toBeEnabled();
       await noneDialog.getByRole("button", { name: "Cancel" }).click();

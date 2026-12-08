@@ -498,6 +498,22 @@ export function useUpdateAgent() {
   });
 }
 
+/**
+ * Asks the computer for one agent again and keeps its answer. It is apart from the page's own
+ * query, so an answer that does not come rejects here and leaves the page as it is.
+ */
+export function useReloadAgent() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: { company_id: CompanyId; agent_id: AgentId }) =>
+      (await client.rpc("agents.get", params)).agent,
+    onSuccess: (agent, params) => {
+      queryClient.setQueryData(queryKeys.agent(params.company_id, agent.id), agent);
+    },
+  });
+}
+
 function useAgentLifecycle<R>(method: "agents.archive" | "agents.restore" | "agents.delete") {
   const { client } = useApi();
   const queryClient = useQueryClient();

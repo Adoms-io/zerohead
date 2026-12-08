@@ -4,7 +4,7 @@ The full agent form goes. An agent is made by the steps and changed on its own p
 
 > **Status (2026-12-08): approved by the owner, and built the same day.** The owner, on 2026-12-08, about the form **More settings** and **Edit** opened: "The full form shouldn't exist at all." Shown the list of what only that form did, with one recommended replacement per line (§1), the owner answered: "Follow the recommendations." This plan replaces `plan/13` §5. API level 14 (`paused` on `agents.create`); no migration. The terminal UI keeps its own forms.
 >
-> Decided while building: see §6.
+> Decided while building: see §6, which ends with what the review of this build changed.
 
 ## 1. What the form did, and where each thing goes
 
@@ -101,3 +101,11 @@ Nobody was asked; each of these was decided in the build and is listed in its re
 
 25. **No switch on the last step until a tool is chosen.** With no agents yet the tool step is the last one. While nothing is connected or the tools are still being checked, and neither A program nor A web service is picked, that screen only asks to connect a tool: **Works on its own** and **Wait before its first run** are not drawn until a tool is chosen.
 26. **Esc or Cancel between the press of Create and its answer does nothing.** `submitting` arrives a render after the press, so closing also looks at the flow's own latch. After a create that failed the flow closes as before, and on "Meet <name>" too.
+
+**From the review of this build** (`1a1e216`)
+
+27. **The tool cards are one tab stop, always.** While no card is chosen (nothing connected, the tools still being checked, or not known), the first card takes Tab; before, none did, and a keyboard could not reach **A program** or **A web service**.
+28. **Turning Use OpenRouter off drops the model typed while it was on.** The field is hidden, and a hidden field holds nothing: off as it was saved is no change, so Save sends nothing and leaving asks nothing.
+29. **After "no saved value to keep", Load the saved value asks the computer apart from the page's own query** (`useReloadAgent`). A list of secrets starts over from the answer, whether its names are the ones from before or not. An answer that does not come is said on the line ("Could not load the saved value. Try again."), and the page and what was typed stay.
+30. **An agent archived while "Change what Ada runs on?" is open:** the question closes unanswered, and nothing is sent.
+31. **A tool card's name takes two lines when one is too short for it** ("A web service" on a phone); it is never cut short. On a phone the remove button of a new row in the list of secrets is 44 px wide as well as tall.

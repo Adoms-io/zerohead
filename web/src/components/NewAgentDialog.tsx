@@ -309,6 +309,8 @@ function NewAgentDialogBody({
         tools[0]?.harness ??
         (toolsUnknown ? FALLBACK_ADAPTER : null));
   const chosen = onOpenRouter ? OPENROUTER : chosenAdapter;
+  // Whether a card shows as chosen: not with nothing connected, nor on the fallback.
+  const anyChosen = options.some((o) => o.value === chosen);
   // Nothing connected (or still being checked) and neither a program nor a web service picked.
   const noToolAvailable = chosenAdapter === null;
   const selectedToolInfo = onOpenRouter
@@ -818,7 +820,9 @@ function NewAgentDialogBody({
                                     type="button"
                                     role="radio"
                                     aria-checked={selected}
-                                    tabIndex={selected ? 0 : -1}
+                                    // One stop for the group: the chosen card, or the first
+                                    // while none is chosen (nothing connected, or not known).
+                                    tabIndex={selected || (!anyChosen && index === 0) ? 0 : -1}
                                     className="onboard-tool-card"
                                     data-selected={selected ? "true" : undefined}
                                     data-picked={pickedKey === key ? "true" : undefined}

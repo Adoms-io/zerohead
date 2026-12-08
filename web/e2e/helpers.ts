@@ -180,6 +180,9 @@ export async function assertScreenLayout(
   page: Page,
   screenName: string,
   viewport: { width: number; height: number; isPhone: boolean },
+  // Also measure each target's width on a phone. Only the specs that ask: the screens not yet
+  // redrawn are measured by their height alone.
+  { targetWidth = false }: { targetWidth?: boolean } = {},
 ): Promise<void> {
   const bottomNav = page.locator('nav[aria-label="Primary navigation"]');
   const desktopNav = page.locator('nav[aria-label="Main navigation"]');
@@ -191,7 +194,7 @@ export async function assertScreenLayout(
     await expect(bottomNav, `${screenName}: bottom nav hidden on desktop`).toBeHidden();
   }
 
-  const audit = await page.evaluate((isPhone) => {
+  const audit = await page.evaluate(({ isPhone, targetWidth }) => {
     const vw = window.innerWidth;
     const offenders: Array<{ tag: string; text: string; right: number; width: number }> = [];
     const smallInputs: Array<{ tag: string; id: string; fontSize: number }> = [];
@@ -254,7 +257,10 @@ export async function assertScreenLayout(
           htmlEl.getAttribute("role") === "menuitem";
         // A checkbox is its label's tap target, which is checked as a label below.
         const isCheckboxLabel = tag === "label" && htmlEl.querySelector('input[type="checkbox"]');
-        if ((isTarget || isCheckboxLabel) && rect.height < 43.5) {
+        if (
+          (isTarget || isCheckboxLabel) &&
+          (rect.height < 43.5 || (targetWidth && rect.width < 43.5))
+        ) {
           smallTargets.push({
             tag,
             text: (htmlEl.innerText || htmlEl.getAttribute("aria-label") || "").slice(0, 40),
@@ -273,7 +279,7 @@ export async function assertScreenLayout(
       smallInputs,
       smallTargets: smallTargets.slice(0, 8),
     };
-  }, viewport.isPhone);
+  }, { isPhone: viewport.isPhone, targetWidth });
 
   expect(
     audit.scrollWidth,
@@ -295,6 +301,23 @@ export async function assertScreenLayout(
     audit.smallTargets,
     `${screenName}: tap targets under 44px: ${JSON.stringify(audit.smallTargets)}`,
   ).toEqual([]);
+}
+
+/** No tool card of the New agent steps cuts its name short or lets it out of the card. */
+export async function assertToolNamesWhole(page: Page, screenName: string): Promise<void> {
+  const cut = await page.locator(".onboard-tool-card").evaluateAll((cards) =>
+    cards.flatMap((card) => {
+      const name = card.querySelector<HTMLElement>(".onboard-tool-name");
+      if (!name) return [];
+      const whole =
+        name.scrollWidth <= name.clientWidth &&
+        name.scrollHeight <= name.clientHeight &&
+        card.scrollWidth <= card.clientWidth &&
+        card.scrollHeight <= card.clientHeight;
+      return whole ? [] : [name.textContent ?? ""];
+    }),
+  );
+  expect(cut, `${screenName}: tool cards whose name is cut short`).toEqual([]);
 }
 
 /**
