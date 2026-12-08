@@ -550,7 +550,7 @@ The run's child process gets `ZEROHEAD_MCP_URL` and `ZEROHEAD_MCP_TOKEN` in its 
 - The reads, the lock and the fsync run on a blocking thread, not on an executor thread.
 - Nothing else is written: no file in the project, no temporary file left behind, no change to the sign-in or the rest of `~/.cursor`. The CLI itself writes its own session and approval records under `~/.cursor` (chats, `projects/`); that is Cursor's own bookkeeping.
 - **Tests cannot touch the real file by accident:** the runner has a feature `test-guard`, switched on only through the dev-dependencies of `runner`, `engine` and `server` (resolver 3: dev-dependency features apply only when tests are built). With it on, the adapter refuses `~/.cursor` of the real home folder unless `ZEROHEAD_REAL_AGENTS=1`.
-- Visible side effect: Cursor's own editor and `agent mcp list` will show a `zerohead` server that is not connected outside a zerohead run (its variables are unset). The agent form says so.
+- Visible side effect: Cursor's own editor and `agent mcp list` will show a `zerohead` server that is not connected outside a zerohead run (its variables are unset). The agent's page says so, in Cursor's notes under Runs on.
 
 Why not the others: (1) a private location the CLI honours: the only candidate is `CURSOR_CONFIG_DIR`, documented for `cli-config.json` and, by the same logic, for the sign-in, so moving it would sign the run out; the documentation does not say `mcp.json` moves with it. (3) a private workspace folder holding the config with the project as `--add-dir`: the agent would work in the wrong folder (relative paths, git), and the owner's global `~/.cursor/mcp.json` would load anyway.
 
