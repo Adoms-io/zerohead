@@ -11,4 +11,4 @@ ready: true
 # answer), then build and deploy: the site then gives the macOS and Windows commands too
 # (content/install/ready-everywhere.yml, docs/1.get-started/1.install-everywhere.md) and serves
 # /install.ps1.
-macos_windows: false
+macos_windows: true
