@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, HarnessInfo, Run, Task } from "../api/types";
@@ -801,6 +801,60 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("does not start closing between a press of Create and `submitting` turning true", async () => {
+    const user = userEvent.setup();
+    const sent: unknown[] = [];
+    const changes: boolean[] = [];
+    let fail: ((reason: Error) => void) | null = null;
+    // `submitting` stays false, as it does for one render after a press: Esc or Cancel in that
+    // moment must not close a flow whose create is already on its way.
+    function NeverSubmitting() {
+      return (
+        <NewAgentDialog
+          open
+          onOpenChange={(open) => changes.push(open)}
+          companyId={COMPANY.id}
+          agents={[]}
+          harnesses={ONE_CONNECTED}
+          submitting={false}
+          onCreate={(params) => {
+            sent.push(params);
+            return new Promise<Agent>((_, reject) => {
+              fail = reject;
+            });
+          }}
+        />
+      );
+    }
+    await renderInShell({
+      entry: "/agents",
+      routes: [{ element: <NeverSubmitting />, children: [{ path: "*", element: null }] }],
+      handlers: {},
+    });
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Name"), "Cy");
+    await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    expect(sent).toHaveLength(1);
+
+    await user.keyboard("{Escape}");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).toBeNull();
+    expect(changes).toEqual([]);
+
+    // A create that failed is over: the flow can be closed again.
+    await act(async () => {
+      fail?.(new Error("Name taken."));
+    });
+    expect(await within(dialog).findByRole("alert")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByRole("dialog", { name: "Discard unsaved changes?" }),
+    ).toBeInTheDocument();
+  });
+
   it("shows a failed create as an alert and sends again on the next press", async () => {
     let tries = 0;
     const { user, sent, dialog, next } = await openSteps({
@@ -1019,6 +1073,27 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toMatchObject({ adapter: "process", adapter_config: { command: "run-agent" } });
+  });
+
+  it("shows no switch on the last step until a tool is chosen", async () => {
+    // No agents yet, so the tool step is the last one; nothing is connected, so nothing is chosen.
+    const none = await openSteps({ level: 14, agents: [], harnesses: NONE_CONNECTED });
+    await none.next();
+    expect(within(none.dialog).getByText(/Connect one first/)).toBeInTheDocument();
+    expect(within(none.dialog).queryByRole("switch")).toBeNull();
+    // Choosing a program is choosing a tool: the switches are there.
+    await none.user.click(within(none.dialog).getByRole("radio", { name: "A program" }));
+    expect(within(none.dialog).getByRole("switch", { name: /Works on its own/ })).toBeInTheDocument();
+    expect(
+      within(none.dialog).getByRole("switch", { name: /Wait before its first run/ }),
+    ).toBeInTheDocument();
+    cleanup();
+
+    // The same while the tools are still being checked.
+    const pending = await openSteps({ level: 14, agents: [], harnessList: () => NEVER_ANSWERED });
+    await pending.next();
+    expect(within(pending.dialog).getByText("Checking connected agent tools…")).toBeInTheDocument();
+    expect(within(pending.dialog).queryByRole("switch")).toBeNull();
   });
 
   it("the two cards are there while the tools are checked and when they could not be", async () => {

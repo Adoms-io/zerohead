@@ -309,6 +309,8 @@ function NewAgentDialogBody({
         tools[0]?.harness ??
         (toolsUnknown ? FALLBACK_ADAPTER : null));
   const chosen = onOpenRouter ? OPENROUTER : chosenAdapter;
+  // Nothing connected (or still being checked) and neither a program nor a web service picked.
+  const noToolAvailable = chosenAdapter === null;
   const selectedToolInfo = onOpenRouter
     ? null
     : (connectedTools.find((h) => h.harness === chosenAdapter) ?? null);
@@ -335,9 +337,11 @@ function NewAgentDialogBody({
   const manager = managers.find((a) => a.id === reportsTo) ?? null;
   const independent = canWorkOnItsOwn && manager === null && onItsOwn;
   // The switch sits under "You" on the manager step; with nobody to report to yet, that step is
-  // not shown and the switch is on the last one.
+  // not shown and the switch is on the last one. Not before a tool is chosen: that screen only
+  // asks to connect one.
   const offersOwnWay =
     canWorkOnItsOwn &&
+    !noToolAvailable &&
     manager === null &&
     (step === "manager" || (!steps.includes("manager") && isLastStep));
   // Why its first run does not start at once, when that is so.
@@ -414,7 +418,9 @@ function NewAgentDialogBody({
   }, [closing, onClose, reducedMotion, setUnsavedGuard]);
 
   function requestClose() {
-    if (submitting || closing) return;
+    // `submitting` arrives a render after the press, so the latch counts too; once the agent
+    // exists ("Meet <name>") the latch stays closed and closing is what is left to do.
+    if (submitting || closing || (sending.current && !createdAgent)) return;
     if (dirty) {
       confirmLeave(finishClose);
     } else {
@@ -498,7 +504,6 @@ function NewAgentDialogBody({
     void navigate(`/agents/${createdAgent.id}`);
   }
 
-  const noToolAvailable = chosenAdapter === null;
   const toolReady = !noToolAvailable && modelProblem === null && ownProblem === null;
   const canProceed = step === "tool" || isLastStep ? toolReady : true;
 
@@ -1047,7 +1052,7 @@ function NewAgentDialogBody({
                         </button>
                       ) : null}
 
-                      {isLastStep && canWait ? (
+                      {isLastStep && canWait && !noToolAvailable ? (
                         <button
                           type="button"
                           role="switch"

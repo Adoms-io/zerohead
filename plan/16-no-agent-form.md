@@ -96,3 +96,8 @@ Nobody was asked; each of these was decided in the build and is listed in its re
 22. **The terminal UI is unchanged.** Its two `agents.create` calls send no `paused`; it has no switch.
 23. **Browser tests** that only need an agent make it through the protocol (`createAgent` in `web/e2e/helpers.ts`: Claude Code with the fake agent as its command). `agent-settings.spec.ts` makes its program through the steps, with Wait before its first run, sets its environment on its page and then resumes it.
 24. **Deleted with the form:** `AgentSettingsView.tsx` (the lines show the settings), `rowsFromConfig` and the page's `.fact*` rules, none of which anything else used, and `openOtherSettings` in the browser tests' helpers.
+
+**From the review of the restored steps** (it was written of `ba3043e`; these are its findings that still held here)
+
+25. **No switch on the last step until a tool is chosen.** With no agents yet the tool step is the last one. While nothing is connected or the tools are still being checked, and neither A program nor A web service is picked, that screen only asks to connect a tool: **Works on its own** and **Wait before its first run** are not drawn until a tool is chosen.
+26. **Esc or Cancel between the press of Create and its answer does nothing.** `submitting` arrives a render after the press, so closing also looks at the flow's own latch. After a create that failed the flow closes as before, and on "Meet <name>" too.

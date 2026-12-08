@@ -4,20 +4,20 @@ The New agent flow, redrawn as one small sheet instead of a full-screen, three-s
 
 > **`plan/16-no-agent-form.md` replaces §5** (2026-12-08): the full agent form is gone. An agent is changed on its own page, line by line, and the steps have no More settings.
 
-> **Status (2026-12-08): reversed by the owner.** The owner, on 2026-12-08: the default flow of steps "was fine"; the dialog they did not like is the one **More settings** opens (the full form, `AgentForm.tsx`). So the steps are back as they were before this plan (up to three full-screen steps, the progress line, the tool cards, the manager step, More settings on the first step, "Meet <name>" after Create), and the full form was redesigned instead (§5). The small sheet of §2 is gone. Web only.
+> **Status (2026-12-08): reversed by the owner.** The owner, on 2026-12-08: the default flow of steps "was fine"; the dialog they did not like is the one **More settings** opens (the full form, `AgentForm.tsx`). So the steps are back as they were before this plan (up to three full-screen steps, the progress line, the tool cards, the manager step, "Meet <name>" after Create). The small sheet of §2 is gone. Web only. The full form was redrawn once the same day (§5) and then removed: `plan/16` says where each thing it did went. Since `plan/16` the steps have no More settings and always have a tool step, so two lines below are no longer so, and are marked.
 >
 > Kept from the sheet, carried into the steps:
-> - **The limit line.** Under the tool cards, one quiet line says which limit applies to the chosen tool (`limitNote(adapter)`, shared with the full form). With one tool connected there is no tool step, so the first step says "Runs on Claude Code" and the line.
+> - **The limit line.** Under the tool cards, one quiet line says which limit applies to the chosen tool (`limitNote(adapter)`, shared with the agent's page). *Until `plan/16`:* with one tool connected there was no tool step, so the first step said "Runs on Claude Code" and the line; now the tool step is always there.
 > - **OpenRouter** (`plan/15`). At `OPENROUTER_API_LEVEL`, with Pi or OpenCode connected, OpenRouter is one more card on the tool step. Choosing it asks for the **Model** (Next and Create wait for one that looks like `vendor/model`), says "Through Pi" (a small menu when both are connected) and links to the key in Settings while it is not set. A computer with Pi alone therefore has a tool step (Pi, OpenRouter).
 > - **Works on its own** (`plan/14`). A switch under **You** on the manager step, only at `INDEPENDENT_API_LEVEL`; `independent: true` is sent only with You chosen and the switch on. With nobody to report to yet there is no manager step, and the switch is on the last step. The step's last choice is named **You** ("No manager, top of the org"), as the sheet and the app's outline say it. Archived agents and agents on their own are never offered as a manager.
 > - **One press, one call.** A ref latch around `agents.create`, since `submitting` arrives a render late; it stays closed once the agent exists.
-> - **Focus** goes back to the control that opened the flow when the owner closes it; not when it hands over to the full form, to the new agent's page or to a link out.
+> - **Focus** goes back to the control that opened the flow when the owner closes it; not when it hands over to the new agent's page or to a link out.
 > - **A failed `harness.list`.** The tool step says "Could not check your tools. A new agent runs on Claude Code, and waits if it is not connected." with **Try again**, and Create sends `claude_code`.
 > - **The agent's page** still says "<name> is reading company memory and writing its instructions." only while that is true (`introductionUnderway`).
 > - **Only what is true.** The line about the first run ("It starts by reading your company's memory and writing its own instructions.") says "its own memory" for an agent on its own, and "It waits for your OpenRouter key. Then it reads…" or "It waits if Claude Code is not connected. Then it reads…" when the first run cannot start at once; "Meet <name>" then shows no working ring.
 >
 > Not kept, and why:
-> - **Create with no tool connected.** The steps say "No agent tool is connected yet. Connect one first so this agent can run." with a link to Agent tools, and Create waits, as before this plan. The full form still makes such an agent.
+> - **Create with no tool connected.** The steps say "No agent tool is connected yet. Connect one first so this agent can run." with a link to Agent tools, and Create waits, as before this plan. *Since `plan/16`:* **A program** and **A web service** are on that step whatever is connected, and still create.
 > - **"Discard Bo?"** The steps ask the app's own "Discard unsaved changes?", as before.
 > - **Reports to You by default.** The manager step starts on the first agent at the top of the org, as before.
 >
@@ -61,7 +61,9 @@ The same `agents.create` call, `introduce: true`, the same rule that an older co
 
 Unit tests of the dialog (defaults, You chosen by default, the switch only with You, one tool and no tool, Enter, discard only when typed, one call per press). The browser test `web/e2e/agent-onboarding.spec.ts` is rewritten for the sheet, with screenshots at phone and desktop size in both themes; the lead compares them before merging.
 
-## 5. The full agent form (2026-12-08)
+## 5. The full agent form (2026-12-08; removed the same day by `plan/16`)
+
+> This section is the record of a redraw that no longer exists. `AgentForm.tsx`, `AgentFormScreen.tsx`, `form.css` and their tests are deleted; an agent is changed on its own page (`plan/16`).
 
 `web/src/components/AgentForm.tsx`: what **More settings** opens when creating an agent, and what **Edit** opens on an agent's page. The owner's words for the old one: not modern, cluttered. For a first redraw as a smaller panel over the dimmed app, the same day: ugly, unnecessary as a dialog, congested, "muddy and dirty", not "open as mountains and sturdy". So it is not a panel. After that redraw the owner decided the full form should not exist at all (last point below); what is described here is interim.
 
