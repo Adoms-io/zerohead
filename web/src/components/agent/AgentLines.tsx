@@ -14,7 +14,10 @@ import {
   AVAILABLE_KINDS,
   KIND_SPECS,
   OTHER_CHOICE,
+  refusalWords,
   rowsToConfig,
+  ruleProblem,
+  settingProblem,
   specFor,
   splitTicks,
   type ChoiceField,
@@ -70,8 +73,15 @@ interface LineProps<T> {
   shown: ReactNode;
   /** The value as it is saved now. A change of it under an open line is what "stale" means. */
   saved: T;
-  /** The field. Its first input, select or textarea takes the focus, and `id` names it. */
-  field: (p: { draft: T; set: (value: T) => void; id: string; busy: boolean }) => ReactNode;
+  /** The field. Its first input, select or textarea takes the focus, and `id` names it. `fail`
+   * says what is wrong with what was typed, on the line, until the next change. */
+  field: (p: {
+    draft: T;
+    set: (value: T) => void;
+    id: string;
+    busy: boolean;
+    fail: (message: string) => void;
+  }) => ReactNode;
   hint?: (draft: T) => ReactNode;
   /** What is wrong with what was typed, in words, or null. */
   check?: (draft: T) => string | null;
@@ -169,7 +179,8 @@ function OpenLine<T>({
   const latest = useRef(saved);
   latest.current = saved;
 
-  const dirty = !same(draft, base);
+  // A change is what a save would send: a box opened and left empty is not one.
+  const dirty = !same(clean ? clean(draft) : draft, base);
   const stale = refused || !same(saved, base);
   const { setDirty } = editor;
   useEffect(() => setDirty(dirty), [dirty, setDirty]);
@@ -229,7 +240,8 @@ function OpenLine<T>({
       if (err !== KEPT) {
         const message = formatErrorMessage(err, "Could not save.");
         if (message.includes("no saved value to keep")) setRefused(true);
-        else setError(message);
+        // The computer's refusal of a setting, in the line's own name.
+        else setError(refusalWords(message));
       }
       sending.current = false;
       setBusy(false);
@@ -277,7 +289,7 @@ function OpenLine<T>({
             {label}
           </label>
         ) : null}
-        {field({ draft, set: change, id: fieldId, busy })}
+        {field({ draft, set: change, id: fieldId, busy, fail: setError })}
         {hint ? <div className="line-hint">{hint(draft)}</div> : null}
         {stale ? (
           <p className="line-note" role="status">
@@ -331,14 +343,24 @@ interface PickerProps<F> {
   set: (value: Picked) => void;
   id: string;
   busy: boolean;
+  fail: (message: string) => void;
 }
 
 /**
  * One choice from a known list: the default first, a saved value that is not on the list as
- * itself, and a last item that opens a text field for anything else.
+ * itself, and a last item that opens a text field for anything else. `options` is the list
+ * without what the computer would refuse for this agent, and `blank` whether it takes the default.
  */
-function ChoicePick({ field, draft, set, id, busy }: PickerProps<ChoiceField>) {
-  const own = draft.value !== "" && !field.options.includes(draft.value);
+function ChoicePick({
+  field,
+  draft,
+  set,
+  id,
+  busy,
+  options,
+  blank,
+}: PickerProps<ChoiceField> & { options: readonly string[]; blank: boolean }) {
+  const own = draft.value !== "" && !options.includes(draft.value);
   return (
     <>
       <Pick
@@ -354,8 +376,8 @@ function ChoicePick({ field, draft, set, id, busy }: PickerProps<ChoiceField>) {
         }
         disabled={busy}
       >
-        <option value="">{field.defaultLabel}</option>
-        {field.options.map((option) => (
+        {blank || draft.value === "" ? <option value="">{field.defaultLabel}</option> : null}
+        {options.map((option) => (
           <option key={option} value={option}>
             {option}
           </option>
@@ -393,18 +415,31 @@ function ChoicePick({ field, draft, set, id, busy }: PickerProps<ChoiceField>) {
  * Names to tick: a menu in the app's own style, the known ones with a few words each, then the
  * owner's own rules, each a ticked item, then the item that opens a field to add one.
  */
-function TickMenu({ field, draft, set, id, busy }: PickerProps<TicksField>) {
+function TickMenu({ field, draft, set, id, busy, fail }: PickerProps<TicksField>) {
   const items = splitTicks(draft.value);
-  const own = items.filter((item) => !field.options.some((option) => option.name === item));
+  // Every name ticked at some time while the line is open, in the order it came. A rule of the
+  // owner's own that is unticked stays in the menu, to tick again, and goes back where it was.
+  const seen = useRef<string[]>([]);
+  for (const item of items) if (!seen.current.includes(item)) seen.current.push(item);
+  const own = seen.current.filter((item) => !field.options.some((option) => option.name === item));
   const rule = useRef<HTMLInputElement>(null);
   // "Add a rule…" was just chosen: the focus goes to its field, not back to the button.
   const toRule = useRef(false);
   const write = (next: string[], other = draft.other) => set({ value: next.join(field.separator), other });
-  const tick = (name: string, on: boolean) =>
-    write(on ? [...items, name] : items.filter((item) => item !== name));
+  const tick = (name: string, on: boolean) => {
+    if (on && !seen.current.includes(name)) seen.current.push(name);
+    write(
+      on
+        ? seen.current.filter((item) => item === name || items.includes(item))
+        : items.filter((item) => item !== name),
+    );
+  };
   const typed = splitTicks(draft.other ?? "");
   const add = () => {
-    if (typed.length > 0) write([...new Set([...items, ...typed])], "");
+    // A rule whose brackets do not match is not added: it stays in the field to be finished.
+    const wrong = ruleProblem(draft.other ?? "");
+    if (wrong) fail(wrong);
+    else if (typed.length > 0) write([...new Set([...items, ...typed])], "");
     rule.current?.focus();
   };
   const summary = items.length > 0 ? items.join(", ") : "None";
@@ -738,8 +773,28 @@ export function AgentLines({
       );
     }
     const saved = typeof stored === "string" || typeof stored === "number" ? String(stored) : "";
+    /** Why the computer would refuse this value now, or null: asked before anything is sent. */
+    const refused = (value: string) =>
+      // What is saved already is never refused here: nothing is sent for it.
+      value === saved ? null : settingProblem(agent.adapter, field, value, savedSettings(now.current));
     if (field.input === "choice" || field.input === "ticks") {
       const ticks = field.input === "ticks" ? field : null;
+      // The menu offers nothing the computer would refuse for this agent, and says why not.
+      const options = field.input === "choice" ? field.options.filter((option) => !refused(option)) : [];
+      const missing =
+        field.input === "choice" ? (field.options.map(refused).find(Boolean) ?? refused("")) : null;
+      // As it would be saved: what is typed in the text field counts, added or not; that field
+      // opened and left empty counts for nothing.
+      const clean = (draft: Picked): Picked => {
+        if (!ticks) return { value: draft.other?.trim() || draft.value, other: null };
+        const typed = splitTicks(draft.other ?? "");
+        const value =
+          typed.length > 0
+            ? [...new Set([...splitTicks(draft.value), ...typed])].join(ticks.separator)
+            : draft.value;
+        // The same names as are saved, however the saved text is written: nothing to send.
+        return { value: same(splitTicks(value), splitTicks(saved)) ? saved : value, other: null };
+      };
       return (
         <Line<Picked>
           key={field.key}
@@ -756,26 +811,20 @@ export function AgentLines({
             )
           }
           saved={{ value: saved, other: null }}
-          // As it would be saved: what is typed in the text field counts, added or not.
-          clean={(draft) => {
-            if (!ticks) return { value: draft.other !== null ? draft.other.trim() : draft.value, other: null };
-            const typed = splitTicks(draft.other ?? "");
-            const value =
-              typed.length > 0
-                ? [...new Set([...splitTicks(draft.value), ...typed])].join(ticks.separator)
-                : draft.value;
-            return { value, other: null };
-          }}
+          clean={clean}
           check={(draft) => {
-            if (field.input !== "choice") return null;
-            const text = draft.other !== null ? draft.other.trim() : draft.value;
-            if (draft.other !== null && text === "") return field.otherEmpty;
-            return field.number && text !== "" && !(Number.isInteger(Number(text)) && Number(text) > 0)
-              ? `${field.label} must be a whole number above 0.`
-              : null;
+            if (field.input === "ticks") {
+              const wrong = ruleProblem(draft.other ?? "");
+              if (wrong) return wrong;
+            } else if (draft.other !== null && draft.other.trim() === "") return field.otherEmpty;
+            return refused(clean(draft).value);
           }}
           field={(p) =>
-            field.input === "choice" ? <ChoicePick field={field} {...p} /> : <TickMenu field={field} {...p} />
+            field.input === "choice" ? (
+              <ChoicePick field={field} {...p} options={options} blank={!refused("")} />
+            ) : (
+              <TickMenu field={field} {...p} />
+            )
           }
           hint={(draft) => (
             <>
@@ -783,6 +832,7 @@ export function AgentLines({
                 <Ticked text={field.hint} />
               </p>
               {ticks && splitTicks(draft.value).length === 0 ? <p>{ticks.none}</p> : null}
+              {missing ? <p>{missing}</p> : null}
             </>
           )}
           save={({ value }) =>
@@ -813,7 +863,7 @@ export function AgentLines({
         clean={(draft) => draft.trim()}
         check={(draft) => {
           const text = draft.trim();
-          return text === "" && required ? `${field.label} is required.` : null;
+          return text === "" && required ? `${field.label} is required.` : refused(text);
         }}
         field={({ draft, set, id, busy }) =>
           field.input === "select" ? (

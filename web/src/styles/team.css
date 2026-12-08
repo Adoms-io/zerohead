@@ -538,7 +538,9 @@ textarea.line-long {
   pointer-events: none;
 }
 .tick-menu {
-  width: min(360px, calc(100vw - 32px));
+  /* At least as wide as the button it opens from, and never wider than the window. */
+  width: max(var(--radix-dropdown-menu-trigger-width), 360px);
+  max-width: calc(100vw - 32px);
   /* As tall as the window leaves room for, so the whole list shows where it can. */
   max-height: var(--radix-dropdown-menu-content-available-height);
   overflow-y: auto;
@@ -618,6 +620,11 @@ textarea.line-long {
   flex: none;
   width: 14px;
   height: 14px;
+}
+/* What is wrong, beside its icon: long words wrap in their own room, not under the icon. */
+.line-note > span {
+  flex: 1;
+  min-width: 0;
 }
 .line-link {
   display: inline-flex;

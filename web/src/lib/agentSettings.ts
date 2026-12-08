@@ -1,4 +1,5 @@
 import type { AdapterKind, JsonValue } from "../api/types";
+import { modelSlug, slugProblem } from "./openrouter";
 
 /**
  * What each adapter accepts as `adapter_config`, for the New agent steps and the agent's page.
@@ -51,17 +52,31 @@ export interface TicksField {
   placeholder: string;
 }
 
+/** Whether the bracket opened at `at` closes further on. */
+function closes(text: string, at: number): boolean {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) return true;
+  }
+  return false;
+}
+
 /**
  * The names in a stored list. Claude Code takes them separated by spaces or commas, and a rule
- * such as `Bash(git log *)` has spaces of its own, so nothing inside parentheses splits.
+ * such as `Bash(git log *)` has spaces of its own, so nothing inside parentheses splits. A
+ * bracket that never closes is a plain character: it must not swallow the names after it (the
+ * terminal and the protocol take this text as it is typed, so such a list can be saved).
  */
 export function splitTicks(text: string): string[] {
   const out: string[] = [];
   let depth = 0;
   let item = "";
-  for (const ch of text) {
-    if (ch === "(") depth++;
-    else if (ch === ")") depth = Math.max(0, depth - 1);
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "(") {
+      if (depth > 0 || closes(text, i)) depth++;
+    } else if (ch === ")") depth = Math.max(0, depth - 1);
     if (depth === 0 && (ch === "," || /\s/.test(ch))) {
       if (item) out.push(item);
       item = "";
@@ -71,6 +86,19 @@ export function splitTicks(text: string): string[] {
   }
   if (item.trim()) out.push(item.trim());
   return [...new Set(out)];
+}
+
+/**
+ * Why a rule typed into "Add a rule…" is not taken, or null. The app adds no rule whose brackets
+ * do not match, so a list it wrote always splits back into the same names.
+ */
+export function ruleProblem(text: string): string | null {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth < 0) break;
+  }
+  return depth === 0 ? null : "The brackets in this do not match. Every ( needs its ).";
 }
 
 /** The picker's value for its last item, the one that opens the text field. No setting is this. */
@@ -197,12 +225,20 @@ const CLAUDE_TOOLS = [
   { name: "mcp__zerohead", words: "zerohead's own tools: tasks, memory, approvals" },
 ] as const;
 
-/** Pi's built-in tools, from the first line of its captured help (Pi 1.7.0). */
+/**
+ * Pi's built-in tools, from "Built-in Tool Names" in its captured help
+ * (crates/runner/tests/fixtures/pi/help/help.txt, Pi 1.7.0): the four it has by default, then the
+ * read-only three that are off by default. `powershell` (Windows only) is left to "Add a tool or
+ * pattern…".
+ */
 const PI_TOOLS = [
   { name: "read", words: "Reads files" },
   { name: "bash", words: "Runs shell commands" },
   { name: "edit", words: "Changes files" },
   { name: "write", words: "Creates and overwrites files" },
+  { name: "grep", words: "Searches inside files; off by default" },
+  { name: "find", words: "Finds files by name; off by default" },
+  { name: "ls", words: "Lists a folder; off by default" },
 ] as const;
 
 function model(options: readonly string[], hint: string, placeholder: string): SettingField {
@@ -460,6 +496,74 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
 
 export function specFor(kind: AdapterKind): KindSpec | null {
   return isAvailableKind(kind) ? KIND_SPECS[kind] : null;
+}
+
+/** The longest text the computer keeps for one setting, in bytes. */
+const MAX_TEXT = 4096;
+
+/**
+ * Why the computer would refuse `value` for this setting of an agent whose other settings are
+ * `saved`, in plain words, or null when it would take it. Blank leaves the setting out. These are
+ * the rules of `crates/engine/src/agent_config.rs` (and the ones it calls: Cursor's model rule in
+ * `crates/runner/src/cursor.rs`, OpenRouter's in `crates/engine/src/openrouter.rs`), so that a
+ * refusal is said before anything is sent. Keep them no stricter than the computer's.
+ */
+export function settingProblem(
+  kind: AdapterKind,
+  field: SettingField,
+  value: string,
+  saved: Record<string, unknown>,
+): string | null {
+  const text = value.trim();
+  const next: Record<string, unknown> = { ...saved };
+  if (text === "") delete next[field.key];
+  else next[field.key] = text;
+  if (text !== "") {
+    if (new TextEncoder().encode(text).length > MAX_TEXT) return `${field.label} is too long.`;
+    if (field.input === "choice" && field.number) {
+      // Plain digits only: `0x10`, `1e2` and `40.0` are numbers to a browser and not to the computer.
+      if (!/^[1-9]\d*$/.test(text)) return `${field.label} must be a whole number above 0.`;
+      if (!Number.isSafeInteger(Number(text))) return `${field.label} is too large.`;
+    }
+    if (kind === "cursor" && field.key === "model" && (text.startsWith("-") || /\p{Cc}/u.test(text))) {
+      return "A model name cannot start with - and is on one line.";
+    }
+  }
+  if (kind === "pi" && typeof next.provider === "string" && typeof next.model !== "string") {
+    return field.key === "provider"
+      ? "A provider needs a model as well. Choose the Model first."
+      : "A provider is set, and a provider needs a model. To use Pi's default model, set Provider to Not set first.";
+  }
+  const slug = modelSlug(kind, next);
+  const wrong = slug === null ? null : slugProblem(slug);
+  return wrong ? `On OpenRouter, ${wrong.charAt(0).toLowerCase()}${wrong.slice(1)}` : null;
+}
+
+/** The name of the line each key of `adapter_config` is set on. */
+const LINE_NAMES = new Map<string, string>(
+  Object.values(KIND_SPECS).flatMap((spec) => [
+    ...spec.fields.map((field): [string, string] => [field.key, field.label]),
+    [spec.list.key, spec.list.label] as [string, string],
+  ]),
+);
+
+/**
+ * The computer's refusal of a setting (`adapter_config.model: is too long`) in the page's words
+ * ("Model is too long."), for what the app could not know before it was sent. Any other message
+ * is left as it is.
+ */
+export function refusalWords(message: string): string {
+  const match = /^adapter_config(?:\.(\w+))?(?:\.(.+?))?: (.+)$/s.exec(message);
+  if (!match) return message;
+  const [, key = "", name, why = ""] = match;
+  const label = LINE_NAMES.get(key);
+  const words = why.replace(/`/g, "");
+  const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
+  if (!label) return sentence(words);
+  if (words.startsWith("required")) return `${label} is required.`;
+  const subject = name ? `${label}, ${name}` : label;
+  // "must be…", "is too long", "needs…" read on from the line's name; anything else is its own sentence.
+  return sentence(/^(must|is|needs)\b/.test(words) ? `${subject} ${words}` : `${subject}: ${words}`);
 }
 
 /** One row of a secret list as the agent's page edits it. */

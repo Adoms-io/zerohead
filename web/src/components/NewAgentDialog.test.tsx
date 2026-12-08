@@ -144,8 +144,8 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
-    // Step 2: square icon cards in an accessible radiogroup (no radio inputs); a program and a
-    // web service are cards by those names, never "HTTP" or "Process".
+    // Step 2: square icon cards in an accessible radiogroup (no radio inputs), one for each
+    // connected tool and none for a program or a web service.
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
     expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");

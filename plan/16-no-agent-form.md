@@ -6,7 +6,7 @@ The full agent form goes. An agent is made by the steps and changed on its own p
 >
 > Decided while building: see §6, which ends with what the review of this build changed.
 >
-> **Changed later on 2026-12-08 (§7), on the owner's words about 0.6.1:** "Don't show `A program` and `A web service`... Model selection needs to be a dropdown, same for tools and maximum turns." The tool step offers only connected tools and OpenRouter again, so **the app creates agents only for a connected tool**; a program or a web service is made in the terminal UI or through the protocol, and an existing one is still shown and changed on its page. On the agent's page, a setting with a known short list is a menu. Web only: no API level, no migration.
+> **Changed later on 2026-12-08 (§7), on the owner's words about 0.6.1:** "Don't show `A program` and `A web service`... Model selection needs to be a dropdown, same for tools and maximum turns." The tool step offers only connected tools and OpenRouter again, so **the app creates agents only for a connected tool**; a program or a web service is made in the terminal UI or through the protocol, and an existing one is still shown and changed on its page. On the agent's page, a setting with a known short list is a menu. Web only: no API level, no migration. §7 ends with what the review of those menus changed (items 14 to 21).
 
 ## 1. What the form did, and where each thing goes
 
@@ -137,3 +137,14 @@ The owner, the same day, with two pictures of 0.6.1: "Don't show `A program` and
 11. **A list that is opened and saved untouched sends nothing**, even one stored with commas: the text is rewritten only when a tick or a rule changes it. A rule typed and not yet added is added by Save.
 12. **The same menus elsewhere:** Pi's **Tools allowed** and **Tools blocked** (ticks, stored with commas as Pi takes them), Pi's **Provider** and OpenCode's **OpenCode agent** (one choice with **Other…**). Command, folders, Wakes, the model under Use OpenRouter, the environment and headers stay text.
 13. **What the menus send passes the engine's checks unchanged** (`crates/engine/src/agent_config.rs`): text is trimmed and never empty, a number is above 0, and nothing on a list starts with `-`.
+
+**The fix round, the same day** (after the review of the menus; web only)
+
+14. **What the computer would refuse is said on the line before it is sent.** `settingProblem` (`agentSettings.ts`) holds the engine's rules for one setting among the agent's others: a number of turns is plain digits above 0 that a number can hold (`0x10`, `1e2`, `40.0` and `+40` are refused), text is at most 4096 bytes, a Cursor model does not start with `-` and is on one line, a Pi provider needs a model (said on whichever of the two lines is being saved, naming the other), and an OpenRouter model is `vendor/model` however the agent came to use OpenRouter. A value that is saved already is never refused by the app.
+15. **A menu leaves out what the computer would refuse for that agent, and says why under it.** A Pi agent with OpenRouter as its provider is offered no model without a vendor and no **Default**; a Pi agent with another provider is offered no **Default**; a Pi agent with no model is offered no provider. **Other…** stays, and what is typed there is checked the same way.
+16. **A refusal only the computer can make is shown in the line's words** (`refusalWords`): `adapter_config.model: is too long` reads "Model is too long." No line shows `adapter_config.…:`.
+17. **A bracket that never closes swallows nothing.** `splitTicks` reads such a `(` as a plain character, so a list saved that way elsewhere (the terminal and the protocol take it as text) still shows each name after it as its own item, and ticking one stores the same text with that name added. **Add a rule…** and Save refuse a rule whose brackets do not match ("The brackets in this do not match. Every ( needs its )."); the rule stays in the field to be finished.
+18. **A rule that is unticked stays in the menu**, unticked and under the focus, until the line closes, and ticked again it goes back where it was. Ticking back to the names that are saved is no change, however the saved text is written, so nothing is sent.
+19. **A text box opened and left empty is not a change**: choosing **Other…** or **Add a rule…** and typing nothing asks no "Discard unsaved changes?". Saving it empty is still refused.
+20. **Pi's tools menu also has `grep`, `find` and `ls`**, its read-only tools that Pi leaves off by default. `powershell` (Windows only) is typed through **Add a tool or pattern…**.
+21. **The tick menu is at least as wide as the button it opens from**, and never wider than the window.

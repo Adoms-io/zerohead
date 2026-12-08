@@ -252,7 +252,9 @@ for (const vp of VIEWPORTS) {
       await expect(main.getByRole("alert")).toContainText("Address is required.");
       await main.getByLabel("Address", { exact: true }).fill("http://user:pw-e2e-url-1234@127.0.0.1:1/run");
       await save().click();
-      await expect(main.getByRole("alert")).toContainText("adapter_config.url");
+      // The computer's own refusal, in the line's words.
+      await expect(main.getByRole("alert")).toContainText("Address must not contain a user name or password");
+      await expect(main.getByRole("alert")).not.toContainText("adapter_config");
       await expect(main.getByRole("alert")).toContainText("Authorization");
       await expect(main.getByRole("alert")).not.toContainText("pw-e2e-url-1234");
       await main.getByRole("button", { name: "Cancel" }).click();
@@ -318,11 +320,16 @@ for (const vp of VIEWPORTS) {
       await expect(ticks).toHaveAccessibleName("Tools allowed without asking: Read, Bash(git:*)");
       await expect(main.getByText(/This does not limit which tools it has/)).toBeVisible();
       await shoot(page, vp, "picker-tools-field");
+      // Measured now: while the menu is open the page behind it is hidden from a search by role.
+      const ticksBox = await ticks.boundingBox();
       await ticks.click();
       const menu = page.getByRole("menu");
       await expect(menu.getByRole("menuitemcheckbox", { name: /^Read / })).toBeChecked();
       await expect(menu.getByRole("menuitemcheckbox", { name: "Bash(git:*)", exact: true })).toBeChecked();
       await expect(menu.getByRole("menuitemcheckbox", { name: /^Edit / })).not.toBeChecked();
+      // The menu is at least as wide as the button it opens from, so the two line up.
+      const menuBox = await menu.boundingBox();
+      expect(Math.round(menuBox?.width ?? 0)).toBeGreaterThanOrEqual(Math.round(ticksBox?.width ?? Infinity));
       await shoot(page, vp, "picker-tools-open");
       // The picture scrolled the page to its top under the open menu, which holds the page
       // still. Esc closes the menu alone (the line stays open); it opens again in view.
@@ -332,11 +339,24 @@ for (const vp of VIEWPORTS) {
       await ticks.click();
       await menu.getByRole("menuitemcheckbox", { name: /^Edit / }).click();
       await expect(menu.getByRole("menuitemcheckbox", { name: /^Edit / })).toBeChecked();
+      // Unticked, the saved rule stays in the menu to be ticked again.
+      const savedRule = menu.getByRole("menuitemcheckbox", { name: "Bash(git:*)", exact: true });
+      await savedRule.click();
+      await expect(savedRule).not.toBeChecked();
+      await savedRule.click();
+      await expect(savedRule).toBeChecked();
       await menu.getByRole("menuitem", { name: "Add a rule…" }).click();
       await expect(menu).toBeHidden();
       const rule = main.getByLabel("Rule", { exact: true });
       await expect(rule).toBeFocused();
+      // A rule whose bracket does not close is refused where it is typed, and stays to be finished.
+      await rule.fill("Bash(git log");
+      await main.getByRole("button", { name: "Add", exact: true }).click();
+      await expect(main.getByRole("alert")).toContainText("The brackets in this do not match. Every ( needs its ).");
+      await expect(ticks).toHaveAccessibleName("Tools allowed without asking: Read, Bash(git:*), Edit");
+      await shoot(page, vp, "picker-tools-rule-refused");
       await rule.fill("Bash(git log *)");
+      await expect(main.getByRole("alert")).toHaveCount(0);
       await shoot(page, vp, "picker-tools-rule");
       await main.getByRole("button", { name: "Add", exact: true }).click();
       await save().click();
