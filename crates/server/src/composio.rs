@@ -278,7 +278,27 @@ async fn set_key(
     api_key: Credential,
     cancel: &CancellationToken,
 ) -> Outcome<ComposioSetKeyResult> {
-    let secret = zc::Secret::new(api_key.into_string());
+    let raw = api_key.into_string();
+    // Composio also issues Connect keys (`ck_`, for MCP clients) and user keys
+    // (`uak_`); neither works with the project API. Say which key is needed
+    // without sending this one anywhere or echoing it.
+    let trimmed = raw.trim_start();
+    let kind = if trimmed.starts_with("ck_") {
+        Some("a Composio Connect key (ck_…), which is for MCP clients")
+    } else if trimmed.starts_with("uak_") {
+        Some("a Composio user key (uak_…)")
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        return Err(RpcError::invalid(format!(
+            "That is {kind}, not a project key. zerohead needs the API key of a project on \
+             the Composio platform, which starts with ak_: open your project on the Composio \
+             platform, then its Settings, and copy it from API Keys."
+        ))
+        .into());
+    }
+    let secret = zc::Secret::new(raw);
     zc::validate_composio_key(&secret).map_err(|_| {
         RpcError::invalid(
             "the Composio API key must be 8 to 8192 printable characters with no spaces",
