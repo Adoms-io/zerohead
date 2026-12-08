@@ -23,6 +23,9 @@ on:
         type: string
         default: ""
   workflow_dispatch:
+  # TEMPORARY: the dry run before this file reaches main. Removed before merge.
+  push:
+    branches: [feature/19-macos-windows]
 
 permissions:
   contents: read
