@@ -24,6 +24,7 @@ import { useApi } from "../api/provider";
 import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
+import { AgentFormScreen } from "../components/agent/AgentFormScreen";
 import { AgentSettingsView } from "../components/agent/AgentSettingsView";
 import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import { ConfirmSheet } from "../components/ConfirmSheet";
@@ -645,7 +646,7 @@ export function AgentDetailPage() {
         }}
       />
 
-      <Sheet
+      <AgentFormScreen
         open={editOpen}
         onOpenChange={(open) => (open ? setEditOpen(true) : confirmLeave(() => setEditOpen(false)))}
         title={`Edit ${agent.name}`}
@@ -666,7 +667,7 @@ export function AgentDetailPage() {
             hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
           }
         />
-      </Sheet>
+      </AgentFormScreen>
 
       <Sheet
         open={taskTitle !== null}

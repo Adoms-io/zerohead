@@ -14,6 +14,7 @@ import {
   type Viewport,
   openSection,
   openNewTaskForm,
+  openOtherSettings,
 } from "./helpers";
 
 // The settings of each kind of agent in a real browser, against the real server and the fake
@@ -140,13 +141,19 @@ for (const vp of VIEWPORTS) {
       // 1. The form for each kind: the choice has only kinds that have an adapter.
       await openNewAgent(page, vp);
       const dialog = page.getByRole("dialog");
+      // Other settings starts closed: nothing of the tool's own settings shows until it is opened.
+      await expect(dialog.getByTestId("agent-form-more")).toHaveAttribute("aria-expanded", "false");
+      await expect(dialog.getByRole("group", { name: "Environment" })).toBeHidden();
+      await assertScreenLayout(page, `${vp.name}-agent-form-closed`, vp);
+      await sheetShot(page, vp, `${vp.name}-agent-form-closed-light.png`);
+      await openOtherSettings(dialog);
       const kinds = await dialog
-        .getByLabel("Adapter", { exact: true })
+        .getByLabel("Runs on", { exact: true })
         .locator("option")
         .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
       expect(kinds).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
       for (const kind of kinds) {
-        await dialog.getByLabel("Adapter", { exact: true }).selectOption(kind);
+        await dialog.getByLabel("Runs on", { exact: true }).selectOption(kind);
         await expect(dialog.getByRole("group", { name: kind === "http" ? "Headers" : "Environment" })).toBeVisible();
         if (kind === "claude_code") {
           await expect(dialog.getByLabel("Load my personal Claude Code settings")).not.toBeChecked();
@@ -169,9 +176,10 @@ for (const vp of VIEWPORTS) {
 
       // 2. A process agent that runs the fake agent, with one environment value.
       await dialog.getByLabel("Name", { exact: true }).fill("Proc");
-      await dialog.getByLabel("Title").fill("Script runner");
-      await dialog.getByLabel("Adapter", { exact: true }).selectOption("process");
+      await dialog.getByLabel("What it does").fill("Script runner");
+      await dialog.getByLabel("Runs on", { exact: true }).selectOption("process");
       await dialog.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
+      await openOtherSettings(dialog);
       await dialog.getByRole("button", { name: "Add variable" }).click();
       await dialog.getByLabel("Variable name 1", { exact: true }).fill("ZEROHEAD_FAKE_EXTRA");
       await dialog.getByLabel("Value 1", { exact: true }).fill(ENV_SECRET);
@@ -187,8 +195,9 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "New agent" }).first().click();
       await page.getByRole("button", { name: "More settings" }).click();
       await dialog.getByLabel("Name", { exact: true }).fill("Cura");
-      await dialog.getByLabel("Title").fill("Cursor engineer");
-      await dialog.getByLabel("Adapter", { exact: true }).selectOption("cursor");
+      await dialog.getByLabel("What it does").fill("Cursor engineer");
+      await dialog.getByLabel("Runs on", { exact: true }).selectOption("cursor");
+      await openOtherSettings(dialog);
       await dialog.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await dialog.getByLabel("Model", { exact: true }).fill("auto");
       await dialog.getByRole("button", { name: "Add variable" }).click();
@@ -206,8 +215,8 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "New agent" }).first().click();
       await page.getByRole("button", { name: "More settings" }).click();
       await dialog.getByLabel("Name", { exact: true }).fill("Web");
-      await dialog.getByLabel("Title").fill("Remote agent");
-      await dialog.getByLabel("Adapter", { exact: true }).selectOption("http");
+      await dialog.getByLabel("What it does").fill("Remote agent");
+      await dialog.getByLabel("Runs on", { exact: true }).selectOption("http");
       // The address is required, and it is not a place for a credential.
       await dialog.getByRole("button", { name: "Create agent" }).click();
       await expect(dialog.getByRole("alert")).toContainText("Address is required.");
@@ -218,6 +227,7 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByRole("alert")).toContainText("Authorization");
       await expect(dialog.getByRole("alert")).not.toContainText("pw-e2e-url-1234");
       await dialog.getByLabel("Address").fill(httpAgent.url);
+      await openOtherSettings(dialog);
       await dialog.getByRole("button", { name: "Add header" }).click();
       await dialog.getByLabel("Header name 1", { exact: true }).fill("Authorization");
       await dialog.getByLabel("Value 1", { exact: true }).fill(HEADER_SECRET);
@@ -291,6 +301,9 @@ for (const vp of VIEWPORTS) {
 
       await page.getByRole("button", { name: "Edit", exact: true }).click();
       const editDialog = page.getByRole("dialog");
+      // Closed on edit too, and its line says what it holds without a value.
+      await expect(editDialog.getByTestId("agent-form-more")).toContainText("1 variable");
+      await openOtherSettings(editDialog);
       await expect(editDialog.getByText("ZEROHEAD_FAKE_EXTRA")).toBeVisible();
       await expect(editDialog.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
       await expect(editDialog.getByRole("button", { name: "Remove ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
@@ -310,13 +323,13 @@ for (const vp of VIEWPORTS) {
       await expect(editDialog.getByTestId("short-value-hint")).toBeHidden();
 
       // Changing the kind asks first; keeping the current one changes nothing.
-      await editDialog.getByLabel("Adapter", { exact: true }).selectOption("codex");
-      const confirm = page.getByRole("dialog", { name: "Change the adapter?" });
+      await editDialog.getByLabel("Runs on", { exact: true }).selectOption("codex");
+      const confirm = page.getByRole("dialog", { name: "Change what Proc runs on?" });
       await expect(confirm).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-kind-change`, vp);
       await sheetShot(page, vp, `${vp.name}-agent-kind-change-light.png`);
-      await confirm.getByRole("button", { name: "Keep current" }).click();
-      await expect(editDialog.getByLabel("Adapter", { exact: true })).toHaveValue("process");
+      await confirm.getByRole("button", { name: "Keep Process" }).click();
+      await expect(editDialog.getByLabel("Runs on", { exact: true })).toHaveValue("process");
 
       // An unsaved change is guarded; a replacement saves and still shows only "set".
       await editDialog.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" }).click();
@@ -341,6 +354,7 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-agent-detail-http`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-http-light.png`);
       await page.getByRole("button", { name: "Edit", exact: true }).click();
+      await openOtherSettings(page);
       await expect(page.getByRole("button", { name: "Replace Authorization" })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-form-http-saved`, vp);
       await sheetShot(page, vp, `${vp.name}-agent-form-http-saved-light.png`);

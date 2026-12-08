@@ -437,7 +437,7 @@ describe("NewAgentDialog and agent onboarding", () => {
 
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     await user.click(await screen.findByRole("button", { name: "More settings" }));
-    expect(await screen.findByLabelText("Adapter")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Runs on")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
     // The focus stays in the full form: the steps do not hand it back behind it.
     const form = screen.getByRole("dialog", { name: "New agent" });
@@ -458,7 +458,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     });
 
     await user.click(await screen.findByRole("button", { name: "New agent" }));
-    expect(await screen.findByLabelText("Adapter")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Runs on")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "What should it do?" })).toBeNull();
   });

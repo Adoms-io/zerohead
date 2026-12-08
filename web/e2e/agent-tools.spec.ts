@@ -8,6 +8,7 @@ import {
   openSection,
   saveScreenshot,
   watchPage,
+  openOtherSettings,
 } from "./helpers";
 
 // Agent tools against the real server and the stand-in program: nothing is connected after an
@@ -58,8 +59,9 @@ for (const size of SIZES) {
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("Title").fill("Engineer");
-      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("What it does").fill("Engineer");
+      await page.getByLabel("Runs on").selectOption("claude_code");
+      await openOtherSettings(page);
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await expect(page.getByRole("dialog").getByTestId("tool-notice")).toContainText(
         "Connect Claude Code first.",

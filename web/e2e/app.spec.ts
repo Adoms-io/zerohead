@@ -14,6 +14,7 @@ import {
   LIGHT_RAISED,
   openNewTaskForm,
   openSection,
+  openOtherSettings,
 } from "./helpers";
 
 const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
@@ -287,8 +288,9 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("Title").fill("Staff Engineer");
-      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("What it does").fill("Staff Engineer");
+      await page.getByLabel("Runs on").selectOption("claude_code");
+      await openOtherSettings(page);
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
       await page.getByRole("button", { name: "Create agent" }).click();
@@ -778,8 +780,9 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("Title").fill("Staff Engineer");
-      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("What it does").fill("Staff Engineer");
+      await page.getByLabel("Runs on").selectOption("claude_code");
+      await openOtherSettings(page);
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("trusted");
       await page.getByRole("button", { name: "Create agent" }).click();
@@ -877,8 +880,9 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Junior");
-      await page.getByLabel("Title").fill("Apprentice");
-      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("What it does").fill("Apprentice");
+      await page.getByLabel("Runs on").selectOption("claude_code");
+      await openOtherSettings(page);
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("low");
       await page.getByRole("button", { name: "Create agent" }).click();

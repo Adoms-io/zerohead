@@ -72,6 +72,7 @@ describe("agent settings screens", () => {
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     await user.click(await screen.findByRole("button", { name: "More settings" }));
     await user.type(await screen.findByLabelText("Name"), "Half done");
+    await user.click(await screen.findByTestId("agent-form-more"));
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
 
@@ -108,6 +109,7 @@ describe("agent settings screens", () => {
       handlers: handlers([WEB]),
     });
     await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByTestId("agent-form-more"));
     await user.click(await screen.findByRole("button", { name: "Remove X-Trace" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
@@ -130,6 +132,7 @@ describe("agent settings screens", () => {
       }),
     });
     await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByTestId("agent-form-more"));
     await user.click(await screen.findByRole("button", { name: "Replace Authorization" }));
     await user.type(screen.getByLabelText("New value for Authorization"), "Bearer brand-new-secret");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
@@ -156,9 +159,10 @@ describe("agent settings screens", () => {
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     await user.click(await screen.findByRole("button", { name: "More settings" }));
     await user.type(await screen.findByLabelText("Name"), "Proc");
-    await user.type(screen.getByLabelText("Title"), "Runner");
-    await user.selectOptions(screen.getByLabelText("Adapter"), "process");
+    await user.type(screen.getByLabelText("What it does"), "Runner");
+    await user.selectOptions(screen.getByLabelText("Runs on"), "process");
     await user.type(screen.getByLabelText("Command"), "/bin/agent");
+    await user.click(screen.getByTestId("agent-form-more"));
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
     await user.type(screen.getByLabelText("Value 1"), "secret-typed-value");

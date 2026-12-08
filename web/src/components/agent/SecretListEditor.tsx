@@ -1,11 +1,10 @@
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import {
   isShortSecret,
   newRowId,
   type SecretListSpec,
   type SecretRow,
 } from "../../lib/agentSettings";
-import { Button, Input } from "../ui";
 
 export interface SecretListEditorProps {
   spec: SecretListSpec;
@@ -13,6 +12,16 @@ export interface SecretListEditorProps {
   onChange: (rows: SecretRow[]) => void;
   disabled?: boolean;
 }
+
+/** What every field that takes a secret value carries: hidden, and left alone by a password manager. */
+const SECRET_INPUT = {
+  type: "password",
+  autoComplete: "new-password",
+  "data-1p-ignore": true,
+  "data-lpignore": "true",
+  spellCheck: false,
+  className: "onboard-input af-mono",
+} as const;
 
 /**
  * A list of names and secret values. A saved value is never known here: the row says it is set
@@ -34,124 +43,94 @@ export function SecretListEditor({
     ]);
 
   return (
-    <fieldset className="space-y-2" disabled={disabled}>
-      <legend className="text-sm font-medium text-[var(--text)]">{spec.label}</legend>
-      <p className="text-xs text-[var(--text-muted)]">{spec.hint}</p>
+    <fieldset className="af-list" disabled={disabled}>
+      <legend className="onboard-label">{spec.label}</legend>
+      <p className="onboard-note">{spec.hint}</p>
 
-      {rows.length === 0 ? (
-        <p className="rounded-lg border border-dashed border-[var(--border-strong)] px-3 py-2 text-xs text-[var(--text-muted)]">
-          None yet.
-        </p>
-      ) : (
-        <ul className="space-y-2" aria-label={spec.label}>
+      {rows.length > 0 ? (
+        <ul aria-label={spec.label}>
           {rows.map((row, index) => {
             const label = row.name.trim() || `${spec.nameLabel} ${index + 1}`;
             return (
-              <li
-                key={row.id}
-                className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-2.5"
-              >
+              <li key={row.id}>
                 {row.saved ? (
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="break-all font-mono text-sm text-[var(--text)]">
-                          {row.name}
-                        </span>
-                        {!row.replacing ? (
-                          <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-secondary)] border border-[var(--border)]">
-                            set
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-1.5">
+                  <>
+                    <div className="af-saved">
+                      <span className="af-saved-name">
+                        <span>{row.name}</span>
+                        {!row.replacing ? <span className="af-set">set</span> : null}
+                      </span>
+                      <span className="af-saved-acts">
                         {row.replacing ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
+                          <button
+                            type="button"
+                            className="af-text-btn"
                             onClick={() => update(row.id, { replacing: false, value: "" })}
                             aria-label={`Keep the saved value of ${label}`}
                           >
                             Keep saved value
-                          </Button>
+                          </button>
                         ) : (
-                          <Button
-                            size="sm"
-                            variant="secondary"
+                          <button
+                            type="button"
+                            className="af-text-btn"
                             onClick={() => update(row.id, { replacing: true })}
                             aria-label={`Replace ${label}`}
                           >
                             Replace
-                          </Button>
+                          </button>
                         )}
-                        <Button
-                          size="sm"
-                          variant="danger"
+                        <button
+                          type="button"
+                          className="af-text-btn"
                           onClick={() => remove(row.id)}
                           aria-label={`Remove ${label}`}
                         >
                           Remove
-                        </Button>
-                      </div>
+                        </button>
+                      </span>
                     </div>
                     {row.replacing ? (
-                      <Input
-                        type="password"
-                        autoComplete="new-password"
-                        data-1p-ignore
-                        data-lpignore="true"
-                        spellCheck={false}
+                      <input
+                        {...SECRET_INPUT}
                         placeholder="New value"
                         aria-label={`New value for ${label}`}
-                        className="font-mono"
                         value={row.value}
                         onChange={(e) => update(row.id, { value: e.target.value })}
                       />
                     ) : null}
-                  </div>
+                  </>
                 ) : (
-                  <div className="space-y-2">
-                    <div className="flex items-start gap-2">
-                      <div className="grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-2">
-                        <Input
-                          aria-label={`${spec.nameLabel} ${index + 1}`}
-                          placeholder={spec.namePlaceholder}
-                          autoComplete="off"
-                          spellCheck={false}
-                          autoCapitalize="off"
-                          className="font-mono"
-                          value={row.name}
-                          onChange={(e) => update(row.id, { name: e.target.value })}
-                        />
-                        <Input
-                          type="password"
-                          autoComplete="new-password"
-                          data-1p-ignore
-                          data-lpignore="true"
-                          spellCheck={false}
-                          aria-label={`Value ${index + 1}`}
-                          placeholder="Value"
-                          className="font-mono"
-                          value={row.value}
-                          onChange={(e) => update(row.id, { value: e.target.value })}
-                        />
-                      </div>
-                      <Button
-                        variant="ghost"
-                        onClick={() => remove(row.id)}
-                        aria-label={`Remove ${label}`}
-                        className="shrink-0"
-                      >
-                        <Trash2 className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
+                  <div className="af-new">
+                    <input
+                      className="onboard-input af-mono"
+                      aria-label={`${spec.nameLabel} ${index + 1}`}
+                      placeholder={spec.namePlaceholder}
+                      autoComplete="off"
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      value={row.name}
+                      onChange={(e) => update(row.id, { name: e.target.value })}
+                    />
+                    <input
+                      {...SECRET_INPUT}
+                      aria-label={`Value ${index + 1}`}
+                      placeholder="Value"
+                      value={row.value}
+                      onChange={(e) => update(row.id, { value: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="af-text-btn"
+                      onClick={() => remove(row.id)}
+                      aria-label={`Remove ${label}`}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
                   </div>
                 )}
                 {isShortSecret(row.value) ? (
-                  <p
-                    className="mt-2 text-xs text-[var(--text-muted)]"
-                    data-testid="short-value-hint"
-                  >
+                  <p className="onboard-note" data-testid="short-value-hint">
                     This value is shorter than 8 characters. It stays private in this app, but
                     zerohead cannot remove it from what the agent prints (the run log, comments
                     and memory).
@@ -161,12 +140,12 @@ export function SecretListEditor({
             );
           })}
         </ul>
-      )}
+      ) : null}
 
-      <Button size="sm" variant="secondary" onClick={add}>
-        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+      <button type="button" className="af-text-btn af-add" onClick={add}>
+        <Plus aria-hidden="true" />
         {spec.addLabel}
-      </Button>
+      </button>
     </fieldset>
   );
 }

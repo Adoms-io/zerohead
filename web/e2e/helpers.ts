@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { WEB_DIR } from "./server";
 
 export const VIEWPORTS = [
@@ -72,6 +72,16 @@ export async function saveDarkScreenshot(page: Page, filename: string): Promise<
 
 /** The four sections with their own link; every other screen is under More. */
 const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory"];
+
+/**
+ * Opens "Other settings" in the full agent form (the tool's own settings, its environment or
+ * headers, heartbeat, memory trust and status). It starts closed.
+ */
+export async function openOtherSettings(scope: Page | Locator): Promise<void> {
+  const toggle = scope.getByTestId("agent-form-more");
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+}
 
 /**
  * Opens a screen through the shell, as the owner would: Home, Tasks, Team and Memory are links in

@@ -6,7 +6,7 @@ import { hasAgentOnboarding, hasIndependentAgents, hasOpenRouter } from "../api/
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { NewAgentDialog } from "../components/NewAgentDialog";
-import { Sheet } from "../components/Sheet";
+import { AgentFormScreen } from "../components/agent/AgentFormScreen";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ErrorState, OfflineState } from "../components/ui";
 import { ADAPTER_LABELS } from "../lib/format";
@@ -187,13 +187,12 @@ export function AgentsPage() {
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
         openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
       />
-      <Sheet
+      <AgentFormScreen
         open={createMode === "sheet"}
         onOpenChange={(open) =>
           open ? setCreateMode("sheet") : confirmLeave(() => setCreateMode("closed"))
         }
         title="New agent"
-        description="Configure the agent's role, adapter and reporting line."
       >
         <AgentForm
           companyId={companyId}
@@ -207,7 +206,7 @@ export function AgentsPage() {
           canWorkOnItsOwn={hasIndependentAgents(connection.server)}
           openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
         />
-      </Sheet>
+      </AgentFormScreen>
     </div>
   );
 }

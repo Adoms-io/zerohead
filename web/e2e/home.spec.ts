@@ -8,6 +8,7 @@ import {
   openSection,
   saveScreenshot,
   watchPage,
+  openOtherSettings,
 } from "./helpers";
 
 // Home and the shell against the real server and the fake agent, in each agents' state, at a
@@ -34,8 +35,9 @@ async function createAgent(page: Page, size: Size, name = "Ada") {
   await page.getByRole("button", { name: "New agent" }).click();
   await page.getByRole("button", { name: "More settings" }).click();
   await page.getByLabel("Name").fill(name);
-  await page.getByLabel("Title").fill("Engineer");
-  await page.getByLabel("Adapter").selectOption("claude_code");
+  await page.getByLabel("What it does").fill("Engineer");
+  await page.getByLabel("Runs on").selectOption("claude_code");
+  await openOtherSettings(page);
   await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
   await page.getByRole("button", { name: "Create agent" }).click();
   await expect(page.getByRole("dialog")).toBeHidden();

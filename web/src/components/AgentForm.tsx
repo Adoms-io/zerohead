@@ -1,5 +1,6 @@
+import { ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode, SelectHTMLAttributes } from "react";
 import { Link } from "react-router";
 import type {
   AdapterKind,
@@ -37,7 +38,7 @@ import { SecretListEditor } from "./agent/SecretListEditor";
 import { ConfirmDialog } from "./memory/ConfirmDialog";
 import { ToolNotice } from "./ToolNotice";
 import { useUnsavedGuard } from "./UnsavedGuard";
-import { Button, Field, InlineAlert, Input, Select, Textarea, Ticked } from "./ui";
+import { Ticked } from "./ui";
 
 /** What the owner has typed for each setting of the chosen kind, by key. */
 type Values = Record<string, string | boolean>;
@@ -61,6 +62,73 @@ function fieldValue(values: Values, field: SettingField): string | boolean {
   return typeof value === "string" ? value : "";
 }
 
+/** One field: its name above it and, where it says something, a note under it. */
+function Row({
+  label,
+  htmlFor,
+  hint,
+  children,
+}: {
+  label: string;
+  htmlFor: string;
+  hint?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="onboard-field">
+      <label className="onboard-label" htmlFor={htmlFor}>
+        {label}
+      </label>
+      {children}
+      {hint ? <p className="onboard-note">{hint}</p> : null}
+    </div>
+  );
+}
+
+/** A select with the page's own chevron (the browser's arrow is switched off in form.css). */
+function Pick(props: SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <span className="af-select">
+      <select className="onboard-input" {...props} />
+      <ChevronDown aria-hidden="true" />
+    </span>
+  );
+}
+
+/** A checkbox drawn as a switch, with what it means under it. */
+function Toggle({
+  id,
+  label,
+  hint,
+  checked,
+  onChange,
+  disabled,
+}: {
+  id: string;
+  label: string;
+  hint?: ReactNode;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="af-toggle">
+      <label htmlFor={id} className="af-switch">
+        <span>{label}</span>
+        <input
+          id={id}
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          disabled={disabled}
+        />
+        <span className="af-track" aria-hidden="true" />
+      </label>
+      {hint ? <p className="onboard-note">{hint}</p> : null}
+    </div>
+  );
+}
+
 function SettingInput({
   field,
   value,
@@ -73,33 +141,23 @@ function SettingInput({
   disabled: boolean;
 }) {
   const id = `agent-setting-${field.key}`;
+  const hint = <Ticked text={field.hint} />;
   if (field.input === "checkbox") {
     return (
-      <div className="space-y-1">
-        <label
-          htmlFor={id}
-          className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
-        >
-          <input
-            id={id}
-            type="checkbox"
-            className="h-4 w-4 shrink-0"
-            checked={value === true}
-            onChange={(e) => onChange(e.target.checked)}
-            disabled={disabled}
-          />
-          <span>{field.label}</span>
-        </label>
-        <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">
-          <Ticked text={field.hint} />
-        </p>
-      </div>
+      <Toggle
+        id={id}
+        label={field.label}
+        hint={hint}
+        checked={value === true}
+        onChange={onChange}
+        disabled={disabled}
+      />
     );
   }
   return (
-    <Field label={field.label} htmlFor={id} hint={field.hint}>
+    <Row label={field.label} htmlFor={id} hint={hint}>
       {field.input === "select" ? (
-        <Select
+        <Pick
           id={id}
           value={String(value)}
           onChange={(e) => onChange(e.target.value)}
@@ -111,15 +169,15 @@ function SettingInput({
               {option}
             </option>
           ))}
-        </Select>
+        </Pick>
       ) : (
-        <Input
+        <input
           id={id}
           type={field.input === "number" ? "number" : "text"}
           min={field.input === "number" ? 1 : undefined}
           step={field.input === "number" ? 1 : undefined}
           placeholder={field.placeholder}
-          className={"mono" in field && field.mono ? "font-mono" : ""}
+          className={"mono" in field && field.mono ? "onboard-input af-mono" : "onboard-input"}
           autoComplete="off"
           spellCheck={false}
           value={String(value)}
@@ -127,9 +185,12 @@ function SettingInput({
           disabled={disabled}
         />
       )}
-    </Field>
+    </Row>
   );
 }
+
+/** The settings OpenRouter's switch rewrites: they stay beside it, outside Other settings. */
+const OPENROUTER_FIELDS = ["provider", "model"];
 
 export interface AgentFormProps {
   companyId: CompanyId;
@@ -204,6 +265,9 @@ export function AgentForm({
   // Only an agent that reports to the owner can work on its own (plan/14 §2).
   const onItsOwn = independent && reportsTo === "";
   const [error, setError] = useState<string | null>(null);
+  // Other settings: closed until the owner opens it, or a mistake inside it has to be seen.
+  // Not part of what counts as a change, and it stays as it is when the tool changes.
+  const [otherOpen, setOtherOpen] = useState(false);
 
   // OpenRouter (plan/15): a switch over Pi's and OpenCode's own model settings, at level 13.
   const offersOpenRouter = openRouter !== undefined && OPENROUTER_ADAPTERS.includes(adapter);
@@ -227,6 +291,31 @@ export function AgentForm({
   /** An agent of a kind that has no adapter yet: shown as it is, settings left alone. */
   const unavailable = !spec;
   const originalKind = baseKind;
+
+  // What shows without opening Other settings: a setting the tool cannot run without, and the
+  // ones OpenRouter's switch rewrites. Which side a setting is on never depends on what is typed.
+  const isPrimary = (field: SettingField) =>
+    ("required" in field && field.required === true) ||
+    (offersOpenRouter && OPENROUTER_FIELDS.includes(field.key));
+  const primaryFields = spec?.fields.filter(isPrimary) ?? [];
+  const otherFields = spec?.fields.filter((field) => !isPrimary(field)) ?? [];
+
+  // What a closed Other settings would hide, in a few words. Never a value.
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const named = rows.filter((row) => row.name.trim() !== "").length;
+  const changed = otherFields.filter((field) => {
+    const value = fieldValue(values, field);
+    return field.input === "checkbox" ? value !== field.defaultValue : String(value).trim() !== "";
+  }).length;
+  const closedLine = [
+    agent && status === "paused" ? "Paused" : "",
+    trust === "low" ? "Low trust" : "",
+    heartbeatSeconds.trim() !== "" ? `Heartbeat ${heartbeatSeconds.trim()} s` : "",
+    spec && named > 0 ? count(named, spec.list.key === "env" ? "variable" : "header") : "",
+    changed > 0 ? count(changed, "setting") : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const bossOptions = useMemo(() => {
     if (!agent) return agents;
@@ -271,7 +360,7 @@ export function AgentForm({
 
   function confirmKind() {
     if (!pendingKind) return;
-    // Settings do not carry over to another adapter.
+    // Settings do not carry over to another tool.
     setAdapter(pendingKind);
     setValues(valuesFromConfig(pendingKind, {}));
     setRows([]);
@@ -297,9 +386,11 @@ export function AgentForm({
     setError(null);
   }
 
-  function buildConfig(): Record<string, JsonValue> | string {
+  /** The settings to send, or the first mistake in them and the field to go to, if it is outside
+   * Other settings. */
+  function buildConfig(): { config: Record<string, JsonValue> } | { error: string; focus?: string } {
     const config: Record<string, JsonValue> = {};
-    if (!spec) return config;
+    if (!spec) return { config };
     for (const field of spec.fields) {
       const value = fieldValue(values, field);
       if (field.input === "checkbox") {
@@ -308,13 +399,15 @@ export function AgentForm({
       }
       const text = String(value).trim();
       if (text === "") {
-        if ("required" in field && field.required) return `${field.label} is required.`;
+        if ("required" in field && field.required) {
+          return { error: `${field.label} is required.`, focus: `agent-setting-${field.key}` };
+        }
         continue;
       }
       if (field.input === "number") {
         const parsed = Number(text);
         if (!Number.isInteger(parsed) || parsed <= 0) {
-          return `${field.label} must be a positive whole number.`;
+          return { error: `${field.label} must be a positive whole number.` };
         }
         config[field.key] = parsed;
       } else {
@@ -322,9 +415,9 @@ export function AgentForm({
       }
     }
     const list = rowsToConfig(rows, spec.list);
-    if (!list.ok) return list.error;
+    if (!list.ok) return { error: list.error };
     if (Object.keys(list.value).length > 0) config[spec.list.key] = list.value;
-    return config;
+    return { config };
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -333,10 +426,12 @@ export function AgentForm({
     const trimmedTitle = title.trim();
     if (!trimmedName) {
       setError("Name is required.");
+      document.getElementById("agent-name")?.focus();
       return;
     }
     if (!trimmedTitle) {
-      setError("Title is required.");
+      setError("Say what it does in a few words.");
+      document.getElementById("agent-title")?.focus();
       return;
     }
 
@@ -345,6 +440,7 @@ export function AgentForm({
       const parsed = Number(heartbeatSeconds.trim());
       if (!Number.isInteger(parsed) || parsed <= 0) {
         setError("Heartbeat interval must be a positive whole number of seconds.");
+        setOtherOpen(true);
         return;
       }
       parsedHeartbeat = parsed;
@@ -356,11 +452,13 @@ export function AgentForm({
     let nextConfig: Record<string, JsonValue> = {};
     if (sendSettings) {
       const built = buildConfig();
-      if (typeof built === "string") {
-        setError(built);
+      if ("error" in built) {
+        setError(built.error);
+        if (built.focus) document.getElementById(built.focus)?.focus();
+        else setOtherOpen(true);
         return;
       }
-      nextConfig = built;
+      nextConfig = built.config;
     }
 
     setError(null);
@@ -400,83 +498,53 @@ export function AgentForm({
       const message = formatErrorMessage(err, "Could not save agent.");
       if (message.includes("no saved value to keep")) setStale(true);
       else setError(message);
+      // What the computer refuses about the settings is most often inside Other settings.
+      if (message.includes("adapter_config")) setOtherOpen(true);
     }
   }
 
+  const note = limitNote(adapter, { openrouter: onOpenRouter });
+  const toolName = ADAPTER_LABELS[adapter];
+  const setting = (field: SettingField) => (
+    <SettingInput
+      key={`${adapter}-${field.key}`}
+      field={field}
+      value={fieldValue(values, field)}
+      onChange={(value) => setValues((current) => ({ ...current, [field.key]: value }))}
+      disabled={submitting}
+    />
+  );
+
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field label="Name" htmlFor="agent-name">
-          <Input
+    <form onSubmit={handleSubmit} className="af" noValidate>
+      <div className="af-body">
+        <Row label="Name" htmlFor="agent-name">
+          <input
             id="agent-name"
+            className="onboard-input"
             placeholder="Ada"
+            autoComplete="off"
             value={name}
             onChange={(e) => setName(e.target.value)}
             disabled={submitting}
             autoFocus
           />
-        </Field>
+        </Row>
 
-        <Field label="Title" htmlFor="agent-title">
-          <Input
+        <Row label="What it does" htmlFor="agent-title">
+          <input
             id="agent-title"
-            placeholder="Staff Engineer"
+            className="onboard-input"
+            placeholder="Staff engineer"
+            autoComplete="off"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             disabled={submitting}
           />
-        </Field>
-      </div>
+        </Row>
 
-      <Field label="Reports to" htmlFor="agent-reports-to">
-        <Select
-          id="agent-reports-to"
-          value={reportsTo}
-          onChange={(e) => setReportsTo(e.target.value)}
-          disabled={submitting}
-        >
-          <option value="">Top of org (no manager)</option>
-          {bossOptions.map((boss) => (
-            <option key={boss.id} value={boss.id}>
-              {boss.name} — {boss.title}
-            </option>
-          ))}
-        </Select>
-      </Field>
-
-      {canWorkOnItsOwn && reportsTo === "" ? (
-        <div className="space-y-1">
-          <label
-            htmlFor="agent-independent"
-            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
-          >
-            <input
-              id="agent-independent"
-              type="checkbox"
-              className="h-4 w-4 shrink-0"
-              checked={independent}
-              onChange={(e) => setIndependent(e.target.checked)}
-              disabled={submitting}
-            />
-            <span>Works on its own</span>
-          </label>
-          <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">
-            {independent
-              ? "It works for you outside the team, with a memory of its own. Its memory tools do not reach company memory; it is not sandboxed."
-              : "Off: it is on the team and uses company memory."}
-          </p>
-        </div>
-      ) : null}
-
-      <section
-        className="space-y-4 rounded-xl border border-[var(--border)] p-3.5"
-      >
-        <Field
-          label="Adapter"
-          htmlFor="agent-adapter"
-          hint={spec?.summary}
-        >
-          <Select
+        <Row label="Runs on" htmlFor="agent-adapter">
+          <Pick
             id="agent-adapter"
             value={adapter}
             onChange={(e) => chooseKind(e.target.value as AdapterKind)}
@@ -484,7 +552,7 @@ export function AgentForm({
           >
             {unavailable ? (
               <option value={adapter} disabled>
-                {ADAPTER_LABELS[adapter]} (not available yet)
+                {toolName} (not available yet)
               </option>
             ) : null}
             {AVAILABLE_KINDS.map((kind) => (
@@ -492,190 +560,229 @@ export function AgentForm({
                 {ADAPTER_LABELS[kind]}
               </option>
             ))}
-          </Select>
-        </Field>
+          </Pick>
+          {note ? (
+            <p className="onboard-note" data-testid="limit-note">
+              {note}
+            </p>
+          ) : null}
+          {keyMissing ? (
+            <p className="onboard-note" data-testid="openrouter-key-notice">
+              No OpenRouter key is set, so this agent will wait.{" "}
+              <Link to={OPENROUTER_SETTINGS_PATH} className="inline-link">
+                Add your OpenRouter key in Settings
+              </Link>
+            </p>
+          ) : null}
+          <ToolNotice adapter={adapter} who={name.trim() || "This agent"} />
+          {unavailable ? (
+            <>
+              <p className="onboard-note" role="status">
+                {toolName} is not available yet, so this agent cannot run and its settings cannot
+                be edited here. Choose something else for it to run on to give it settings.
+              </p>
+              {adapter === baseKind ? <UnavailableSettings config={baseConfig} /> : null}
+            </>
+          ) : null}
+        </Row>
 
         {offersOpenRouter ? (
-          <label
-            htmlFor="agent-openrouter"
-            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
-          >
-            <input
-              id="agent-openrouter"
-              type="checkbox"
-              className="h-4 w-4 shrink-0"
-              checked={onOpenRouter}
-              onChange={(e) => setOpenRouter(e.target.checked)}
-              disabled={submitting}
-            />
-            <span>Use OpenRouter</span>
-          </label>
-        ) : null}
-
-        {limitNote(adapter, { openrouter: onOpenRouter }) ? (
-          <p className="-mt-2 text-xs text-[var(--text-muted)]" data-testid="limit-note">
-            {limitNote(adapter, { openrouter: onOpenRouter })}
-          </p>
-        ) : null}
-
-        {keyMissing ? (
-          <p className="text-xs text-[var(--text-secondary)]" data-testid="openrouter-key-notice">
-            No OpenRouter key is set, so this agent will wait.{" "}
-            <Link to={OPENROUTER_SETTINGS_PATH} className="underline underline-offset-2">
-              Add your OpenRouter key in Settings
-            </Link>
-          </p>
-        ) : null}
-
-        <ToolNotice adapter={adapter} who={name.trim() || "This agent"} />
-
-        {spec ? (
-          <>
-            {spec.fields.map((field) => (
-              <SettingInput
-                key={`${adapter}-${field.key}`}
-                field={field}
-                value={fieldValue(values, field)}
-                onChange={(value) =>
-                  setValues((current) => ({ ...current, [field.key]: value }))
-                }
-                disabled={submitting}
-              />
-            ))}
-            <SecretListEditor
-              key={spec.list.key}
-              spec={spec.list}
-              rows={rows}
-              onChange={setRows}
-              disabled={submitting}
-            />
-            {spec.notes.length > 0 ? (
-              <div
-                className="space-y-1.5 rounded-lg bg-[var(--surface-subtle)] px-3 py-2.5 text-xs text-[var(--text-secondary)]"
-                data-testid="adapter-notes"
-              >
-                {spec.notes.map((note) => (
-                  <p key={note}>
-                    <Ticked text={note} />
-                  </p>
-                ))}
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <InlineAlert tone="warning">
-              {ADAPTER_LABELS[adapter]} is not available yet, so this agent cannot run and its
-              settings cannot be edited here. Choose another adapter to give it settings.
-            </InlineAlert>
-            {adapter === baseKind ? <UnavailableSettings config={baseConfig} /> : null}
-          </>
-        )}
-      </section>
-
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field
-          label="Memory trust"
-          htmlFor="agent-trust"
-          hint={
-            trust === "trusted"
-              ? "Trusted: writes to memory directly."
-              : "Low: its changes wait for your approval."
-          }
-        >
-          <Select
-            id="agent-trust"
-            value={trust}
-            onChange={(e) => setTrust(e.target.value as AgentTrust)}
-            disabled={submitting}
-          >
-            <option value="trusted">Trusted — writes to memory directly</option>
-            <option value="low">Low — its changes wait for your approval</option>
-          </Select>
-        </Field>
-
-        <Field
-          label="Heartbeat interval (seconds)"
-          htmlFor="agent-heartbeat"
-          hint="Leave blank to run only when woken by a task or comment."
-        >
-          <Input
-            id="agent-heartbeat"
-            type="number"
-            min={1}
-            step={1}
-            placeholder="Only when woken"
-            value={heartbeatSeconds}
-            onChange={(e) => setHeartbeatSeconds(e.target.value)}
+          <Toggle
+            id="agent-openrouter"
+            label="Use OpenRouter"
+            checked={onOpenRouter}
+            onChange={setOpenRouter}
             disabled={submitting}
           />
-        </Field>
-
-        {agent ? (
-          <Field label="Status" htmlFor="agent-status">
-            <Select
-              id="agent-status"
-              value={status}
-              onChange={(e) => setStatus(e.target.value as AgentStatus)}
-              disabled={submitting}
-            >
-              <option value="active">Active</option>
-              <option value="paused">Paused</option>
-            </Select>
-          </Field>
         ) : null}
-      </div>
 
-      <Field
-        label="Instructions"
-        htmlFor="agent-instructions"
-        hint="Appended to the agent's prompt on every run."
-      >
-        <Textarea
-          id="agent-instructions"
-          rows={4}
-          placeholder="Focus on clean, tested changes and leave concise progress comments."
-          value={instructions}
-          onChange={(e) => setInstructions(e.target.value)}
-          disabled={submitting}
-        />
-      </Field>
+        {primaryFields.map(setting)}
 
-      {stale ? (
-        <InlineAlert tone="warning">
-          <span className="block">
-            This agent's settings changed on another device, so a value you kept is no longer
-            saved. Load the saved settings again to continue. Everything else you typed stays.
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="mt-2"
-            onClick={() => void reloadSettings()}
-          >
-            Load saved settings
-          </Button>
-        </InlineAlert>
-      ) : null}
-      {error ? <InlineAlert>{error}</InlineAlert> : null}
-
-      <div className="flex justify-end gap-2 pt-2">
-        {onCancel ? (
-          <Button
-            variant="ghost"
-            onClick={() => confirmLeave(onCancel)}
+        <Row label="Reports to" htmlFor="agent-reports-to">
+          <Pick
+            id="agent-reports-to"
+            value={reportsTo}
+            onChange={(e) => setReportsTo(e.target.value)}
             disabled={submitting}
           >
-            Cancel
-          </Button>
+            <option value="">You</option>
+            {bossOptions.map((boss) => (
+              <option key={boss.id} value={boss.id}>
+                {boss.name}, {boss.title}
+              </option>
+            ))}
+          </Pick>
+        </Row>
+
+        {canWorkOnItsOwn && reportsTo === "" ? (
+          <Toggle
+            id="agent-independent"
+            label="Works on its own"
+            hint={
+              independent
+                ? "It works for you outside the team, with a memory of its own. Its memory tools do not reach company memory; it is not sandboxed."
+                : "Off: it is on the team and uses company memory."
+            }
+            checked={independent}
+            onChange={setIndependent}
+            disabled={submitting}
+          />
         ) : null}
-        <Button type="submit" variant="primary" disabled={submitting}>
-          {submitting
-            ? "Saving…"
-            : agent
-              ? "Save changes"
-              : "Create agent"}
-        </Button>
+
+        <Row
+          label="Instructions"
+          htmlFor="agent-instructions"
+          hint="Added to its prompt on every run."
+        >
+          <textarea
+            id="agent-instructions"
+            className="onboard-input"
+            rows={4}
+            placeholder="Focus on clean, tested changes and leave short progress comments."
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            disabled={submitting}
+          />
+        </Row>
+
+        <div className="af-more">
+          <button
+            type="button"
+            className="af-more-toggle"
+            aria-expanded={otherOpen}
+            aria-controls="agent-form-other"
+            data-testid="agent-form-more"
+            onClick={() => setOtherOpen((open) => !open)}
+          >
+            <ChevronRight aria-hidden="true" />
+            <span>Other settings</span>
+            {!otherOpen && closedLine ? <span className="af-more-line">{closedLine}</span> : null}
+          </button>
+
+          {otherOpen ? (
+            <div id="agent-form-other" className="af-other">
+              <div className="af-group">
+                <Row
+                  label="Heartbeat (seconds)"
+                  htmlFor="agent-heartbeat"
+                  hint="Leave blank to run only when woken by a task or comment."
+                >
+                  <input
+                    id="agent-heartbeat"
+                    className="onboard-input"
+                    type="number"
+                    min={1}
+                    step={1}
+                    placeholder="Only when woken"
+                    value={heartbeatSeconds}
+                    onChange={(e) => setHeartbeatSeconds(e.target.value)}
+                    disabled={submitting}
+                  />
+                </Row>
+
+                <Row
+                  label="Memory trust"
+                  htmlFor="agent-trust"
+                  hint={
+                    trust === "trusted"
+                      ? "Trusted: writes to memory directly."
+                      : "Low: its changes wait for your approval."
+                  }
+                >
+                  <Pick
+                    id="agent-trust"
+                    value={trust}
+                    onChange={(e) => setTrust(e.target.value as AgentTrust)}
+                    disabled={submitting}
+                  >
+                    <option value="trusted">Trusted</option>
+                    <option value="low">Low</option>
+                  </Pick>
+                </Row>
+
+                {agent ? (
+                  <Row label="Status" htmlFor="agent-status">
+                    <Pick
+                      id="agent-status"
+                      value={status}
+                      onChange={(e) => setStatus(e.target.value as AgentStatus)}
+                      disabled={submitting}
+                    >
+                      <option value="active">Active</option>
+                      <option value="paused">Paused</option>
+                    </Pick>
+                  </Row>
+                ) : null}
+              </div>
+
+              {spec ? (
+                <div className="af-group">
+                  <div className="af-group-head">
+                    <p className="af-group-name">{toolName}</p>
+                    <p className="onboard-note">
+                      <Ticked text={spec.summary} />
+                    </p>
+                  </div>
+                  {otherFields.map(setting)}
+                  <SecretListEditor
+                    key={spec.list.key}
+                    spec={spec.list}
+                    rows={rows}
+                    onChange={setRows}
+                    disabled={submitting}
+                  />
+                  {spec.notes.length > 0 ? (
+                    <div className="af-notes" data-testid="adapter-notes">
+                      {spec.notes.map((text) => (
+                        <p key={text}>
+                          <Ticked text={text} />
+                        </p>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="af-foot">
+        <div className="af-foot-inner">
+          {stale ? (
+            <div className="af-stale" role="status">
+              <span>
+                This agent's settings changed on another device, so a value you kept is no longer
+                saved. Load the saved settings again to continue. Everything else you typed stays.
+              </span>
+              <button type="button" className="btn" onClick={() => void reloadSettings()}>
+                Load saved settings
+              </button>
+            </div>
+          ) : null}
+          {error ? (
+            <p className="af-error" role="alert">
+              <CircleAlert aria-hidden="true" />
+              <span>{error}</span>
+            </p>
+          ) : null}
+
+          <div className="af-acts">
+            {onCancel ? (
+              <button
+                type="button"
+                className="btn btn-plain"
+                onClick={() => confirmLeave(onCancel)}
+                disabled={submitting}
+              >
+                Cancel
+              </button>
+            ) : null}
+            <button type="submit" className="btn btn-main" disabled={submitting}>
+              {submitting ? "Saving…" : agent ? "Save changes" : "Create agent"}
+            </button>
+          </div>
+        </div>
       </div>
 
       <ConfirmDialog
@@ -683,12 +790,12 @@ export function AgentForm({
         onOpenChange={(open) => {
           if (!open) setPendingKind(null);
         }}
-        title="Change the adapter?"
-        description={`Settings do not carry over to another adapter. Changing ${agent?.name ?? "this agent"} to ${
+        title={`Change what ${agent?.name ?? "this agent"} runs on?`}
+        description={`Settings do not carry over. Changing ${agent?.name ?? "this agent"} to ${
           pendingKind ? ADAPTER_LABELS[pendingKind] : ""
-        } clears its command, model, environment and the other settings of ${ADAPTER_LABELS[adapter]}. Nothing changes until you save.`}
-        confirmLabel="Change adapter"
-        cancelLabel="Keep current"
+        } clears its command, model, environment and the other settings of ${toolName}. Nothing changes until you save.`}
+        confirmLabel={`Change to ${pendingKind ? ADAPTER_LABELS[pendingKind] : ""}`}
+        cancelLabel={`Keep ${toolName}`}
         confirmVariant="primary"
         onConfirm={confirmKind}
       />

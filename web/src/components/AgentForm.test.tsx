@@ -58,19 +58,25 @@ const JUNIOR: Agent = {
 const SECRET = "sk-typed-by-the-owner-123";
 
 function pickKind(kind: string) {
-  return userEvent.selectOptions(screen.getByLabelText("Adapter"), kind);
+  return userEvent.selectOptions(screen.getByLabelText("Runs on"), kind);
+}
+
+/** Opens "Other settings" as the owner would; it starts closed. */
+async function openOther() {
+  const toggle = screen.getByTestId("agent-form-more");
+  if (toggle.getAttribute("aria-expanded") !== "true") await userEvent.click(toggle);
 }
 
 describe("AgentForm", () => {
   it("lists only the kinds that have an adapter", () => {
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
     const options = Array.from(
-      screen.getByLabelText("Adapter").querySelectorAll("option"),
+      screen.getByLabelText("Runs on").querySelectorAll("option"),
     ).map((option) => option.value);
     expect(options).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
   });
 
-  it("says which limit applies under the adapter, and changes with it", async () => {
+  it("says which limit applies under Runs on, and changes with it", async () => {
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
     expect(screen.getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
     await pickKind("codex");
@@ -84,6 +90,7 @@ describe("AgentForm", () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
     await pickKind("cursor");
+    await openOther();
     expect(screen.getByText(/Runs Cursor's command-line agent/)).toBeInTheDocument();
     expect(screen.getByLabelText("Command")).toHaveAttribute("placeholder", "cursor-agent");
     expect(screen.getByLabelText("Model")).toBeInTheDocument();
@@ -111,7 +118,7 @@ describe("AgentForm", () => {
     expect(notes).toHaveTextContent(/never reads, copies or changes that sign-in/);
 
     await user.type(screen.getByLabelText("Name"), "Cura");
-    await user.type(screen.getByLabelText("Title"), "Engineer");
+    await user.type(screen.getByLabelText("What it does"), "Engineer");
     await user.type(screen.getByLabelText("Model"), "gpt-5");
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.type(screen.getByLabelText("Variable name 1"), "CURSOR_API_KEY");
@@ -127,9 +134,12 @@ describe("AgentForm", () => {
 
   it("shows no literal backticks in the hints and notes of any kind", async () => {
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await openOther();
     for (const kind of ["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]) {
       await pickKind(kind);
-      const form = screen.getByLabelText("Adapter").closest("section")!;
+      // The whole form with Other settings open: every hint and note of the kind is in it.
+      const form = screen.getByLabelText("Runs on").closest("form")!;
+      expect(screen.getByRole("group", { name: /Environment|Headers/ })).toBeInTheDocument();
       expect(form.textContent, kind).not.toContain("`");
     }
   });
@@ -162,7 +172,7 @@ describe("AgentForm", () => {
       expect(screen.getByLabelText("Provider")).toHaveValue("openrouter");
 
       await user.type(screen.getByLabelText("Name"), "Ada");
-      await user.type(screen.getByLabelText("Title"), "Engineer");
+      await user.type(screen.getByLabelText("What it does"), "Engineer");
       await user.click(screen.getByRole("button", { name: "Create agent" }));
       expect(onCreate).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -205,14 +215,15 @@ describe("AgentForm", () => {
     render(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={onCreate} />);
 
     await user.type(screen.getByLabelText("Name"), "Ada");
-    await user.type(screen.getByLabelText("Title"), "Staff Engineer");
+    await user.type(screen.getByLabelText("What it does"), "Staff Engineer");
     await user.selectOptions(screen.getByLabelText("Reports to"), "a-boss");
-    await user.selectOptions(screen.getByLabelText("Adapter"), "codex");
+    await user.selectOptions(screen.getByLabelText("Runs on"), "codex");
+    await openOther();
     await user.type(screen.getByLabelText("Model"), "gpt-5");
     await user.type(screen.getByLabelText("Command"), "/usr/local/bin/codex");
     await user.selectOptions(screen.getByLabelText("Sandbox"), "read-only");
     await user.selectOptions(screen.getByLabelText("Memory trust"), "low");
-    await user.type(screen.getByLabelText("Heartbeat interval (seconds)"), "600");
+    await user.type(screen.getByLabelText("Heartbeat (seconds)"), "600");
     await user.type(screen.getByLabelText("Instructions"), "Write tests first.");
     await user.click(screen.getByRole("button", { name: "Create agent" }));
 
@@ -236,6 +247,7 @@ describe("AgentForm", () => {
   it("shows each kind's own settings, each with a one-line explanation", async () => {
     const user = userEvent.setup();
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await openOther();
 
     // Claude Code: personal settings and MCP are opt-in; there is an environment list.
     expect(screen.getByLabelText("Load my personal Claude Code settings")).not.toBeChecked();
@@ -283,7 +295,7 @@ describe("AgentForm", () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
     await user.type(screen.getByLabelText("Name"), "Web");
-    await user.type(screen.getByLabelText("Title"), "Agent");
+    await user.type(screen.getByLabelText("What it does"), "Agent");
 
     await pickKind("http");
     await user.click(screen.getByRole("button", { name: "Create agent" }));
@@ -299,9 +311,10 @@ describe("AgentForm", () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
     await user.type(screen.getByLabelText("Name"), "Web");
-    await user.type(screen.getByLabelText("Title"), "Agent");
+    await user.type(screen.getByLabelText("What it does"), "Agent");
     await pickKind("http");
     await user.type(screen.getByLabelText("Address"), "https://agent.test/run");
+    await openOther();
     await user.click(screen.getByRole("button", { name: "Add header" }));
     await user.type(screen.getByLabelText("Header name 1"), "Authorization");
     const value = screen.getByLabelText("Value 1");
@@ -339,6 +352,7 @@ describe("AgentForm", () => {
     const { container } = render(
       <AgentForm companyId="comp-1" agents={[]} agent={saved} onUpdate={onUpdate} />,
     );
+    await openOther();
     const list = screen.getByRole("list", { name: "Environment" });
     expect(within(list).getAllByText("set")).toHaveLength(3);
     expect(container.innerHTML).not.toContain("true}");
@@ -375,6 +389,7 @@ describe("AgentForm", () => {
       adapter_config: { command: "/bin/agent", env: { TOKEN: { set: true } } },
     };
     render(<AgentForm companyId="comp-1" agents={[]} agent={saved} onUpdate={onUpdate} />);
+    await openOther();
     await user.click(screen.getByRole("button", { name: "Replace TOKEN" }));
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("type the new value for TOKEN");
@@ -390,9 +405,10 @@ describe("AgentForm", () => {
     const onCreate = vi.fn().mockRejectedValue(new Error("adapter_config.url: required for an http agent"));
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
     await user.type(screen.getByLabelText("Name"), "Web");
-    await user.type(screen.getByLabelText("Title"), "Agent");
+    await user.type(screen.getByLabelText("What it does"), "Agent");
     await pickKind("process");
     await user.type(screen.getByLabelText("Command"), "/bin/agent");
+    await openOther();
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
     await user.type(screen.getByLabelText("Value 1"), SECRET);
@@ -401,14 +417,14 @@ describe("AgentForm", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("required for an http agent");
     expect(screen.getByLabelText("Name")).toHaveValue("Web");
-    expect(screen.getByLabelText("Adapter")).toHaveValue("process");
+    expect(screen.getByLabelText("Runs on")).toHaveValue("process");
     expect(screen.getByLabelText("Command")).toHaveValue("/bin/agent");
     expect(screen.getByLabelText("Variable name 1")).toHaveValue("API_KEY");
     expect(screen.getByLabelText("Value 1")).toHaveValue(SECRET);
     expect(screen.getByLabelText("Instructions")).toHaveValue("Be careful.");
   });
 
-  it("asks before changing the adapter of a saved agent, and its settings do not carry over", async () => {
+  it("asks before changing what a saved agent runs on, and its settings do not carry over", async () => {
     const user = userEvent.setup();
     const onUpdate = vi.fn().mockResolvedValue(undefined);
     const saved: Agent = {
@@ -417,22 +433,23 @@ describe("AgentForm", () => {
       adapter_config: { command: "/bin/agent", env: { TOKEN: { set: true } } },
     };
     render(<AgentForm companyId="comp-1" agents={[]} agent={saved} onUpdate={onUpdate} />);
+    await openOther();
 
     await pickKind("codex");
-    const dialog = await screen.findByRole("dialog", { name: "Change the adapter?" });
+    const dialog = await screen.findByRole("dialog", { name: "Change what Ada runs on?" });
     expect(dialog).toHaveTextContent(/do not carry over/);
-    await user.click(within(dialog).getByRole("button", { name: "Keep current" }));
-    expect(screen.getByLabelText("Adapter")).toHaveValue("process");
+    await user.click(within(dialog).getByRole("button", { name: "Keep Process" }));
+    expect(screen.getByLabelText("Runs on")).toHaveValue("process");
     expect(screen.getByLabelText("Command")).toHaveValue("/bin/agent");
 
     await pickKind("codex");
     await user.click(
-      within(await screen.findByRole("dialog", { name: "Change the adapter?" })).getByRole(
+      within(await screen.findByRole("dialog", { name: "Change what Ada runs on?" })).getByRole(
         "button",
-        { name: "Change adapter" },
+        { name: "Change to Codex" },
       ),
     );
-    expect(screen.getByLabelText("Adapter")).toHaveValue("codex");
+    expect(screen.getByLabelText("Runs on")).toHaveValue("codex");
     expect(screen.getByLabelText("Command")).toHaveValue("");
     expect(screen.queryByText("TOKEN")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Save changes" }));
@@ -442,7 +459,7 @@ describe("AgentForm", () => {
 
     // Going back to the saved kind restores what was saved, without asking.
     await pickKind("process");
-    expect(screen.queryByRole("dialog", { name: "Change the adapter?" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /Change what/ })).toBeNull();
     expect(screen.getByLabelText("Command")).toHaveValue("/bin/agent");
     expect(screen.getByText("TOKEN")).toBeInTheDocument();
   });
@@ -455,7 +472,7 @@ describe("AgentForm", () => {
       const old: Agent = { ...WORKER, adapter: "cursor", adapter_config: { command: "cursor-agent" } };
       render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={vi.fn()} />);
       const options = Array.from(
-        screen.getByLabelText("Adapter").querySelectorAll("option:not([disabled])"),
+        screen.getByLabelText("Runs on").querySelectorAll("option:not([disabled])"),
       ).map((option) => (option as HTMLOptionElement).value);
       expect(options).toEqual(["claude_code", "codex", "opencode", "pi", "http", "process"]);
     });
@@ -465,13 +482,14 @@ describe("AgentForm", () => {
       const onUpdate = vi.fn().mockResolvedValue(undefined);
       const old: Agent = { ...WORKER, adapter: "cursor", adapter_config: { command: "cursor-agent" } };
       render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={onUpdate} />);
-      expect(screen.getByLabelText("Adapter")).toHaveValue("cursor");
+      await openOther();
+      expect(screen.getByLabelText("Runs on")).toHaveValue("cursor");
       expect(screen.getByText("Cursor (not available yet)")).toBeInTheDocument();
       expect(screen.getByText(/Cursor is not available yet, so this agent cannot run/)).toBeInTheDocument();
       expect(screen.queryByLabelText("Command")).toBeNull();
 
-      await user.clear(screen.getByLabelText("Title"));
-      await user.type(screen.getByLabelText("Title"), "Lead");
+      await user.clear(screen.getByLabelText("What it does"));
+      await user.type(screen.getByLabelText("What it does"), "Lead");
       await user.click(screen.getByRole("button", { name: "Save changes" }));
       const sent = onUpdate.mock.calls[0]![0];
       expect(sent.title).toBe("Lead");
@@ -481,9 +499,9 @@ describe("AgentForm", () => {
       // It can still be moved to a kind that exists.
       await pickKind("codex");
       await user.click(
-        within(await screen.findByRole("dialog", { name: "Change the adapter?" })).getByRole(
+        within(await screen.findByRole("dialog", { name: "Change what Ada runs on?" })).getByRole(
           "button",
-          { name: "Change adapter" },
+          { name: "Change to Codex" },
         ),
       );
       await user.click(screen.getByRole("button", { name: "Save changes" }));
@@ -523,7 +541,8 @@ describe("AgentForm", () => {
     ).map((opt) => opt.value);
     expect(options).toEqual([""]);
 
-    await user.clear(screen.getByLabelText("Heartbeat interval (seconds)"));
+    await openOther();
+    await user.clear(screen.getByLabelText("Heartbeat (seconds)"));
     await user.selectOptions(screen.getByLabelText("Status"), "paused");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     expect(onUpdate).toHaveBeenCalledWith({
@@ -582,9 +601,10 @@ describe("AgentForm", () => {
     render(
       <AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={onUpdate} onReload={onReload} />,
     );
-    await user.clear(screen.getByLabelText("Title"));
-    await user.type(screen.getByLabelText("Title"), "Typed title");
+    await user.clear(screen.getByLabelText("What it does"));
+    await user.type(screen.getByLabelText("What it does"), "Typed title");
     await user.type(screen.getByLabelText("Command"), "2");
+    await openOther();
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByText(/settings changed on another device/)).toBeInTheDocument();
@@ -595,7 +615,7 @@ describe("AgentForm", () => {
     expect(screen.getByLabelText("Command")).toHaveValue("/bin/other");
     expect(screen.getByText("OTHER")).toBeInTheDocument();
     expect(screen.queryByText("TOKEN")).toBeNull();
-    expect(screen.getByLabelText("Title")).toHaveValue("Typed title");
+    expect(screen.getByLabelText("What it does")).toHaveValue("Typed title");
     // Saving now with only the title does not touch them.
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     const sent = onUpdate.mock.calls[1]![0];
@@ -606,6 +626,7 @@ describe("AgentForm", () => {
   it("warns under a value shorter than 8 characters and promises nothing about run output", async () => {
     const user = userEvent.setup();
     render(<AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={vi.fn()} />);
+    await openOther();
     const group = screen.getByRole("group", { name: "Environment" });
     expect(group).toHaveTextContent("A saved value is never shown again in this app.");
     expect(group).not.toHaveTextContent(/output|log/i);
@@ -630,6 +651,7 @@ describe("AgentForm", () => {
   it("keeps password managers away from the value fields", async () => {
     const user = userEvent.setup();
     render(<AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={vi.fn()} />);
+    await openOther();
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.click(screen.getByRole("button", { name: "Replace TOKEN" }));
     for (const field of [screen.getByLabelText("Value 2"), screen.getByLabelText("New value for TOKEN")]) {
@@ -655,9 +677,10 @@ describe("AgentForm", () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
     await user.type(screen.getByLabelText("Name"), "Proc");
-    await user.type(screen.getByLabelText("Title"), "Runner");
+    await user.type(screen.getByLabelText("What it does"), "Runner");
     await pickKind("process");
     await user.type(screen.getByLabelText("Command"), "/bin/agent");
+    await openOther();
     for (const [index, name] of ["constructor", "toString", "__proto__"].entries()) {
       await user.click(screen.getByRole("button", { name: "Add variable" }));
       await user.type(screen.getByLabelText(`Variable name ${index + 1}`), name);
@@ -703,7 +726,7 @@ describe("Works on its own (plan/14)", () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
     render(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={onCreate} canWorkOnItsOwn />);
     await user.type(screen.getByLabelText("Name"), "Sol");
-    await user.type(screen.getByLabelText("Title"), "Assistant");
+    await user.type(screen.getByLabelText("What it does"), "Assistant");
     await user.click(screen.getByLabelText("Works on its own"));
     expect(screen.getByText(/with a memory of its own/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Create agent" }));
@@ -744,5 +767,168 @@ describe("Works on its own (plan/14)", () => {
     render(<AgentForm companyId="comp-1" agents={[]} agent={BOSS} onUpdate={onUpdate} />);
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     expect("independent" in onUpdate.mock.calls[0]![0]).toBe(false);
+  });
+});
+
+describe("Other settings (the one disclosure)", () => {
+  const BUSY: Agent = {
+    ...WORKER,
+    reports_to: null,
+    adapter_config: { model: "opus", max_turns: 40, env: { KEEP: { set: true }, ALSO: { set: true } } },
+    status: "paused",
+    trust: "low",
+    heartbeat_interval_s: 300,
+  };
+
+  it("is closed on create: only who it is, what runs it, who it reports to and its instructions show", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={vi.fn()} canWorkOnItsOwn />);
+    const toggle = screen.getByRole("button", { name: "Other settings" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    for (const shown of ["Name", "What it does", "Runs on", "Reports to", "Works on its own", "Instructions"]) {
+      expect(screen.getByLabelText(shown)).toBeInTheDocument();
+    }
+    for (const hidden of ["Command", "Model", "Permission mode", "Memory trust", "Heartbeat (seconds)", "Status"]) {
+      expect(screen.queryByLabelText(hidden)).toBeNull();
+    }
+    expect(screen.queryByRole("group", { name: "Environment" })).toBeNull();
+    // One filled button.
+    expect(document.querySelectorAll(".btn-main")).toHaveLength(1);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("Command")).toBeInTheDocument();
+    expect(screen.getByLabelText("Memory trust")).toHaveValue("trusted");
+    expect(screen.getByRole("group", { name: "Environment" })).toBeInTheDocument();
+    // No status for an agent that does not exist yet.
+    expect(screen.queryByLabelText("Status")).toBeNull();
+  });
+
+  it("keeps what was typed inside it when it is closed, and says what is set on its closed line", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
+    await user.type(screen.getByLabelText("Name"), "Ada");
+    await user.type(screen.getByLabelText("What it does"), "Engineer");
+    const toggle = screen.getByTestId("agent-form-more");
+    expect(toggle).toHaveTextContent(/^Other settings$/);
+    await user.click(toggle);
+    await user.type(screen.getByLabelText("Model"), "sonnet");
+    await user.selectOptions(screen.getByLabelText("Memory trust"), "low");
+    await user.type(screen.getByLabelText("Heartbeat (seconds)"), "600");
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
+    await user.type(screen.getByLabelText("Value 1"), SECRET);
+    await user.click(toggle);
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    expect(toggle).toHaveTextContent("Low trust · Heartbeat 600 s · 1 variable · 1 setting");
+    // The typed value is never part of the line.
+    expect(toggle.textContent).not.toContain(SECRET);
+
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(onCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adapter_config: { model: "sonnet", env: { API_KEY: SECRET } },
+        trust: "low",
+        heartbeat_interval_s: 600,
+      }),
+    );
+  });
+
+  it("is closed on edit too, and its line says what a closed box would hide", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} agent={BUSY} onUpdate={onUpdate} />);
+    const toggle = screen.getByTestId("agent-form-more");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Paused · Low trust · Heartbeat 300 s · 2 variables · 2 settings");
+    // Opening it is not a change: a save sends no settings.
+    await user.click(toggle);
+    expect(screen.getByLabelText("Status")).toHaveValue("paused");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect("adapter_config" in onUpdate.mock.calls[0]![0]).toBe(false);
+  });
+
+  it("keeps a required setting outside it", async () => {
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await pickKind("http");
+    expect(screen.getByTestId("agent-form-more")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByLabelText("Address")).toBeInTheDocument();
+    await pickKind("process");
+    expect(screen.getByLabelText("Command")).toBeInTheDocument();
+  });
+
+  it("opens for a mistake inside it: a heartbeat, a setting, a list row, and what the computer refuses", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("adapter_config.model: not a model"))
+      .mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
+    await user.type(screen.getByLabelText("Name"), "Ada");
+    await user.type(screen.getByLabelText("What it does"), "Engineer");
+    const toggle = screen.getByTestId("agent-form-more");
+    const close = async () => {
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+    };
+
+    // A heartbeat that is not a number of seconds.
+    await user.click(toggle);
+    await user.type(screen.getByLabelText("Heartbeat (seconds)"), "0");
+    await close();
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Heartbeat interval must be a positive whole number");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await user.clear(screen.getByLabelText("Heartbeat (seconds)"));
+
+    // A setting of the tool.
+    await user.type(screen.getByLabelText("Maximum turns"), "-2");
+    await close();
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a positive whole number.");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await user.clear(screen.getByLabelText("Maximum turns"));
+
+    // A row of the list with a name and no value.
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
+    await close();
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("API_KEY needs a value.");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await user.type(screen.getByLabelText("Value 1"), SECRET);
+    expect(onCreate).not.toHaveBeenCalled();
+
+    // What the computer refuses about the settings.
+    await close();
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("adapter_config.model: not a model");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("stays closed for a mistake outside it", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Name is required.");
+    expect(screen.getByLabelText("Name")).toHaveFocus();
+    await user.type(screen.getByLabelText("Name"), "Web");
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Say what it does in a few words.");
+    await user.type(screen.getByLabelText("What it does"), "Agent");
+    await pickKind("http");
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Address is required.");
+    expect(screen.getByTestId("agent-form-more")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("stays as it is when what runs the agent changes", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await user.click(screen.getByTestId("agent-form-more"));
+    await pickKind("codex");
+    expect(screen.getByTestId("agent-form-more")).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("Sandbox")).toBeInTheDocument();
   });
 });
