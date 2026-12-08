@@ -178,7 +178,7 @@ pub(crate) async fn account(state: &AppState, mut raw: Value) -> Outcome<Connect
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| email.split('@').next().unwrap_or("Owner").to_owned());
-                sign_up_with_password(&cfg, &name, &email, &password).await
+                sign_up_with_password(&cfg, &name, &email, &password, false).await
             }
         }
     })

@@ -77,9 +77,15 @@ impl DevicePins for TestPins {
 
 async fn link_computer(service: &FakeService) -> (ConnectConfig, ComputerLink, ComputerKeys) {
     let cfg = ConnectConfig::new(service.url.clone()).unwrap();
-    let session = sign_up_with_password(&cfg, "Owner", "owner@example.test", &made_up_password())
-        .await
-        .unwrap();
+    let session = sign_up_with_password(
+        &cfg,
+        "Owner",
+        "owner@example.test",
+        &made_up_password(),
+        false,
+    )
+    .await
+    .unwrap();
     let keys = generate_computer_keys();
     let link = register_computer(&cfg, &session, "Home Desk", &keys)
         .await

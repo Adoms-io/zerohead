@@ -364,6 +364,8 @@ struct Inner {
     /// The account's password, set by a sign-up or by [`FakeService::set_password`].
     password: Mutex<Option<String>>,
     sign_ins: AtomicUsize,
+    /// What each sign-up sent, without its password.
+    sign_ups: Mutex<Vec<Value>>,
     /// IDs of devices that were paired with a code (both legacy test helper and HTTP redeem).
     paired: Mutex<Vec<(String, String)>>, // (computer_id, device_id)
     pairing_requests: AtomicUsize,
@@ -438,6 +440,7 @@ impl FakeService {
             fail_register: AtomicBool::new(false),
             password: Mutex::new(None),
             sign_ins: AtomicUsize::new(0),
+            sign_ups: Mutex::new(Vec::new()),
             paired: Mutex::new(Vec::new()),
             pairing_requests: AtomicUsize::new(0),
             refuse_pairing: Mutex::new(None),
@@ -643,6 +646,11 @@ impl FakeService {
     /// Password sign-ins that succeeded, and sign-ups.
     pub fn sign_ins(&self) -> usize {
         self.inner.sign_ins.load(Ordering::SeqCst)
+    }
+
+    /// What each sign-up sent, oldest first, without its password.
+    pub fn sign_ups(&self) -> Vec<Value> {
+        self.inner.sign_ups.lock().unwrap().clone()
     }
 
     /// Requests for a pairing code, its status or its cancellation.
@@ -1496,6 +1504,11 @@ async fn sign_up(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Re
     }
     *inner.password.lock().unwrap() = Some(password.to_owned());
     inner.sign_ins.fetch_add(1, Ordering::SeqCst);
+    let mut said = body.clone();
+    if let Some(fields) = said.as_object_mut() {
+        fields.remove("password");
+    }
+    inner.sign_ups.lock().unwrap().push(said);
     Json(json!({
         "token": "account-session-secret",
         "user": {"id": inner.user_id, "email": body["email"], "name": body["name"]},

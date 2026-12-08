@@ -14,4 +14,11 @@ export type ConnectAccountParams = { mode: ConnectAccountMode, email: string, pa
 /**
  * The owner's name, for a new account (`sign_up`).
  */
-name?: string, };
+name?: string, 
+/**
+ * "Email me news about zerohead", for a new account (`sign_up`). Left out or `false`, the
+ * account is not opted in. `true` only asks: the service sends the address a confirmation
+ * email, and nobody is opted in before its link is pressed. An app sends it only to a
+ * computer of API level 15 or newer.
+ */
+marketing_opt_in?: boolean, };

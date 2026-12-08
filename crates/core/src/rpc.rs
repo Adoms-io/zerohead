@@ -1051,6 +1051,13 @@ pub struct ConnectAccountParams {
     #[serde(default)]
     #[ts(optional)]
     pub name: Option<String>,
+    /// "Email me news about zerohead", for a new account (`sign_up`). Left out or `false`, the
+    /// account is not opted in. `true` only asks: the service sends the address a confirmation
+    /// email, and nobody is opted in before its link is pressed. An app sends it only to a
+    /// computer of API level 15 or newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub marketing_opt_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

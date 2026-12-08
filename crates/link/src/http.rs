@@ -538,18 +538,23 @@ pub async fn sign_in_with_password(
 }
 
 /// `POST /api/auth/sign-up/email`. The password is sent once and kept nowhere.
+///
+/// `marketing_opt_in` is the box "Email me news about zerohead" (PROTOCOL.md §13). It is sent
+/// only when it was ticked: a service that does not know the field, and one that does, both read
+/// a sign-up without it as "no". A tick is only a request; the service asks the address to
+/// confirm it.
 pub async fn sign_up_with_password(
     cfg: &ConnectConfig,
     name: &str,
     email: &str,
     password: &str,
+    marketing_opt_in: bool,
 ) -> Result<AccountSession, LinkError> {
-    account_session(
-        cfg,
-        "api/auth/sign-up/email",
-        serde_json::json!({"name": name, "email": email, "password": password}),
-    )
-    .await
+    let mut body = serde_json::json!({"name": name, "email": email, "password": password});
+    if marketing_opt_in {
+        body["marketing_opt_in"] = serde_json::Value::Bool(true);
+    }
+    account_session(cfg, "api/auth/sign-up/email", body).await
 }
 
 // Pairing by code (PROTOCOL.md §10.1), with the computer's credential.

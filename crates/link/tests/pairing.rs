@@ -16,7 +16,7 @@ fn password() -> String {
 
 async fn linked(service: &FakeService) -> (ConnectConfig, ComputerLink) {
     let cfg = ConnectConfig::new(service.url.clone()).unwrap();
-    let session = sign_up_with_password(&cfg, "Owner", "owner@example.test", &password())
+    let session = sign_up_with_password(&cfg, "Owner", "owner@example.test", &password(), false)
         .await
         .unwrap();
     let link = register_computer(&cfg, &session, "test computer", &generate_computer_keys())
@@ -27,12 +27,31 @@ async fn linked(service: &FakeService) -> (ConnectConfig, ComputerLink) {
 }
 
 #[tokio::test]
+async fn a_sign_up_asks_for_email_only_when_the_box_was_ticked() {
+    let service = FakeService::start().await;
+    let cfg = ConnectConfig::new(service.url.clone()).unwrap();
+    let pw = password();
+
+    sign_up_with_password(&cfg, "Owner", "owner@example.test", &pw, false)
+        .await
+        .unwrap();
+    sign_up_with_password(&cfg, "Owner", "owner@example.test", &pw, true)
+        .await
+        .unwrap();
+    let said = service.sign_ups();
+    // Not ticked: the field is not sent at all, which every service reads as "no".
+    assert!(said[0].get("marketing_opt_in").is_none(), "{}", said[0]);
+    assert_eq!(said[1]["marketing_opt_in"], true);
+    assert!(said.iter().all(|body| body.get("password").is_none()));
+}
+
+#[tokio::test]
 async fn the_server_signs_up_signs_in_and_links_itself_with_no_browser() {
     let service = FakeService::start().await;
     let cfg = ConnectConfig::new(service.url.clone()).unwrap();
     let pw = password();
 
-    let session = sign_up_with_password(&cfg, "Owner", "owner@example.test", &pw)
+    let session = sign_up_with_password(&cfg, "Owner", "owner@example.test", &pw, false)
         .await
         .unwrap();
     let account = account_info(&cfg, &session).await.unwrap();
@@ -60,14 +79,14 @@ async fn a_refused_sign_in_or_sign_up_says_why_in_the_services_words_and_never_t
         wrong,
         LinkError::Refused("INVALID_EMAIL_OR_PASSWORD".into())
     );
-    let taken = sign_up_with_password(&cfg, "Owner", "taken@example.test", &pw)
+    let taken = sign_up_with_password(&cfg, "Owner", "taken@example.test", &pw, false)
         .await
         .unwrap_err();
     assert_eq!(
         taken,
         LinkError::Refused("USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL".into())
     );
-    let short = sign_up_with_password(&cfg, "Owner", "owner@example.test", "short")
+    let short = sign_up_with_password(&cfg, "Owner", "owner@example.test", "short", false)
         .await
         .unwrap_err();
     assert_eq!(short, LinkError::Refused("PASSWORD_TOO_SHORT".into()));
