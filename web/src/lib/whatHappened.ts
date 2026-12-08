@@ -1547,12 +1547,14 @@ export function rawLines(
       case "tool_call": {
         const kind = classify(event.name, context)?.kind;
         const file = kind === "read_file" || kind === "change_file";
+        const summary = event.summary.trim() === "{}" ? "" : event.summary.trim();
         const line: RawLine = {
           key,
           at: entry.at,
           kind: "call",
           name: nameOf(event.name),
-          text: file && event.summary.trim() ? shortPath(event.summary, context.projectPath) : event.summary.trim(),
+          // A call with no arguments is summarised as "{}": that says nothing.
+          text: file && summary ? shortPath(summary, context.projectPath) : summary,
           outcome: options.live ? "going" : "unanswered",
         };
         waiting.push(line);

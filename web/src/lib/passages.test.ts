@@ -643,6 +643,11 @@ describe("the raw view: every event, a call and its result on one line", () => {
     expect(lines.map((l) => l.at)).toEqual([0, 2, 4, 5, 6].map((i) => BASE + i * 5 * SEC));
   });
 
+  it("says nothing for a call with no arguments, not its empty braces", () => {
+    const { lines } = raw([call("mcp__zerohead__task_get", "{}"), result("mcp__zerohead__task_get", true, "ok")]);
+    expect(lines.map(line)).toEqual([["call", "task_get", "", "ok", 5 * SEC, null]]);
+  });
+
   it("prints a result that says something other than ok under its call", () => {
     const { lines } = raw(claudeTool as unknown[]);
     expect(lines.map(line)).toEqual([

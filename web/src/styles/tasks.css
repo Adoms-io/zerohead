@@ -283,6 +283,10 @@
   font-size: 13.5px;
   color: var(--text-secondary);
 }
+.lead-note a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .lead .cmd {
   background: var(--raised);
 }
@@ -686,6 +690,12 @@ details[open] > summary > .fold-icon {
     align-items: center;
   }
   .run-page .meta-row a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+  /* A link that is the whole line (not one inside a sentence) is a full target. */
+  .lead-link {
     min-height: 44px;
     display: inline-flex;
     align-items: center;

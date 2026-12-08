@@ -230,7 +230,7 @@ export function RunDetailPage() {
                   </p>
                   <p className="lead-note">
                     {/* An approval is decided where its details are: never from a run. */}
-                    <Link to={taskHref ?? `/approvals/${asked?.id ?? ""}`}>
+                    <Link to={taskHref ?? `/approvals/${asked?.id ?? ""}`} className="lead-link">
                       {taskHref ? "Answer on the task" : "Look at the request"}
                     </Link>
                   </p>
