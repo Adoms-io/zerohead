@@ -205,6 +205,9 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         active_company_id: Some(company_id.clone()),
         company_data: snapshot,
         harnesses,
+        // As `run` does: below level 2 a failed run is never counted as unseen, so on a slower
+        // computer, where the run fails after the snapshot was read, its event would add nothing.
+        api_level,
         ..AppState::default()
     };
 

@@ -38,6 +38,14 @@ service, and the same signed updates.
 > Both install tests use runtime mode; `test-install.sh` waits for launchd's new process after a
 > restart and gives the script `lsof`; `test-install.ps1` runs in a folder named with a space and
 > a letter outside ASCII and no longer tells `service uninstall` the data folder.
+>
+> **Fix round 2026-12-09 (19c, after the first GitHub "Tests" run):** `install.ps1` reads the
+> processor from the system (`HKLM\...\Session Manager\Environment`) when the environment names
+> none, and says it could not be read rather than naming an empty processor. `test-install.ps1`
+> removes a variable for `$null` instead of handing `$null` to `SetEnvironmentVariable` (which
+> PowerShell passes as `''`): an empty `PROCESSOR_ARCHITEW6432` empties `PROCESSOR_ARCHITECTURE` in
+> every 64-bit program started after it, the likely reason every PowerShell 7 run was refused. On
+> Windows a harness found under the home folder is the file found (`pi.exe`), not the bare name.
 
 ## 1. What there is today
 

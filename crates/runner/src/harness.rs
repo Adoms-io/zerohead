@@ -192,9 +192,9 @@ pub fn locate(
     }
     for folder in spec.homes {
         let Some(home) = home else { break };
-        let candidate = home.join(folder).join(spec.program);
-        if which::which(&candidate).is_ok() {
-            return Ok(Some(candidate));
+        // On Windows the program found is `pi.exe` or `pi.cmd`, not the bare name asked for.
+        if let Ok(found) = which::which(home.join(folder).join(spec.program)) {
+            return Ok(Some(found));
         }
     }
     Ok(None)
@@ -602,9 +602,14 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join("zerohead-nothing-here");
         assert!(which::which(&program).is_err());
-        // The fake program is named like the harness's own, which is on no PATH of this test.
+        // The fake program is named like the harness's own, which is on no PATH of this test. On
+        // Windows a program is found by its extension, and the name found carries it.
         let name = spec(AdapterKind::Pi).unwrap().program;
-        let target = bin.join(name);
+        let target = bin.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        });
         std::fs::write(&target, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {

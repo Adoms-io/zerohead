@@ -97,17 +97,25 @@ function Test-Health([int]$Port) {
   try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$Port/api/health" | Out-Null; return $true } catch { return $false }
 }
 
+# Sets one variable of this process, or removes it for $null. (Never through
+# [Environment]::SetEnvironmentVariable with $null: PowerShell passes $null to it as '', which can
+# leave an empty variable, and an empty PROCESSOR_ARCHITEW6432 empties PROCESSOR_ARCHITECTURE in
+# every 64-bit program started after it.)
+function Set-ProcessVariable([string]$Name, $Value) {
+  if ($null -eq $Value) { Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue }
+  else { Set-Item -LiteralPath "Env:$Name" -Value $Value }
+}
 # Runs $Shell (Windows PowerShell 5.1 unless -Shell says otherwise) with this test's environment,
 # and returns what it printed (every stream) and its exit code.
 function Invoke-Shell([string]$Command, [hashtable]$Env = @{}) {
   $saved = @{}
-  foreach ($k in $Env.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $Env[$k], 'Process') }
+  foreach ($k in $Env.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); Set-ProcessVariable $k $Env[$k] }
   try {
     $ErrorActionPreference = 'Continue'
     $out = & $Shell -NoProfile -ExecutionPolicy Bypass -Command $Command 2>&1 | Out-String
     return [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
   } finally {
-    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    foreach ($k in $saved.Keys) { Set-ProcessVariable $k $saved[$k] }
   }
 }
 # The documented commands, against the stand-in server: `irm | iex` to install, the scriptblock
@@ -258,6 +266,9 @@ while ($true) {
   # 1. A processor that is not x64 changes nothing.
   $r = Install-From 'good' @{ PROCESSOR_ARCHITECTURE = 'ARM64'; PROCESSOR_ARCHITEW6432 = $null }
   Refused 'ARM64' 'runs on 64-bit x86 Windows (x64), and this Windows is ARM64' $r
+  # With neither variable set, the processor is read from the system: on x64 it goes on to download.
+  $r = Install-From 'empty' @{ PROCESSOR_ARCHITECTURE = $null; PROCESSOR_ARCHITEW6432 = $null }
+  Refused 'no processor variables' 'Could not download' $r
 
   # 2. Downloads that fail: an empty bucket, a wrong SHA-256.
   Refused 'empty bucket' 'Could not download' (Install-From 'empty')

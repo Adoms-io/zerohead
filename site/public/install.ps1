@@ -170,9 +170,18 @@
       return
     }
 
-    # 1. This processor.
+    # 1. This processor: PROCESSOR_ARCHITEW6432 in a 32-bit PowerShell, PROCESSOR_ARCHITECTURE in
+    # a 64-bit one, and the system's own value when the environment has neither.
     $arch = $env:PROCESSOR_ARCHITEW6432
     if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    if (-not $arch) {
+      try {
+        $arch = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE).PROCESSOR_ARCHITECTURE
+      } catch { }
+    }
+    if (-not $arch) {
+      throw 'zerohead runs on 64-bit x86 Windows (x64), and which processor this Windows has could not be read, so nothing was installed.'
+    }
     if ($arch -ne 'AMD64') {
       throw "zerohead runs on 64-bit x86 Windows (x64), and this Windows is $arch, so nothing was installed."
     }

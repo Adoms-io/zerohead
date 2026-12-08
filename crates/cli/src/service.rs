@@ -716,9 +716,12 @@ mod tests {
             None,
             None,
         );
+        // The path is joined by the host's own rule, so a Windows host puts `\` before `logs`.
         assert!(
             mac.contains(
                 r"tail -f '/Users/o'\''neil/Library/Application Support/zerohead/logs/zerohead.log'"
+            ) || mac.contains(
+                r"tail -f '/Users/o'\''neil/Library/Application Support/zerohead\logs\zerohead.log'"
             ),
             "{mac}"
         );
