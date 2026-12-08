@@ -65,12 +65,11 @@ pub struct Plan {
 
 impl Plan {
     fn new_file(&self) -> PathBuf {
-        self.program.with_file_name(".zerohead.new")
+        self.program.with_file_name(zerohead_update::NEW_FILE)
     }
 
     fn previous_file(&self) -> PathBuf {
-        self.program
-            .with_file_name(zerohead_server::update::PREVIOUS_FILE)
+        self.program.with_file_name(zerohead_update::PREVIOUS_FILE)
     }
 }
 
@@ -153,9 +152,9 @@ fn go(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result<(), Fai
     )
     .map_err(failed(Step::WriteTrial))?;
     // 4. Atomic: at every moment `zerohead` is a whole program.
-    std::fs::rename(plan.new_file(), &plan.program).map_err(|error| {
-        failed(Step::SwapProgram)(anyhow!("could not put {} in place ({error})", plan.to))
-    })?;
+    zerohead_runner::platform::program::put_in_place(&plan.new_file(), &plan.program).map_err(
+        |error| failed(Step::SwapProgram)(anyhow!("could not put {} in place ({error})", plan.to)),
+    )?;
     say(out, &format!("zerohead {} is in place.", plan.to));
     // 5.
     start_new(plan, machine, out).map_err(failed(Step::StartNew))?;
@@ -296,7 +295,8 @@ fn roll_back(
     }
     let put_back = !note(
         "put the old program back",
-        std::fs::rename(plan.previous_file(), &plan.program).map_err(|error| anyhow!("{error}")),
+        zerohead_runner::platform::program::put_in_place(&plan.previous_file(), &plan.program)
+            .map_err(|error| anyhow!("{error}")),
     );
     note("start", machine.service_install(&plan.program));
     let old_program = if put_back {

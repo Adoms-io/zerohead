@@ -20,6 +20,9 @@ tar = { version = "0.4", default-features = false }
 thiserror.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 url.workspace = true
+# The Windows release is a `.zip` (`plan/19` §4): reading deflate only, through flate2 (no zopfli,
+# no other compression, no encryption).
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [features]
 # Switched on only when tests are built (the dev-dependency below, resolver 3). It adds

@@ -80,6 +80,9 @@ fn open_private_named(
         dirs.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let dir = dirs.tempdir()?;
+    // Windows: the folder is this user's alone, and what is made in it inherits that.
+    #[cfg(windows)]
+    crate::platform::private::make_private(dir.path())?;
     let target_dir = match subdir {
         Some(sub) => {
             let nested = dir.path().join(sub);

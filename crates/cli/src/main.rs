@@ -78,6 +78,19 @@ enum Command {
         /// from the app. Default: https://connect.zerohead.app
         #[arg(long, env = "ZEROHEAD_CONNECT_URL")]
         connect_url: Option<String>,
+        /// The service that runs this server, so it can update itself through it. The service
+        /// writes it in: an argument on Windows, whose scheduled task has no environment of its
+        /// own, the variable on Linux and macOS.
+        #[arg(long = "service-name", env = "ZEROHEAD_SERVICE_NAME", hide = true)]
+        service_name: Option<String>,
+        /// The service is a test one (`ZEROHEAD_SERVICE_RUNTIME`).
+        #[arg(
+            long = "service-runtime",
+            env = "ZEROHEAD_SERVICE_RUNTIME",
+            hide = true,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        service_runtime: bool,
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
@@ -286,7 +299,19 @@ fn main() -> Result<()> {
             allowed_hosts,
             no_pairing_code,
             connect_url,
+            service_name,
+            service_runtime,
         } => {
+            let service = service_name
+                .map(|name| {
+                    zerohead_runner::platform::service::Service::new(&name, service_runtime)
+                })
+                .transpose()?;
+            // Windows: a scheduled task's output goes nowhere, so the server writes its own log.
+            if let Some(service) = &service {
+                zerohead_runner::platform::service::write_output_to(&service.log_file(&home))
+                    .context("could not open the service's log")?;
+            }
             let config = Config {
                 home,
                 bind: cli.bind,
@@ -304,7 +329,7 @@ fn main() -> Result<()> {
                 },
                 push: None,
                 connect_url,
-                update: update::server_options(cfg!(feature = "updater")),
+                update: update::server_options(cfg!(feature = "updater"), service),
                 harness: Default::default(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))
@@ -458,8 +483,11 @@ async fn start_server_for_composio(config: Config) -> Result<Server> {
 }
 
 async fn serve(config: Config, print_pairing_code: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A log file (the service's, on macOS and Windows) gets no colour codes.
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
     let home = config.home.clone();
     let server = start_server(config).await?;
@@ -596,6 +624,55 @@ mod tests {
             .try_get_matches_from(["zerohead", "service", "install"])
             .unwrap();
         assert_ne!(matches.value_source("port"), Some(ValueSource::CommandLine));
+    }
+
+    /// The words a scheduled task (and a test service) puts after `serve`, and the helper's
+    /// command line the server builds, are what this program reads, whatever the environment.
+    #[test]
+    fn the_service_and_the_helper_are_named_by_arguments_this_program_reads() {
+        let cli = Cli::try_parse_from([
+            "zerohead",
+            "serve",
+            "--no-pairing-code",
+            "--service-name",
+            "zerohead-test",
+            "--service-runtime",
+        ])
+        .unwrap();
+        let Command::Serve {
+            service_name,
+            service_runtime,
+            ..
+        } = cli.command
+        else {
+            panic!("not serve")
+        };
+        assert_eq!(service_name.as_deref(), Some("zerohead-test"));
+        assert!(service_runtime);
+
+        let service =
+            zerohead_runner::platform::service::Service::new("zerohead-test", true).unwrap();
+        let helper = zerohead_server::update::Helper {
+            program: PathBuf::from("zerohead"),
+            to: "0.7.0".into(),
+            home: PathBuf::from("data"),
+        };
+        let args = zerohead_server::update::helper_args(&service, &helper);
+        let cli = Cli::try_parse_from(std::iter::once("zerohead".into()).chain(args)).unwrap();
+        assert_eq!(cli.home.as_deref(), Some(std::path::Path::new("data")));
+        let Command::Update {
+            finish,
+            service,
+            to,
+            service_runtime,
+            ..
+        } = cli.command
+        else {
+            panic!("not update")
+        };
+        assert!(finish && service_runtime);
+        assert_eq!(service.as_deref(), Some("zerohead-test"));
+        assert_eq!(to.as_deref(), Some("0.7.0"));
     }
 
     #[test]

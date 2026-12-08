@@ -7,6 +7,8 @@
 //! process only if the same one is still there. The start time is not on `RunEvent`, because
 //! that type lives in `zerohead-core`.
 
+pub mod private;
+pub mod program;
 pub mod service;
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,25 @@ impl ProcessStartedAt {
     pub fn from_persist(value: &str) -> Option<Self> {
         let value: u128 = value.parse().ok()?;
         (value != 0).then_some(Self(value))
+    }
+}
+
+/// This process's user id: on Linux who owns `/proc/self`, on macOS what `id -u` says (macOS has
+/// no `/proc`). launchd's `gui/<uid>` domain and the updater's ownership check need it.
+#[cfg(unix)]
+pub fn current_uid() -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(std::fs::metadata("/proc/self")?.uid())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("id").arg("-u").output()?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other("could not tell which user this is (id -u)"))
     }
 }
 

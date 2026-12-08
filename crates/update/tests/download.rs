@@ -339,3 +339,44 @@ fn an_archive_that_is_not_a_gzip_tar_is_deleted() {
         "could not be unpacked",
     );
 }
+
+/// A Windows release is a `.zip` holding `zerohead.exe` (`plan/19` §4): only that one file comes
+/// out, as the checked program.
+#[test]
+fn a_windows_release_is_a_zip_and_only_its_program_comes_out() {
+    use std::io::Write;
+    let platform = "windows-x86_64";
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, body) in [
+        ("zerohead-0.2.0-windows-x86_64/LICENSE", b"MIT\n".to_vec()),
+        (
+            "zerohead-0.2.0-windows-x86_64/zerohead.exe",
+            program_saying("0.2.0"),
+        ),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(&body).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let bucket = Bucket::new();
+    bucket.publish_on(platform, "0.2.0", &archive);
+    let server = Server::start(bucket.dir.path());
+    let updater = server
+        .updater("0.1.4", &[bucket.key.public])
+        .with_tuning(server.quick())
+        .on_platform(platform);
+    let found = match updater.check() {
+        zerohead_update::Outcome::Available(release) => release,
+        other => panic!("expected an available release, got {other:?}"),
+    };
+    assert_eq!(found.file(), "zerohead-0.2.0-windows-x86_64.zip");
+    let dir = tempfile::tempdir().unwrap();
+    let fetched = updater.download(&found, dir.path()).unwrap();
+    assert_eq!(listing(dir.path()), [zerohead_update::NEW_FILE]);
+    assert_eq!(
+        std::fs::read(&fetched.program).unwrap(),
+        program_saying("0.2.0")
+    );
+}

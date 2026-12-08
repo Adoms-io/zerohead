@@ -45,7 +45,7 @@ const REQUEST_FRESH_MS: i64 = 30 * 1000;
 
 /// The program kept beside the one that runs (`plan/10` §4): what the helper runs, and what a
 /// rollback puts back.
-pub const PREVIOUS_FILE: &str = ".zerohead.previous";
+pub use zerohead_update::PREVIOUS_FILE;
 
 /// What a server that the service does not run says about updating itself (`plan/10` §4).
 pub const NOT_RUN_BY_SERVICE: &str = "zerohead is not run by its service, so it cannot restart itself. If it runs as a service, run `zerohead service install` once to let it. Otherwise stop it, run `zerohead update`, and start it again.";
@@ -138,14 +138,35 @@ pub trait Unit: Send + Sync {
     /// Starts the helper outside the unit and returns once it is started (it stops this
     /// server, so it cannot be this server's child).
     fn start_helper(&self, helper: &Helper) -> Result<(), String>;
-    /// Stops the helper's own unit (`<name>-update`, exactly) and returns once it is down; `Ok`
+    /// Stops the helper (Linux: its own unit `<name>-update`, exactly; macOS: its launchd job;
+    /// Windows: its scheduled task `\zerohead\<name>-update`) and returns once it is down; `Ok`
     /// when it is not running. The server gives up on a helper only after this.
     fn stop_helper(&self) -> Result<(), String>;
 }
 
-/// The helper's transient unit: the service's name and `-update`, never a pattern.
-fn helper_unit(service: &str) -> String {
-    format!("{service}-update")
+/// The helper's command line after the program: `update --finish` for this service and version,
+/// and `--service-runtime` for a test service, as an argument because a Windows task gets no
+/// environment of its own.
+pub fn helper_args(
+    service: &zerohead_runner::platform::service::Service,
+    helper: &Helper,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "update",
+        "--finish",
+        "--service",
+        &service.name,
+        "--to",
+        &helper.to,
+        "--home",
+    ]
+    .map(Into::into)
+    .into();
+    args.push(helper.home.clone().into_os_string());
+    if service.runtime {
+        args.push("--service-runtime".into());
+    }
+    args
 }
 
 /// The user's own service manager.
@@ -169,42 +190,30 @@ impl Unit for SystemUnit {
     }
 
     fn start_helper(&self, helper: &Helper) -> Result<(), String> {
-        use zerohead_runner::platform::service::{Service, TransientCommand};
+        use zerohead_runner::platform::service::HelperCommand;
         let mut env = Vec::new();
-        // What the helper's `service install` needs to write the unit as it was: the terminal's
-        // `PATH` the unit already has, and which folder a test unit lives in.
+        // What the helper's `service install` needs to write the service as it was: the
+        // terminal's `PATH` the service already has, and whether it is a test service.
         if let Some(path) = std::env::var_os("PATH") {
             env.push(("PATH".to_owned(), path));
         }
         if self.service.runtime {
             env.push(("ZEROHEAD_SERVICE_RUNTIME".to_owned(), "1".into()));
         }
-        Service::run_transient(&TransientCommand {
-            unit: helper_unit(&self.service.name),
-            program: helper.program.clone(),
-            args: [
-                "update",
-                "--finish",
-                "--service",
-                &self.service.name,
-                "--to",
-                &helper.to,
-                "--home",
-            ]
-            .map(Into::into)
-            .into_iter()
-            .chain([helper.home.clone().into_os_string()])
-            .collect(),
-            env,
-        })
-        .map_err(|error| error.to_string())
+        self.service
+            .start_helper(&HelperCommand {
+                program: helper.program.clone(),
+                args: helper_args(&self.service, helper),
+                env,
+                log: Some(self.service.helper_log_file(&helper.home)),
+            })
+            .map_err(|error| error.to_string())
     }
 
     fn stop_helper(&self) -> Result<(), String> {
-        zerohead_runner::platform::service::Service::stop_transient(&helper_unit(
-            &self.service.name,
-        ))
-        .map_err(|error| error.to_string())
+        self.service
+            .stop_helper()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -757,7 +766,8 @@ impl Updates {
     }
 }
 
-/// Links the program as `.zerohead.previous` (replacing an older one) and starts the helper.
+/// Keeps the program as the previous file (replacing an older one; a hard link on macOS and
+/// Linux, the running file renamed and a copy in its place on Windows) and starts the helper.
 fn start_the_helper(
     unit: &dyn Unit,
     program: &Path,
@@ -766,12 +776,7 @@ fn start_the_helper(
     home: PathBuf,
 ) -> Result<(), String> {
     let previous = dir.join(PREVIOUS_FILE);
-    match std::fs::remove_file(&previous) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("Could not prepare the update ({error}).")),
-    }
-    std::fs::hard_link(program, &previous)
+    zerohead_runner::platform::program::keep_previous(program, &previous)
         .map_err(|error| format!("Could not keep the program for a way back ({error})."))?;
     unit.start_helper(&Helper {
         program: previous,

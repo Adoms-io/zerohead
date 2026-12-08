@@ -24,6 +24,12 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tempfile.workspace = true
 which = "8"
 
+# Windows only: a service's output into its log file and away from the console window
+# (`platform::service`), and the user-only access list of files that hold keys
+# (`platform::private`). Already in the tree through tokio; these add only bindings.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [features]
 # Switched on only when tests are built (the dev-dependencies below, resolver 3): the Cursor
 # adapter then refuses to touch the real home folder's `.cursor` unless ZEROHEAD_REAL_AGENTS=1.

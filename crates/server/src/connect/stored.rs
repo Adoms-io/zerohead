@@ -3,9 +3,9 @@
 //!
 //! The file holds secrets (PROTOCOL.md §7.1 asks for the computer's private key to be kept in
 //! 0600 or OS-protected storage), so it is written apart from `instance.sqlite`: created with mode
-//! 0600 on Unix, and replaced atomically through a temporary file in the same folder. On Windows
-//! the data directory is under the user's profile, whose permissions already keep other users
-//! out. The CLI writes it (`zerohead connect`, `zerohead disconnect`); a running server re-reads
+//! 0600 on Unix, and on Windows given an access list for this user alone before anything is
+//! written into it (`zerohead_runner::platform::private`), and replaced atomically through a
+//! temporary file in the same folder. The CLI writes it (`zerohead connect`, `zerohead disconnect`); a running server re-reads
 //! it every half second, so linking and unlinking reach it without a message from the CLI.
 
 use std::io::Write;
@@ -71,6 +71,12 @@ pub fn save(home: &Path, link: &StoredLink) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
+    #[cfg(windows)]
+    if let Err(error) = zerohead_runner::platform::private::make_private(&temporary) {
+        drop(file);
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     let json = serde_json::to_vec_pretty(link).map_err(std::io::Error::other)?;
     file.write_all(&json)?;
     file.sync_all()?;

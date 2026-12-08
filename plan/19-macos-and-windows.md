@@ -3,11 +3,15 @@
 zerohead installs on macOS and Windows the way it does on Linux: one command, a per-user background
 service, and the same signed updates.
 
-> **Status: Approved by the owner 2026-12-08; being built.** The owner's answers: unsigned script
-> installs are published first so people can use zerohead on macOS and Windows now, and signed
-> installers wait (§2); Apple Silicon only for now; the owner installs on the Mac after the release,
-> and the Windows PC is tried from WSL (§7); agents on a Windows install run natively without a
-> sandbox, and a WSL install is the Linux one (§6).
+> **Status: Approved by the owner 2026-12-08; milestones 1–3 built (build 107, 2026-12-08); 4–5 are
+> build 108.** The owner's answers: unsigned script installs are published first so people can use
+> zerohead on macOS and Windows now, and signed installers wait (§2); Apple Silicon only for now;
+> the owner installs on the Mac after the release, and the Windows PC is tried from WSL (§7); agents
+> on a Windows install run natively without a sandbox, and a WSL install is the Linux one (§6).
+> Milestones 1–3 have not run on a real Mac or a real Windows install: they are linted for both
+> from Linux (`scripts/cross-lint.sh`), and on the owner's PC only the task's XML and `schtasks`
+> commands were tried, under `zerohead-test-` names that were deleted after. §10 has what was
+> decided while building.
 
 ## 1. What there is today
 
@@ -136,3 +140,61 @@ Each is its own branch and pull request.
    Tried on the owner's PC.
 
 `AGENTS.md`, `plan/03` and `plan/06` change with each milestone that makes them wrong.
+
+## 10. Milestones 1–3 as built (build 107, 2026-12-08)
+
+The code is in `crates/runner/src/platform/` (`service.rs` with `service/launchd.rs` and
+`service/task.rs`, `program.rs`, `private.rs`), `crates/update/src/lib.rs`, `crates/server/src/update.rs`
+and `crates/cli/src/`. Decisions made while building it:
+
+- **Windows task by `schtasks /Create /XML`, not COM.** The workspace has no COM bindings and the XML
+  is a plain text the tests can read. It is written as UTF-16 with a byte-order mark and accepted
+  from a shell without administrator rights; the `\zerohead\` folder is made by the first task
+  and removed at uninstall when it is empty.
+- **The task names the service by arguments.** A task has no environment of its own, so the task
+  runs `serve … --service-name <name>` (and `--service-runtime` for a test task), hidden arguments
+  that `serve` also reads from `ZEROHEAD_SERVICE_NAME` and `ZEROHEAD_SERVICE_RUNTIME` on the other
+  systems. `service install` reads the task back without them, so its settings are kept as on Linux.
+- **The task is read back with PowerShell's `Export-ScheduledTask`**, as UTF-8 written in hex:
+  `schtasks /Query /XML` writes the console's code page and loses a name like `Zoë` in a path.
+- **A second `%` in an argument is refused:** the Task Scheduler expands `%NAME%` in a task's
+  arguments (tried on the owner's PC). A program path with `%`, `"` or a control character is
+  refused too. Arguments are quoted the way `CommandLineToArgvW` reads them.
+- **Windows' update helper is a task of its own** (`\zerohead\<name>-update`), not a detached
+  process: a task's processes are in a job that forbids breakaway, and `/End` ends every process in
+  it (both tried). `/End` on a task that is not running succeeds, so stopping the helper needs no
+  other check.
+- **The task's settings:** at log-on (none for a test task), `InteractiveToken`, `LeastPrivilege`,
+  a second start ignored while one runs, batteries allowed, no time limit, priority 5 (normal; the
+  default 7 is below normal), restarted on failure every minute up to five times. Windows uses the
+  user's own `PATH`, so no `PATH` is written into the task.
+- **No console window on Windows:** `serve` and the helper, when started by a task, send their
+  output to the log (moved to `.log.old` past 10 MB) and let go of the console (`FreeConsole`), the
+  one `unsafe` function outside tests, kept to those two calls. On macOS launchd writes the log.
+  Log lines carry no colour codes when the output is not a terminal.
+- **macOS:** `stop` is `launchctl bootout` (waiting up to 90 seconds until `print` no longer knows
+  the job), because a `KeepAlive` job that is only killed comes back; install writes the plist
+  atomically, boots out the old job and bootstraps the new one. A test LaunchAgent's plist carries the
+  `HOME` it was installed under. `main_pid` and the running state come from `launchctl print`,
+  reading only the job's own lines; `listens_on` asks `lsof` for that one process.
+- **Windows' process checks** use `sysinfo` (the process whose command line is this service's
+  `serve`, the earliest if there are two) and `netstat -ano`, matched only on numbers and addresses,
+  never on words a language could change.
+- **Systemd's words for the state on every system:** `active` while the server's process runs,
+  `inactive` when not, so the update command and `ours()` read one vocabulary.
+- **Keys on Windows:** `icacls` (`/reset`, then `/inheritance:r /grant:r *<SID>:F`, with `(OI)(CI)`
+  for a folder) rather than the security API through `windows-sys`: one command, no `unsafe`. Made
+  before a secret is written into a new file, and again each time an existing one is read; a
+  failure refuses the file, as a failed `chmod` does on Unix.
+- **The swap on Windows** is two renames for `zerohead update`, and for the helper a copy beside the
+  program that takes its name while the running file becomes `.zerohead.previous.exe` (`plan/10`
+  §7). The names beside the program carry `.exe` on Windows.
+- **`zip` with `deflate-flate2` only**, not `deflate`, which would also bring zopfli for writing.
+- **The words zerohead prints** name each system's own commands (`launchctl`, `schtasks`,
+  `Get-Content -Wait`, the log file instead of `journalctl`). On Windows "Remove" says
+  `zerohead service uninstall` and deleting the program's folder, since `install.ps1` is milestone 5's
+  and its options are not fixed yet.
+- **`scripts/test-install-macos.sh <program>`** checks the service commands with a test LaunchAgent
+  (install, status, a second install, restart, a crash, uninstall, nothing left) in a temporary
+  home on a free port. It skips, saying why, off macOS or without a GUI session. It has not run yet:
+  it needs a Mac (CI's macOS runner, by hand through `tests.yml`, or the owner's).

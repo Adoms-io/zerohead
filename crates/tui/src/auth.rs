@@ -60,6 +60,9 @@ pub fn load_device(home: &Path) -> Result<Option<StoredDevice>, TuiError> {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    // Windows: this user alone, again, before it is read; a failure refuses the credential.
+    #[cfg(windows)]
+    zerohead_runner::platform::private::make_private(&path)?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
     let device: StoredDevice = serde_json::from_slice(&bytes)
@@ -83,6 +86,12 @@ pub fn save_device(home: &Path, device: &StoredDevice) -> Result<(), TuiError> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
+    #[cfg(windows)]
+    if let Err(error) = zerohead_runner::platform::private::make_private(&temporary) {
+        drop(file);
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
+    }
     let json = serde_json::to_vec_pretty(device)
         .map_err(|error| TuiError::Protocol(format!("could not encode credentials: {error}")))?;
     file.write_all(&json)?;
