@@ -19,9 +19,19 @@ service, and the same signed updates.
 > Intel Mac one sentence), `install.ps1` (no `param` block, so a download cut short runs nothing;
 > `-Uninstall` read from the arguments; the exit code in `$LASTEXITCODE`, never `exit`, so `iex`
 > never closes the window), `scripts/test-install.ps1` (run on the owner's PC with a stand-in
-> program, 42 checks, `HKCU\Environment` proved unchanged), and the site's second switch
+> program, 52 checks, `HKCU\Environment` proved unchanged), and the site's second switch
 > `macos_windows` (off: the words and `/install.ps1` wait for the first release with all three
 > archives). The release jobs and the macOS install test have not run on GitHub yet.
+>
+> **Fix round 2026-12-09 (build 108b, after review):** `install.ps1` says it is for Windows before
+> it reads anything Windows has (also for `-Uninstall`), asks for TLS 1.2 only (PowerShell 7.0 has
+> no TLS 1.3 setting and Windows 10 cannot make that connection), reads zerohead's output as UTF-8
+> (a data folder named outside ASCII came out wrong), waits up to 10 seconds for a program still
+> held after `service uninstall`, and removes `.zerohead.copy`. The import table is read with
+> `llvm-objdump` (`scripts/check-windows-imports.sh`; the release job adds rustup's `llvm-tools`).
+> Both install tests use runtime mode; `test-install.sh` waits for launchd's new process after a
+> restart and gives the script `lsof`; `test-install.ps1` runs in a folder named with a space and
+> a letter outside ASCII and no longer tells `service uninstall` the data folder.
 
 ## 1. What there is today
 

@@ -15,7 +15,8 @@
 # inside it (a static CRT), so it runs on any 64-bit x86 Windows 10 or 11 without the Visual C++
 # runtime, with the built web app inside it (the `embedded-web` feature). It is not signed with a
 # code-signing certificate (plan/19 §2). Needs: Windows with Git Bash, the MSVC build tools, Node 24
-# and pnpm, Rust with `x86_64-pc-windows-msvc`, curl, and python or python3 (for the check that it
+# and pnpm, Rust with `x86_64-pc-windows-msvc` and the `llvm-tools` component (or another
+# llvm-objdump, for scripts/check-windows-imports.sh), curl, and python or python3 (for the check that it
 # serves the web app). The archive is made by Windows' own tar.exe, which writes a plain deflate
 # .zip with forward slashes, as zerohead's updater reads it.
 set -euo pipefail
@@ -53,10 +54,7 @@ bin="${CARGO_TARGET_DIR:-target}/$target/release/zerohead.exe"
 
 # It must not need the Visual C++ runtime (its DLLs would be named in the import table), and it
 # must run.
-if grep -qaiE 'vcruntime140|msvcp140|api-ms-win-crt-' "$bin"; then
-  echo "$bin needs the Visual C++ runtime; it must carry it (crt-static)" >&2
-  exit 1
-fi
+scripts/check-windows-imports.sh "$bin"
 [ "$("$bin" --version | tr -d '\r')" = "zerohead $version" ] || { echo "$bin --version is wrong" >&2; exit 1; }
 # And it must serve the web app that was built into it, not the placeholder page.
 scripts/serves-web-app.sh "$bin"

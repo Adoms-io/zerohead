@@ -19,9 +19,11 @@
 # that it is running during the update.
 #
 # It never touches your own install: LOCALAPPDATA, TEMP, TMP and ZEROHEAD_HOME point into a
-# temporary folder (so the program goes to <temporary folder>\localappdata\Programs\zerohead), the
-# server gets a free port (never 4747), and the service is the scheduled task
-# \zerohead\zerohead-test-<pid>. It changes your user's PATH (HKCU\Environment) only by adding and
+# temporary folder (so the program goes to <temporary folder>\localappdata\Programs\zerohead), whose
+# name has a space and a letter outside ASCII in it, as a user's folder may. The server gets a free
+# port (never 4747), and the service is the scheduled task \zerohead\zerohead-test-<pid>, made in
+# runtime mode (ZEROHEAD_SERVICE_RUNTIME=1: no log-on trigger, so a test stopped before its
+# clean-up leaves no task that starts at your next log-on). It changes your user's PATH (HKCU\Environment) only by adding and
 # removing that temporary folder, and checks at the end that the PATH and the other values there
 # are exactly as they were. Whatever happens, the task, the processes it started (by PID) and the
 # temporary folder are removed at the end, and the end checks that they are.
@@ -38,7 +40,8 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $repo = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $repo 'site\public\install.ps1'
 $Program = (Resolve-Path -LiteralPath $Program).Path
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "zerohead-installtest-$PID"
+# "zerohead installtest Zoe-<pid>", the e with a diaeresis (written as a code, as this file is ASCII).
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("zerohead installtest Zo" + [char]0x00EB + "-$PID")
 $name = "zerohead-test-$PID"
 $failures = 0
 $started = New-Object System.Collections.Generic.List[int]
@@ -173,6 +176,7 @@ $env:LOCALAPPDATA = "$tmp\localappdata"
 $env:TEMP = "$tmp\tmpdir"
 $env:TMP = "$tmp\tmpdir"
 $env:ZEROHEAD_SERVICE_NAME = $name
+$env:ZEROHEAD_SERVICE_RUNTIME = '1'
 foreach ($v in 'ZEROHEAD_HOME', 'ZEROHEAD_PORT', 'ZEROHEAD_INSTALL_DIR', 'ZEROHEAD_BIND', 'ZEROHEAD_WEB_DIR', 'ZEROHEAD_DOWNLOAD_URL') {
   Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
 }
@@ -190,6 +194,9 @@ try {
   Check 'install.ps1 is ASCII, with no byte-order mark' (-not ($bytes | Where-Object { $_ -gt 127 }))
   $text = [Text.Encoding]::ASCII.GetString($bytes)
   Check 'install.ps1 ends with its closing brace and a line break' ($text.TrimEnd("`r", "`n").EndsWith('}') -and $text.EndsWith("`n"))
+  # PowerShell 7.0 has no Tls13, and Windows 10 cannot make a TLS 1.3 connection: TLS 1.2 is asked
+  # for everywhere.
+  Check 'install.ps1 asks for TLS 1.2, never for Tls13' (-not $text.Contains('Tls13'))
 
   # The downloads: a release (good), the same program under a later version (next), one with a
   # damaged archive (bad), and an empty bucket. install.ps1 itself is served too, for `irm`.
@@ -226,7 +233,7 @@ while ($true) {
   $c.Response.Close()
 }
 '@
-  $server = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serve, $dport, $served -WindowStyle Hidden -PassThru
+  $server = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$serve`"", $dport, "`"$served`"" -WindowStyle Hidden -PassThru
   $started.Add($server.Id)
   $url = "http://localhost:$dport"
   foreach ($i in 1..100) {
@@ -329,16 +336,32 @@ while ($true) {
     Check 'restart: a new process' ((Get-ListenerPid $port) -notin 0, $pidAfter)
   }
 
-  # 8. Uninstall, through the scriptblock form: keeps the data and names it.
-  $r = Uninstall @{ ZEROHEAD_HOME = $data }
+  # 8. Uninstall, through the scriptblock form: keeps the data and names it. It also removes what an
+  # update leaves beside the program. The program is held open for 3 seconds after the uninstall
+  # starts, as a service that is still stopping holds it, and the uninstall waits for it. The real
+  # program is not told the data folder: `service uninstall` reads it back from the task.
+  foreach ($leftover in '.zerohead.copy', '.zerohead.new.exe', '.zerohead.download') {
+    [IO.File]::WriteAllText((Join-Path $installDir $leftover), 'leftover')
+  }
+  $held = "$tmp\held"
+  $holder = Start-Process $Shell -ArgumentList '-NoProfile', '-Command', "`$f = [IO.File]::Open('$exe', 'Open', 'Read', 'Read'); [IO.File]::WriteAllText('$held', ''); Start-Sleep -Seconds 3; `$f.Close()" -WindowStyle Hidden -PassThru
+  $started.Add($holder.Id)
+  foreach ($i in 1..100) { if (Test-Path -LiteralPath $held) { break }; Start-Sleep -Milliseconds 100 }
+  Check 'uninstall: the program is held open when it starts' (Test-Path -LiteralPath $held)
+  $r = if ($NoService) { Uninstall @{ ZEROHEAD_HOME = $data } } else { Uninstall }
   Show $r.Out
   Check 'uninstall: succeeds' ($r.Code -eq 0)
   Check 'uninstall: the program is gone' (-not (Test-Path -LiteralPath $exe))
   Check 'uninstall: .zerohead.previous.exe is gone' (-not (Test-Path -LiteralPath "$installDir\.zerohead.previous.exe"))
+  foreach ($leftover in '.zerohead.copy', '.zerohead.new.exe', '.zerohead.download') {
+    Check "uninstall: $leftover is gone" (-not (Test-Path -LiteralPath (Join-Path $installDir $leftover)))
+  }
+  Check 'uninstall: the install folder is gone' (-not (Test-Path -LiteralPath $installDir))
   Check 'uninstall: the folder is gone from the PATH' (-not ((Get-UserPathEntries) -contains $installDir))
   Check 'uninstall: says the data is kept' (Has 'Your data is kept in' $r.Out)
+  # The program writes UTF-8, and the folder's name is not ASCII: it must come out as it is.
+  Check 'uninstall: names the data folder (the one the service used)' (Has "Your data is kept in $data." $r.Out)
   if (-not $NoService) {
-    Check 'uninstall: names the data folder the service used' (Has "Your data is kept in $data." $r.Out)
     Check 'uninstall: the data is kept' (Test-Path -LiteralPath "$data\instance.sqlite")
     Check 'uninstall: the scheduled task is gone' ($null -eq (Get-Task))
     Check 'uninstall: the server stopped' (-not (Test-Health $port))
@@ -347,6 +370,14 @@ while ($true) {
   Check 'an unknown option: refused, and says so' (($r.Code -ne 0) -and (Has 'Unknown option: -Uninstal. The only option is -Uninstall.' $r.Out))
   $r = Uninstall
   Check 'uninstall again: says there is nothing to remove' (($r.Code -eq 0) -and (Has 'so there is nothing to remove' $r.Out))
+  # A task left with the program gone: refused, the whole message given at once, the task kept.
+  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0'
+  Register-ScheduledTask -TaskPath '\zerohead\' -TaskName $name -Action $action | Out-Null
+  $r = Uninstall
+  Check 'leftover task: refused' ($r.Code -ne 0)
+  Check 'leftover task: says how to remove it, and that the data is kept' ((Has "Unregister-ScheduledTask -TaskPath '\zerohead\' -TaskName '$name'" $r.Out) -and (Has 'Your data folder is left as it is.' $r.Out))
+  Check 'leftover task: the task is kept' ($null -ne (Get-Task))
+  Unregister-ScheduledTask -TaskPath '\zerohead\' -TaskName $name -Confirm:$false
 } catch {
   Failed "the test stopped: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
 }

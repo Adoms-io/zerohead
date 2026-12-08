@@ -4,7 +4,7 @@
 #
 # What it does, from top to bottom:
 #   1. Checks that this is 64-bit x86 Windows, and changes nothing if it is not.
-#   2. Reads which release is the latest from the download address below (over TLS 1.2 or newer).
+#   2. Reads which release is the latest from the download address below (over TLS 1.2).
 #   3. Downloads that release and checks its SHA-256. On a mismatch it stops and installs nothing.
 #   4. Unpacks it in a temporary folder and puts zerohead.exe in %LOCALAPPDATA%\Programs\zerohead
 #      (or $env:ZEROHEAD_INSTALL_DIR), after checking that it runs there. A zerohead.exe that is
@@ -42,21 +42,34 @@
   function Say([string]$Text) { Write-Host $Text }
 
   # Runs a program with its output shown (or hidden with -Quiet) and returns its exit code. A
-  # program that cannot start at all is exit code 1.
+  # program that cannot start at all is exit code 1. zerohead writes UTF-8, which PowerShell reads
+  # in the console's code page unless told, so a folder named outside ASCII would come out wrong:
+  # its output is read as UTF-8 and shown once the console's code page is back.
   function Invoke-Program([string]$Program, [string[]]$Arguments, [switch]$Quiet) {
     $ErrorActionPreference = 'Continue'
-    try {
-      if ($Quiet) { & $Program @Arguments *> $null } else { & $Program @Arguments | Out-Host }
-      return $LASTEXITCODE
-    } catch {
-      return 1
+    if ($Quiet) {
+      try { & $Program @Arguments *> $null; return $LASTEXITCODE } catch { return 1 }
     }
+    $saved = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+    try {
+      $out = & $Program @Arguments
+      $code = $LASTEXITCODE
+    } catch {
+      $out = $null
+      $code = 1
+    } finally {
+      try { [Console]::OutputEncoding = $saved } catch { }
+    }
+    $out | Out-Host
+    return $code
   }
 
-  # Downloads $Url to $OutFile, over TLS 1.2 or newer.
+  # Downloads $Url to $OutFile, over TLS 1.2: PowerShell 7.0 has no TLS 1.3 setting and Windows 10
+  # cannot make a TLS 1.3 connection.
   function Get-Download([string]$Url, [string]$OutFile) {
     $options = @{ Uri = $Url; OutFile = $OutFile; UseBasicParsing = $true }
-    if ($PSVersionTable.PSVersion.Major -ge 7) { $options.SslProtocol = 'Tls12, Tls13' }
+    if ($PSVersionTable.PSVersion.Major -ge 7) { $options.SslProtocol = 'Tls12' }
     try { Invoke-WebRequest @options } catch { throw "Could not download $Url." }
   }
 
@@ -94,10 +107,11 @@
     return $true
   }
 
-  # What an update leaves beside the program: the one before it and the files of a download that
-  # was cut off. The copies of the data an update made (<data folder>\updates) stay with the data.
+  # What an update leaves beside the program: the one before it, the copy an update makes of it,
+  # and the files of a download that was cut off. The copies of the data an update made
+  # (<data folder>\updates) stay with the data.
   function Remove-UpdateLeftovers([string]$Dir) {
-    foreach ($name in '.zerohead.previous.exe', '.zerohead.new.exe', '.zerohead.download', '.zerohead.previous', '.zerohead.new') {
+    foreach ($name in '.zerohead.previous.exe', '.zerohead.new.exe', '.zerohead.copy', '.zerohead.download', '.zerohead.previous', '.zerohead.new') {
       Remove-Item -LiteralPath (Join-Path $Dir $name) -Force -ErrorAction SilentlyContinue
     }
   }
@@ -106,6 +120,10 @@
   $tmp = $null
   $new = $null
   try {
+    # 1. This system: before anything else, as nothing below (not even -Uninstall) is for another.
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+      throw 'install.ps1 is for Windows. On Linux and macOS, run: curl -fsSL https://zerohead.app/install.sh | sh'
+    }
     $removing = $false
     foreach ($option in $given) {
       if ("$option" -eq '-Uninstall') { $removing = $true } else { throw "Unknown option: $option. The only option is -Uninstall." }
@@ -119,11 +137,7 @@
         $task = $null
         try { $task = Get-ScheduledTask -TaskPath '\zerohead\' -TaskName $ServiceName -ErrorAction SilentlyContinue } catch { }
         if ($task) {
-          Say "The zerohead program is gone from $installDir, but its service is still installed (the scheduled task \zerohead\$ServiceName). Remove the service with:"
-          Say ''
-          Say "  Unregister-ScheduledTask -TaskPath '\zerohead\' -TaskName '$ServiceName'"
-          Say ''
-          throw 'Your data folder is left as it is.'
+          throw "The zerohead program is gone from $installDir, but its service is still installed (the scheduled task \zerohead\$ServiceName). Remove the service with:`n`n  Unregister-ScheduledTask -TaskPath '\zerohead\' -TaskName '$ServiceName'`n`nYour data folder is left as it is."
         }
         Remove-UpdateLeftovers $installDir
         [void](Edit-UserPath $installDir -Remove)
@@ -135,7 +149,17 @@
       if ((Invoke-Program $exe @('service', 'uninstall')) -ne 0) {
         throw 'The service could not be removed (see above), so the program was kept.'
       }
-      Remove-Item -LiteralPath $exe -Force
+      # The service's process may still hold the program for a moment after it stopped: try for
+      # about 10 seconds.
+      for ($try = 1; $true; $try++) {
+        try {
+          Remove-Item -LiteralPath $exe -Force
+          break
+        } catch {
+          if ($try -ge 20) { throw "The service was removed, but $exe is still in use, so it was kept. Close what runs it, then run this again." }
+          Start-Sleep -Milliseconds 500
+        }
+      }
       Remove-UpdateLeftovers $installDir
       if ((Edit-UserPath $installDir -Remove)) { Say "Removed $installDir from your PATH." }
       if (-not (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1)) {
@@ -146,10 +170,7 @@
       return
     }
 
-    # 1. This system.
-    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
-      throw 'install.ps1 is for Windows. On Linux and macOS, run: curl -fsSL https://zerohead.app/install.sh | sh'
-    }
+    # 1. This processor.
     $arch = $env:PROCESSOR_ARCHITEW6432
     if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64') {

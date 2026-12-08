@@ -136,6 +136,8 @@ jobs:
         with:
           toolchain: 1.98.1
           targets: x86_64-pc-windows-msvc
+          # llvm-objdump, which reads the program's import table (scripts/check-windows-imports.sh).
+          components: llvm-tools
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:

@@ -20,10 +20,11 @@
 # It never touches your own install: before anything else HOME, XDG_CONFIG_HOME, XDG_DATA_HOME,
 # XDG_STATE_HOME, XDG_CACHE_HOME, TMPDIR and ZEROHEAD_HOME point into a temporary folder, the
 # server gets a free port (never 4747), and the service is a unit with its own name
-# (zerohead-installtest-<pid>). On Linux it is installed in runtime mode: in
-# $XDG_RUNTIME_DIR/systemd/user, gone at the next restart, not in your ~/.config. XDG_RUNTIME_DIR
-# stays as it is, because the user service manager is reached through it. On macOS it is the
-# LaunchAgent app.zerohead.zerohead-installtest-<pid>, whose plist is in the temporary HOME.
+# (zerohead-installtest-<pid>), installed in runtime mode (ZEROHEAD_SERVICE_RUNTIME=1). On Linux
+# that puts it in $XDG_RUNTIME_DIR/systemd/user, gone at the next restart, not in your ~/.config.
+# XDG_RUNTIME_DIR stays as it is, because the user service manager is reached through it. On macOS
+# it is the LaunchAgent app.zerohead.zerohead-installtest-<pid>, whose plist is in the temporary
+# HOME and names that HOME.
 # Whatever happens, the unit, the processes and the temporary folder are removed at the end (the
 # processes by their PIDs), and the end checks that they are.
 set -uo pipefail
@@ -115,6 +116,8 @@ manager=no
 if [ "$system" = macos ]; then
   unit_file="$HOME/Library/LaunchAgents/$label.plist"
   launchctl print "gui/$uid" >/dev/null 2>&1 && manager=launchd
+  # Runtime mode: the plist gives the server this test's HOME.
+  export ZEROHEAD_SERVICE_RUNTIME=1
 elif systemctl --user show-environment >/dev/null 2>&1; then
   manager=systemd
   # Runtime mode needs the manager (and XDG_RUNTIME_DIR).
@@ -123,15 +126,27 @@ elif systemctl --user show-environment >/dev/null 2>&1; then
 else
   unit_file="$XDG_CONFIG_HOME/systemd/user/$unit.service"
 fi
-# The service's main process: 0 when it has none.
+# The service's main process: 0 when it has none. In `launchctl print`, only the job's own line
+# (one tab in) counts, not a `pid = ` of a block nested in it.
 service_pid() {
   local pid
   if [ "$manager" = launchd ]; then
-    pid="$(launchctl print "gui/$uid/$label" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}')"
+    pid="$(launchctl print "gui/$uid/$label" 2>/dev/null | awk '/^\tpid = / {print $3; exit}')"
     echo "${pid:-0}"
   else
     systemctl --user show -p MainPID --value "$unit.service"
   fi
+}
+# Whether the service runs a process other than the one given. launchd restarts a job after
+# `launchctl kickstart -k` returns, so the new process is waited for (30 seconds at most).
+new_pid() { # new_pid <old pid>
+  local pid
+  for _ in $(seq 300); do
+    pid="$(service_pid)"
+    [ "$pid" != 0 ] && [ "$pid" != "$1" ] && return 0
+    sleep 0.1
+  done
+  return 1
 }
 service_active() {
   if [ "$manager" = launchd ]; then
@@ -227,7 +242,8 @@ tools() {
     command -v "$name" >/dev/null 2>&1 && ln -sf "$(command -v "$name")" "$dir/$name"
   done
 }
-base_tools=(sh dash uname id mktemp rm sed tar gzip mkdir cp chmod mv cut grep systemctl loginctl launchctl sysctl)
+# lsof: zerohead asks it on macOS whether the LaunchAgent's process holds the port.
+base_tools=(sh dash uname id mktemp rm sed tar gzip mkdir cp chmod mv cut grep systemctl loginctl launchctl sysctl lsof)
 
 echo "system: $system; user service manager: $manager; unit $unit; releases $version and $next"
 
@@ -257,6 +273,19 @@ for case_ in "Linux aarch64:installs zerohead on Linux x86_64 and on Macs with A
   out="$(PATH="$tmp/fake:$PATH" ZEROHEAD_DOWNLOAD_URL="$(url good)" sh "$script" 2>&1)"
   refused "unsupported $name_" "${case_#*:}" "$out" $?
 done
+
+# 1b. install.ps1 under PowerShell 7 on this system (when it has pwsh) says it is for Windows and
+# changes nothing, both to install and to uninstall. pwsh gets a HOME of its own for its caches.
+ps1="$repo/site/public/install.ps1"
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh() { HOME="$tmp/pwsh-home" command pwsh "$@"; }
+  out="$(ZEROHEAD_DOWNLOAD_URL="$(url good)" pwsh -NoProfile -NonInteractive -Command "Get-Content -Raw -LiteralPath '$ps1' | Invoke-Expression; exit \$LASTEXITCODE" 2>&1)"
+  refused "install.ps1 in pwsh" "install.ps1 is for Windows" "$out" $?
+  out="$(pwsh -NoProfile -NonInteractive -Command "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$ps1'))) -Uninstall; exit \$LASTEXITCODE" 2>&1)"
+  refused "install.ps1 -Uninstall in pwsh" "install.ps1 is for Windows" "$out" $?
+else
+  echo "SKIP install.ps1 on this system (no pwsh here)"
+fi
 
 # 2. Downloads that fail: an empty bucket, no archive, a download cut off, a wrong SHA-256.
 out="$(ZEROHEAD_DOWNLOAD_URL="$(url empty)" sh "$script" 2>&1)"
@@ -434,8 +463,7 @@ if [ "$manager" != no ]; then
     check "update: installed the next release" has "Installed zerohead $next" "$out"
     check "update: says it keeps the data folder and port" has "Keeping what the installed service has: data folder $data, port $port." "$out"
     check "update: replaced the program" [ "$(inode "$bin")" != "$inode_before" ]
-    pid_after="$(service_pid)"
-    check "update: restarted the service" test "$pid_after" != "$pid_before" -a "$pid_after" != 0
+    check "update: restarted the service" new_pid "$pid_before"
     check "update: the service is active" service_active
     check "update: the service still has the data folder and port" unit_has "$data" "$port"
     check "update: the paired browser is still there" has "To pair another browser" "$out"
@@ -446,8 +474,7 @@ if [ "$manager" != no ]; then
     rc=$?
     check "restart: succeeds" [ "$rc" -eq 0 ]
     check "restart: says so" has "Restarted $unit." "$out"
-    pid_after="$(service_pid)"
-    check "restart: a new process" test "$pid_after" != "$pid_before" -a "$pid_after" != 0
+    check "restart: a new process" new_pid "$pid_before"
     for _ in $(seq 100); do
       curl -fs -o /dev/null "http://127.0.0.1:$port/api/health" && break
       sleep 0.1
