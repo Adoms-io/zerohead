@@ -193,6 +193,31 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn a_connect_or_user_key_is_refused_with_where_to_find_the_project_key() {
+    let mut rig = Rig::new().await;
+    for prefix in ["ck_", "uak_"] {
+        // Made up at run time; never a real key.
+        let wrong = format!("{prefix}{}", ["made", "up", "key", "4242"].join(""));
+        let before = rig.standin.requests_count();
+        let err = rig
+            .client
+            .call("composio.set_key", json!({"api_key": wrong}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("ak_"), "{}", err.message);
+        assert!(err.message.contains("Project Settings"), "{}", err.message);
+        assert!(!err.message.contains(&wrong));
+        assert_eq!(
+            rig.standin.requests_count(),
+            before,
+            "the key was sent to Composio"
+        );
+        let status = rig.client.ok("composio.status", json!({})).await;
+        assert_eq!(status["key"], json!({"set": false}));
+    }
+}
+
+#[tokio::test]
 async fn milestone_1_key_is_sealed_tested_lists_toolkits_and_never_leaks() {
     let mut rig = Rig::new().await;
 
