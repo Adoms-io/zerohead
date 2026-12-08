@@ -76,7 +76,7 @@ describe("Team", () => {
 });
 
 describe("One agent", () => {
-  it("running: says what it does, its recent run, and keeps Run now, Pause and Edit", async () => {
+  it("running: says what it does, its recent run, and keeps Run now and Pause; there is no Edit", async () => {
     await renderInShell({
       entry: "/agents/agent-1",
       routes: ROUTES,
@@ -89,9 +89,11 @@ describe("One agent", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Ada" })).toBeInTheDocument();
     const runs = within(await screen.findByRole("list", { name: "Recent runs" }));
     expect(runs.getByText(/Running, 3 min/)).toBeInTheDocument();
-    for (const name of ["Run now", "Pause", "Edit"]) {
+    for (const name of ["Run now", "Pause"]) {
       expect(main().getByRole("button", { name })).toBeInTheDocument();
     }
+    // Each line is changed in place (`plan/16`): no Edit button.
+    expect(main().queryByRole("button", { name: "Edit" })).toBeNull();
     expect(main().getByText("Reports to you")).toBeInTheDocument();
     expect(main().queryByRole("list", { name: "Why this agent is not running" })).toBeNull();
   });
@@ -115,7 +117,7 @@ describe("One agent", () => {
     const settings = within(screen.getByTestId("agent-settings"));
     // The name is there, with the word "set" and no value: the server never sends one.
     const name = settings.getByText("MADE_UP_TOKEN");
-    expect(name.closest("li")).toHaveTextContent(/^MADE_UP_TOKEN\s*set$/);
+    expect(name.parentElement).toHaveTextContent(/^MADE_UP_TOKEN\s*set$/);
   });
 
   it("says a hold that needs nothing from the owner as a plain note, with no card and no Main button", async () => {

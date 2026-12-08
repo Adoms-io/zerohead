@@ -8,6 +8,7 @@ import {
   openSection,
   saveScreenshot,
   watchPage,
+  createAgent as makeAgent,
 } from "./helpers";
 
 // Home and the shell against the real server and the fake agent, in each agents' state, at a
@@ -31,14 +32,8 @@ async function pairAndCreateCompany(page: Page, server: RunningServer, name: str
 async function createAgent(page: Page, size: Size, name = "Ada") {
   await openSection(page, size.isPhone, "Team");
   await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await page.getByLabel("Name").fill(name);
-  await page.getByLabel("Title").fill("Engineer");
-  await page.getByLabel("Adapter").selectOption("claude_code");
-  await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-  await page.getByRole("button", { name: "Create agent" }).click();
-  await expect(page.getByRole("dialog")).toBeHidden();
+  await makeAgent(page, { name, title: "Engineer", command: FAKE_AGENT_BIN });
+  await expect(page.getByRole("main").getByRole("link", { name: new RegExp(`^${name}`) })).toBeVisible();
 }
 
 /** Gives a task to Ada from Home's write box: Enter opens the new-task form with the title. */

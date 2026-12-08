@@ -5,7 +5,7 @@ import { AGENT_TOOLS_PATH, connectFirst, waitingFor } from "../lib/harness";
 
 /**
  * "Connect Claude Code first." with the way to the list, where an agent's tool is not connected
- * and so no run starts: Run now, the agent's page and the agent form. Nothing when the tool is
+ * and so no run starts: Run now and the agent's page. Nothing when the tool is
  * connected, or when the computer has no agent tools to ask about.
  */
 export function useToolWaiting(adapter: AdapterKind | undefined) {

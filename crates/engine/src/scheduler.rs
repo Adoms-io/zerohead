@@ -949,6 +949,7 @@ mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         };
         // The pass listed the agents before "Late" was created and woken.
@@ -996,6 +997,7 @@ mod tests {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                paused: false,
                 independent: false,
             })
             .unwrap();
@@ -1076,6 +1078,7 @@ mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         };
         let routed = db

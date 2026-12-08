@@ -18,6 +18,7 @@ import {
   type Viewport,
   openSection,
   openNewTaskForm,
+  createAgent,
 } from "./helpers";
 
 // Connectors, against the real server, the fake agent and the connectors crate's stand-in MCP
@@ -104,14 +105,12 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await expect(page.getByText("Core Platform")).toBeVisible();
 
   await openSection(page, vp.isPhone, "Agents");
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await page.getByLabel("Name").fill("Ada");
-  await page.getByLabel("Title").fill("Staff Engineer");
-  await page.getByLabel("Adapter").selectOption("claude_code");
-  await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-  await page.getByLabel("Instructions").fill("Use the connected services carefully.");
-  await page.getByRole("button", { name: "Create agent" }).click();
+  await createAgent(page, {
+    name: "Ada",
+    title: "Staff Engineer",
+    command: FAKE_AGENT_BIN,
+    instructions: "Use the connected services carefully.",
+  });
   await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 

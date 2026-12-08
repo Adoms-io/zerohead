@@ -17,6 +17,7 @@ import {
   openSection,
   watchPage,
   type Viewport,
+  createAgent,
 } from "./helpers";
 
 // Composio milestones 1–4 end-to-end against a real `zerohead serve` built with
@@ -115,14 +116,12 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await expect(page.getByText("Ops")).toBeVisible();
 
   await openSection(page, vp.isPhone, "Agents");
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await page.getByLabel("Name").fill("Ada");
-  await page.getByLabel("Title").fill("Ops Lead");
-  await page.getByLabel("Adapter").selectOption("claude_code");
-  await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-  await page.getByLabel("Instructions").fill("Use Gmail tools carefully.");
-  await page.getByRole("button", { name: "Create agent" }).click();
+  await createAgent(page, {
+    name: "Ada",
+    title: "Ops Lead",
+    command: FAKE_AGENT_BIN,
+    instructions: "Use Gmail tools carefully.",
+  });
   await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 

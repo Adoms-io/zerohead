@@ -1,373 +1,993 @@
 /*
- * The New agent sheet (plan/13): one small sheet over the dimmed app; a sheet from the bottom on
- * a phone. Tokens only, no inline styles (the hosted app's Content-Security-Policy). The only
- * filled button is Create; fields have no boxes, a hairline under each.
+ * Full-screen New agent onboarding flow and its micro-animations (the steps; `plan/13` tells how
+ * they came back). Tokens only (DESIGN.md: flat stone, water and light; narrow motion exception
+ * for this flow). No inline styles and no runtime-injected styles (hosted CSP).
  */
 
-.new-agent-overlay {
+.onboard-screen {
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: var(--overlay);
-  animation: new-agent-fade var(--motion-base) both;
-}
-
-.new-agent {
-  position: fixed;
-  z-index: 50;
-  top: 50%;
-  left: 50%;
-  width: min(440px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
-  overflow-y: auto;
-  transform: translate(-50%, -50%);
-  padding: 22px 24px 18px;
-  border: 1px solid var(--line);
-  border-radius: var(--rounded-card);
-  background: var(--raised);
-  box-shadow: 0 18px 48px var(--overlay);
+  width: 100vw;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--page);
   color: var(--text);
   font-size: 14.5px;
   line-height: 1.5;
+  font-variant-numeric: tabular-nums;
   outline: none;
-  animation: new-agent-in var(--motion-base) both;
+  overflow: hidden;
+  animation: onboard-screen-in var(--motion-base) both;
 }
 
-@keyframes new-agent-fade {
+.onboard-screen[data-motion-state="closing"] {
+  pointer-events: none;
+  animation: onboard-screen-out var(--motion-fast) both;
+}
+
+.onboard-screen[data-motion-state="closing"] .onboard-col {
+  animation: onboard-col-out var(--motion-fast) both;
+}
+
+@keyframes onboard-screen-in {
   from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes onboard-screen-out {
+  from {
+    opacity: 1;
+  }
+  to {
     opacity: 0;
   }
 }
 
-@keyframes new-agent-in {
+@keyframes onboard-col-in {
   from {
     opacity: 0;
-    transform: translate(-50%, calc(-50% + 4px));
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
-.new-agent-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--rounded-control);
-  color: var(--text-muted);
-  cursor: pointer;
-}
-.new-agent-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-.new-agent-close svg {
-  width: 16px;
-  height: 16px;
+@keyframes onboard-col-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px);
+  }
 }
 
-/* Who: the face beside the name and, under it, what it does. */
-.new-agent-who {
+/* ---------- Quiet top bar and progress line ---------- */
+
+.onboard-top {
+  flex: none;
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  flex-direction: column;
+  background: var(--page);
 }
-.new-agent-who .face {
+
+.onboard-top-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 14px 24px;
+}
+
+.onboard-step-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.onboard-close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
   width: 34px;
   height: 34px;
-  margin-top: 5px;
-  font-size: 14px;
-  background: var(--current);
-}
-.new-agent-fields {
-  flex: 1;
-  min-width: 0;
-}
-.new-agent-name,
-.new-agent-line {
-  display: block;
-  width: 100%;
-  min-width: 0;
-  padding: 4px 0 6px;
+  margin-right: -6px;
   border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  outline: none;
-  transition: border-color var(--motion-fast);
-}
-.new-agent-name {
-  /* Clear of the close mark above its end. */
-  padding-right: 32px;
-  font-family: var(--font-title);
-  font-size: 26px;
-  line-height: 1.2;
-  letter-spacing: -0.01em;
-}
-.new-agent-line {
-  margin-top: 14px;
-  font-size: 14.5px;
-}
-.new-agent-name::placeholder,
-.new-agent-line::placeholder {
-  color: var(--text-muted);
-}
-.new-agent-name:focus,
-.new-agent-line:focus {
-  border-bottom-color: var(--field-line);
-}
-
-/* Runs on, Reports to: quiet lines. */
-.new-agent-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 10px;
-  margin-top: 20px;
-  min-height: 32px;
-}
-.new-agent-label {
-  color: var(--text-muted);
-  font-size: 13px;
-}
-.new-agent-quiet {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-.new-agent-note {
-  margin: 6px 0 0;
-  color: var(--text-muted);
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-.new-agent-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.new-agent-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 11px 0 9px;
-  border: 1px solid var(--line);
   border-radius: var(--rounded-control);
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  white-space: nowrap;
+  color: var(--text-muted);
   cursor: pointer;
-  transition:
-    background-color var(--motion-fast),
-    border-color var(--motion-fast),
-    color var(--motion-fast);
+  transition: background-color var(--motion-fast), color var(--motion-fast);
 }
-.new-agent-openrouter .new-agent-line {
-  flex: 1 1 14rem;
-  min-width: 0;
-  margin-top: 0;
-}
-.new-agent-key-link {
-  display: inline-block;
-  margin-top: 6px;
-}
-.new-agent-chip svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-.new-agent-chip:hover {
+
+.onboard-close:hover {
   background: var(--hover);
   color: var(--text);
 }
-.new-agent-chip[aria-checked="true"] {
+
+.onboard-close:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-progress {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.onboard-progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--text);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform var(--motion-base), background-color var(--motion-base);
+}
+
+.onboard-progress-fill[data-progress="1/3"] {
+  transform: scaleX(0.3333);
+}
+
+.onboard-progress-fill[data-progress="2/3"] {
+  transform: scaleX(0.6667);
+}
+
+.onboard-progress-fill[data-progress="3/3"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="1/2"] {
+  transform: scaleX(0.5);
+}
+
+.onboard-progress-fill[data-progress="2/2"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="1/1"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="done"] {
+  transform: scaleX(1);
+  background: var(--water);
+}
+
+/* ---------- Centred question column ---------- */
+
+.onboard-form {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.onboard-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 40px 24px 32px;
+}
+
+.onboard-col {
+  width: 100%;
+  max-width: 560px;
+  margin: auto;
+  padding: 12px 0;
+  animation: onboard-col-in var(--motion-base) both;
+}
+
+.onboard-stage {
+  position: relative;
+  display: grid;
+}
+
+.onboard-pane {
+  grid-area: 1 / 1;
+  display: grid;
+  gap: 28px;
+  min-width: 0;
+}
+
+.onboard-pane[data-step-phase="in"][data-step-dir="forward"] {
+  animation: onboard-step-in-forward var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="in"][data-step-dir="back"] {
+  animation: onboard-step-in-back var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="out"] {
+  pointer-events: none;
+  user-select: none;
+}
+
+.onboard-pane[data-step-phase="out"][data-step-dir="forward"] {
+  animation: onboard-step-out-forward var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="out"][data-step-dir="back"] {
+  animation: onboard-step-out-back var(--motion-base) both;
+}
+
+@keyframes onboard-step-in-forward {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes onboard-step-out-forward {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+@keyframes onboard-step-in-back {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes onboard-step-out-back {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+.onboard-head {
+  display: grid;
+  gap: 10px;
+}
+
+.onboard-title {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: clamp(30px, 4.5vw, 38px);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.onboard-subtitle {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* ---------- Form fields ---------- */
+
+.onboard-fields {
+  display: grid;
+  gap: 20px;
+}
+
+.onboard-field {
+  display: grid;
+  gap: 8px;
+}
+
+.onboard-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.onboard-input {
+  width: 100%;
+  height: 48px;
+  padding: 0 14px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-input);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.onboard-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+.onboard-input:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+/* ---------- Square tool icon cards (Step 2) ---------- */
+
+.onboard-tool-section {
+  display: grid;
+  gap: 14px;
+}
+
+.onboard-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 112px);
+  gap: 12px;
+}
+
+.onboard-tool-card {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  color: var(--text);
+  text-align: center;
+  cursor: pointer;
+  transition:
+    transform var(--motion-fast),
+    border-color var(--motion-fast),
+    background-color var(--motion-fast);
+}
+
+.onboard-tool-card:hover,
+.onboard-tool-card:focus-visible {
   border-color: var(--field-line);
+  transform: translateY(-1px);
+}
+
+.onboard-tool-card:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-tool-card[data-selected="true"] {
+  border-color: var(--text);
   background: var(--current);
+}
+
+.onboard-tool-card[data-picked="true"] {
+  animation: onboard-card-settle var(--motion-fast) both;
+}
+
+.onboard-tool-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.onboard-tool-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text);
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity var(--motion-fast), transform var(--motion-fast);
+}
+
+.onboard-tool-card[data-selected="true"] .onboard-tool-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.onboard-tool-icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  color: var(--text-secondary);
+  transition: color var(--motion-fast);
+}
+
+.onboard-tool-card[data-selected="true"] .onboard-tool-icon {
   color: var(--text);
 }
 
-.new-agent-reports {
+.onboard-tool-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  max-width: 100%;
+  /* A name too long for one line ("A web service" on a phone) takes two; it is never cut short. */
+  overflow-wrap: anywhere;
+}
+
+.onboard-tool-status {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* ---------- Manager choice cards (Step 3) ---------- */
+
+.onboard-choices {
+  display: grid;
+  gap: 10px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.onboard-choice {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 74px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  cursor: pointer;
+  transition:
+    transform var(--motion-fast),
+    border-color var(--motion-fast),
+    background-color var(--motion-fast);
+}
+
+.onboard-choice:hover,
+.onboard-choice:has(:focus-visible) {
+  border-color: var(--field-line);
+  transform: translateY(-1px);
+}
+
+.onboard-choice[data-selected="true"] {
+  border-color: var(--text);
+  background: var(--current);
+}
+
+.onboard-choice[data-picked="true"] {
+  animation: onboard-card-settle var(--motion-fast) both;
+}
+
+@keyframes onboard-card-settle {
+  0% {
+    transform: scale(0.992);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.onboard-choice:has(:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-radio {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.onboard-dot {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--field-line);
+  transition: border-color var(--motion-fast);
+}
+
+.onboard-choice[data-selected="true"] .onboard-dot {
+  border-color: var(--text);
+}
+
+.onboard-choice[data-selected="true"] .onboard-dot::after {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.onboard-choice-body {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+
+.onboard-choice-name {
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.onboard-choice-meta {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.onboard-empty {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+}
+
+.onboard-empty-text {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.onboard-note {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.onboard-error {
+  margin: 16px 0 0;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  background: var(--raised);
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+/* ---------- Bottom bar (reachable above mobile keyboard) ---------- */
+
+.onboard-foot-bar {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: var(--page);
+  padding: 14px 24px max(14px, env(safe-area-inset-bottom));
+}
+
+.onboard-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+}
+
+.onboard-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.onboard-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: color var(--motion-fast);
+}
+
+.onboard-more:hover {
+  color: var(--text);
+}
+
+.onboard-screen .btn {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.onboard-screen .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.onboard-screen .btn:disabled:hover {
+  background: transparent;
+}
+
+.onboard-screen .btn-main:disabled:hover {
+  background: var(--action);
+  border-color: var(--action);
+}
+
+/* ---------- Meet <name> screen ---------- */
+
+.onboard-meet {
+  display: grid;
+  justify-items: start;
+  gap: 24px;
+}
+
+.onboard-meet-face {
+  padding: 4px;
+  animation: onboard-meet-in var(--motion-base) both;
+}
+
+.onboard-meet-face .face {
+  --ring-gap: var(--page);
+  width: 56px;
+  height: 56px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.onboard-meet-text {
+  display: grid;
+  gap: 10px;
+  animation: onboard-meet-in var(--motion-base) 90ms both;
+}
+
+.onboard-meet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+  animation: onboard-meet-in var(--motion-base) 150ms both;
+}
+
+@keyframes onboard-meet-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---------- Small screens (360 px phones) ---------- */
+
+@media (max-width: 599.98px) {
+  .onboard-top-inner {
+    padding: 8px 16px;
+  }
+  .onboard-close {
+    width: 44px;
+    height: 44px;
+    margin-right: -8px;
+  }
+  .onboard-scroll {
+    padding: 20px 16px 20px;
+  }
+  .onboard-col {
+    margin: 0 auto;
+    padding: 4px 0 8px;
+  }
+  .onboard-pane {
+    gap: 22px;
+  }
+  .onboard-title {
+    font-size: 28px;
+  }
+  .onboard-input {
+    height: 48px;
+  }
+  .onboard-choice {
+    min-height: 68px;
+    padding: 14px 16px;
+  }
+  .onboard-tool-grid {
+    grid-template-columns: repeat(auto-fill, 100px);
+    gap: 10px;
+  }
+  .onboard-tool-card {
+    width: 100px;
+    height: 100px;
+    padding: 12px 8px;
+    gap: 8px;
+  }
+  .onboard-tool-icon {
+    width: 26px;
+    height: 26px;
+  }
+  .onboard-tool-name {
+    font-size: 13px;
+  }
+  .onboard-foot-bar {
+    padding: 10px 16px max(12px, env(safe-area-inset-bottom));
+  }
+  .onboard-more {
+    min-height: 44px;
+  }
+  .onboard-screen .btn {
+    height: 44px;
+    min-width: 44px;
+    padding: 0 16px;
+  }
+}
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .onboard-screen,
+  .onboard-screen[data-motion-state="closing"],
+  .onboard-col,
+  .onboard-screen[data-motion-state="closing"] .onboard-col,
+  .onboard-pane,
+  .onboard-choice,
+  .onboard-choice[data-picked="true"],
+  .onboard-tool-card,
+  .onboard-tool-card[data-picked="true"],
+  .onboard-tool-check,
+  .onboard-tool-icon,
+  .onboard-progress-fill,
+  .onboard-close,
+  .onboard-input,
+  .onboard-dot,
+  .onboard-more,
+  .onboard-meet-face,
+  .onboard-meet-text,
+  .onboard-meet-actions {
+    animation: none !important;
+    transition: none !important;
+  }
+  .onboard-choice:hover,
+  .onboard-choice:has(:focus-visible),
+  .onboard-tool-card:hover,
+  .onboard-tool-card:focus-visible {
+    transform: none;
+  }
+  .onboard-pane[data-step-phase="out"] {
+    display: none;
+  }
+}
+
+.onboard-screen[data-reduced-motion="true"],
+.onboard-screen[data-reduced-motion="true"] .onboard-col,
+.onboard-screen[data-reduced-motion="true"] .onboard-pane,
+.onboard-screen[data-reduced-motion="true"] .onboard-choice,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-check,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-icon,
+.onboard-screen[data-reduced-motion="true"] .onboard-progress-fill,
+.onboard-screen[data-reduced-motion="true"] .onboard-close,
+.onboard-screen[data-reduced-motion="true"] .onboard-input,
+.onboard-screen[data-reduced-motion="true"] .onboard-dot,
+.onboard-screen[data-reduced-motion="true"] .onboard-more,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-face,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-text,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-actions {
+  animation: none !important;
+  transition: none !important;
+}
+
+.onboard-screen[data-reduced-motion="true"] .onboard-choice:hover,
+.onboard-screen[data-reduced-motion="true"] .onboard-choice:has(:focus-visible),
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card:hover,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card:focus-visible {
+  transform: none;
+}
+
+.onboard-screen[data-reduced-motion="true"] .onboard-pane[data-step-phase="out"] {
+  display: none;
+}
+
+/* ---------- Kept from the small sheet: OpenRouter's model, Works on its own ---------- */
+
+.onboard-openrouter {
+  justify-items: start;
+}
+
+/* A command or an address (plan/16): typed as code. */
+.onboard-mono {
+  font-family: var(--font-code);
+}
+
+.onboard-openrouter .onboard-tool-status {
+  margin: 0;
+}
+
+.onboard-tool-card > svg.onboard-tool-icon {
+  stroke-width: 1.75;
+}
+
+.onboard-through {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 32px;
-  margin-left: -6px;
-  padding: 0 6px;
+  min-height: 34px;
+  margin-left: -8px;
+  padding: 0 8px;
+  border: 0;
   border-radius: var(--rounded-control);
-  color: var(--text);
+  background: transparent;
+  color: var(--text-secondary);
   font-size: 13.5px;
   cursor: pointer;
+  transition: background-color var(--motion-fast);
 }
-.new-agent-reports strong {
+
+.onboard-through strong {
   font-weight: 600;
+  color: var(--text);
 }
-.new-agent-reports svg {
+
+.onboard-through svg {
   width: 14px;
   height: 14px;
   color: var(--text-muted);
 }
-.new-agent-reports:hover,
-.new-agent-reports[data-state="open"] {
+
+.onboard-through:hover,
+.onboard-through[data-state="open"] {
   background: var(--hover);
 }
-.new-agent-menu {
-  max-height: min(320px, 60dvh);
-  overflow-y: auto;
+
+.onboard-through:focus-visible,
+.onboard-switch:focus-visible,
+.onboard-more:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
-.new-agent-menu .menu-check svg {
+
+.onboard-menu .menu-check {
+  margin-left: auto;
+}
+
+.onboard-menu .menu-check svg {
   width: 15px;
   height: 15px;
 }
 
-/* Works on its own: a small switch under You. */
-.new-agent-switch {
+.onboard-switch {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   width: 100%;
-  margin-top: 6px;
-  padding: 6px 0;
-  text-align: left;
-  font-size: 13.5px;
+  min-height: 44px;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: transparent;
   color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
   cursor: pointer;
 }
-.new-agent-switch-text {
-  display: flex;
-  flex-direction: column;
+
+.onboard-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
-.new-agent-track {
+
+.onboard-switch-text {
+  display: grid;
+  gap: 2px;
+}
+
+.onboard-switch-text .onboard-note {
+  font-weight: 400;
+}
+
+.onboard-track {
   position: relative;
   flex: none;
-  width: 30px;
-  height: 18px;
+  width: 34px;
+  height: 20px;
   border: 1px solid var(--field-line);
-  border-radius: 9px;
+  border-radius: 10px;
   transition:
     background-color var(--motion-fast),
     border-color var(--motion-fast);
 }
-.new-agent-track::after {
+
+.onboard-track::after {
   content: "";
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border-radius: var(--rounded-agent);
   background: var(--text-muted);
   transition:
     transform var(--motion-fast),
     background-color var(--motion-fast);
 }
-.new-agent-switch[aria-checked="true"] .new-agent-track {
-  border-color: var(--text-secondary);
+
+.onboard-switch[aria-checked="true"] .onboard-track {
+  border-color: var(--text);
   background: var(--current);
 }
-.new-agent-switch[aria-checked="true"] .new-agent-track::after {
-  transform: translateX(12px);
+
+.onboard-switch[aria-checked="true"] .onboard-track::after {
+  transform: translateX(14px);
   background: var(--text);
 }
 
-.new-agent-error {
-  margin: 14px 0 0;
-  color: var(--text);
-  font-size: 13px;
-}
-
-.new-agent-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 24px;
-}
-.new-agent-link {
-  padding: 0;
-  color: var(--text-secondary);
-  font-size: 13.5px;
-  text-decoration: underline;
-  text-decoration-color: var(--line);
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-.new-agent-link:hover {
-  color: var(--text);
-  text-decoration-color: var(--text-muted);
-}
-.new-agent .btn-main:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-.new-agent .btn-main:disabled:hover {
-  background: var(--action);
-  border-color: var(--action);
-}
-
-.new-agent :focus-visible {
-  outline: 2px solid var(--field-line);
-  outline-offset: 2px;
-}
-.new-agent .new-agent-name:focus-visible,
-.new-agent .new-agent-line:focus-visible {
-  outline: none;
-}
-
-/* A phone: a sheet from the bottom, full width. */
-@media (max-width: 639px) {
-  .new-agent {
-    top: auto;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: 100%;
-    max-height: 92dvh;
-    transform: none;
-    border-width: 1px 0 0;
-    border-radius: var(--rounded-card) var(--rounded-card) 0 0;
-    padding: 20px 16px calc(16px + env(safe-area-inset-bottom));
-    animation-name: new-agent-up;
-  }
-  .new-agent-close {
-    top: 6px;
-    right: 4px;
-    width: 44px;
-    height: 44px;
-  }
-  .new-agent-line {
-    font-size: 16px;
-  }
-  /* A finger's reach: 44 px for everything pressed. */
-  .new-agent-name,
-  .new-agent-line,
-  .new-agent-chip,
-  .new-agent-reports,
-  .new-agent-link,
-  .new-agent-switch,
-  .new-agent .btn {
+@media (max-width: 599.98px) {
+  .onboard-through {
     min-height: 44px;
-  }
-  .new-agent-link {
-    display: inline-flex;
-    align-items: center;
-  }
-}
-
-@keyframes new-agent-up {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .new-agent,
-  .new-agent-overlay {
-    animation: none;
+  .onboard-through,
+  .onboard-track,
+  .onboard-track::after {
+    transition: none !important;
   }
+}
+
+.onboard-screen[data-reduced-motion="true"] .onboard-through,
+.onboard-screen[data-reduced-motion="true"] .onboard-track,
+.onboard-screen[data-reduced-motion="true"] .onboard-track::after {
+  transition: none !important;
 }

@@ -343,13 +343,30 @@ export function introductionUnderway(
   runs: readonly Run[],
   held: boolean,
 ): boolean {
-  if (held || agent.instructions || agent.status !== "active") return false;
-  if (agent.archived_at != null || agent.deleted_at != null) return false;
-  const intro = tasks.find(
-    (t) => t.assignee_agent_id === agent.id && t.created_by === "user" && t.created_at === agent.created_at,
-  );
-  if (!intro || intro.status === "done" || intro.status === "cancelled") return false;
+  if (held || agent.status !== "active") return false;
+  const intro = openIntroduction(agent, tasks);
+  if (!intro) return false;
   return runs.some(
     (r) => r.agent_id === agent.id && r.task_id === intro.id && (r.status === "queued" || r.status === "running"),
   );
+}
+
+/** The agent's introduction task while it is still to do, for an agent with no instructions. */
+function openIntroduction(agent: Agent, tasks: readonly Task[]): Task | null {
+  if (agent.instructions || agent.archived_at != null || agent.deleted_at != null) return null;
+  const intro = tasks.find(
+    (t) => t.assignee_agent_id === agent.id && t.created_by === "user" && t.created_at === agent.created_at,
+  );
+  return intro && intro.status !== "done" && intro.status !== "cancelled" ? intro : null;
+}
+
+/**
+ * Whether Resume starts the agent's introduction (`plan/16` §4): it was made paused ("Wait
+ * before its first run"), is still paused, and its introduction task is open and has never had a
+ * run. Read from the page's own queries, as `introductionUnderway` is.
+ */
+export function introductionWaits(agent: Agent, tasks: readonly Task[], runs: readonly Run[]): boolean {
+  if (agent.status !== "paused") return false;
+  const intro = openIntroduction(agent, tasks);
+  return intro !== null && !runs.some((r) => r.agent_id === agent.id && r.task_id === intro.id);
 }

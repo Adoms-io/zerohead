@@ -113,19 +113,25 @@ for (const { vp, scheme } of CASES) {
       await page.getByRole("button", { name: "Create company" }).click();
       await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
-      // New agent: the OpenRouter chip, a model, Through Pi, and the way to the key.
+      // New agent: the OpenRouter card on the tool step, a model, Through Pi, and the way to the key.
       await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("button", { name: "New agent" }).click();
-      const sheet = page.getByRole("dialog", { name: "New agent" });
-      await sheet.getByLabel("Name").fill("Ada");
-      await sheet.getByLabel("What it does").fill("Writes the docs");
-      await sheet.getByRole("radio", { name: "OpenRouter" }).click();
-      await sheet.getByLabel("Model").fill("anthropic/claude-sonnet-4-5");
-      await expect(sheet.getByTestId("limit-note")).toContainText("stays unpriced (never $0)");
-      await expect(sheet.getByRole("link", { name: "Add your OpenRouter key in Settings" })).toBeVisible();
+      const flow = page.getByRole("dialog");
+      await flow.getByLabel("Name").fill("Ada");
+      await flow.getByLabel("What it does").fill("Writes the docs");
+      await flow.getByRole("button", { name: "Next" }).click();
+      await flow.getByRole("radio", { name: "OpenRouter" }).click();
+      await flow.getByLabel("Model").fill("anthropic/claude-sonnet-4-5");
+      await expect(flow.getByTestId("limit-note")).toContainText("stays unpriced (never $0)");
+      await expect(flow.getByRole("link", { name: "Add your OpenRouter key in Settings" })).toBeVisible();
+      // Only what is true: its first run waits for the key.
+      await expect(flow.getByText(/It waits for your OpenRouter key\./)).toBeVisible();
       await assertScreenLayout(page, `openrouter-new-agent-${scheme}`, vp);
       await saveScreenshot(page, `openrouter-new-agent-${vp.name}-${scheme}.png`);
-      await sheet.getByRole("button", { name: "Create" }).click();
+      await flow.getByRole("button", { name: "Create" }).click();
+      await expect(flow.getByRole("heading", { name: "Meet Ada" })).toBeVisible();
+      await flow.getByRole("button", { name: "Open Ada" }).click();
+      await expect(flow).toBeHidden();
 
       // The agent's page names the model and says it waits.
       await expect(page.getByText("Waiting for an OpenRouter key.")).toBeVisible();

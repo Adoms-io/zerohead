@@ -166,6 +166,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(false),
+                paused: None,
                 independent: None,
             },
         )
@@ -381,6 +382,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(false),
+                paused: None,
                 independent: None,
             },
         )

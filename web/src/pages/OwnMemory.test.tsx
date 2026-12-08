@@ -242,9 +242,10 @@ describe("An agent's page and its own memory", () => {
     });
     await main().findByRole("heading", { level: 1, name: "Ada" });
     await waitFor(() => expect(screen.queryByTestId("agent-memory")).toBeNull());
-    await user.click(main().getByRole("button", { name: "Edit" }));
-    await user.click(await screen.findByLabelText("Works on its own"));
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    // The line is changed on the page itself (`plan/16`).
+    await user.click(main().getByRole("button", { name: /^Works on its own/ }));
+    await user.click(main().getByRole("switch", { name: "Works on its own" }));
+    await user.click(main().getByRole("button", { name: "Save" }));
     const section = await screen.findByTestId("agent-memory");
     await waitFor(() => expect(section).toHaveTextContent("with 1 page."));
   });

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { WEB_DIR } from "./server";
 
 export const VIEWPORTS = [
@@ -72,6 +72,36 @@ export async function saveDarkScreenshot(page: Page, filename: string): Promise<
 
 /** The four sections with their own link; every other screen is under More. */
 const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory"];
+
+/**
+ * Makes an agent through the protocol, for a test that needs one that runs a command of its own
+ * (the fake agent) from its first run. The New agent steps do not ask for a command: they make
+ * the agent, and its page sets the rest (`plan/16`). Returns the agent's id.
+ */
+export async function createAgent(
+  page: Page,
+  agent: {
+    name: string;
+    title: string;
+    command: string;
+    instructions?: string;
+    trust?: "trusted" | "low";
+  },
+): Promise<string> {
+  const active = await page.evaluate(() => window.localStorage.getItem("zerohead.active_company_id"));
+  const company_id =
+    active ?? (await rpc<{ companies: { id: string }[] }>(page, "companies.list")).companies[0]!.id;
+  const made = await rpc<{ agent: { id: string } }>(page, "agents.create", {
+    company_id,
+    name: agent.name,
+    title: agent.title,
+    adapter: "claude_code",
+    adapter_config: { command: agent.command },
+    trust: agent.trust ?? "trusted",
+    ...(agent.instructions ? { instructions: agent.instructions } : {}),
+  });
+  return made.agent.id;
+}
 
 /**
  * Opens a screen through the shell, as the owner would: Home, Tasks, Team and Memory are links in
@@ -150,6 +180,9 @@ export async function assertScreenLayout(
   page: Page,
   screenName: string,
   viewport: { width: number; height: number; isPhone: boolean },
+  // Also measure each target's width on a phone. Only the specs that ask: the screens not yet
+  // redrawn are measured by their height alone.
+  { targetWidth = false }: { targetWidth?: boolean } = {},
 ): Promise<void> {
   const bottomNav = page.locator('nav[aria-label="Primary navigation"]');
   const desktopNav = page.locator('nav[aria-label="Main navigation"]');
@@ -161,7 +194,7 @@ export async function assertScreenLayout(
     await expect(bottomNav, `${screenName}: bottom nav hidden on desktop`).toBeHidden();
   }
 
-  const audit = await page.evaluate((isPhone) => {
+  const audit = await page.evaluate(({ isPhone, targetWidth }) => {
     const vw = window.innerWidth;
     const offenders: Array<{ tag: string; text: string; right: number; width: number }> = [];
     const smallInputs: Array<{ tag: string; id: string; fontSize: number }> = [];
@@ -224,7 +257,10 @@ export async function assertScreenLayout(
           htmlEl.getAttribute("role") === "menuitem";
         // A checkbox is its label's tap target, which is checked as a label below.
         const isCheckboxLabel = tag === "label" && htmlEl.querySelector('input[type="checkbox"]');
-        if ((isTarget || isCheckboxLabel) && rect.height < 43.5) {
+        if (
+          (isTarget || isCheckboxLabel) &&
+          (rect.height < 43.5 || (targetWidth && rect.width < 43.5))
+        ) {
           smallTargets.push({
             tag,
             text: (htmlEl.innerText || htmlEl.getAttribute("aria-label") || "").slice(0, 40),
@@ -243,7 +279,7 @@ export async function assertScreenLayout(
       smallInputs,
       smallTargets: smallTargets.slice(0, 8),
     };
-  }, viewport.isPhone);
+  }, { isPhone: viewport.isPhone, targetWidth });
 
   expect(
     audit.scrollWidth,
@@ -265,6 +301,23 @@ export async function assertScreenLayout(
     audit.smallTargets,
     `${screenName}: tap targets under 44px: ${JSON.stringify(audit.smallTargets)}`,
   ).toEqual([]);
+}
+
+/** No tool card of the New agent steps cuts its name short or lets it out of the card. */
+export async function assertToolNamesWhole(page: Page, screenName: string): Promise<void> {
+  const cut = await page.locator(".onboard-tool-card").evaluateAll((cards) =>
+    cards.flatMap((card) => {
+      const name = card.querySelector<HTMLElement>(".onboard-tool-name");
+      if (!name) return [];
+      const whole =
+        name.scrollWidth <= name.clientWidth &&
+        name.scrollHeight <= name.clientHeight &&
+        card.scrollWidth <= card.clientWidth &&
+        card.scrollHeight <= card.clientHeight;
+      return whole ? [] : [name.textContent ?? ""];
+    }),
+  );
+  expect(cut, `${screenName}: tool cards whose name is cut short`).toEqual([]);
 }
 
 /**

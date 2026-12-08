@@ -23,12 +23,12 @@ export const TASK_COSTS_API_LEVEL = 3;
 /**
  * From this level the computer supports agent onboarding: `agents.create {introduce: true}`
  * creates an introduction task and wakes the new agent once, `Agent` carries who last wrote its
- * instructions, and the agent can call `set_my_instructions`. Below it the app keeps the full
- * new-agent sheet.
+ * instructions, and the agent can call `set_my_instructions`. Below it New agent opens
+ * the same steps and sends no `introduce`.
  */
 export const ONBOARD_API_LEVEL = 6;
 
-/** Whether the computer supports the New agent sheet and the introduction run. */
+/** Whether the computer supports the New agent steps and the introduction run. */
 export function hasAgentOnboarding(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ONBOARD_API_LEVEL;
 }
@@ -114,6 +114,17 @@ export const OPENROUTER_API_LEVEL = 13;
 /** Whether the computer keeps an OpenRouter key for agents on Pi and OpenCode. */
 export function hasOpenRouter(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= OPENROUTER_API_LEVEL;
+}
+
+/**
+ * From this level `agents.create` takes `paused` (`plan/16` §4): the agent is made paused and its
+ * introduction waits for Resume. Below it the steps show no "Wait before its first run".
+ */
+export const PAUSED_CREATE_API_LEVEL = 14;
+
+/** Whether the computer can make an agent paused. */
+export function hasPausedCreate(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= PAUSED_CREATE_API_LEVEL;
 }
 
 /**

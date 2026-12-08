@@ -14,6 +14,7 @@ import {
   LIGHT_RAISED,
   openNewTaskForm,
   openSection,
+  createAgent,
 } from "./helpers";
 
 const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
@@ -284,14 +285,12 @@ for (const vp of VIEWPORTS) {
       // 4. Create an agent using the built fake agent binary
       await openSection(page, vp.isPhone, "Agents");
       await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
-      await page.getByRole("button", { name: "New agent" }).click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("Title").fill("Staff Engineer");
-      await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
-      await page.getByRole("button", { name: "Create agent" }).click();
+      await createAgent(page, {
+        name: "Ada",
+        title: "Staff Engineer",
+        command: FAKE_AGENT_BIN,
+        instructions: "Ship clean, well-tested changes.",
+      });
       await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agents`, vp);
       await saveScreenshot(page, `${vp.name}-agents-light.png`);
@@ -775,14 +774,12 @@ for (const vp of VIEWPORTS) {
 
       // 2. Trusted agent run with write_memory adds a page and a handoff, both appearing live
       await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("button", { name: "New agent" }).click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("Title").fill("Staff Engineer");
-      await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await page.getByLabel("Memory trust").selectOption("trusted");
-      await page.getByRole("button", { name: "Create agent" }).click();
+      await createAgent(page, {
+        name: "Ada",
+        title: "Staff Engineer",
+        command: FAKE_AGENT_BIN,
+        trust: "trusted",
+      });
       await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 
       await openSection(page, vp.isPhone, "Tasks");
@@ -874,14 +871,12 @@ for (const vp of VIEWPORTS) {
 
       // 4. Low-trust agent run produces a proposal, badge shows it, and owner approves it
       await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("button", { name: "New agent" }).click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await page.getByLabel("Name").fill("Junior");
-      await page.getByLabel("Title").fill("Apprentice");
-      await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await page.getByLabel("Memory trust").selectOption("low");
-      await page.getByRole("button", { name: "Create agent" }).click();
+      await createAgent(page, {
+        name: "Junior",
+        title: "Apprentice",
+        command: FAKE_AGENT_BIN,
+        trust: "low",
+      });
       await expect(page.getByRole("main").getByRole("link", { name: /Junior/ })).toBeVisible();
 
       // Confirm agent detail screen shows trust level

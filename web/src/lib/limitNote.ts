@@ -2,7 +2,7 @@ import type { AdapterKind } from "../api/types";
 
 /**
  * Which limit applies to a tool's runs, in one quiet line under the tool choice (the New agent
- * sheet and the agent form). The words follow the parsers in `crates/runner` and the budgets
+ * steps and the agent's page). The words follow the parsers in `crates/runner` and the budgets
  * page of the docs: only a reported price counts toward a dollar budget, and a run that ends
  * with no usage report is charged an estimate. Scripts and HTTP get no line.
  */

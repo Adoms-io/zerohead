@@ -19,6 +19,7 @@ import {
   type Viewport,
   openSection,
   openNewTaskForm,
+  createAgent,
 } from "./helpers";
 
 // Screens added with budgets, approvals, usage windows and notifications, against the real
@@ -55,14 +56,12 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await expect(page.getByText("Core Platform")).toBeVisible();
 
   await openSection(page, vp.isPhone, "Agents");
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await page.getByLabel("Name").fill("Ada");
-  await page.getByLabel("Title").fill("Staff Engineer");
-  await page.getByLabel("Adapter").selectOption("claude_code");
-  await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-  await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
-  await page.getByRole("button", { name: "Create agent" }).click();
+  await createAgent(page, {
+    name: "Ada",
+    title: "Staff Engineer",
+    command: FAKE_AGENT_BIN,
+    instructions: "Ship clean, well-tested changes.",
+  });
   await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 
