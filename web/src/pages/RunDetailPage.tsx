@@ -278,7 +278,16 @@ export function RunDetailPage() {
               <Story key={run.id} passages={story} now={now} base={memoryBase} />
             </section>
           ) : (
-            <RawLog lines={raw.lines} live={live} loading={logQuery.isLoading} agentName={agentName} now={now} />
+            // Keyed by the run, as the words are: how far back one run's log was opened, and
+            // whether it follows the newest line, are not carried to the next.
+            <RawLog
+              key={run.id}
+              lines={raw.lines}
+              live={live}
+              loading={logQuery.isLoading}
+              agentName={agentName}
+              now={now}
+            />
           )}
 
           <details className="tech">

@@ -252,6 +252,35 @@ describe("One task", () => {
     expect(fold).not.toHaveTextContent("Ran the tests");
   });
 
+  it("names a memory page on a fold's line in plain words: the link is on the step inside, never in the line that opens", async () => {
+    await page({
+      "runs.list": () => ({ runs: [run("run-1", "running")] }),
+      "runs.log": () => ({
+        entries: entries([
+          call("mcp__zerohead__task_get"),
+          result("mcp__zerohead__task_get"),
+          call("mcp__zerohead__memory_read", "knowledge/login-flow.md"),
+          result("mcp__zerohead__memory_read"),
+          { type: "text", text: "I will start with the redirect handler." },
+        ]),
+      }),
+      "memory.list": () => ({ pages: [{ path: "knowledge/login-flow.md", title: "Login flow" }] }),
+    });
+    const list = within(await screen.findByRole("region", { name: "What happened" }));
+    await list.findByText("I will start with the redirect handler.");
+    const fold = happened().querySelector<HTMLElement>("details.did")!;
+    const line = fold.querySelector("summary")!;
+    expect(line).toHaveTextContent("Read the task and the memory page Login flow.");
+    // Nothing that can be pressed sits inside the line that opens the fold.
+    expect(happened().querySelectorAll("summary a, summary button")).toHaveLength(0);
+    // The step inside the fold is where the page is a link.
+    const inside = within(fold).getAllByRole("listitem", { hidden: true });
+    expect(within(inside[1]!).getByRole("link", { name: "Login flow", hidden: true })).toHaveAttribute(
+      "href",
+      "/memory/page/knowledge/login-flow.md",
+    );
+  });
+
   it("asks before it stops a run: the question starts on Go back, and one press sends one cancel", async () => {
     const user = userEvent.setup();
     const { calls } = await page({
@@ -309,6 +338,40 @@ describe("One task", () => {
       "Stopped before it finished.",
     ]);
     expect(lead()).toHaveTextContent("The run was stopped before it finished.");
+  });
+
+  it("reads the logs of the newest 20 runs only, and still says each older run in one line with nothing to open", async () => {
+    // 22 runs, newest first as the computer sends them: run-21 is the newest, run-0 the oldest.
+    const many = Array.from({ length: 22 }, (_, i) => {
+      const n = 21 - i;
+      const start = NOW - (50 - n) * MIN;
+      return run(`run-${n}`, "succeeded", { started_at: start, created_at: start, finished_at: start + 30_000 });
+    });
+    const asked = new Set<string>();
+    await page({
+      "runs.list": () => ({ runs: many }),
+      "runs.log": (p) => {
+        asked.add(p.run_id as string);
+        return { entries: entries([{ type: "text", text: `Words of ${p.run_id as string}.` }], NOW - 55 * MIN) };
+      },
+    });
+    // The newest run's last words are the lead; the 19 before it each open; the two oldest are said too.
+    await waitFor(() => expect(lead()).toHaveTextContent("Words of run-21."));
+    await waitFor(() => expect(happened().querySelectorAll("details.earlier")).toHaveLength(19));
+    const earlier = Array.from(happened().querySelectorAll(":scope > ol.story > li")).filter((li) =>
+      /Ada worked for .* and finished\./.test(li.textContent ?? ""),
+    );
+    expect(earlier).toHaveLength(21);
+    expect(earlier.filter((li) => li.querySelector("details") === null)).toHaveLength(2);
+    // Oldest first: the two with nothing to open are the first two runs of the task.
+    expect(earlier[0]!.querySelector("details")).toBeNull();
+    expect(earlier[1]!.querySelector("details")).toBeNull();
+    expect(earlier[2]!.querySelector("details")).not.toBeNull();
+    // No log of an older run was asked for.
+    expect(asked.size).toBe(20);
+    expect(asked.has("run-0")).toBe(false);
+    expect(asked.has("run-1")).toBe(false);
+    expect(happened()).not.toHaveTextContent("Words of run-0.");
   });
 
   it("is finished: how it ended, what it cost, the answer it gave, and the comments in time", async () => {

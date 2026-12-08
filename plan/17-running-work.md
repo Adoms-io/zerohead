@@ -2,7 +2,7 @@
 
 **Status: Approved 2026-12-08 with the recommended choices (every line of section 11), and built
 the same day (web only, no server change, no new API level). Section 14 says what was decided
-while building and what was left out.**
+while building, in the fix round after its review, and what was left out.**
 
 The owner's words (2026-12-08): "Also update the design of the running tasks, it looks very
 weird, look at how others are building agents and use a nicer UI." The owner chose all four
@@ -458,7 +458,9 @@ folder, with the names of section 13.
 - The request that waits is the last line of the list, after everything its run said, with the
   later of the two times.
 - An earlier run is one line that opens to its own passages. Only the newest 20 runs of a task
-  have their logs read; an older one has nothing to open.
+  have their logs read; an older one is still said, in its one line, with nothing to open.
+- The line that opens a fold holds nothing that can be pressed: a memory page is named there in
+  plain words, and is a link on the step inside the fold (as the mockup draws it).
 
 **One task**
 
@@ -478,18 +480,31 @@ folder, with the names of section 13.
 - A finished row's answer is at most three lines. A cost that is an estimate says "Estimated".
 - "Finished today" is drawn whenever something finished, also while something needs the owner
   (section 5.2 hid it only when empty). "Nothing has finished today." is said only when the screen
-  would otherwise be empty. A failed run that is a card is not also a row under it.
+  would otherwise be empty. A run that is a card is not also a row under it: one that failed, and
+  one that ended by asking for an approval that still waits (it has not finished). Such a run does
+  not take one of the five places either.
+- The faces on Home's rows are the small ones (22 px), as the mockup.
 
 **Tasks**
 
 - The second line is the question for a row that waits on an approval and the live step for a row
   that runs; every other row keeps its line. The replaced line stays as the row's hover title.
 - Only a row that runs reads a log, one call each.
+- On a phone a row's second line wraps (Tasks, Runs, and the rows on an agent's page), three lines
+  at most, as Home's rows: a question is not cut short, and a long answer on Runs stays bounded.
 
 **Runs**
 
 - The title leads with failures the owner has not opened, which only a computer with the seen mark
-  (API level 2) can say. "Finished today" counts runs that ended well.
+  (API level 2) can say. "Finished today" counts runs that ended well, and not one that ended by
+  asking for an approval that still waits.
+- With agent or task chosen under More filters and no run found, the title says "No run matches
+  these filters." (the computer was asked for those runs only, so the page cannot say there are
+  none at all). With no run, the title says so and no list is drawn.
+- Differs from the mockup, on purpose: a failed run nobody opened has the amber ring on its face,
+  as on Tasks (the mockup drew the ring on Tasks and not on Runs); More filters is on its own line
+  under All, Going and Failed, as on Tasks; and a run that ended by asking keeps "Open the task"
+  in its line of facts beside "Answer on the task" in the lead.
 - A run that has not started says "Starting"; one that ended by asking says "Ended"; a stopped one
   "Stopped". A failure is amber until it is opened, then plain with the icon.
 - All, Going and Failed are counted over the newest 100 runs. Agent and task, under More filters,
@@ -506,7 +521,7 @@ folder, with the names of section 13.
 - In the raw log a quick call that worked says nothing more; from two seconds it says how long;
   a failed one says "failed"; a call still going "going, 40 s"; one the run ended without
   answering "no answer". The newest 300 lines are drawn, with "Show 300 earlier" for the
-  300 before them.
+  300 before them; another run's log starts at its own newest lines.
 - The process, the session and the usage windows are under Technical details, with why a cost is
   an estimate. Token counts and the cost are in the line of facts, once the run has ended.
 

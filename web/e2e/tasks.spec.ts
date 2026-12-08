@@ -74,6 +74,14 @@ async function tabThrough(page: Page, count: number) {
   }
   return seen;
 }
+/** A row's second line shows all of its words: none is cut off at the side or below. */
+async function expectWhole(line: Locator) {
+  await expect(line).toBeVisible();
+  const cut = await line.evaluate(
+    (el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+  );
+  expect(cut, `"${await line.innerText()}" is cut off`).toBe(false);
+}
 const happened = (page: Page): Locator => page.getByRole("region", { name: "What happened" });
 const row = (page: Page, title: string): Locator =>
   main(page).getByRole("link", { name: new RegExp(title) });
@@ -153,6 +161,8 @@ for (const size of SIZES) {
       // What matters now is the row's second line: the question that waits, the live step of the
       // run that is going. The other rows say who has the task.
       await expect(row(page, "Migrate the database")).toContainText("Bo asks: Run the database migration.");
+      // On a phone the question wraps: it is not cut short with an ellipsis.
+      await expectWhole(row(page, "Migrate the database").locator(".task-sub"));
       await expect(row(page, "Fix the login redirect")).toContainText(/busy line \d+/, { timeout: 15_000 });
       await expect(row(page, "Answer the refund question from Marta")).toContainText("Dee, in Website.");
       // The finished one is not "open": it is on the Finished filter, below.
@@ -267,6 +277,7 @@ for (const size of SIZES) {
       await expect(
         main(page).locator("a.task-row", { hasText: "Bo on Migrate the database" }).locator(".task-sub"),
       ).toContainText("Asked you to approve: Run the database migration.");
+      await expectWhole(main(page).locator("a.task-row", { hasText: "Bo on Migrate the database" }).locator(".task-sub"));
       await expect(
         main(page).locator("a.task-row", { hasText: "Cy on Tidy the invoice email" }).locator(".task-state"),
       ).toContainText(/^Finished, /);

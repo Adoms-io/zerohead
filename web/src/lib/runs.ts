@@ -46,8 +46,19 @@ export interface RunsSentence {
   sub: string;
 }
 
-/** The title says what the runs are doing; a failure nobody opened leads, underlined. */
-export function runsSentence(runs: readonly Run[], now: number, options: { seenMark: boolean }): RunsSentence {
+/**
+ * The title says what the runs are doing; a failure nobody opened leads, underlined. `asked` holds
+ * the runs that ended on an approval that still waits: such a run has not finished. `filtered`
+ * says the list was narrowed by agent or task, so an empty one is not "no runs yet".
+ */
+export function runsSentence(
+  runs: readonly Run[],
+  now: number,
+  options: { seenMark: boolean; asked?: ReadonlySet<string>; filtered?: boolean },
+): RunsSentence {
+  if (runs.length === 0 && options.filtered) {
+    return { before: "No run matches these filters.", underlined: "", after: "", sub: "Clear the filters to see every run." };
+  }
   if (runs.length === 0) {
     return {
       before: "No runs yet.",
@@ -60,7 +71,11 @@ export function runsSentence(runs: readonly Run[], now: number, options: { seenM
   start.setHours(0, 0, 0, 0);
   const going = runs.filter(isGoing).length;
   const finished = runs.filter(
-    (run) => run.status === "succeeded" && run.finished_at !== null && run.finished_at >= start.getTime(),
+    (run) =>
+      run.status === "succeeded" &&
+      run.finished_at !== null &&
+      run.finished_at >= start.getTime() &&
+      !options.asked?.has(run.id),
   ).length;
   const failed = runs.filter((run) => unseenFailure(run, options.seenMark)).length;
   const goingWords =

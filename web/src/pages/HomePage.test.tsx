@@ -212,6 +212,38 @@ describe("Home", () => {
     expect(screen.queryByRole("region", { name: "Finished today" })).toBeNull();
   });
 
+  it("does not call a run finished while the approval it ended on waits for you", async () => {
+    const asked = run("asked-1", "succeeded", { result_text: "Approval requested." });
+    const other = run("done-1", "succeeded", { agent_id: BO.id, task_id: null, result_text: "Redrew the footer." });
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "approvals.list": () => ({ approvals: [approval("ap-1", 10, { run_id: "asked-1" })] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [asked, other] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    // The request is the card; the run that asked it is not a second line that says "finished".
+    expect(screen.getByRole("region", { name: "What needs you" })).toHaveTextContent("Ada asks: Run step ap-1.");
+    const finished = screen.getByRole("region", { name: "Finished today" });
+    expect(within(finished).getAllByRole("listitem")).toHaveLength(1);
+    expect(finished).toHaveTextContent("Bo finished a run");
+    expect(finished).not.toHaveTextContent("Ada finished");
+    expect(finished).not.toHaveTextContent("Approval requested.");
+  });
+
+  it("does not let a run that is a card take one of the five places under Finished today", async () => {
+    const asked = run("asked-1", "succeeded", { finished_at: NOW - 1_000 });
+    const others = [1, 2, 3, 4, 5].map((n) =>
+      run(`done-${n}`, "succeeded", { agent_id: BO.id, task_id: null, finished_at: NOW - n * 60_000 }),
+    );
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "approvals.list": () => ({ approvals: [approval("ap-1", 10, { run_id: "asked-1" })] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [asked, ...others] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    expect(within(screen.getByRole("region", { name: "Finished today" })).getAllByRole("listitem")).toHaveLength(5);
+  });
+
   it("needs you: at most three cards, the first with the one filled button, then Show all", async () => {
     const user = userEvent.setup();
     const external = approval("ap-x", 5, {

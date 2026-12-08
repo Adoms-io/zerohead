@@ -643,6 +643,14 @@ describe("the raw view: every event, a call and its result on one line", () => {
     expect(lines.map((l) => l.at)).toEqual([0, 2, 4, 5, 6].map((i) => BASE + i * 5 * SEC));
   });
 
+  it("says each file of a call that changed several from the project's folder, not only the first", () => {
+    const { lines } = raw([...did("file_change", "/work/site/src/a.rs, /work/site/src/b.rs")], false, {
+      ...SITE,
+      adapter: "codex",
+    });
+    expect(lines.map((l) => l.text)).toEqual(["src/a.rs, src/b.rs"]);
+  });
+
   it("says nothing for a call with no arguments, not its empty braces", () => {
     const { lines } = raw([call("mcp__zerohead__task_get", "{}"), result("mcp__zerohead__task_get", true, "ok")]);
     expect(lines.map(line)).toEqual([["call", "task_get", "", "ok", 5 * SEC, null]]);

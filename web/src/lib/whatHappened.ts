@@ -601,7 +601,7 @@ function sayFolded(group: Action[], context: SayContext): Part[] {
 }
 
 /** The files one call changed, as the owner would say them. Codex names several in one call. */
-function fileNames(action: Action, context: SayContext): string[] {
+function fileNames(action: Pick<Action, "raw" | "summary">, context: SayContext): string[] {
   const names =
     action.raw === "file_change" && action.summary.includes(", ") ? action.summary.split(", ") : [action.summary];
   return names.filter((name) => name.trim()).map((name) => shortPath(name, context.projectPath));
@@ -1554,7 +1554,8 @@ export function rawLines(
           kind: "call",
           name: nameOf(event.name),
           // A call with no arguments is summarised as "{}": that says nothing.
-          text: file && summary ? shortPath(summary, context.projectPath) : summary,
+          // Each file from the project's folder: one call can name several (see `fileNames`).
+          text: file && summary ? fileNames({ raw: event.name, summary }, context).join(", ") : summary,
           outcome: options.live ? "going" : "unanswered",
         };
         waiting.push(line);

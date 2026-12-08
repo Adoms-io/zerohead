@@ -520,6 +520,16 @@ details[open] > summary > .fold-icon {
   .task-row {
     min-height: 52px;
   }
+  /* A row's second line wraps on a phone (plan/17 §4): a question or a live step is not cut
+     short. Three lines at most, as Home's rows, since an answer on Runs can be long. */
+  .task-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+  }
   .filter {
     height: 44px;
     padding: 0 8px;
@@ -593,7 +603,7 @@ details[open] > summary > .fold-icon {
 .run-words {
   margin-top: 6px;
 }
-/* The raw log: every event, one line each. A call and its result are one line. */
+/* The raw log: what was said and each call, one line each. A call and its result are one line. */
 .rawlog {
   padding-top: 8px;
   font: 13px/1.5 var(--font-code);

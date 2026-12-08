@@ -5,8 +5,12 @@ import { clockTime } from "../../lib/agentsState";
 import { memoryPageHref } from "../../lib/memory";
 import type { Did, Part, Passage } from "../../lib/whatHappened";
 
-/** A sentence's pieces: a file or a command in the code font, a memory page as a link. */
-export function Parts({ parts, base }: { parts: readonly Part[]; base: string }) {
+/**
+ * A sentence's pieces: a file or a command in the code font, a memory page as a link. `plain`
+ * says a page by its title alone: the line that opens a fold is itself what is pressed, so
+ * nothing inside it may be a link (the step inside the fold has the link).
+ */
+export function Parts({ parts, base, plain = false }: { parts: readonly Part[]; base: string; plain?: boolean }) {
   return (
     <>
       {parts.map((part, i) => {
@@ -16,7 +20,9 @@ export function Parts({ parts, base }: { parts: readonly Part[]; base: string })
           case "code":
             return <code key={i}>{part.text}</code>;
           case "page":
-            return (
+            return plain ? (
+              <span key={i}>{part.title}</span>
+            ) : (
               <Link key={i} to={memoryPageHref(part.path, base)}>
                 {part.title}
               </Link>
@@ -49,7 +55,7 @@ function DidLine({ did, base }: { did: Did; base: string }) {
       <summary>
         <ChevronRight className="fold-icon" aria-hidden="true" />
         <span>
-          <Parts parts={did.parts} base={base} />
+          <Parts parts={did.parts} base={base} plain />
         </span>
       </summary>
       <ul>
@@ -107,7 +113,7 @@ export function Story({ passages, now, base }: { passages: readonly Passage[]; n
                   <ChevronRight className="fold-icon" aria-hidden="true" />
                   <span>
                     {passage.tone === "failed" ? <AlertTriangle className="alert-icon" aria-hidden="true" /> : null}
-                    <Parts parts={passage.parts} base={base} />
+                    <Parts parts={passage.parts} base={base} plain />
                   </span>
                 </summary>
                 <Story passages={passage.inside} now={now} base={base} />

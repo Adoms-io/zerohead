@@ -11,14 +11,8 @@ import { ErrorState, OfflineState } from "../components/ui";
 import { clockTime } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
 import { formatMoneyE7 } from "../lib/money";
-import { RUN_FILTERS, filterRuns, parseRunFilter, runCounts, runState, runSub, runsSentence, type RunFilter } from "../lib/runs";
+import { RUN_FILTERS, filterRuns, parseRunFilter, runCounts, runState, runSub, runsSentence } from "../lib/runs";
 import { useNow } from "../lib/useNow";
-
-const EMPTY: Record<RunFilter, string> = {
-  all: "No run matches these filters.",
-  going: "No run is going.",
-  failed: "No run failed.",
-};
 
 /**
  * Runs (plan/17 §6): the newest 100, each a link to its run that says who worked on what, what
@@ -51,6 +45,11 @@ export function RunsPage() {
   const now = useNow((runs ?? []).some((run) => run.status === "running"), 15_000);
   const seenMark = hasSeenMark(connection.server);
 
+  /** The request each run ended on that still waits for the owner, by the run. */
+  const askedBy = useMemo(
+    () => new Map(approvals.filter((a) => a.status === "pending").map((a) => [a.run_id as string, a])),
+    [approvals],
+  );
   const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const tasksById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
   const projectPaths = useMemo(() => new Map(projects.map((p) => [p.id as string, p.path])), [projects]);
@@ -66,7 +65,9 @@ export function RunsPage() {
   };
 
   const offline = runs === undefined && !runsQuery.isError && connection.state !== "connected";
-  const sentence = runs ? runsSentence(runs, now, { seenMark }) : null;
+  const sentence = runs
+    ? runsSentence(runs, now, { seenMark, asked: new Set(askedBy.keys()), filtered: hasExtra })
+    : null;
   const counts = runs ? runCounts(runs) : null;
   const shown = runs ? filterRuns(runs, filter) : [];
 
@@ -143,7 +144,7 @@ export function RunsPage() {
               {hasExtra ? (
                 <button
                   type="button"
-                  className="link-btn"
+                  className="btn btn-plain"
                   onClick={() => setSearchParams(search({ agent: "", task: "" }), { replace: true })}
                 >
                   Clear filters
@@ -159,13 +160,11 @@ export function RunsPage() {
               message={formatErrorMessage(runsQuery.error, "Could not load runs.")}
               onRetry={() => void runsQuery.refetch()}
             />
-          ) : runs && runs.length > 0 && shown.length === 0 ? (
+          ) : !runs || runs.length === 0 ? null : shown.length === 0 ? (
+            // With no run at all the title and the line under it say so already. All is never
+            // empty while there is a run, so this is Going or Failed.
             <p className="home-note" role="status">
-              {EMPTY[filter]}
-            </p>
-          ) : runs && runs.length === 0 && hasExtra ? (
-            <p className="home-note" role="status">
-              {EMPTY.all}
+              {filter === "failed" ? "No run failed." : "No run is going."}
             </p>
           ) : (
             <ul className="task-list">
@@ -173,7 +172,7 @@ export function RunsPage() {
                 const agent = agentsById.get(run.agent_id);
                 const name = agent?.name ?? "An agent";
                 const task = run.task_id ? tasksById.get(run.task_id) : undefined;
-                const request = approvals.find((a) => a.run_id === run.id && a.status === "pending") ?? null;
+                const request = askedBy.get(run.id) ?? null;
                 const state = runState(run, now, { asked: request !== null, seenMark });
                 const cost =
                   run.cost_e7 != null

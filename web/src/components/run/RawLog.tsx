@@ -29,7 +29,8 @@ function outcomeWords(line: RawLine, now: number): string {
 }
 
 /**
- * The raw log (plan/17 §5.5): every event, one line each, a call and its result on one line.
+ * The raw log (plan/17 §5.5): what the agent said and each call, one line each, a call and its
+ * result on one line. The process, the session and the usage lines are not lines here.
  * While the run goes it follows the newest line until the owner scrolls up. Nothing here acts.
  */
 export function RawLog({

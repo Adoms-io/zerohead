@@ -102,12 +102,26 @@ describe("Runs", () => {
     await waitFor(() => expect(title()).toHaveTextContent("No runs yet."));
     expect(main()).toHaveTextContent("A run starts when an agent has a task, or when you press Run now.");
     expect(rows()).toHaveLength(0);
+    // The title says it: no empty list (a line with nothing under it) is drawn.
+    expect(main().querySelector(".task-list")).toBeNull();
   });
 
   it("says what is happening while it loads, and when it could not load", async () => {
     await runs({ "runs.list": () => NEVER_ANSWERED });
     expect(title()).toHaveTextContent("One moment.");
+    expect(main().querySelector(".task-list")).toBeNull();
     window.localStorage.clear();
+  });
+
+  it("says that no run matches the filters, once, and not that there are no runs yet", async () => {
+    await runs({ ...FULL, "runs.list": (p) => ({ runs: p.agent_id === BO.id ? [] : RUNS }) }, `/runs?agent=${BO.id}`);
+    await waitFor(() => expect(title()).toHaveTextContent("No run matches these filters."));
+    expect(main()).not.toHaveTextContent("No runs yet.");
+    expect(main()).not.toHaveTextContent("A run starts when an agent has a task");
+    expect(within(main()).getAllByText("No run matches these filters.")).toHaveLength(1);
+    expect(main().querySelector(".task-list")).toBeNull();
+    // The way out is on the screen, drawn as the Tasks list draws it.
+    expect(within(main()).getByRole("button", { name: "Clear filters" })).toHaveClass("btn", "btn-plain");
   });
 
   it("says when it could not load", async () => {
@@ -124,7 +138,8 @@ describe("Runs", () => {
     await waitFor(() => expect(rows()).toHaveLength(5));
     expect(title()).toHaveTextContent("One run failed.");
     expect(title().querySelector("u")).toHaveTextContent("One run");
-    expect(main()).toHaveTextContent("One run is going. Two finished today.");
+    // The run that ended by asking has not finished: its request waits.
+    expect(main()).toHaveTextContent("One run is going. One finished today.");
 
     // Going: who on what, the live step, for how long, when it started.
     const going = rowOf("/runs/run-going");

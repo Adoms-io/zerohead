@@ -132,9 +132,15 @@ export function HomePage() {
     state.budgets.budgets.find((b) => b.scope === "agent" && b.agent_id === agentId);
 
   const shown = result ? visibleNeeds(result.needs, showAll) : [];
-  // A failed run that still needs the owner is a card above: it is not said a second time below.
-  const carded = new Set(result?.needs.flatMap((n) => (n.kind === "failed_run" ? [n.run.id] : [])));
-  const done = result ? finishedToday(state.runs, now).filter((run) => !carded.has(run.id)) : [];
+  // A run that is a card above is not said a second time below: one that failed and still needs
+  // the owner, and one that ended by asking for an approval that still waits (it has not finished
+  // the task; it waits for the answer).
+  const carded = new Set(
+    result?.needs.flatMap((n) =>
+      n.kind === "failed_run" ? [n.run.id] : n.kind === "approval" ? [n.approval.run_id] : [],
+    ),
+  );
+  const done = result ? finishedToday(state.runs.filter((run) => !carded.has(run.id)), now) : [];
 
   function card(item: NeedItem, first: boolean) {
     const main = first ? "btn btn-main" : "btn";
@@ -577,7 +583,7 @@ function RunningRow({
   return (
     <li>
       <Link to={rowHref(run, task)} className="run-row run-link">
-        <AgentFace name={name} ring="working" />
+        <AgentFace name={name} ring="working" small />
         <div className="run-body">
           <p className="run-title">
             <b>{name}</b> is working{task ? ` on ${task.title}` : ""}
@@ -622,7 +628,7 @@ function FinishedRow({
   return (
     <li>
       <Link to={rowHref(run, task)} className="run-row run-link">
-        <AgentFace name={name} />
+        <AgentFace name={name} small />
         <div className="run-body">
           <p className="run-title">
             {ended ? (

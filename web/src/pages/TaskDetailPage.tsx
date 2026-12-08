@@ -185,7 +185,9 @@ export function TaskDetailPage() {
     return whatHappened({
       task,
       comments: commentsQuery.data ?? [],
-      runs: readRuns.map((run, i) => ({
+      // Every run is told; only the newest `RUNS_READ` have a log (`logs` is as long as `readRuns`),
+      // so an older one is its one line with nothing to open.
+      runs: runs.map((run, i) => ({
         run,
         agentName: names(run.agent_id),
         adapter: agentsById.get(run.agent_id)?.adapter ?? null,

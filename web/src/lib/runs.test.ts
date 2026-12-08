@@ -29,8 +29,8 @@ function run(id: string, status: Run["status"], extra: Partial<Run> = {}): Run {
 }
 
 describe("the title of Runs", () => {
-  const say = (runs: Run[], seenMark = true) => {
-    const s = runsSentence(runs, NOW, { seenMark });
+  const say = (runs: Run[], seenMark = true, more: { asked?: ReadonlySet<string>; filtered?: boolean } = {}) => {
+    const s = runsSentence(runs, NOW, { seenMark, ...more });
     return [`${s.before}${s.underlined}${s.after}`, s.sub, s.underlined];
   };
 
@@ -51,6 +51,24 @@ describe("the title of Runs", () => {
     ]);
     // Finished is a run that ended well: one that was stopped or failed is not counted.
     expect(say([run("c", "succeeded"), run("d", "cancelled")])).toEqual(["No run is going.", "One finished today.", ""]);
+  });
+
+  it("does not count a run as finished while the approval it ended on waits", () => {
+    const runs = [run("asked", "succeeded"), run("c", "succeeded")];
+    expect(say(runs, true, { asked: new Set(["asked"]) })).toEqual(["No run is going.", "One finished today.", ""]);
+    expect(say([run("asked", "succeeded")], true, { asked: new Set(["asked"]) })).toEqual([
+      "No run is going.",
+      "Nothing has finished today.",
+      "",
+    ]);
+  });
+
+  it("says that no run matches when filters are on, not that there are none yet", () => {
+    expect(say([], true, { filtered: true })).toEqual([
+      "No run matches these filters.",
+      "Clear the filters to see every run.",
+      "",
+    ]);
   });
 
   it("says nothing finished today when the newest ended yesterday", () => {

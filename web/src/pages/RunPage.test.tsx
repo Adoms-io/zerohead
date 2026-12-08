@@ -184,6 +184,37 @@ describe("one run", () => {
     expect(within(views).getByRole("link", { name: "In words" })).toHaveAttribute("href", `/runs/${the.id}`);
   });
 
+  it("starts the raw log of another run at its newest lines, whatever was opened on the one before", async () => {
+    const user = userEvent.setup();
+    // 350 calls, each answered: 350 lines, 50 more than the log draws at first.
+    const long: RunLogEntry[] = Array.from({ length: 350 }, (_, i) => [
+      { seq: 2 * i + 1, at: at(i), event: { type: "tool_call" as const, name: "Read", summary: `src/file-${i}.rs` } },
+      { seq: 2 * i + 2, at: at(i), event: { type: "tool_result" as const, name: "Read", ok: true, summary: "ok" } },
+    ]).flat();
+    const first = run("succeeded", { id: "run-a" });
+    const { router } = await open(
+      first,
+      {
+        "runs.get": (p) => ({ run: { ...first, id: p.run_id as string } }),
+        "runs.log": () => ({ entries: long }),
+      },
+      "/runs/run-a?view=raw",
+    );
+    expect(await within(main()).findByText("Showing the latest 300 of 350 lines.")).toBeInTheDocument();
+    // Another run, opened wide; then back to the first, which the app still holds (nothing loads,
+    // so the page is not drawn anew in between).
+    const shownRun = () => main().querySelector("details.tech dd")?.textContent;
+    await router.navigate("/runs/run-b?view=raw");
+    await waitFor(() => expect(shownRun()).toBe("run-b"));
+    await user.click(await within(main()).findByRole("button", { name: "Show 50 earlier" }));
+    expect(within(main()).getByRole("log").querySelectorAll(".ev")).toHaveLength(350);
+
+    await router.navigate("/runs/run-a?view=raw");
+    await waitFor(() => expect(shownRun()).toBe("run-a"));
+    expect(within(main()).getByRole("log").querySelectorAll(".ev")).toHaveLength(300);
+    expect(within(main()).getByRole("button", { name: "Show 50 earlier" })).toBeInTheDocument();
+  });
+
   it("is finished: the answer leads, with when it ended, the tokens and the cost", async () => {
     await open(
       run("succeeded", {
