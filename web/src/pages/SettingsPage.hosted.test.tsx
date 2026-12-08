@@ -2,6 +2,12 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONNECT_STATUS, mountHosted, OWN_CONNECT_ID } from "../test/hostedHarness";
+
+// The build flag: this file tests the hosted build, which is the one with News by email.
+vi.hoisted(() => {
+  (globalThis as { __ZEROHEAD_HOSTED__?: boolean }).__ZEROHEAD_HOSTED__ = true;
+});
+
 import { SettingsPage } from "./SettingsPage";
 
 afterEach(() => {

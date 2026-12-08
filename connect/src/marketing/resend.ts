@@ -54,7 +54,8 @@ async function call(
         ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: "error",
+      // Never followed: a redirect answer is a failed call (the status is not 2xx).
+      redirect: "manual",
       signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
     });
     await response.body?.cancel();
@@ -261,6 +262,10 @@ export async function runMarketingCron(env: Env, fetcher: ResendFetch, now = Dat
     env.DB.prepare(`DELETE FROM marketing_confirmations WHERE expires_at < ?`).bind(now - WEEK_MS),
     // Resend tries a message again for about 28 hours; an id older than that never comes back.
     env.DB.prepare(`DELETE FROM marketing_webhook_ids WHERE seen_at < ?`).bind(now - TWO_DAYS_MS),
+    // The counts of confirmation emails are kept for their day and no longer (the longest window).
+    env.DB.prepare(`DELETE FROM pairing_attempts WHERE bucket LIKE 'marketing:%' AND window_start < ?`).bind(
+      now - TWO_DAYS_MS / 2,
+    ),
   ]);
 }
 

@@ -435,6 +435,29 @@ describe("Email about zerohead: double opt-in", () => {
   });
 });
 
+describe("Email about zerohead: what is kept", () => {
+  it("the counts of confirmation emails go after their day, and nothing else of the limits is touched", async () => {
+    const resend = resendStandIn();
+    const call = service(resend);
+    const who = await signUp(call, { ticked: true });
+    const counts = async () =>
+      (
+        await env.DB.prepare(`SELECT bucket FROM pairing_attempts WHERE bucket IN (?, ?, ?)`)
+          .bind(`marketing:account:5m:${who.id}`, `marketing:account:1d:${who.id}`, "pairing:kept")
+          .all<{ bucket: string }>()
+      ).results.map((row) => row.bucket);
+    const now = Date.now();
+    await env.DB.prepare(`INSERT INTO pairing_attempts (bucket, window_start, count) VALUES ('pairing:kept', 0, 1)`).run();
+    expect((await counts()).length).toBe(3);
+    // Within the day they stay: they are what holds the limit.
+    await runMarketingCron(live, resend.fetch, now + 60 * 60 * 1000);
+    expect((await counts()).length).toBe(3);
+    await runMarketingCron(live, resend.fetch, now + 25 * 60 * 60 * 1000);
+    expect(await counts()).toEqual(["pairing:kept"]);
+    await env.DB.prepare(`DELETE FROM pairing_attempts WHERE bucket = 'pairing:kept'`).run();
+  });
+});
+
 describe("Email about zerohead: the outbox", () => {
   // The tests of one file share a database, and a test may leave a row that is still waiting.
   beforeEach(async () => {

@@ -39,11 +39,10 @@ import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { AGENT_TOOLS_PATH } from "../lib/harness";
 
 // The hosted app's own card. In the build the computer serves this is `null`, and the code is not
-// part of the bundle (tests of the hosted session load it too).
-const NewsByEmailCard =
-  __ZEROHEAD_HOSTED__ || import.meta.env.MODE === "test"
-    ? lazy(() => import("../hosted/marketing").then((m) => ({ default: m.NewsByEmailCard })))
-    : null;
+// part of the bundle.
+const NewsByEmailCard = __ZEROHEAD_HOSTED__
+  ? lazy(() => import("../hosted/marketing").then((m) => ({ default: m.NewsByEmailCard })))
+  : null;
 
 export function SettingsPage() {
   const {
