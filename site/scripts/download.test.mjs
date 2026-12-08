@@ -10,7 +10,13 @@ const files = {
   'latest/linux-x86_64': 'version=0.1.0\nfile=zerohead-0.1.0-linux-x86_64.tar.gz\nsha256=00\n',
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz': '0123456789',
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256': '00  zerohead-0.1.0-linux-x86_64.tar.gz\n',
-  'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed': 'zerohead release\n'
+  'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed': 'zerohead release\n',
+  'latest/macos-aarch64': 'version=0.1.0\nfile=zerohead-0.1.0-macos-aarch64.tar.gz\nsha256=00\n',
+  'releases/0.1.0/zerohead-0.1.0-macos-aarch64.tar.gz': 'mac',
+  'latest/windows-x86_64': 'version=0.1.0\nfile=zerohead-0.1.0-windows-x86_64.zip\nsha256=00\n',
+  'releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip': 'PK',
+  'releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip.sha256': '00  zerohead-0.1.0-windows-x86_64.zip\n',
+  'releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip.signed': 'zerohead release\n'
 }
 
 // The parts of R2's API the Worker uses: head(), and get() with a Range header. Like the local R2
@@ -68,6 +74,26 @@ test('latest: plain text, a short cache', async () => {
   assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8')
   assert.equal(res.headers.get('cache-control'), 'public, max-age=300')
   assert.match(await res.text(), /^version=0\.1\.0$/m)
+})
+
+test('macOS and Windows: latest/ as text, the .tar.gz and the .zip as what they are', async () => {
+  for (const platform of ['macos-aarch64', 'windows-x86_64']) {
+    const res = await get(`/download/latest/${platform}`)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=300')
+  }
+  const mac = await get('/download/releases/0.1.0/zerohead-0.1.0-macos-aarch64.tar.gz')
+  assert.equal(mac.headers.get('content-type'), 'application/gzip')
+  const zip = await get('/download/releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip')
+  assert.equal(zip.status, 200)
+  assert.equal(zip.headers.get('content-type'), 'application/zip')
+  assert.equal(zip.headers.get('cache-control'), 'public, max-age=31536000, immutable')
+  assert.equal(await zip.text(), 'PK')
+  for (const end of ['.sha256', '.signed']) {
+    const res = await get(`/download/releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip${end}`)
+    assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8')
+  }
 })
 
 test('HEAD: the headers without a body', async () => {

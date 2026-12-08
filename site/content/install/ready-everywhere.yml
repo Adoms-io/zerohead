@@ -1,0 +1,13 @@
+status: It installs on Linux, macOS and Windows today.
+start:
+  title: Install it.
+  commands:
+    - label: Linux and macOS, in a terminal
+      code: curl -fsSL https://zerohead.app/install.sh | sh
+    - label: Windows, in PowerShell
+      code: irm https://zerohead.app/install.ps1 | iex
+  text: This installs zerohead for your user, starts it in the background, and prints a link to pair your browser.
+  note: On Linux x86_64, Macs with Apple Silicon, and Windows x64. The macOS and Windows programs are not code-signed yet.
+  link:
+    label: Read how to install
+    to: /docs/get-started/install

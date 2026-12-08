@@ -40,23 +40,36 @@ cp "$src" "$dst"
 EOF
 chmod +x "$tmp/bin/aws"
 
-# A release folder for a version, as scripts/release-linux.sh lays it out. $2 marks the contents.
+all=(linux-x86_64 macos-aarch64 windows-x86_64)
+ext() { case "$1" in windows-*) echo zip ;; *) echo tar.gz ;; esac; }
+name() { echo "zerohead-$1-$2.$(ext "$2")"; } # name <version> <platform>
+
+# build <version> [<mark>] [<platform>...]: a release folder as the release scripts lay it out,
+# with all three platforms unless some are named. <mark> marks the contents.
 build() {
-  local v="$1" d="$tmp/dist-$1${2:+-$2}" name="zerohead-$1-linux-x86_64.tar.gz" sum
+  local v="$1" mark="${2:-}" d p n sum
+  shift
+  [ $# -gt 0 ] && shift
+  [ $# -gt 0 ] || set -- "${all[@]}"
+  d="$tmp/dist-$v${mark:+-$mark}"
   mkdir -p "$d/releases/$v" "$d/latest"
-  echo "archive of $v ${2:-}" >"$d/releases/$v/$name"
-  sum="$(sha256sum "$d/releases/$v/$name" | cut -d' ' -f1)"
-  echo "$sum  $name" >"$d/releases/$v/$name.sha256"
-  printf 'version=%s\nfile=%s\nsha256=%s\n' "$v" "$name" "$sum" >"$d/latest/linux-x86_64"
-  # A stand-in for what scripts/release-sign.sh writes: the upload only reads its version and checksum.
-  printf 'zerohead release\nkey=0123456789abcdef\nplatform=linux-x86_64\nversion=%s\nfile=%s\nsha256=%s\nsignature=%s\n' \
-    "$v" "$name" "$sum" "${2:-first}" >"$d/releases/$v/$name.signed"
+  for p in "$@"; do
+    n="$(name "$v" "$p")"
+    echo "archive of $v $p $mark" >"$d/releases/$v/$n"
+    sum="$(sha256sum "$d/releases/$v/$n" | cut -d' ' -f1)"
+    echo "$sum  $n" >"$d/releases/$v/$n.sha256"
+    printf 'version=%s\nfile=%s\nsha256=%s\n' "$v" "$n" "$sum" >"$d/latest/$p"
+    # A stand-in for what scripts/release-sign.sh writes: the upload only reads its fields.
+    printf 'zerohead release\nkey=0123456789abcdef\nplatform=%s\nversion=%s\nfile=%s\nsha256=%s\nsignature=%s\n' \
+      "$p" "$v" "$n" "$sum" "${mark:-first}" >"$d/releases/$v/$n.signed"
+  done
   echo "$d"
 }
-run() { # run <release folder> <version>; sets out and rc
+run() { # run <release folder> <version> [<platform>...]; sets out and rc
   : >"$tmp/writes"
+  : >"$tmp/out"
   out="$(PATH="$tmp/bin:$PATH" BUCKET_DIR="$bucket" R2_ACCOUNT_ID=test AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-    GITHUB_OUTPUT="$tmp/out" AWS_FAIL="${AWS_FAIL:-}" "$upload" "$1" "$2" 2>&1)"
+    GITHUB_OUTPUT="$tmp/out" AWS_FAIL="${AWS_FAIL:-}" "$upload" "$@" 2>&1)"
   rc=$?
 }
 check() { # check <name> <command...>
@@ -64,69 +77,114 @@ check() { # check <name> <command...>
   shift
   if "$@"; then echo "PASS $name"; else echo "FAIL $name"; echo "$out" | sed 's/^/  | /'; failures=$((failures + 1)); fi
 }
-latest() { sed -n 's/^version=//p' "$bucket/latest/linux-x86_64" 2>/dev/null; }
+latest() { sed -n 's/^version=//p' "$bucket/latest/${1:-linux-x86_64}" 2>/dev/null; }
+latests() { echo "$(latest linux-x86_64) $(latest macos-aarch64) $(latest windows-x86_64)"; }
 wrote() { grep -c . "$tmp/writes"; }
-archive() { echo "$bucket/releases/$1/zerohead-$1-linux-x86_64.tar.gz"; }
+archive() { echo "$bucket/releases/$1/$(name "$1" "${2:-linux-x86_64}")"; }
+order() { sed "s|^$bucket/||" "$tmp/writes" | tr '\n' ' '; }
+sum_of() { sed -n 's/^sha256=//p' "$1/latest/$2"; }
 
 one="$(build 0.1.0)"
 run "$one" 0.1.0
-check "a first release uploads the checksum, the signed statement, the archive and latest, in that order" \
-  [ "$rc" = 0 -a "$(sed 's|.*/||' "$tmp/writes" | tr '\n' ' ')" = "zerohead-0.1.0-linux-x86_64.tar.gz.sha256 zerohead-0.1.0-linux-x86_64.tar.gz.signed zerohead-0.1.0-linux-x86_64.tar.gz linux-x86_64 " ]
-check "and says the checksum" grep -q "^sha256=$(sed -n 's/^sha256=//p' "$one/latest/linux-x86_64")$" "$tmp/out"
+want=""
+for p in "${all[@]}"; do
+  n="$(name 0.1.0 "$p")"
+  want="${want}releases/0.1.0/$n.sha256 releases/0.1.0/$n.signed releases/0.1.0/$n "
+done
+want="${want}latest/linux-x86_64 latest/macos-aarch64 latest/windows-x86_64 "
+check "a first release uploads each platform's checksum, statement and archive, then every latest/" \
+  [ "$rc" = 0 -a "$(order)" = "$want" ]
+check "the Windows archive is the .zip" [ -f "$(archive 0.1.0 windows-x86_64)" ]
+for p in "${all[@]}"; do
+  check "and says the checksum of $p" grep -q "^sha256_${p//-/_}=$(sum_of "$one" "$p")$" "$tmp/out"
+done
 
 run "$(build 0.1.0 rebuilt)" 0.1.0
 check "the same version again uploads nothing and succeeds" [ "$rc" = 0 -a "$(wrote)" = 0 ]
-check "and the published archive is the first one" grep -q '^archive of 0.1.0 $' "$(archive 0.1.0)"
-check "and so is the published signed statement" grep -q '^signature=first$' "$(archive 0.1.0).signed"
+check "and the published archive is the first one" grep -q '^archive of 0.1.0 linux-x86_64 $' "$(archive 0.1.0)"
+check "and so is the published signed statement" grep -q '^signature=first$' "$(archive 0.1.0 windows-x86_64).signed"
+check "and it still says the published checksums" grep -q "^sha256_windows_x86_64=$(sum_of "$one" windows-x86_64)$" "$tmp/out"
 
 two="$(build 0.1.1)"
 run "$two" 0.1.1
-check "the next version is uploaded and becomes latest" [ "$rc" = 0 -a "$(latest)" = 0.1.1 -a -f "$(archive 0.1.1)" ]
+check "the next version is uploaded and becomes latest everywhere" [ "$rc" = 0 -a "$(latests)" = "0.1.1 0.1.1 0.1.1" -a -f "$(archive 0.1.1 macos-aarch64)" ]
 
 run "$(build 0.1.0 old)" 0.1.0
-check "an older version never moves latest back" [ "$rc" = 1 -a "$(latest)" = 0.1.1 -a "$(wrote)" = 0 ]
+check "an older version never moves latest back" [ "$rc" = 1 -a "$(latests)" = "0.1.1 0.1.1 0.1.1" -a "$(wrote)" = 0 ]
 
 # A version whose upload stopped after the archive: 0.1.2 is in the bucket, latest still says 0.1.1.
 # It was published before releases were signed, so it has no .signed file.
-three="$(build 0.1.2)"
+three="$(build 0.1.2 "" linux-x86_64)"
 mkdir -p "$bucket/releases/0.1.2"
 cp "$three/releases/0.1.2/"*.tar.gz "$three/releases/0.1.2/"*.sha256 "$bucket/releases/0.1.2/"
-run "$(build 0.1.2 rebuilt)" 0.1.2
+run "$(build 0.1.2 rebuilt linux-x86_64)" 0.1.2 linux-x86_64
 check "an interrupted upload is finished from the published checksum" \
-  [ "$rc" = 0 -a "$(latest)" = 0.1.2 -a "$(wrote)" = 1 -a "$(sed -n 's/^sha256=//p' "$bucket/latest/linux-x86_64")" = "$(sed -n 's/^sha256=//p' "$three/latest/linux-x86_64")" ]
+  [ "$rc" = 0 -a "$(latest)" = 0.1.2 -a "$(wrote)" = 1 -a "$(sed -n 's/^sha256=//p' "$bucket/latest/linux-x86_64")" = "$(sum_of "$three" linux-x86_64)" ]
 check "a version published without a signed statement gets none now" [ ! -e "$(archive 0.1.2).signed" ]
 
 # Only the checksum and the statement went up before a stop: the archive is not there, so the
 # upload is made whole.
 four="$(build 0.1.3)"
 mkdir -p "$bucket/releases/0.1.3"
-echo "half" >"$bucket/releases/0.1.3/zerohead-0.1.3-linux-x86_64.tar.gz.sha256"
-echo "half" >"$bucket/releases/0.1.3/zerohead-0.1.3-linux-x86_64.tar.gz.signed"
+echo "half" >"$bucket/releases/0.1.3/$(name 0.1.3 linux-x86_64).sha256"
+echo "half" >"$bucket/releases/0.1.3/$(name 0.1.3 linux-x86_64).signed"
 run "$four" 0.1.3
 check "a version with only its checksum and statement in the bucket is uploaded whole" \
-  [ "$rc" = 0 -a "$(latest)" = 0.1.3 -a -f "$(archive 0.1.3)" -a "$(cut -d' ' -f1 "$(archive 0.1.3).sha256")" = "$(sed -n 's/^sha256=//p' "$four/latest/linux-x86_64")" ]
+  [ "$rc" = 0 -a "$(latest)" = 0.1.3 -a -f "$(archive 0.1.3)" -a "$(cut -d' ' -f1 "$(archive 0.1.3).sha256")" = "$(sum_of "$four" linux-x86_64)" ]
 check "and its statement is the real one" grep -q '^signature=first$' "$(archive 0.1.3).signed"
 
+# A release that stopped after Linux went up whole: the run again uploads macOS and Windows and
+# then every latest/, and replaces nothing of Linux.
 five="$(build 0.1.4)"
-AWS_FAIL=1 run "$five" 0.1.4
-check "a question the bucket does not answer uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.4)" ]
+mkdir -p "$bucket/releases/0.1.4"
+for f in "" .sha256 .signed; do cp "$five/releases/0.1.4/$(name 0.1.4 linux-x86_64)$f" "$bucket/releases/0.1.4/"; done
+run "$(build 0.1.4 rebuilt)" 0.1.4
+check "a release stopped after one platform is finished for the others" \
+  [ "$rc" = 0 -a "$(latests)" = "0.1.4 0.1.4 0.1.4" -a -f "$(archive 0.1.4 macos-aarch64)" -a -f "$(archive 0.1.4 windows-x86_64)" ]
+check "and the platform that was up is not replaced" [ "$(grep -c "$(name 0.1.4 linux-x86_64)" "$tmp/writes")" = 0 ]
+check "and latest/ names the published Linux checksum" [ "$(sed -n 's/^sha256=//p' "$bucket/latest/linux-x86_64")" = "$(sum_of "$five" linux-x86_64)" ]
 
-run "$five" 0.1.5
+six="$(build 0.1.5)"
+AWS_FAIL=1 run "$six" 0.1.5
+check "a question the bucket does not answer uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+
+run "$six" 0.1.6
 check "a release folder of another version is refused" [ "$rc" = 1 -a "$(wrote)" = 0 ]
 
-unsigned="$(build 0.1.4 unsigned)"
-rm "$unsigned/releases/0.1.4/zerohead-0.1.4-linux-x86_64.tar.gz.signed"
-run "$unsigned" 0.1.4
-check "a release folder with no signed statement uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.4)" ]
+missing="$(build 0.1.5 missing linux-x86_64 macos-aarch64)"
+run "$missing" 0.1.5
+check "a release folder without one of the three platforms uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+check "and says which" grep -q 'windows-x86_64' <<<"$out"
 
-wrongsigned="$(build 0.1.4 wrong)"
-sed -i 's/^sha256=.*/sha256=0000/' "$wrongsigned/releases/0.1.4/zerohead-0.1.4-linux-x86_64.tar.gz.signed"
-run "$wrongsigned" 0.1.4
-check "a signed statement that names another checksum uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.4)" ]
+run "$(build 0.1.5 unknown linux-x86_64)" 0.1.5 linux-x86_64 linux-aarch64
+check "a platform zerohead does not release is refused" [ "$rc" = 1 -a "$(wrote)" = 0 ]
 
-out="$(PATH="$tmp/bin:$PATH" BUCKET_DIR="$bucket" "$upload" "$five" 0.1.4 2>&1)"
+unsigned="$(build 0.1.5 unsigned)"
+rm "$unsigned/releases/0.1.5/$(name 0.1.5 windows-x86_64).signed"
+run "$unsigned" 0.1.5
+check "a release folder with one signed statement missing uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+
+wrongsigned="$(build 0.1.5 wrong)"
+sed -i 's/^sha256=.*/sha256=0000/' "$wrongsigned/releases/0.1.5/$(name 0.1.5 macos-aarch64).signed"
+run "$wrongsigned" 0.1.5
+check "a signed statement that names another checksum uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+
+wrongplatform="$(build 0.1.5 platform)"
+sed -i 's/^platform=.*/platform=linux-x86_64/' "$wrongplatform/releases/0.1.5/$(name 0.1.5 windows-x86_64).signed"
+run "$wrongplatform" 0.1.5
+check "a signed statement for another platform uploads nothing" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+
+# One platform's latest/ is already later (a newer release for it alone): nothing of this release
+# goes up, for any platform.
+mkdir -p "$bucket/latest"
+printf 'version=0.2.0\nfile=%s\nsha256=00\n' "$(name 0.2.0 macos-aarch64)" >"$bucket/latest/macos-aarch64"
+run "$six" 0.1.5
+check "a later latest/ on one platform uploads nothing for any" [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.5)" ]
+rm "$bucket/latest/macos-aarch64"
+
+out="$(PATH="$tmp/bin:$PATH" BUCKET_DIR="$bucket" "$upload" "$six" 0.1.5 2>&1)"
 rc=$?
-check "without the keys nothing is uploaded" [ "$rc" = 1 -a ! -e "$(archive 0.1.4)" ]
+check "without the keys nothing is uploaded" [ "$rc" = 1 -a ! -e "$(archive 0.1.5)" ]
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed."

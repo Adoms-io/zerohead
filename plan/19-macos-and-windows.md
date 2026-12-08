@@ -3,8 +3,8 @@
 zerohead installs on macOS and Windows the way it does on Linux: one command, a per-user background
 service, and the same signed updates.
 
-> **Status: Approved by the owner 2026-12-08; milestones 1–3 built (build 107, 2026-12-08); 4–5 are
-> build 108.** The owner's answers: unsigned script installs are published first so people can use
+> **Status: Approved by the owner 2026-12-08; milestones 1–3 built (build 107, 2026-12-08); 4–5 built
+> (build 108, 2026-12-08). Not yet released.** The owner's answers: unsigned script installs are published first so people can use
 > zerohead on macOS and Windows now, and signed installers wait (§2); Apple Silicon only for now;
 > the owner installs on the Mac after the release, and the Windows PC is tried from WSL (§7); agents
 > on a Windows install run natively without a sandbox, and a WSL install is the Linux one (§6).
@@ -14,6 +14,30 @@ service, and the same signed updates.
 > names that were deleted after. A fix round after review (2026-12-09) keeps the running program in
 > place on Windows, sets key files' access lists without ever widening them, gives tasks plain
 > paths, deletes the helper's task, and more. §10 has what was decided while building.
+>
+> **Milestones 4 and 5 built 2026-12-08 (release and install, build 108; the service is build 107):**
+> `scripts/release-macos.sh` and `scripts/release-windows.sh` (Git Bash, Windows' own `tar.exe`
+> for the `.zip`, `+crt-static` checked in the import table), a reusable `release-build.yml` that is
+> also the dry run (Actions, "Release build": builds and checks all three, keeps them a week,
+> publishes nothing), `release.yml` signing and uploading the three all or nothing (one `.signed`
+> each; every `latest/<platform>` only after every archive), the download Worker's `.zip`,
+> `install.sh`'s macOS branch (an Intel Mac under Rosetta gets the Apple Silicon program, a plain
+> Intel Mac one sentence), `install.ps1` (no `param` block, so a download cut short runs nothing;
+> `-Uninstall` read from the arguments; the exit code in `$LASTEXITCODE`, never `exit`, so `iex`
+> never closes the window), `scripts/test-install.ps1` (run on the owner's PC with a stand-in
+> program, 52 checks, `HKCU\Environment` proved unchanged), and the site's second switch
+> `macos_windows` (off: the words and `/install.ps1` wait for the first release with all three
+> archives). The release jobs and the macOS install test have not run on GitHub yet.
+>
+> **Fix round 2026-12-09 (build 108b, after review):** `install.ps1` says it is for Windows before
+> it reads anything Windows has (also for `-Uninstall`), asks for TLS 1.2 only (PowerShell 7.0 has
+> no TLS 1.3 setting and Windows 10 cannot make that connection), reads zerohead's output as UTF-8
+> (a data folder named outside ASCII came out wrong), waits up to 10 seconds for a program still
+> held after `service uninstall`, and removes `.zerohead.copy`. The import table is read with
+> `llvm-objdump` (`scripts/check-windows-imports.sh`; the release job adds rustup's `llvm-tools`).
+> Both install tests use runtime mode; `test-install.sh` waits for launchd's new process after a
+> restart and gives the script `lsof`; `test-install.ps1` runs in a folder named with a space and
+> a letter outside ASCII and no longer tells `service uninstall` the data folder.
 
 ## 1. What there is today
 

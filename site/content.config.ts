@@ -1,5 +1,5 @@
 import { defineCollection, defineContentConfig, z } from '@nuxt/content'
-import { installerReady } from './installer'
+import { installPage, installWords } from './installer'
 
 const row = z.object({
   title: z.string(),
@@ -10,13 +10,15 @@ const row = z.object({
 export default defineContentConfig({
   collections: {
     // The docs: every Markdown file under content/docs is a page at /docs/...; each folder's
-    // .navigation.yml names its group in the tree. The Install page has two versions, picked by the
-    // installer switch (installer.ts); both live at /docs/get-started/install.
+    // .navigation.yml names its group in the tree. The Install page has three versions, picked by
+    // the installer switches (installer.ts); all live at /docs/get-started/install.
     docs: defineCollection({
       type: 'page',
       source: {
         include: 'docs/**',
-        exclude: [installerReady ? 'docs/1.get-started/1.install-coming.md' : 'docs/1.get-started/1.install.md']
+        exclude: ['1.install-coming.md', '1.install.md', '1.install-everywhere.md']
+          .filter(page => page !== installPage)
+          .map(page => `docs/1.get-started/${page}`)
       }
     }),
     // The privacy policy at /privacy (app/pages/privacy.vue). Every sentence must be true of the code.
@@ -43,17 +45,20 @@ export default defineContentConfig({
       })
     }),
     // The words that depend on whether the installer is out: the end of the status line and the
-    // install section of the home page. Only one file is loaded, picked by the installer switch
-    // (installer.ts): content/install/ready.yml (the command) or content/install/coming.yml (no
-    // command). The other file's words never reach the build.
+    // install section of the home page. Only one file is loaded, picked by the installer switches
+    // (installer.ts): content/install/ready.yml (the Linux command), ready-everywhere.yml (the
+    // commands for Linux, macOS and Windows) or coming.yml (no command). The other files' words
+    // never reach the build.
     install: defineCollection({
       type: 'data',
-      source: installerReady ? 'install/ready.yml' : 'install/coming.yml',
+      source: `install/${installWords}`,
       schema: z.object({
         status: z.string(),
         start: z.object({
           title: z.string(),
           code: z.string().optional(),
+          // Commands with a line naming where each runs, in place of `code`.
+          commands: z.array(z.object({ label: z.string(), code: z.string() })).optional(),
           text: z.string(),
           note: z.string().optional(),
           link: z.object({ label: z.string(), to: z.string() })

@@ -56,7 +56,13 @@ useSeoMeta({
 
       <section class="band">
         <h2>{{ start.title }}</h2>
-        <pre v-if="start.code" class="code">{{ start.code }}</pre>
+        <template v-if="start.commands">
+          <template v-for="command in start.commands" :key="command.label">
+            <p class="code-label">{{ command.label }}</p>
+            <pre class="code">{{ command.code }}</pre>
+          </template>
+        </template>
+        <pre v-else-if="start.code" class="code">{{ start.code }}</pre>
         <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
         <p v-if="start.note" class="more">{{ start.note }}</p>
       </section>

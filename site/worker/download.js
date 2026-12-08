@@ -3,7 +3,8 @@
 // puts zerohead's releases (.github/workflows/release.yml):
 //
 //   releases/<version>/<file>   never changes, cached for a year
-//   latest/<platform>           names the latest release, cached for 5 minutes
+//   latest/<platform>           names the latest release, cached for 5 minutes (linux-x86_64,
+//                               macos-aarch64, windows-x86_64; the archive is a .zip on Windows)
 //
 // Only /download/* is routed to this Worker (assets.run_worker_first in wrangler.jsonc); anything
 // else that reaches it is passed to the static files. Only GET and HEAD; a single range is honoured.
@@ -74,6 +75,7 @@ function span(range, size) {
 
 function contentType(key) {
   if (key.endsWith('.tar.gz')) return 'application/gzip'
+  if (key.endsWith('.zip')) return 'application/zip'
   if (key.endsWith('.sha256') || key.endsWith('.signed') || key.startsWith('latest/')) return 'text/plain; charset=utf-8'
   return 'application/octet-stream'
 }

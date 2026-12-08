@@ -379,6 +379,15 @@ svg.i {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* The line above a command that names where it runs. */
+.code-label {
+  margin: 28px 0 0;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.code-label + .code {
+  margin-top: 8px;
+}
 .more {
   margin: 16px 0 0;
   font-size: 15px;
