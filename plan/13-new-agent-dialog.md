@@ -2,6 +2,8 @@
 
 The New agent flow, redrawn as one small sheet instead of a full-screen, three-step wizard.
 
+> **`plan/16-no-agent-form.md` replaces §5** (2026-12-08): the full agent form is gone. An agent is changed on its own page, line by line, and the steps have no More settings.
+
 > **Status (2026-12-08): reversed by the owner.** The owner, on 2026-12-08: the default flow of steps "was fine"; the dialog they did not like is the one **More settings** opens (the full form, `AgentForm.tsx`). So the steps are back as they were before this plan (up to three full-screen steps, the progress line, the tool cards, the manager step, More settings on the first step, "Meet <name>" after Create), and the full form was redesigned instead (§5). The small sheet of §2 is gone. Web only.
 >
 > Kept from the sheet, carried into the steps:
