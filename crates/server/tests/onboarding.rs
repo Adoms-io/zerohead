@@ -949,6 +949,8 @@ async fn a_paused_agent_with_an_introduction_runs_only_after_resume_and_once() {
     assert_eq!(tasks[0]["status"], "todo");
 
     // Many scheduler ticks later nothing has run, and Run now is refused for a paused agent.
+    let run_now = json!({"company_id": company_id, "agent_id": agent_id});
+    assert_eq!(client.fails("agents.run_now", run_now).await, "conflict");
     tokio::time::sleep(Duration::from_millis(400)).await;
     let runs = client.ok("runs.list", runs_of.clone()).await["runs"].clone();
     assert_eq!(runs, json!([]), "a paused agent must not run");

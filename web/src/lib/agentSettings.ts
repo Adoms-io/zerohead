@@ -1,7 +1,7 @@
 import type { AdapterKind, JsonValue } from "../api/types";
 
 /**
- * What each adapter accepts as `adapter_config`, for the agent form and the agent screen.
+ * What each adapter accepts as `adapter_config`, for the New agent steps and the agent's page.
  * Keep this in step with `crates/engine/src/agent_config.rs` (which checks what is saved).
  */
 
@@ -31,7 +31,7 @@ export interface KindSpec {
 
 /**
  * The kinds an agent can be given today: the ones that have an adapter behind them. A kind that
- * exists before its adapter is left out: the form does not offer it, and an agent saved with it
+ * exists before its adapter is left out: Runs on does not offer it, and an agent saved with it
  * is shown as it is (see `specFor`).
  */
 export const AVAILABLE_KINDS: readonly AdapterKind[] = [
@@ -276,7 +276,7 @@ export function specFor(kind: AdapterKind): KindSpec | null {
   return isAvailableKind(kind) ? KIND_SPECS[kind] : null;
 }
 
-/** One row of a secret list as the form edits it. */
+/** One row of a secret list as the agent's page edits it. */
 export interface SecretRow {
   id: number;
   name: string;

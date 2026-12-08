@@ -23,8 +23,8 @@ export const TASK_COSTS_API_LEVEL = 3;
 /**
  * From this level the computer supports agent onboarding: `agents.create {introduce: true}`
  * creates an introduction task and wakes the new agent once, `Agent` carries who last wrote its
- * instructions, and the agent can call `set_my_instructions`. Below it New agent opens the full
- * agent form.
+ * instructions, and the agent can call `set_my_instructions`. Below it New agent opens
+ * the same steps and sends no `introduce`.
  */
 export const ONBOARD_API_LEVEL = 6;
 
