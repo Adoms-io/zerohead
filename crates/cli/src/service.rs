@@ -691,7 +691,7 @@ mod tests {
             "Get-Content -Wait -Tail 50 ",
             r"schtasks /Change /TN \zerohead\zerohead /Disable",
             "irm https://zerohead.app/install.ps1 | iex",
-            "zerohead service uninstall",
+            "install.ps1))) -Uninstall",
         ] {
             assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
         }
