@@ -60,11 +60,11 @@ main() {
       fi
       ;;
     MINGW* | MSYS* | CYGWIN*)
-      say "On Windows, zerohead installs from PowerShell instead: see https://zerohead.app/docs/get-started/install"
+      say "On Windows, zerohead installs from PowerShell, not from this script, so nothing was installed."
       exit 1
       ;;
     *)
-      say "zerohead installs on Linux x86_64, macOS on Apple Silicon and Windows x64 (this is $os on $arch), so nothing was installed."
+      say "This script installs zerohead on Linux x86_64 and on Macs with Apple Silicon (this is $os on $arch), so nothing was installed."
       exit 1
       ;;
   esac

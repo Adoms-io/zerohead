@@ -249,9 +249,9 @@ fake_system() {
 }
 
 # 1. An unsupported system changes nothing, and says what to do.
-for case_ in "Linux aarch64:installs on Linux x86_64, macOS on Apple Silicon and Windows x64" \
+for case_ in "Linux aarch64:installs zerohead on Linux x86_64 and on Macs with Apple Silicon" \
   "Darwin x86_64:this Mac has an Intel processor" \
-  "MINGW64_NT-10.0-26100 x86_64:zerohead installs from PowerShell instead"; do
+  "MINGW64_NT-10.0-26100 x86_64:zerohead installs from PowerShell, not from this script"; do
   name_="${case_%%:*}"
   fake_system "${name_% *}" "${name_#* }" 0
   out="$(PATH="$tmp/fake:$PATH" ZEROHEAD_DOWNLOAD_URL="$(url good)" sh "$script" 2>&1)"
