@@ -505,7 +505,8 @@ folder, with the names of section 13.
   left out of the words; once decided it is said there.
 - In the raw log a quick call that worked says nothing more; from two seconds it says how long;
   a failed one says "failed"; a call still going "going, 40 s"; one the run ended without
-  answering "no answer". The newest 300 lines are drawn, with "Show 150 earlier".
+  answering "no answer". The newest 300 lines are drawn, with "Show 300 earlier" for the
+  300 before them.
 - The process, the session and the usage windows are under Technical details, with why a cost is
   an estimate. Token counts and the cost are in the line of facts, once the run has ended.
 

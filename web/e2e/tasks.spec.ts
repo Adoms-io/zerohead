@@ -240,6 +240,8 @@ for (const size of SIZES) {
       // The process and the session are not lines of the log.
       await expect(rawLog).not.toContainText(/\bpid\b|Session /);
       await expect(main(page).locator("details.tech > summary")).toHaveText("Technical details");
+      // While the run goes, the page follows the newest line.
+      await expect(rawLog.locator(".ev").last()).toBeInViewport();
       await shoot(page, size, "run-raw-running");
       await page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "In words" }).click();
       await expect(page).toHaveURL(/\/runs\/[^?]+$/);
