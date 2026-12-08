@@ -117,14 +117,21 @@ pub(crate) fn save(home: &Path, remotes: &[StoredRemote]) -> std::io::Result<()>
         path: temporary.clone(),
         finished: false,
     };
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?
+    };
+    // Windows: created with an access list for this user alone, before the secrets are written
+    // (`TemporaryFile` removes it on failure).
+    #[cfg(windows)]
+    let mut file = zerohead_runner::platform::private::create_private(&temporary)?;
     let json = Zeroizing::new(
         serde_json::to_vec_pretty(&File {
             remotes: remotes.to_vec(),
@@ -233,9 +240,11 @@ fn tighten(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// On Windows the file is given its access list for this user alone again, each time it is read:
+/// it may have come back from a copy. A failure refuses the file.
 #[cfg(not(unix))]
-fn tighten(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn tighten(path: &Path) -> std::io::Result<()> {
+    zerohead_runner::platform::private::make_private(path).map(drop)
 }
 
 #[cfg(test)]

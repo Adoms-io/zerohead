@@ -3,10 +3,12 @@
 //!
 //! The file holds secrets (PROTOCOL.md §7.1 asks for the computer's private key to be kept in
 //! 0600 or OS-protected storage), so it is written apart from `instance.sqlite`: created with mode
-//! 0600 on Unix, and replaced atomically through a temporary file in the same folder. On Windows
-//! the data directory is under the user's profile, whose permissions already keep other users
-//! out. The CLI writes it (`zerohead connect`, `zerohead disconnect`); a running server re-reads
-//! it every half second, so linking and unlinking reach it without a message from the CLI.
+//! 0600 on Unix, and on Windows created with an access list for this user alone
+//! (`zerohead_runner::platform::private`), and replaced atomically through a temporary file in the
+//! same folder. On Windows each read checks that list again and narrows a wider one; on Unix the
+//! mode is set when the file is written and not read back. The CLI writes it (`zerohead connect`,
+//! `zerohead disconnect`); a running server re-reads it every half second, so linking and
+//! unlinking reach it without a message from the CLI.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,14 @@ pub fn path(home: &Path) -> PathBuf {
 /// The stored link, `None` when the install is not linked. A file that cannot be read or
 /// parsed is an error: the server reports it and makes no connection.
 pub fn load(home: &Path) -> Result<Option<StoredLink>, String> {
+    // Windows: the access list is checked on every read (the server reads every half second; the
+    // check is two system calls, no process) and narrowed when it is wider; a failure refuses it.
+    #[cfg(windows)]
+    match zerohead_runner::platform::private::make_private(&path(home)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not read {FILE}: {error}")),
+    }
     let bytes = match std::fs::read(path(home)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -63,14 +73,20 @@ pub fn save(home: &Path, link: &StoredLink) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     let temporary = home.join(TEMPORARY);
     let _ = std::fs::remove_file(&temporary);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?
+    };
+    // Windows: created with an access list for this user alone, before anything is written.
+    #[cfg(windows)]
+    let mut file = zerohead_runner::platform::private::create_private(&temporary)?;
     let json = serde_json::to_vec_pretty(link).map_err(std::io::Error::other)?;
     file.write_all(&json)?;
     file.sync_all()?;

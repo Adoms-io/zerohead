@@ -18,20 +18,36 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmp/keys/rsa
 openssl pkey -in "$tmp/keys/ed.pem" -pubout -outform DER 2>/dev/null | tail -c 32 >"$tmp/keys/raw"
 want_key="$(sha256sum "$tmp/keys/raw" | cut -c1-16)"
 
-# A release folder as scripts/release-linux.sh lays it out. $2 names a variant of the contents.
+# The archive's extension: .zip on Windows, .tar.gz elsewhere.
+ext() { case "$1" in windows-*) echo zip ;; *) echo tar.gz ;; esac; }
+# add <folder> <platform> [version]: one platform's archive, checksum and latest/<platform>, as the
+# release scripts lay them out (version 0.2.0 unless given).
+add() {
+  v="${3:-0.2.0}"
+  n="zerohead-$v-$2.$(ext "$2")"
+  mkdir -p "$1/releases/$v" "$1/latest"
+  echo "archive $2 of $1" >"$1/releases/$v/$n"
+  sum="$(sha256sum "$1/releases/$v/$n" | cut -d' ' -f1)"
+  echo "$sum  $n" >"$1/releases/$v/$n.sha256"
+  printf 'version=%s\nfile=%s\nsha256=%s\n' "$v" "$n" "$sum" >"$1/latest/$2"
+}
+# build <variant> [platform...]: a release folder with those platforms (linux-x86_64 when none).
 build() {
   d="$tmp/dist-$1"
-  mkdir -p "$d/releases/0.2.0" "$d/latest"
-  name=zerohead-0.2.0-linux-x86_64.tar.gz
-  echo "archive $1" >"$d/releases/0.2.0/$name"
-  sum="$(sha256sum "$d/releases/0.2.0/$name" | cut -d' ' -f1)"
-  echo "$sum  $name" >"$d/releases/0.2.0/$name.sha256"
-  printf 'version=0.2.0\nfile=%s\nsha256=%s\n' "$name" "$sum" >"$d/latest/linux-x86_64"
+  shift
+  [ $# -gt 0 ] || set -- linux-x86_64
+  for p in "$@"; do add "$d" "$p"; done
   echo "$d"
 }
-signed() { echo "$1/releases/0.2.0/zerohead-0.2.0-linux-x86_64.tar.gz.signed"; }
-run() { # run <folder> <key>; sets out and rc. TMPDIR is ours, so a left-behind key shows.
-  out="$(TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$2" "$sign" "$1" 2>&1)"
+signed() { p="${2:-linux-x86_64}"; echo "$1/releases/0.2.0/zerohead-0.2.0-$p.$(ext "$p").signed"; }
+# run <folder> <key> [platform...]; sets out and rc. TMPDIR is ours, so a left-behind key shows.
+# Linux alone unless platforms are named (the script's own default is all three).
+run() {
+  f="$1"
+  k="$2"
+  shift 2
+  [ $# -gt 0 ] || set -- linux-x86_64
+  out="$(TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$k" "$sign" "$f" "$@" 2>&1)"
   rc=$?
 }
 not() { ! "$@" >/dev/null 2>&1; }
@@ -40,7 +56,7 @@ check() { # check <name> <command...>
   shift
   if "$@"; then echo "PASS $name"; else echo "FAIL $name"; echo "$out" | sed 's/^/  | /'; failures=$((failures + 1)); fi
 }
-refused() { [ "$rc" -ne 0 ] && [ ! -e "$(signed "$1")" ] && [ -z "$(ls -A "$tmp/tmpdir")" ]; }
+refused() { [ "$rc" -ne 0 ] && [ -z "$(find "$1" -name '*.signed')" ] && [ -z "$(ls -A "$tmp/tmpdir")" ]; }
 
 ed="$(cat "$tmp/keys/ed.pem")"
 d="$(build good)"
@@ -66,7 +82,7 @@ d="$(build nokey)"
 run "$d" ""
 check "an empty key writes nothing" refused "$d"
 d="$(build unset)"
-out="$(TMPDIR="$tmp/tmpdir" env -u RELEASE_SIGNING_KEY "$sign" "$d" 2>&1)"
+out="$(TMPDIR="$tmp/tmpdir" env -u RELEASE_SIGNING_KEY "$sign" "$d" linux-x86_64 2>&1)"
 rc=$?
 check "an unset key writes nothing" refused "$d"
 d="$(build rsa)"
@@ -97,6 +113,68 @@ rm "$d/latest/linux-x86_64"
 run "$d" "$ed"
 check "a folder with no latest/ writes nothing" refused "$d"
 
+# Every platform of a release: one statement each, over its own archive, and all or none.
+all="linux-x86_64 macos-aarch64 windows-x86_64"
+d="$(build three $all)"
+out="$(TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" 2>&1)"
+rc=$?
+check "with no platform named, every platform in latest/ is signed" \
+  [ "$rc" = 0 -a -f "$(signed "$d" linux-x86_64)" -a -f "$(signed "$d" macos-aarch64)" -a -f "$(signed "$d" windows-x86_64)" ]
+for p in $all; do
+  s="$(signed "$d" "$p")"
+  head -n 6 "$s" >"$tmp/stmt-$p"
+  sed -n '7s/^signature=//p' "$s" | openssl base64 -d -A >"$tmp/sig-$p"
+  check "$p: openssl verifies its statement" \
+    openssl pkeyutl -verify -rawin -pubin -inkey "$tmp/keys/ed.pub" -in "$tmp/stmt-$p" -sigfile "$tmp/sig-$p" >/dev/null
+  printf 'zerohead release\nkey=%s\nplatform=%s\nversion=0.2.0\nfile=zerohead-0.2.0-%s.%s\nsha256=%s\n' "$want_key" "$p" "$p" "$(ext "$p")" \
+    "$(sha256sum "$d/releases/0.2.0/zerohead-0.2.0-$p.$(ext "$p")" | cut -d' ' -f1)" >"$tmp/want-$p"
+  check "$p: the statement names its platform, its archive and its checksum" cmp -s "$tmp/want-$p" "$tmp/stmt-$p"
+done
+check "no key file is left behind by three platforms" [ -z "$(ls -A "$tmp/tmpdir")" ]
+
+d="$(build missing linux-x86_64 macos-aarch64)"
+run "$d" "$ed" $all
+check "a platform of the release missing from the folder writes nothing" refused "$d"
+says() { printf '%s\n' "$out" | grep -q -- "$1"; }
+check "and says which" says 'latest/windows-x86_64'
+
+d="$(build onebad $all)"
+echo more >>"$d/releases/0.2.0/zerohead-0.2.0-windows-x86_64.zip"
+run "$d" "$ed" $all
+check "one platform whose archive changed writes nothing for any" refused "$d"
+
+d="$(build twoversions linux-x86_64 macos-aarch64)"
+add "$d" windows-x86_64 0.2.1
+run "$d" "$ed" $all
+check "platforms of two versions write nothing" refused "$d"
+
+d="$(build wrongext windows-x86_64)"
+mv "$d/releases/0.2.0/zerohead-0.2.0-windows-x86_64.zip" "$d/releases/0.2.0/zerohead-0.2.0-windows-x86_64.tar.gz"
+sed -i 's/\.zip$/.tar.gz/' "$d/latest/windows-x86_64" "$d/releases/0.2.0/zerohead-0.2.0-windows-x86_64.zip.sha256"
+run "$d" "$ed" windows-x86_64
+check "a Windows release that is not a .zip writes nothing" refused "$d"
+
+d="$(build unknown linux-x86_64)"
+add "$d" linux-aarch64
+run "$d" "$ed" linux-x86_64 linux-aarch64
+check "a platform the release does not have writes nothing" refused "$d"
+
+# The folder alone, as scripts/test-update.sh and crates/update/tests/openssl.rs call it with a
+# Linux release only.
+d="$(build linuxonly linux-x86_64)"
+out="$(TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" 2>&1)"
+rc=$?
+check "with no platform named, a Linux-only folder signs Linux" [ "$rc" = 0 -a -f "$(signed "$d" linux-x86_64)" ]
+d="$(build empty linux-x86_64)"
+rm "$d/latest/linux-x86_64"
+out="$(TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" 2>&1)"
+rc=$?
+check "with no platform named and an empty latest/, nothing is written" refused "$d"
+
+d="$(build some linux-x86_64 macos-aarch64)"
+run "$d" "$ed" linux-x86_64 macos-aarch64
+check "with platforms named, only those are needed" [ "$rc" = 0 -a -f "$(signed "$d" macos-aarch64)" -a -f "$(signed "$d" linux-x86_64)" ]
+
 # The key file is readable by no one else while it exists: an openssl in front of the real one
 # records the mode of the first file it is given with -in (the key).
 mkdir -p "$tmp/wrap"
@@ -112,7 +190,7 @@ exec "$real_openssl" "\$@"
 WRAP
 chmod +x "$tmp/wrap/openssl"
 d="$(build mode)"
-out="$(PATH="$tmp/wrap:$PATH" TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" 2>&1)"
+out="$(PATH="$tmp/wrap:$PATH" TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" linux-x86_64 2>&1)"
 check "the key file is mode 600 while it exists" [ "$(cat "$tmp/keymode" 2>/dev/null)" = 600 ]
 
 if [ "$failures" -ne 0 ]; then

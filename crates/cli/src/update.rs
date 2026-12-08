@@ -21,7 +21,7 @@ use zerohead_store::{Store, UpdateCheck, UpdateMode, UpdateState};
 use zerohead_update::{Outcome, Updater};
 
 /// The program that was in place before the last update, kept beside it.
-pub const PREVIOUS_FILE: &str = ".zerohead.previous";
+pub use zerohead_update::PREVIOUS_FILE;
 
 /// What a build from source says to every form of the command.
 pub const SOURCE_BUILD: &str = zerohead_server::update::SOURCE_BUILD;
@@ -104,7 +104,7 @@ pub fn system_env(
 ) -> Result<Env> {
     let program = std::env::current_exe()
         // The file behind a symlink, wherever the system says the program is.
-        .and_then(std::fs::canonicalize)
+        .and_then(zerohead_runner::platform::canonicalize)
         .map_err(|error| format!("could not find the zerohead program's file ({error})"));
     let updater = make_updater()?;
     let service = zerohead_runner::platform::service::Service::new(service_name, runtime)?;
@@ -114,6 +114,8 @@ pub fn system_env(
         program,
         uid: own_uid().map_err(|error| error.to_string()),
         service_name: service_name.to_owned(),
+        status_command: super::service::System::THIS.status_command(&service),
+        helper_log: super::service::System::THIS.helper_log_words(&service, home),
         updater,
         host: Box::new(SystemHost { service, address }),
         follow: Follow::default(),
@@ -143,6 +145,10 @@ pub struct Env {
     pub uid: Result<u32, String>,
     /// The service's unit name.
     pub service_name: String,
+    /// The command that shows the service (`systemctl --user status <name>` on Linux).
+    pub status_command: String,
+    /// Where the update helper's log is, in words.
+    pub helper_log: String,
     pub updater: Updater,
     pub host: Box<dyn Host>,
     /// How `zerohead update` follows a running service.
@@ -258,23 +264,50 @@ fn owned_and_writable(path: &Path, uid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn owned_and_writable(_: &Path, _: u32) -> bool {
-    false
+fn owned_and_writable(path: &Path, _: u32) -> bool {
+    changeable_by_this_user(path)
 }
 
-/// This process's user id: who owns `/proc/self`.
+/// Windows has no owner bit to read: a folder is this user's to change when a file can be made in
+/// it (`%LOCALAPPDATA%\Programs\zerohead` is; `Program Files` is not without administrator rights),
+/// and a file when it is not read-only. The probe has a name of its own each time (two checks at
+/// once never meet) and is removed at once.
+#[cfg(any(not(unix), test))]
+fn changeable_by_this_user(path: &Path) -> bool {
+    static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let probe = path.join(format!(
+                ".zerohead.write-check-{}-{}",
+                std::process::id(),
+                PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let made = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .is_ok();
+            if made {
+                let _ = std::fs::remove_file(&probe);
+            }
+            made
+        }
+        Ok(meta) => !meta.permissions().readonly(),
+        Err(_) => false,
+    }
+}
+
+/// This process's user id.
 #[cfg(unix)]
 pub fn own_uid() -> Result<u32> {
     use anyhow::Context;
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::metadata("/proc/self")
-        .context("could not tell which user this is")?
-        .uid())
+    zerohead_runner::platform::current_uid().context("could not tell which user this is")
 }
 
+/// Windows has no user id; [`owned_and_writable`] asks the folder itself.
 #[cfg(not(unix))]
 pub fn own_uid() -> Result<u32> {
-    bail!("zerohead has no updates for this kind of computer yet")
+    Ok(0)
 }
 
 /// What one check found, and whether its version is one to leave alone.
@@ -429,8 +462,8 @@ fn follow_service(env: &Env, store: &Store, out: &mut dyn Write) -> Result<()> {
                 store.take_update_request()?;
                 bail!(
                     "The zerohead service did not answer, so nothing was changed. Is it running? \
-                     (systemctl --user status {})",
-                    env.service_name
+                     ({})",
+                    env.status_command
                 );
             }
             continue;
@@ -493,8 +526,8 @@ fn follow_restart(env: &Env, version: &str, out: &mut dyn Write) -> Result<()> {
         if started.elapsed() >= env.follow.restart_within {
             bail!(
                 "zerohead did not answer as {version} in time. `zerohead status` says what runs; \
-                 `journalctl --user -u {}-update` has the helper's log.",
-                env.service_name
+                 {} has the helper's log.",
+                env.helper_log
             );
         }
     }
@@ -505,19 +538,36 @@ fn follow_restart(env: &Env, version: &str, out: &mut dyn Write) -> Result<()> {
 pub fn finish_command(home: &Path, service_name: &str, runtime: bool, to: &str) -> Result<()> {
     use anyhow::Context;
     let service = zerohead_runner::platform::service::Service::new(service_name, runtime)?;
+    // Windows: the helper's task has no other place for what it says.
+    zerohead_runner::platform::service::write_output_to(&service.helper_log_file(home))
+        .context("could not open the helper's log")?;
+    let finished = finish_for(home, &service, to);
+    // Last of all, whatever happened: Windows deletes the helper's own scheduled task, which the
+    // process that runs it outlives (seen on Windows 11). Nothing elsewhere.
+    let _ = service.forget_helper();
+    finished
+}
+
+fn finish_for(
+    home: &Path,
+    service: &zerohead_runner::platform::service::Service,
+    to: &str,
+) -> Result<()> {
+    use anyhow::Context;
+    let service_name = service.name.as_str();
     Version::parse(to).with_context(|| format!("`{to}` is not a version"))?;
     let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+        .and_then(zerohead_runner::platform::canonicalize)
         .context("could not find the helper's own file")?;
     let dir = exe.parent().context("the helper's file has no folder")?;
-    let program = dir.join("zerohead");
-    if !dir.join(".zerohead.new").is_file() {
+    let program = dir.join(zerohead_update::PROGRAM_FILE);
+    if !dir.join(zerohead_update::NEW_FILE).is_file() {
         bail!(
             "there is no downloaded program ({}) to install, so nothing was changed",
-            dir.join(".zerohead.new").display()
+            dir.join(zerohead_update::NEW_FILE).display()
         );
     }
-    let unit = super::service::unit_settings(&service)?
+    let unit = super::service::unit_settings(service)?
         .with_context(|| format!("no service called {service_name} is installed"))?;
     let address = super::local_address(
         unit.bind.unwrap_or(super::service::DEFAULT_BIND),
@@ -531,26 +581,25 @@ pub fn finish_command(home: &Path, service_name: &str, runtime: bool, to: &str) 
         health_wait: std::time::Duration::from_secs(60),
         poll: std::time::Duration::from_millis(250),
     };
-    let machine = super::finish::SystemMachine { service, address };
+    let machine = super::finish::SystemMachine {
+        service: service.clone(),
+        address,
+    };
     super::finish::finish(&plan, &machine, &mut std::io::stdout()).map(drop)
 }
 
-/// The service's unit when this program was started with one: the unit names itself in its
-/// environment (`ZEROHEAD_SERVICE_NAME`, written by `zerohead service install`), and says when it
-/// lives in the runtime folder. A terminal's `zerohead serve` has neither.
-fn unit_from_environment() -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
+/// The service's unit when this program was started by one: the service names itself
+/// (`--service-name` or `ZEROHEAD_SERVICE_NAME`, written by `zerohead service install`), and says
+/// when it is a test one. A terminal's `zerohead serve` has neither.
+fn unit_of(
+    service: Option<zerohead_runner::platform::service::Service>,
+) -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
     #[cfg(feature = "test-update")]
     if let Some(unit) = test_unit() {
         return Some(unit);
     }
-    let name = std::env::var("ZEROHEAD_SERVICE_NAME").ok()?;
-    let runtime = matches!(
-        std::env::var("ZEROHEAD_SERVICE_RUNTIME").as_deref(),
-        Ok("1" | "true" | "yes" | "on")
-    );
-    let service = zerohead_runner::platform::service::Service::new(&name, runtime).ok()?;
     Some(std::sync::Arc::new(
-        zerohead_server::update::SystemUnit::new(service),
+        zerohead_server::update::SystemUnit::new(service?),
     ))
 }
 
@@ -584,12 +633,17 @@ fn test_unit() -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
 
 /// The options a serving release program gives the server (`plan/10` §2 and §4): its updater, its
 /// own file and, when it cannot replace itself, why. A build from source has none of it.
-pub fn server_options(built_for_updates: bool) -> zerohead_server::update::UpdateOptions {
+pub fn server_options(
+    built_for_updates: bool,
+    service: Option<zerohead_runner::platform::service::Service>,
+) -> zerohead_server::update::UpdateOptions {
     use zerohead_server::update::UpdateOptions;
     if !built_for_updates {
         return UpdateOptions::default();
     }
-    let program = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let program = std::env::current_exe()
+        .and_then(zerohead_runner::platform::canonicalize)
+        .ok();
     let updater = make_updater();
     let why_not = match (&program, own_uid(), &updater) {
         // A release program that cannot set up its updater says so; it is not a source build.
@@ -610,27 +664,23 @@ pub fn server_options(built_for_updates: bool) -> zerohead_server::update::Updat
         // Automatic mode goes on from a check to downloading, waiting for a gap and holding; where
         // the service cannot update this server `begin` says why and nothing is downloaded.
         auto_applies: true,
-        unit: unit_from_environment(),
+        unit: unit_of(service),
         timing: Default::default(),
     }
 }
 
 /// A swap that did not finish: the program itself is whole, and this says what else changed.
 #[derive(Debug)]
-struct SwapError {
-    error: std::io::Error,
-    /// The older `.zerohead.previous` was removed before the failure.
-    previous_removed: bool,
-}
+struct SwapError(zerohead_runner::platform::program::SwapError);
 
 impl std::fmt::Display for SwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "Could not put the new program in place ({}). ",
-            self.error
+            self.0.error
         )?;
-        if self.previous_removed {
+        if self.0.previous_removed {
             write!(
                 f,
                 "The program is unchanged, but the older copy kept as {PREVIOUS_FILE} was removed."
@@ -641,31 +691,43 @@ impl std::fmt::Display for SwapError {
     }
 }
 
-/// Keeps the program as `.zerohead.previous` (a hard link, replacing an older one), then renames
-/// the checked new program over it. The rename is atomic: at every moment `program` is whole.
+/// Keeps the program as the previous file, then puts the checked new program in its place
+/// (`zerohead_runner::platform::program::swap`: a hard link and an atomic rename on macOS and
+/// Linux, two renames on Windows). At every moment `program` is whole.
 fn swap(program: &Path, new: &Path) -> Result<(), SwapError> {
-    let previous = program.with_file_name(PREVIOUS_FILE);
-    let mut previous_removed = false;
-    match std::fs::remove_file(&previous) {
-        Ok(()) => previous_removed = true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(SwapError {
-                error,
-                previous_removed,
-            });
-        }
-    }
-    std::fs::hard_link(program, &previous)
-        .and_then(|()| std::fs::rename(new, program))
-        .map_err(|error| SwapError {
-            error,
-            previous_removed,
-        })
+    zerohead_runner::platform::program::swap(program, new, &program.with_file_name(PREVIOUS_FILE))
+        .map_err(SwapError)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// Unix: the fakes are shell scripts (`#!/bin/sh`), as in `crates/update/tests/download.rs`.
+#[cfg(all(test, unix))]
 mod tests {
+    /// Windows' check, on a folder of this system: a folder that takes a new file is changeable,
+    /// a read-only file is not, and two checks at once both see the truth.
+    #[test]
+    fn windows_asks_the_folder_itself_whether_it_takes_a_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::changeable_by_this_user(dir.path()));
+        let both = std::thread::scope(|scope| {
+            let one = scope.spawn(|| super::changeable_by_this_user(dir.path()));
+            let two = scope.spawn(|| super::changeable_by_this_user(dir.path()));
+            one.join().unwrap() && two.join().unwrap()
+        });
+        assert!(both, "two checks at once");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "no probe left"
+        );
+        let file = dir.path().join("zerohead");
+        std::fs::write(&file, "x").unwrap();
+        assert!(super::changeable_by_this_user(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(!super::changeable_by_this_user(&file));
+        assert!(!super::changeable_by_this_user(&dir.path().join("missing")));
+    }
+
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
@@ -743,6 +805,8 @@ mod tests {
                 program: Ok(self.program()),
                 uid: Ok(uid),
                 service_name: SERVICE.into(),
+                status_command: format!("systemctl --user status {SERVICE}"),
+                helper_log: format!("`journalctl --user -u {SERVICE}-update`"),
                 updater: self
                     .server
                     .updater("0.1.4", &[self.bucket.key.public])
@@ -792,8 +856,7 @@ mod tests {
     }
 
     fn own_uid() -> u32 {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self").unwrap().uid()
+        zerohead_runner::platform::current_uid().unwrap()
     }
 
     fn err(result: Result<()>) -> String {

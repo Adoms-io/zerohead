@@ -1,15 +1,19 @@
 #!/bin/sh
-# Installs zerohead for your user on Linux x86_64:
+# Installs zerohead for your user on Linux x86_64 or on a Mac with Apple Silicon:
 #
 #   curl -fsSL https://zerohead.app/install.sh | sh
 #
+# (On Windows, install.ps1 does the same from PowerShell.)
+#
 # What it does, from top to bottom:
-#   1. Checks that this is Linux on x86_64, and changes nothing if it is not.
+#   1. Checks that this is Linux on x86_64 or macOS on Apple Silicon, and changes nothing if it is
+#      not.
 #   2. Reads which release is the latest from the download address below.
 #   3. Downloads that release and checks its SHA-256. On a mismatch it stops and installs nothing.
 #   4. Puts the program in ~/.local/bin (or $ZEROHEAD_INSTALL_DIR), after checking that it runs.
 #   5. Runs `zerohead service install`, which starts zerohead in the background as your own
-#      service and prints its address and a link to pair your browser.
+#      service (a systemd user unit on Linux, a LaunchAgent on macOS) and prints its address and a
+#      link to pair your browser.
 #
 # It needs no sudo, and sends nothing anywhere except the download requests (https only). Run it
 # again to update to the latest release; the service restarts with it and keeps its data folder
@@ -43,10 +47,27 @@ main() {
   # 1. This system.
   os="$(uname -s)"
   arch="$(uname -m)"
-  if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
-    say "zerohead installs on Linux x86_64 today (this is $os on $arch); macOS, Windows and other processors are coming."
-    exit 1
-  fi
+  case "$os $arch" in
+    "Linux x86_64") platform=linux-x86_64 ;;
+    "Darwin arm64") platform=macos-aarch64 ;;
+    "Darwin x86_64")
+      # A terminal running under Rosetta says x86_64 on Apple Silicon too.
+      if [ "$(sysctl -in sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        platform=macos-aarch64
+      else
+        say "zerohead runs on Macs with Apple Silicon, and this Mac has an Intel processor, so nothing was installed."
+        exit 1
+      fi
+      ;;
+    MINGW* | MSYS* | CYGWIN*)
+      say "On Windows, zerohead installs from PowerShell, not from this script, so nothing was installed."
+      exit 1
+      ;;
+    *)
+      say "This script installs zerohead on Linux x86_64 and on Macs with Apple Silicon (this is $os on $arch), so nothing was installed."
+      exit 1
+      ;;
+  esac
   if [ "$(id -u)" = 0 ]; then
     say "This installs zerohead for the root user; it needs no sudo, so run it as your own user to install it for yourself."
   fi
@@ -58,14 +79,14 @@ main() {
   trap 'cleanup; exit 130' INT TERM HUP
 
   # 2. The latest release: lines of version=, file= and sha256=.
-  fetch "$DOWNLOAD_URL/latest/linux-x86_64" "$tmp/latest"
+  fetch "$DOWNLOAD_URL/latest/$platform" "$tmp/latest"
   version="$(sed -n 's/^version=//p' "$tmp/latest")"
   file="$(sed -n 's/^file=//p' "$tmp/latest")"
   expected="$(sed -n 's/^sha256=//p' "$tmp/latest")"
   case "$version" in
     "" | *[!0-9A-Za-z.+-]*) fail "The list of releases at $DOWNLOAD_URL could not be read." ;;
   esac
-  [ "$file" = "zerohead-$version-linux-x86_64.tar.gz" ] || fail "The list of releases at $DOWNLOAD_URL could not be read."
+  [ "$file" = "zerohead-$version-$platform.tar.gz" ] || fail "The list of releases at $DOWNLOAD_URL could not be read."
   case "$expected" in
     "" | *[!0-9a-f]*) fail "The list of releases at $DOWNLOAD_URL has no valid SHA-256." ;;
   esac
@@ -123,11 +144,18 @@ main() {
 uninstall() {
   program="$install_dir/zerohead"
   if [ ! -e "$program" ]; then
-    unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/${ZEROHEAD_SERVICE_NAME:-zerohead}.service"
+    name="${ZEROHEAD_SERVICE_NAME:-zerohead}"
+    if [ "$(uname -s)" = Darwin ]; then
+      unit="$HOME/Library/LaunchAgents/app.zerohead.$name.plist"
+      stop="launchctl bootout gui/$(id -u)/app.zerohead.$name"
+    else
+      unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$name.service"
+      stop="systemctl --user disable --now $name.service"
+    fi
     if [ -e "$unit" ]; then
       say "The zerohead program is gone from $install_dir, but its service is still installed ($unit). Remove the service with:"
       say ""
-      say "  systemctl --user disable --now ${ZEROHEAD_SERVICE_NAME:-zerohead}.service"
+      say "  $stop"
       say "  rm '$unit'"
       say ""
       say "Your data folder is left as it is."

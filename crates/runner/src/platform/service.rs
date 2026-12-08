@@ -1,23 +1,34 @@
 //! The per-user background service that runs `zerohead serve` and starts again at login
-//! (`plan/03`, "The server"). On Linux it is a `systemd --user` unit. macOS (a LaunchAgent) and
-//! Windows are not built yet: every call there says so.
+//! (`plan/03`, "The server"; `plan/19` §3). The same commands on every system:
 //!
-//! Installing writes the unit, enables it and (re)starts it, so running it again after the
+//! * Linux: a `systemd --user` unit, `~/.config/systemd/user/<name>.service`.
+//! * macOS: a LaunchAgent, `~/Library/LaunchAgents/app.zerohead.<name>.plist`, in `gui/<uid>`.
+//! * Windows: a scheduled task at log-on, `\zerohead\<name>`, for this user only, run only while
+//!   they are logged on, no administrator rights.
+//!
+//! Installing writes the service, enables it and (re)starts it, so running it again after the
 //! program was replaced restarts the new program. Nothing here starts an agent run: the server
 //! never starts, retries or wakes a run because it was started (`engine::scheduler::recover`
 //! only fails runs a previous process left behind).
 
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(any(target_os = "macos", test))]
+mod launchd;
+#[cfg(any(windows, test))]
+mod task;
 
 /// One per-user service.
 #[derive(Debug, Clone)]
 pub struct Service {
-    /// The unit's name, without `.service`: ASCII letters, digits, `-` and `_`.
+    /// The service's name: ASCII letters, digits, `-` and `_`. The unit is `<name>.service`, the
+    /// LaunchAgent's label `app.zerohead.<name>`, the scheduled task `\zerohead\<name>`.
     pub name: String,
-    /// Install only until the computer restarts, in the runtime folder
-    /// (`$XDG_RUNTIME_DIR/systemd/user`), leaving the user's own unit folder alone. For tests.
+    /// A test service: on Linux only until the computer restarts, in the runtime folder
+    /// (`$XDG_RUNTIME_DIR/systemd/user`); on macOS its plist carries the HOME it was installed
+    /// under; on Windows the task has no log-on trigger. The real service is never touched.
     pub runtime: bool,
 }
 
@@ -29,24 +40,30 @@ pub struct ServiceCommand {
     pub args: Vec<OsString>,
     /// The `PATH` the service gets, so agents' command-line tools are found as in a terminal.
     pub path: Option<OsString>,
+    /// Where the server's own output goes when the system keeps no journal (macOS, Windows):
+    /// [`Service::log_file`]. Linux writes to the journal and ignores it.
+    pub log: Option<PathBuf>,
 }
 
-/// A one-off job the user's service manager runs outside any unit of ours, for the update helper
-/// (`plan/10` §4): stopping a unit kills everything in its control group, so the process that stops
-/// the server and starts the new one cannot be a child of it.
+/// The update helper (`plan/10` §4): a one-off job the system runs outside the service, since
+/// stopping the service stops everything in it, so the process that stops the server and starts
+/// the new one cannot belong to it. A transient unit `<name>-update` on Linux, a one-off launchd
+/// job `app.zerohead.<name>.update` on macOS, a scheduled task of its own `\zerohead\<name>-update`
+/// on Windows (a task's processes are in a job they cannot leave, and ending the task ends them).
 #[derive(Debug, Clone)]
-pub struct TransientCommand {
-    /// The transient unit's name, without `.service`.
-    pub unit: String,
+pub struct HelperCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    /// Environment the job gets (`--setenv`), besides the manager's own.
+    /// Environment the job gets, besides the system's own.
     pub env: Vec<(String, OsString)>,
+    /// Where its output goes on macOS and Windows; Linux writes it to the journal.
+    pub log: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Installed {
-    /// The unit is written, enabled and (re)started.
+    /// The service is written, enabled and (re)started. `unit` is its file, or on Windows the
+    /// task's path.
     Started { unit: PathBuf },
     /// This system has no user service manager; nothing was changed.
     NoManager { reason: String },
@@ -55,18 +72,29 @@ pub enum Installed {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServiceState {
     NotInstalled,
-    /// `active` and `enabled` are the manager's own words (`active`, `inactive`, `failed`, …).
+    /// `active` is systemd's word on every system: `active` while the server's process runs,
+    /// `inactive` when it does not (and on Linux also `failed`, `activating`, …). `enabled` is the
+    /// manager's own word.
     Installed {
         unit: PathBuf,
         active: String,
         enabled: String,
     },
-    /// The unit file exists, but no user service manager answers.
+    /// The service's file exists, but no user service manager answers.
     NoManager {
         unit: PathBuf,
         reason: String,
     },
 }
+
+#[cfg(target_os = "macos")]
+use launchd as imp;
+#[cfg(target_os = "linux")]
+use systemd as imp;
+#[cfg(windows)]
+use task as imp;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use unsupported as imp;
 
 impl Service {
     pub fn new(name: &str, runtime: bool) -> io::Result<Self> {
@@ -87,128 +115,174 @@ impl Service {
         })
     }
 
-    /// Writes, enables and (re)starts the service. Safe to run again: it rewrites the unit and
-    /// restarts the service.
+    /// The LaunchAgent's label on macOS: `app.zerohead.<name>`.
+    pub fn launchd_label(&self) -> String {
+        format!("app.zerohead.{}", self.name)
+    }
+
+    /// The scheduled task's path on Windows: `\zerohead\<name>`.
+    pub fn task_path(&self) -> String {
+        format!(r"\zerohead\{}", self.name)
+    }
+
+    /// Where the service writes its output on macOS and Windows: `<data dir>/logs/<name>.log`.
+    pub fn log_file(&self, home: &Path) -> PathBuf {
+        home.join("logs").join(format!("{}.log", self.name))
+    }
+
+    /// Where the update helper writes its output on macOS and Windows.
+    pub fn helper_log_file(&self, home: &Path) -> PathBuf {
+        home.join("logs").join(format!("{}-update.log", self.name))
+    }
+
+    /// Writes, enables and (re)starts the service. Safe to run again: it rewrites the service and
+    /// restarts it.
     pub fn install(&self, command: &ServiceCommand) -> io::Result<Installed> {
-        #[cfg(target_os = "linux")]
-        return systemd::install(self, command);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = command;
-            Err(unsupported())
-        }
+        imp::install(self, command)
     }
 
     /// Stops the service and removes it. `None` when it was not installed. Leaves the data alone.
     pub fn uninstall(&self) -> io::Result<Option<PathBuf>> {
-        #[cfg(target_os = "linux")]
-        return systemd::uninstall(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::uninstall(self)
     }
 
     pub fn state(&self) -> io::Result<ServiceState> {
-        #[cfg(target_os = "linux")]
-        return systemd::state(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::state(self)
     }
 
-    /// The arguments the installed unit passes to the program (after the program itself), read
-    /// back from the unit file this code wrote. `None` when no unit is installed.
+    /// The arguments the installed service passes to the program (after the program itself),
+    /// read back from the file this code wrote. `None` when none is installed.
     pub fn installed_args(&self) -> io::Result<Option<Vec<String>>> {
-        #[cfg(target_os = "linux")]
-        return systemd::installed_args(self);
-        #[cfg(not(target_os = "linux"))]
-        Ok(None)
+        imp::installed_args(self)
     }
 
     /// Whether the service's own main process holds a listening TCP socket on `port`. It tells
     /// this service's server apart from any other program that answers on the port, without
     /// asking the server anything.
     pub fn listens_on(&self, port: u16) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
-        return systemd::listens_on(self, port);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = port;
-            Ok(false)
-        }
+        imp::listens_on(self, port)
     }
 
-    /// The unit's main process id from the manager (`MainPID`); 0 when it has none.
+    /// The service's main process id; 0 when it has none.
     pub fn main_pid(&self) -> io::Result<u32> {
-        #[cfg(target_os = "linux")]
-        return systemd::main_pid(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::main_pid(self)
     }
 
-    /// Stops the unit and waits until it has stopped. Does nothing else to it.
+    /// Stops the service and waits until it has stopped. Does nothing else to it.
     pub fn stop(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        return systemd::stop(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::stop(self)
     }
 
-    /// Stops the unit and starts it again (`systemctl --user restart`); starts it if it was
-    /// stopped.
+    /// Stops the service and starts it again; starts it if it was stopped.
     pub fn restart(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        return systemd::restart(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::restart(self)
     }
 
-    /// Forgets a failed state, so the start limit does not block the next start.
+    /// Forgets a failed state, so the start limit does not block the next start (Linux only;
+    /// nothing to forget elsewhere).
     pub fn reset_failed(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        return systemd::reset_failed(self);
-        #[cfg(not(target_os = "linux"))]
-        Err(unsupported())
+        imp::reset_failed(self)
     }
 
-    /// Stops a transient unit by its exact name (without `.service`) and returns once it is down.
-    /// A unit that is not running, or that the manager no longer knows (a transient unit is
-    /// collected when it ends), is already stopped: that is `Ok`.
-    pub fn stop_transient(unit: &str) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        return systemd::stop_transient(unit);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = unit;
-            Err(unsupported())
-        }
+    /// Starts the update helper outside the service and returns once it is started.
+    pub fn start_helper(&self, command: &HelperCommand) -> io::Result<()> {
+        imp::start_helper(self, command)
     }
 
-    /// Runs `command` as a transient unit of the user's manager and returns once it is started.
-    pub fn run_transient(command: &TransientCommand) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        return systemd::run_transient(command);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = command;
-            Err(unsupported())
-        }
+    /// Stops this service's update helper and returns once it is down. A helper that is not
+    /// running, or that the system no longer knows, is already stopped: that is `Ok`.
+    pub fn stop_helper(&self) -> io::Result<()> {
+        imp::stop_helper(self)
+    }
+
+    /// Removes the update helper's registration once it is done; the helper calls it last. On
+    /// Windows that deletes its scheduled task `\zerohead\<name>-update` (the process that runs it
+    /// goes on). Nothing elsewhere: a transient unit is collected when it ends, and a launchd job
+    /// that ended is unloaded by the next update and by `service uninstall`.
+    pub fn forget_helper(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        return task::forget_helper(self);
+        #[cfg(not(windows))]
+        Ok(())
     }
 
     /// Whether this user's services keep running after their last session ends (systemd's
-    /// "linger"). `None` when it cannot be told. Only read, never changed.
+    /// "linger"). `None` when it cannot be told, and on macOS and Windows, where a user's
+    /// services run while they are logged in. Only read, never changed.
     pub fn lingers() -> Option<bool> {
-        #[cfg(target_os = "linux")]
-        return systemd::lingers();
-        #[cfg(not(target_os = "linux"))]
-        None
+        imp::lingers()
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "zerohead does not install itself as a background service on this system yet; that works on Linux today. Start it with `zerohead serve`",
-    )
+/// This user's SID (Windows), asked once.
+#[cfg(windows)]
+pub(crate) fn user_sid() -> io::Result<String> {
+    task::user_sid()
+}
+
+/// Sends this process's output to `log` and lets go of the console window, on Windows, where a
+/// scheduled task has no other place for it (`serve` and the update helper call it there). On
+/// macOS launchd writes the output to the log itself, and on Linux it goes to the journal, so
+/// elsewhere this does nothing.
+pub fn write_output_to(log: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return task::write_output_to(log);
+    #[cfg(not(windows))]
+    {
+        let _ = log;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod unsupported {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::{HelperCommand, Installed, Service, ServiceCommand, ServiceState};
+
+    fn no() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "zerohead does not install itself as a background service on this system; it does on Linux, macOS and Windows. Start it with `zerohead serve`",
+        )
+    }
+    pub(super) fn install(_: &Service, _: &ServiceCommand) -> io::Result<Installed> {
+        Err(no())
+    }
+    pub(super) fn uninstall(_: &Service) -> io::Result<Option<PathBuf>> {
+        Err(no())
+    }
+    pub(super) fn state(_: &Service) -> io::Result<ServiceState> {
+        Err(no())
+    }
+    pub(super) fn installed_args(_: &Service) -> io::Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+    pub(super) fn listens_on(_: &Service, _: u16) -> io::Result<bool> {
+        Ok(false)
+    }
+    pub(super) fn main_pid(_: &Service) -> io::Result<u32> {
+        Err(no())
+    }
+    pub(super) fn stop(_: &Service) -> io::Result<()> {
+        Err(no())
+    }
+    pub(super) fn restart(_: &Service) -> io::Result<()> {
+        Err(no())
+    }
+    pub(super) fn reset_failed(_: &Service) -> io::Result<()> {
+        Err(no())
+    }
+    pub(super) fn start_helper(_: &Service, _: &HelperCommand) -> io::Result<()> {
+        Err(no())
+    }
+    pub(super) fn stop_helper(_: &Service) -> io::Result<()> {
+        Err(no())
+    }
+    pub(super) fn lingers() -> Option<bool> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -218,7 +292,7 @@ mod systemd {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use super::{Installed, Service, ServiceCommand, ServiceState, TransientCommand};
+    use super::{HelperCommand, Installed, Service, ServiceCommand, ServiceState};
 
     pub(super) fn install(service: &Service, command: &ServiceCommand) -> io::Result<Installed> {
         if let Err(reason) = manager() {
@@ -376,8 +450,13 @@ mod systemd {
         systemctl(service, &["restart", &file(service)])
     }
 
-    pub(super) fn stop_transient(unit: &str) -> io::Result<()> {
-        let file = format!("{unit}.service");
+    /// The helper's transient unit: the service's name and `-update`, never a pattern.
+    fn helper_unit(service: &Service) -> String {
+        format!("{}-update", service.name)
+    }
+
+    pub(super) fn stop_helper(service: &Service) -> io::Result<()> {
+        let file = format!("{}.service", helper_unit(service));
         let output = Command::new("systemctl")
             .args(["--user", "stop", &file])
             .output()?;
@@ -402,13 +481,13 @@ mod systemd {
         systemctl(service, &["reset-failed", &file(service)])
     }
 
-    /// The arguments of `systemd-run` for a transient unit.
-    pub(super) fn run_args(command: &TransientCommand) -> Vec<std::ffi::OsString> {
+    /// The arguments of `systemd-run` for the helper's transient unit.
+    pub(super) fn run_args(service: &Service, command: &HelperCommand) -> Vec<std::ffi::OsString> {
         let mut args: Vec<std::ffi::OsString> = vec![
             "--user".into(),
             "--collect".into(),
             "--quiet".into(),
-            format!("--unit={}", command.unit).into(),
+            format!("--unit={}", helper_unit(service)).into(),
         ];
         for (name, value) in &command.env {
             let mut setting = std::ffi::OsString::from(format!("--setenv={name}="));
@@ -420,16 +499,16 @@ mod systemd {
         args
     }
 
-    pub(super) fn run_transient(command: &TransientCommand) -> io::Result<()> {
+    pub(super) fn start_helper(service: &Service, command: &HelperCommand) -> io::Result<()> {
         let output = Command::new("systemd-run")
-            .args(run_args(command))
+            .args(run_args(service, command))
             .output()?;
         if output.status.success() {
             return Ok(());
         }
         Err(io::Error::other(format!(
             "`systemd-run` could not start {}: {}",
-            command.unit,
+            helper_unit(service),
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
@@ -681,6 +760,7 @@ mod tests {
                     .map(OsString::from)
                     .to_vec(),
                 path: Some(OsString::from("/home/a b/.local/bin:/usr/bin")),
+                log: None,
             },
         )
         .unwrap();
@@ -707,6 +787,7 @@ mod tests {
             program: PathBuf::from("/bin/zerohead"),
             args: vec![],
             path: None,
+            log: None,
         };
         let usual =
             systemd::unit_text(&Service::new("zerohead", false).unwrap(), &command).unwrap();
@@ -737,15 +818,18 @@ mod tests {
 
     #[test]
     fn the_transient_unit_runs_the_program_with_the_settings_it_is_given() {
-        let args = systemd::run_args(&TransientCommand {
-            unit: "zerohead-update".into(),
-            program: PathBuf::from("/bin/.zerohead.previous"),
-            args: vec![OsString::from("update"), OsString::from("--finish")],
-            env: vec![
-                ("PATH".into(), OsString::from("/usr/bin")),
-                ("ZEROHEAD_SERVICE_RUNTIME".into(), OsString::from("1")),
-            ],
-        });
+        let args = systemd::run_args(
+            &Service::new("zerohead", false).unwrap(),
+            &HelperCommand {
+                program: PathBuf::from("/bin/.zerohead.previous"),
+                args: vec![OsString::from("update"), OsString::from("--finish")],
+                env: vec![
+                    ("PATH".into(), OsString::from("/usr/bin")),
+                    ("ZEROHEAD_SERVICE_RUNTIME".into(), OsString::from("1")),
+                ],
+                log: None,
+            },
+        );
         let words: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -784,6 +868,7 @@ mod tests {
                 program: PathBuf::from("/home/a b/.local/bin/zerohead"),
                 args: args.map(OsString::from).to_vec(),
                 path: Some(OsString::from("/usr/bin")),
+                log: None,
             },
         )
         .unwrap();
@@ -823,6 +908,7 @@ mod tests {
                 program: PathBuf::from("/bin/zerohead"),
                 args: vec![OsString::from("a\nb")],
                 path: None,
+                log: None,
             },
         )
         .unwrap_err();

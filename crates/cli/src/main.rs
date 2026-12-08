@@ -78,6 +78,15 @@ enum Command {
         /// from the app. Default: https://connect.zerohead.app
         #[arg(long, env = "ZEROHEAD_CONNECT_URL")]
         connect_url: Option<String>,
+        /// The service that runs this server, so it can update itself through it: Windows'
+        /// scheduled task, which has no environment of its own, writes it in. It also makes the
+        /// server write its own log and let go of the console. Linux and macOS name the service
+        /// with `ZEROHEAD_SERVICE_NAME` instead ([`served_by`]).
+        #[arg(long = "service-name", hide = true)]
+        service_name: Option<String>,
+        /// The service is a test one.
+        #[arg(long = "service-runtime", hide = true)]
+        service_runtime: bool,
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
@@ -286,7 +295,20 @@ fn main() -> Result<()> {
             allowed_hosts,
             no_pairing_code,
             connect_url,
+            service_name,
+            service_runtime,
         } => {
+            let (service, own_log) = served_by(
+                service_name,
+                service_runtime,
+                std::env::var("ZEROHEAD_SERVICE_NAME").ok(),
+                std::env::var("ZEROHEAD_SERVICE_RUNTIME").ok(),
+            )?;
+            // Windows: a scheduled task's output goes nowhere, so the server writes its own log.
+            if let Some(service) = service.as_ref().filter(|_| own_log) {
+                zerohead_runner::platform::service::write_output_to(&service.log_file(&home))
+                    .context("could not open the service's log")?;
+            }
             let config = Config {
                 home,
                 bind: cli.bind,
@@ -304,7 +326,7 @@ fn main() -> Result<()> {
                 },
                 push: None,
                 connect_url,
-                update: update::server_options(cfg!(feature = "updater")),
+                update: update::server_options(cfg!(feature = "updater"), service),
                 harness: Default::default(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))
@@ -457,9 +479,33 @@ async fn start_server_for_composio(config: Config) -> Result<Server> {
     Ok(Server::start(config).await?)
 }
 
+/// The service that runs `serve`, and whether `serve` writes its own log: a name on the command
+/// line (Windows' task) is that service and gets its own log; otherwise the variables the systemd
+/// unit and the LaunchAgent set name it (a bad name there is no service), and the output stays
+/// where the service manager or the terminal has it.
+fn served_by(
+    given: Option<String>,
+    given_runtime: bool,
+    env_name: Option<String>,
+    env_runtime: Option<String>,
+) -> Result<(Option<zerohead_runner::platform::service::Service>, bool)> {
+    use zerohead_runner::platform::service::Service;
+    if let Some(name) = given {
+        return Ok((Some(Service::new(&name, given_runtime)?), true));
+    }
+    let runtime = matches!(env_runtime.as_deref(), Some("1" | "true" | "yes" | "on"));
+    Ok((
+        env_name.and_then(|name| Service::new(&name, runtime).ok()),
+        false,
+    ))
+}
+
 async fn serve(config: Config, print_pairing_code: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A log file (the service's, on macOS and Windows) gets no colour codes.
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
     let home = config.home.clone();
     let server = start_server(config).await?;
@@ -596,6 +642,94 @@ mod tests {
             .try_get_matches_from(["zerohead", "service", "install"])
             .unwrap();
         assert_ne!(matches.value_source("port"), Some(ValueSource::CommandLine));
+    }
+
+    /// The words a scheduled task (and a test service) puts after `serve`, and the helper's
+    /// command line the server builds, are what this program reads, whatever the environment.
+    #[test]
+    fn the_service_and_the_helper_are_named_by_arguments_this_program_reads() {
+        let cli = Cli::try_parse_from([
+            "zerohead",
+            "serve",
+            "--no-pairing-code",
+            "--service-name",
+            "zerohead-test",
+            "--service-runtime",
+        ])
+        .unwrap();
+        let Command::Serve {
+            service_name,
+            service_runtime,
+            ..
+        } = cli.command
+        else {
+            panic!("not serve")
+        };
+        assert_eq!(service_name.as_deref(), Some("zerohead-test"));
+        assert!(service_runtime);
+
+        let service =
+            zerohead_runner::platform::service::Service::new("zerohead-test", true).unwrap();
+        let helper = zerohead_server::update::Helper {
+            program: PathBuf::from("zerohead"),
+            to: "0.7.0".into(),
+            home: PathBuf::from("data"),
+        };
+        let args = zerohead_server::update::helper_args(&service, &helper);
+        let cli = Cli::try_parse_from(std::iter::once("zerohead".into()).chain(args)).unwrap();
+        assert_eq!(cli.home.as_deref(), Some(std::path::Path::new("data")));
+        let Command::Update {
+            finish,
+            service,
+            to,
+            service_runtime,
+            ..
+        } = cli.command
+        else {
+            panic!("not update")
+        };
+        assert!(finish && service_runtime);
+        assert_eq!(service.as_deref(), Some("zerohead-test"));
+        assert_eq!(to.as_deref(), Some("0.7.0"));
+    }
+
+    /// Only a service that names itself on the command line (Windows' task) makes `serve` write
+    /// its own log and let go of the console. The variable a terminal may have kept from a test
+    /// still names the service for updates, as it did before, but leaves the terminal alone.
+    #[test]
+    fn only_a_name_on_the_command_line_sends_the_output_to_the_log() {
+        let given = |name: &str| Some(name.to_owned());
+        let (service, own_log) = served_by(given("zerohead-test"), true, None, None).unwrap();
+        let service = service.unwrap();
+        assert_eq!(
+            (service.name.as_str(), service.runtime, own_log),
+            ("zerohead-test", true, true)
+        );
+
+        let (service, own_log) =
+            served_by(None, false, given("zerohead-test"), given("1")).unwrap();
+        let service = service.unwrap();
+        assert_eq!(
+            (service.name.as_str(), service.runtime, own_log),
+            ("zerohead-test", true, false)
+        );
+        let (service, _) = served_by(None, false, given("zerohead"), given("no")).unwrap();
+        assert!(!service.unwrap().runtime);
+
+        // A bad name in the variable is no service, as before; on the command line it is refused.
+        assert!(
+            served_by(None, false, given("a b"), None)
+                .unwrap()
+                .0
+                .is_none()
+        );
+        assert!(served_by(given("a b"), false, None, None).is_err());
+        assert!(
+            served_by(None, false, None, given("1"))
+                .unwrap()
+                .0
+                .is_none()
+        );
     }
 
     #[test]

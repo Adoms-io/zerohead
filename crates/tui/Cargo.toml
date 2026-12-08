@@ -27,6 +27,10 @@ ureq.workspace = true
 # Local offset only. Rust std has no time zone. Fixed offsets in tests; the system zone in `run`.
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 
+# Windows: the access list that keeps a key file this user's alone.
+[target.'cfg(windows)'.dependencies]
+zerohead-runner.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true

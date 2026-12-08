@@ -215,6 +215,31 @@ impl Bucket {
     }
 }
 
+impl Bucket {
+    /// Publishes a good release of another platform (`plan/19` §4): `archive` is already packed
+    /// the way that platform's is, under that platform's file name.
+    pub fn publish_on(&self, platform: &str, version: &str, archive: &[u8]) {
+        let file = zerohead_update::archive_name(version, platform);
+        let sha = sha256_hex(archive);
+        let fields = Fields {
+            key_id: self.key.id(),
+            platform: platform.to_owned(),
+            version: version.to_owned(),
+            file: file.clone(),
+            sha256: sha.clone(),
+        };
+        self.put(
+            &format!("releases/{version}/{file}.signed"),
+            fields.statement(&self.key).as_bytes(),
+        );
+        self.put(&format!("releases/{version}/{file}"), archive);
+        self.put(
+            &format!("latest/{platform}"),
+            format!("version={version}\nfile={file}\nsha256={sha}\n").as_bytes(),
+        );
+    }
+}
+
 // ---------- the stand-in server ----------
 
 #[derive(Clone, Debug)]

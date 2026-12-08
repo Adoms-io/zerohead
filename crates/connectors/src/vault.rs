@@ -72,8 +72,8 @@ impl SecretKey {
 
     /// Reads the key file at `path`, creating it with a new key when it does not exist.
     ///
-    /// The file is created private to the current user (mode 0600 on Unix; on Windows it
-    /// inherits the folder's permissions) and is never overwritten.
+    /// The file is created private to the current user (mode 0600 on Unix; on Windows an access
+    /// list for this user alone, set before the key is written) and is never overwritten.
     pub fn load_or_create(path: &Path) -> Result<Self, VaultError> {
         match read_key_text(path) {
             Ok(text) => {
@@ -86,7 +86,13 @@ impl SecretKey {
             Err(error) => return Err(error.into()),
         }
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let mut file = tempfile::NamedTempFile::new_in(folder.unwrap_or(Path::new(".")))?;
+        let folder = folder.unwrap_or(Path::new("."));
+        #[cfg(not(windows))]
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        // Windows: created with an access list for this user alone, before the key is written.
+        #[cfg(windows)]
+        let mut file = tempfile::Builder::new()
+            .make_in(folder, zerohead_runner::platform::private::create_private)?;
         let key = Self::generate();
         file.write_all(key.encode().as_bytes())?;
         file.as_file().sync_all()?;
@@ -107,8 +113,8 @@ impl SecretKey {
 }
 
 /// On Unix, an existing key file that anyone but its owner can read or write is made
-/// owner-only (0600), with a warning. On Windows the file relies on the access list of the
-/// data folder it sits in.
+/// owner-only (0600), with a warning. On Windows it is given its access list for this user alone
+/// again each time it is read. A failure refuses the key.
 #[cfg(unix)]
 fn make_private(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -124,8 +130,8 @@ fn make_private(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn make_private(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+fn make_private(path: &Path) -> std::io::Result<()> {
+    zerohead_runner::platform::private::make_private(path).map(drop)
 }
 
 /// The key file's text, wiped from memory when dropped.

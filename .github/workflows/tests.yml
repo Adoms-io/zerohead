@@ -70,7 +70,7 @@ jobs:
         run: pnpm --dir site install --frozen-lockfile && pnpm --dir site test
 
   install:
-    name: Release scripts and install.sh end to end
+    name: Release scripts and install.sh end to end (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -112,3 +112,51 @@ jobs:
       # user service manager. The program has the `test-update` feature that no release has.
       - name: Update test
         run: scripts/test-update.sh
+
+  # install.sh on a Mac with Apple Silicon: the same test as on Linux, with a test LaunchAgent
+  # (app.zerohead.zerohead-installtest-<pid>) in a temporary HOME and a free port.
+  install-macos:
+    name: install.sh end to end (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build zerohead
+        run: cargo build -p zerohead
+
+      - name: Install test
+        run: scripts/test-install.sh --program target/debug/zerohead
+
+  # install.ps1 on Windows: a temporary install folder and data folder, the test scheduled task
+  # \zerohead\zerohead-test-<pid>, a free port and a stand-in download server on localhost; in
+  # Windows PowerShell 5.1 and again in PowerShell 7.
+  install-windows:
+    name: install.ps1 end to end (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build zerohead
+        run: cargo build -p zerohead
+
+      - name: Install test (Windows PowerShell 5.1)
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1 -Program target/debug/zerohead.exe; exit $LASTEXITCODE
+
+      - name: Install test (PowerShell 7)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1 -Program target/debug/zerohead.exe -Shell pwsh.exe; exit $LASTEXITCODE

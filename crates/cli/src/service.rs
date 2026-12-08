@@ -181,20 +181,24 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
         program: program.clone(),
         args: args.to_vec(),
         path: std::env::var_os("PATH"),
+        log: Some(service.log_file(&home)),
     };
     let unit = match service.install(&command)? {
         Installed::NoManager { reason } => {
             println!("zerohead cannot run as a background service here: {reason}.");
             println!("Start it yourself whenever you want to use it, and keep that terminal open:");
             println!();
-            println!("  {} serve", program.display());
+            println!(
+                "  {} serve",
+                zerohead_runner::platform::plain_path(program.clone()).display()
+            );
             println!();
-            println!(
-                "It prints its address and a link to pair your browser. To keep it running after you"
-            );
-            println!(
-                "close the terminal, start it inside `tmux` or `screen`, or with `nohup zerohead serve &`."
-            );
+            println!("It prints its address and a link to pair your browser.");
+            if System::THIS != System::Windows {
+                println!(
+                    "To keep it running after you close the terminal, start it inside `tmux` or `screen`, or with `nohup zerohead serve &`."
+                );
+            }
             println!("Docs: https://zerohead.app/docs/get-started/install");
             return Ok(());
         }
@@ -205,8 +209,9 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
     while !(ours(service, port)? && super::health(address).is_some()) {
         if started.elapsed() > PATIENCE {
             bail!(
-                "the service {name} was started but does not answer at http://{address}. See `journalctl --user -u {name}`",
-                name = service.name
+                "the service {name} was started but does not answer at http://{address}. See {log}",
+                name = service.name,
+                log = System::THIS.log_words(service, &home),
             );
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -249,9 +254,75 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
     let updates = updates.transpose()?;
     print!(
         "{}",
-        commands(&service.name, service.runtime, lingers, updates)
+        commands(System::THIS, service, &home, lingers, updates)
     );
     Ok(())
+}
+
+/// The system whose service manager the words name. Pure, so each system's words are tested on
+/// every system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl System {
+    pub const THIS: System = if cfg!(target_os = "macos") {
+        System::MacOs
+    } else if cfg!(windows) {
+        System::Windows
+    } else {
+        System::Linux
+    };
+
+    /// The command that shows what the service manager knows of the service.
+    pub fn status_command(self, service: &Service) -> String {
+        match self {
+            System::Linux => format!("systemctl --user status {}", service.name),
+            System::MacOs => format!("launchctl print gui/$(id -u)/{}", service.launchd_label()),
+            System::Windows => format!("schtasks /Query /TN {}", service.task_path()),
+        }
+    }
+
+    /// Where the service's output is, in words that fit after "See".
+    pub fn log_words(self, service: &Service, home: &Path) -> String {
+        match self {
+            System::Linux => format!("`journalctl --user -u {}`", service.name),
+            System::MacOs | System::Windows => self.shown(&service.log_file(home)),
+        }
+    }
+
+    /// Where the update helper's output is, in words that fit before "has the helper's log".
+    pub fn helper_log_words(self, service: &Service, home: &Path) -> String {
+        match self {
+            System::Linux => format!("`journalctl --user -u {}-update`", service.name),
+            System::MacOs | System::Windows => self.shown(&service.helper_log_file(home)),
+        }
+    }
+
+    /// A path as the owner reads it: on Windows a verbatim drive path (`\\?\C:\...`) in its
+    /// plain form.
+    fn shown(self, path: &Path) -> String {
+        let text = path.display().to_string();
+        match self {
+            System::Windows => zerohead_runner::platform::strip_verbatim(&text)
+                .unwrap_or(&text)
+                .to_owned(),
+            System::Linux | System::MacOs => text,
+        }
+    }
+
+    /// A path as one word of a command typed in this system's shell: in single quotes, a quote
+    /// inside written as `'\''` for a POSIX shell and `''` for PowerShell.
+    fn quoted(self, path: &Path) -> String {
+        let text = self.shown(path);
+        match self {
+            System::Windows => format!("'{}'", text.replace('\'', "''")),
+            System::Linux | System::MacOs => format!("'{}'", text.replace('\'', r"'\''")),
+        }
+    }
 }
 
 /// The commands to run, stop and keep the service, printed after it is installed.
@@ -259,42 +330,87 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
 /// `updates` is the owner's update mode when this program updates itself, `None` in a build from
 /// source, which is still updated by the install command.
 fn commands(
-    name: &str,
-    runtime: bool,
+    system: System,
+    service: &Service,
+    home: &Path,
     lingers: Option<bool>,
     updates: Option<UpdateMode>,
 ) -> String {
+    let (name, runtime) = (service.name.as_str(), service.runtime);
     let mut out = String::from("Commands:\n");
     let mut line = |what: &str, command: &str| out.push_str(&format!("  {what:<28}{command}\n"));
     line("Is it running?", "zerohead status");
-    line("Stop it", &format!("systemctl --user stop {name}"));
-    line("Start it again", &format!("systemctl --user start {name}"));
-    // `zerohead restart` aims at the default name; another name needs its own command.
-    let restart = if name == "zerohead" {
-        "zerohead restart".to_owned()
-    } else {
-        format!("systemctl --user restart {name}")
+    let log = service.log_file(home);
+    let label = format!("gui/$(id -u)/{}", service.launchd_label());
+    let task = service.task_path();
+    let (stop, start, restart, follow, disable) = match system {
+        System::Linux => (
+            format!("systemctl --user stop {name}"),
+            format!("systemctl --user start {name}"),
+            format!("systemctl --user restart {name}"),
+            format!("journalctl --user -u {name} -f"),
+            format!("systemctl --user disable {name}"),
+        ),
+        System::MacOs => (
+            format!("launchctl bootout {label}"),
+            format!(
+                "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{}.plist",
+                service.launchd_label()
+            ),
+            format!("launchctl kickstart -k {label}"),
+            format!("tail -f {}", system.quoted(&log)),
+            format!("launchctl disable {label}"),
+        ),
+        System::Windows => (
+            format!("schtasks /End /TN {task}"),
+            format!("schtasks /Run /TN {task}"),
+            format!("schtasks /End /TN {task}; schtasks /Run /TN {task}"),
+            format!(
+                "Get-Content -Wait -Tail 50 -LiteralPath {}",
+                system.quoted(&log)
+            ),
+            format!("schtasks /Change /TN {task} /Disable"),
+        ),
     };
-    line("Restart it", &restart);
-    line("Follow its log", &format!("journalctl --user -u {name} -f"));
+    line("Stop it", &stop);
+    line("Start it again", &start);
+    // `zerohead restart` aims at the default name; another name needs its own command.
+    line(
+        "Restart it",
+        if name == "zerohead" {
+            "zerohead restart"
+        } else {
+            &restart
+        },
+    );
+    line("Follow its log", &follow);
     line("Pair another browser", "zerohead pair");
     if !runtime {
-        line(
-            "Do not start it at login",
-            &format!("systemctl --user disable {name}"),
-        );
-        if lingers != Some(true) {
+        // Windows' switch turns the task off altogether, not only at log-on.
+        let what = match system {
+            System::Windows => "Turn it off",
+            System::Linux | System::MacOs => "Do not start it at login",
+        };
+        line(what, &disable);
+        if system == System::Linux && lingers != Some(true) {
             line("Keep it running logged out", "loginctl enable-linger");
         }
     }
-    match updates {
-        Some(_) => line("Update", "zerohead update"),
-        None => line("Update", "curl -fsSL https://zerohead.app/install.sh | sh"),
+    match (updates, system) {
+        (Some(_), _) => line("Update", "zerohead update"),
+        (None, System::Windows) => line("Update", "irm https://zerohead.app/install.ps1 | iex"),
+        (None, _) => line("Update", "curl -fsSL https://zerohead.app/install.sh | sh"),
     }
-    line(
-        "Remove (keeps your data)",
-        "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
-    );
+    match system {
+        System::Windows => line(
+            "Remove (keeps your data)",
+            "& ([scriptblock]::Create((irm https://zerohead.app/install.ps1))) -Uninstall",
+        ),
+        System::Linux | System::MacOs => line(
+            "Remove (keeps your data)",
+            "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
+        ),
+    }
     match updates {
         Some(UpdateMode::Auto) => out.push_str(
             "zerohead updates itself; `zerohead update --mode notify` to choose yourself.\n",
@@ -405,6 +521,17 @@ pub fn status(service: &Service) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn commands_on(
+        system: System,
+        name: &str,
+        runtime: bool,
+        lingers: Option<bool>,
+        updates: Option<UpdateMode>,
+    ) -> String {
+        let service = Service::new(name, runtime).unwrap();
+        commands(system, &service, Path::new("data"), lingers, updates)
+    }
+
     #[test]
     fn a_restart_waits_only_while_the_update_helper_has_the_service() {
         use zerohead_core::update::UpdatePhase;
@@ -510,7 +637,7 @@ mod tests {
 
     #[test]
     fn the_commands_name_the_service_and_follow_lingering() {
-        let usual = commands("zerohead", false, Some(false), None);
+        let usual = commands_on(System::Linux, "zerohead", false, Some(false), None);
         for want in [
             "systemctl --user stop zerohead",
             "systemctl --user start zerohead",
@@ -523,21 +650,145 @@ mod tests {
         ] {
             assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
         }
-        assert!(!commands("zerohead", false, Some(true), None).contains("enable-linger"));
-        let test = commands("zerohead-test", true, Some(false), None);
+        assert!(
+            !commands_on(System::Linux, "zerohead", false, Some(true), None)
+                .contains("enable-linger")
+        );
+        let test = commands_on(System::Linux, "zerohead-test", true, Some(false), None);
         assert!(test.contains("systemctl --user stop zerohead-test"));
         assert!(test.contains("systemctl --user restart zerohead-test"));
         assert!(!test.contains("disable") && !test.contains("enable-linger"));
     }
 
     #[test]
+    fn a_mac_is_told_launchctl_and_its_log_file() {
+        let usual = commands_on(System::MacOs, "zerohead", false, None, None);
+        for want in [
+            "launchctl bootout gui/$(id -u)/app.zerohead.zerohead",
+            "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.zerohead.zerohead.plist",
+            "zerohead restart",
+            "tail -f ",
+            "zerohead.log",
+            "launchctl disable gui/$(id -u)/app.zerohead.zerohead",
+            "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
+        ] {
+            assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
+        }
+        assert!(!usual.contains("systemctl") && !usual.contains("journalctl"));
+        assert!(!usual.contains("linger"));
+        let test = commands_on(System::MacOs, "zerohead-test", true, None, None);
+        assert!(test.contains("launchctl kickstart -k gui/$(id -u)/app.zerohead.zerohead-test"));
+        assert!(!test.contains("disable"));
+    }
+
+    #[test]
+    fn windows_is_told_schtasks_and_powershell() {
+        let usual = commands_on(System::Windows, "zerohead", false, None, None);
+        for want in [
+            r"schtasks /End /TN \zerohead\zerohead",
+            r"schtasks /Run /TN \zerohead\zerohead",
+            "zerohead restart",
+            "Get-Content -Wait -Tail 50 ",
+            r"schtasks /Change /TN \zerohead\zerohead /Disable",
+            "irm https://zerohead.app/install.ps1 | iex",
+            "install.ps1))) -Uninstall",
+        ] {
+            assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
+        }
+        for never in ["systemctl", "journalctl", "linger", "install.sh", "curl"] {
+            assert!(!usual.contains(never), "{never:?} in:\n{usual}");
+        }
+        let test = commands_on(System::Windows, "zerohead-test", true, None, None);
+        assert!(test.contains(r"schtasks /End /TN \zerohead\zerohead-test"));
+        assert!(!test.contains("/Disable"));
+    }
+
+    /// A log path holds spaces on every Mac (`Application Support`) and often on Windows, and may
+    /// hold a quote: the printed command quotes it for its shell. A verbatim Windows path is
+    /// printed in its plain form.
+    #[test]
+    fn the_log_command_quotes_its_path_for_the_shell_it_is_typed_in() {
+        let service = Service::new("zerohead", false).unwrap();
+        let mac = commands(
+            System::MacOs,
+            &service,
+            Path::new("/Users/o'neil/Library/Application Support/zerohead"),
+            None,
+            None,
+        );
+        // The path is joined by the host's own rule, so a Windows host puts `\` before `logs`.
+        assert!(
+            mac.contains(
+                r"tail -f '/Users/o'\''neil/Library/Application Support/zerohead/logs/zerohead.log'"
+            ) || mac.contains(
+                r"tail -f '/Users/o'\''neil/Library/Application Support/zerohead\logs\zerohead.log'"
+            ),
+            "{mac}"
+        );
+        let windows = commands(
+            System::Windows,
+            &service,
+            Path::new(r"\\?\C:\Users\O'Brien & Co\AppData\Local\zerohead"),
+            None,
+            None,
+        );
+        assert!(
+            windows.contains(
+                r"Get-Content -Wait -Tail 50 -LiteralPath 'C:\Users\O''Brien & Co\AppData\Local\zerohead/logs/zerohead.log'"
+            ) || windows.contains(
+                r"Get-Content -Wait -Tail 50 -LiteralPath 'C:\Users\O''Brien & Co\AppData\Local\zerohead\logs\zerohead.log'"
+            ),
+            "{windows}"
+        );
+        assert!(!windows.contains(r"\\?\"), "{windows}");
+        let words = System::Windows.log_words(&service, Path::new(r"\\?\C:\Users\A B\zerohead"));
+        assert!(words.starts_with(r"C:\Users\A B\zerohead"), "{words}");
+    }
+
+    #[test]
+    fn each_system_names_its_own_way_to_look_at_the_service() {
+        let service = Service::new("zerohead-test", true).unwrap();
+        let home = Path::new("data");
+        assert_eq!(
+            System::Linux.status_command(&service),
+            "systemctl --user status zerohead-test"
+        );
+        assert_eq!(
+            System::MacOs.status_command(&service),
+            "launchctl print gui/$(id -u)/app.zerohead.zerohead-test"
+        );
+        assert_eq!(
+            System::Windows.status_command(&service),
+            r"schtasks /Query /TN \zerohead\zerohead-test"
+        );
+        assert_eq!(
+            System::Linux.log_words(&service, home),
+            "`journalctl --user -u zerohead-test`"
+        );
+        assert!(
+            System::Windows
+                .log_words(&service, home)
+                .contains("zerohead-test.log")
+        );
+        assert_eq!(
+            System::Linux.helper_log_words(&service, home),
+            "`journalctl --user -u zerohead-test-update`"
+        );
+        assert!(
+            System::MacOs
+                .helper_log_words(&service, home)
+                .contains("zerohead-test-update.log")
+        );
+    }
+
+    #[test]
     fn only_a_program_that_updates_itself_says_so_and_names_its_command() {
         // A build from source keeps today's words: the install command is how it is updated.
-        let source = commands("zerohead", false, Some(true), None);
+        let source = commands_on(System::Linux, "zerohead", false, Some(true), None);
         assert!(source.contains("curl -fsSL https://zerohead.app/install.sh | sh\n"));
         assert!(!source.contains("zerohead update") && !source.contains("updates itself"));
 
-        let said = |mode| commands("zerohead", false, Some(true), Some(mode));
+        let said = |mode| commands_on(System::Linux, "zerohead", false, Some(true), Some(mode));
         let auto = said(UpdateMode::Auto);
         assert!(
             auto.contains("Update                      zerohead update\n"),

@@ -40,6 +40,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 zeroize = "1"
 
+# Windows: the access list that keeps a key file this user's alone.
+[target.'cfg(windows)'.dependencies]
+zerohead-runner.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 log = "0.4"

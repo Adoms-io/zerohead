@@ -7,6 +7,8 @@
 //! process only if the same one is still there. The start time is not on `RunEvent`, because
 //! that type lives in `zerohead-core`.
 
+pub mod private;
+pub mod program;
 pub mod service;
 
 use std::collections::{HashMap, HashSet};
@@ -48,6 +50,56 @@ impl ProcessStartedAt {
         let value: u128 = value.parse().ok()?;
         (value != 0).then_some(Self(value))
     }
+}
+
+/// This process's user id: on Linux who owns `/proc/self`, on macOS what `id -u` says (macOS has
+/// no `/proc`). launchd's `gui/<uid>` domain and the updater's ownership check need it.
+#[cfg(unix)]
+pub fn current_uid() -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(std::fs::metadata("/proc/self")?.uid())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("id").arg("-u").output()?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other("could not tell which user this is (id -u)"))
+    }
+}
+
+/// A path as every program reads it. On Windows `std::fs::canonicalize` gives the verbatim form
+/// (`\\?\C:\...`), which a scheduled task's command, a log line or a command printed for the
+/// owner should not carry; a drive path is given back in its plain form (`C:\...`). A network
+/// path (`\\?\UNC\...`) and every path elsewhere are left as they are.
+pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if cfg!(windows)
+        && let Some(plain) = path.to_str().and_then(strip_verbatim)
+    {
+        return plain.into();
+    }
+    path
+}
+
+/// `std::fs::canonicalize`, in the plain form of [`plain_path`].
+pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(path).map(plain_path)
+}
+
+/// The plain form of a verbatim drive path: `\\?\C:\x` is `C:\x`. `None` for anything else: a
+/// verbatim network path (`\\?\UNC\...`), and `\\?\C:` alone, whose plain form would mean
+/// another folder. Plain text, so it is tested on every system.
+pub fn strip_verbatim(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !drive {
+        return None;
+    }
+    (bytes.get(2) == Some(&b'\\')).then_some(rest)
 }
 
 /// The start time of a running process.
@@ -525,6 +577,34 @@ fn sysinfo_one(pid: u32) -> io::Result<Option<Proc>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_verbatim_drive_path_is_given_its_plain_form_and_nothing_else_changes() {
+        for (verbatim, plain) in [
+            (
+                r"\\?\C:\Users\A B\zerohead.exe",
+                r"C:\Users\A B\zerohead.exe",
+            ),
+            (r"\\?\c:\x", r"c:\x"),
+            (r"\\?\D:\", r"D:\"),
+        ] {
+            assert_eq!(super::strip_verbatim(verbatim), Some(plain), "{verbatim}");
+        }
+        for other in [
+            r"\\?\UNC\server\share\zerohead.exe",
+            r"\\server\share\x",
+            r"\\.\C:\x",
+            r"\\?\Volume{1234}\x",
+            r"\\?\CC:\x",
+            r"\\?\C:x",
+            r"\\?\C:",
+            r"C:\Users\x",
+            "/usr/bin/zerohead",
+            "",
+        ] {
+            assert_eq!(super::strip_verbatim(other), None, "{other}");
+        }
+    }
+
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::thread;

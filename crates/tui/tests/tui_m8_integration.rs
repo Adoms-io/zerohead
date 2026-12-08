@@ -560,14 +560,23 @@ async fn agent_tools_check_disconnect_and_connect_a_path_with_confirmations() {
         app.settings.selected_tool().unwrap().state,
         zerohead_core::harness::HarnessState::NotInstalled
     );
-    press(&mut app, KeyCode::Char('i'));
-    let shown = frame_text(&app);
-    assert!(
-        shown.contains("Install Codex?") && shown.contains("does not check it"),
-        "{shown}"
-    );
-    // Go back: nothing was sent.
-    assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+    if cfg!(windows) {
+        // The vendors' installers are `bash` scripts: Windows has none, and the screen says so.
+        let shown = frame_text(&app);
+        assert!(
+            shown.contains("cannot run this installer here") && !shown.contains("i  Install"),
+            "{shown}"
+        );
+    } else {
+        press(&mut app, KeyCode::Char('i'));
+        let shown = frame_text(&app);
+        assert!(
+            shown.contains("Install Codex?") && shown.contains("does not check it"),
+            "{shown}"
+        );
+        // Go back: nothing was sent.
+        assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+    }
     // Connect it from a path: the form, typed, and one call.
     let fake = zerohead_fake_agent::binary_path();
     press(&mut app, KeyCode::Char('p'));

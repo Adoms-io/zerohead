@@ -58,6 +58,21 @@ else
   echo "live: /install.sh is not served (the installer switch is off)"
 fi
 
+if grep -q '^macos_windows: true' content/installer.yml; then
+  ask -f "$site/install.ps1" | cmp -s - public/install.ps1 || {
+    echo "$site/install.ps1 is not site/public/install.ps1" >&2
+    exit 1
+  }
+  echo "live: /install.ps1 is the file in the repository"
+else
+  code="$(ask -o /dev/null -w '%{http_code}' "$site/install.ps1")"
+  [ "$code" = 404 ] || {
+    echo "$site/install.ps1 answers $code although the macOS and Windows switch is off" >&2
+    exit 1
+  }
+  echo "live: /install.ps1 is not served (the macOS and Windows switch is off)"
+fi
+
 # The download Worker is part of the same deploy: it answers with the latest release, or with 404
 # while the bucket is empty. Anything else means the Worker or its bucket binding is broken.
 code="$(ask -o /dev/null -w '%{http_code}' "$site/download/latest/linux-x86_64")"

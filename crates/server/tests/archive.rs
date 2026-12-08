@@ -37,6 +37,32 @@ async fn create_agent(
     created["agent"]["id"].as_str().unwrap().to_owned()
 }
 
+/// Waits until the agent's run for its task has ended (an agent with a run going cannot be
+/// archived): on a slow computer the run is still going when the events go quiet for a moment.
+async fn wait_for_its_run_to_end(client: &mut Client, company_id: &str, agent_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let runs = client
+            .ok(
+                "runs.list",
+                json!({"company_id": company_id, "agent_id": agent_id}),
+            )
+            .await;
+        let runs = runs["runs"].as_array().unwrap();
+        let going = runs
+            .iter()
+            .any(|run| matches!(run["status"].as_str(), Some("queued" | "running")));
+        if !runs.is_empty() && !going {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run did not end: {runs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn names(list: &Value) -> Vec<String> {
     list["agents"]
         .as_array()
@@ -72,6 +98,7 @@ async fn archive_restore_and_delete_over_the_protocol() {
         )
         .await;
     let task_id = task["task"]["id"].as_str().unwrap().to_owned();
+    wait_for_its_run_to_end(&mut client, &company_id, &bo).await;
     while !client.no_event_within(Duration::from_millis(200)).await {
         client.event().await;
     }

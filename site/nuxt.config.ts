@@ -5,7 +5,7 @@
 
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { installerReady } from './installer'
+import { installerReady, macosWindowsReady } from './installer'
 
 const studio = process.env.NODE_ENV === 'development' || process.env.STUDIO === '1'
 
@@ -78,10 +78,12 @@ export default defineNuxtConfig({
     '/docs': { redirect: '/docs/get-started/install' }
   },
 
-  // public/install.sh is served only once the installer switch is on (installer.ts).
+  // public/install.sh is served only once the installer switch is on, and public/install.ps1 only
+  // once the macOS and Windows switch is on too (installer.ts).
   hooks: {
     'nitro:build:public-assets': async (nitro) => {
       if (!installerReady) await rm(join(nitro.options.output.publicDir, 'install.sh'), { force: true })
+      if (!macosWindowsReady) await rm(join(nitro.options.output.publicDir, 'install.ps1'), { force: true })
     }
   },
 

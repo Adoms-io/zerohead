@@ -38,16 +38,40 @@ use statement::Statement;
 pub const DEFAULT_BASE_URL: &str = "https://zerohead.app/download";
 
 /// The platform this program is built for, as the bucket and the statement name it.
+/// `plan/19` §4 names each: the archive is `zerohead-<version>-<platform>.tar.gz` (`.zip` on
+/// Windows) and holds `zerohead-<version>-<platform>/zerohead` (`zerohead.exe` on Windows).
 pub const PLATFORM: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     "linux-x86_64"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "macos-aarch64"
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    "windows-x86_64"
 } else {
     "unsupported"
 };
 
 /// While the archive downloads (§4). A leftover one is deleted at the next try.
 pub const DOWNLOAD_FILE: &str = ".zerohead.download";
-/// The checked program (§4), once it is whole.
-pub const NEW_FILE: &str = ".zerohead.new";
+/// The checked program (§4), once it is whole. On Windows a program must end in `.exe` to run.
+pub const NEW_FILE: &str = if cfg!(windows) {
+    ".zerohead.new.exe"
+} else {
+    ".zerohead.new"
+};
+/// The program kept beside the one that runs (`plan/10` §4): what the update helper runs, and
+/// what a rollback puts back.
+pub const PREVIOUS_FILE: &str = if cfg!(windows) {
+    ".zerohead.previous.exe"
+} else {
+    ".zerohead.previous"
+};
+/// The program's own file name where an install puts it (`~/.local/bin/zerohead`,
+/// `%LOCALAPPDATA%\Programs\zerohead\zerohead.exe`).
+pub const PROGRAM_FILE: &str = if cfg!(windows) {
+    "zerohead.exe"
+} else {
+    "zerohead"
+};
 
 /// Limits and timeouts. The defaults are the ones in `plan/10` §2 and §3.
 #[derive(Debug, Clone)]
@@ -242,6 +266,14 @@ impl Updater {
         Updater::build(current, base, "linux-x86_64", keys.to_vec()).expect("a test updater")
     }
 
+    /// Only for tests: the updater of another platform (its archive's name and kind and the
+    /// program's name inside), so a Linux test downloads a Windows-shaped release.
+    #[cfg(feature = "test-support")]
+    pub fn on_platform(mut self, platform: &str) -> Updater {
+        self.platform = platform.to_owned();
+        self
+    }
+
     fn build(
         current: &str,
         base: &str,
@@ -374,9 +406,10 @@ impl Updater {
             });
         }
 
-        let inside = format!("zerohead-{}-{}/zerohead", release.version, self.platform);
+        let inside = inside_name(&release.version.to_string(), &self.platform);
         match unpack(
             &archive_path,
+            Kind::of(&release.file),
             &inside,
             &program_path,
             self.tuning.max_program,
@@ -517,7 +550,7 @@ impl Latest {
         if parsed.to_string() != version || !parsed.pre.is_empty() || !parsed.build.is_empty() {
             return None;
         }
-        if file != format!("zerohead-{version}-{platform}.tar.gz") || !is_sha256(&sha256) {
+        if file != archive_name(&version, platform) || !is_sha256(&sha256) {
             return None;
         }
         Some(Latest {
@@ -566,41 +599,91 @@ enum Unpack {
     Disk(io::Error),
 }
 
-/// Copies the one regular file called `inside` out of the archive into `to` (mode 0755). Nothing
-/// else is unpacked. `Ok(false)` when the archive has no such file.
-fn unpack(archive: &Path, inside: &str, to: &Path, max: u64) -> Result<bool, Unpack> {
-    let file = File::open(archive).map_err(Unpack::Disk)?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    for entry in tar.entries().map_err(|_| Unpack::Bad)? {
-        let mut entry = entry.map_err(|_| Unpack::Bad)?;
-        if !entry.header().entry_type().is_file() {
-            continue;
+/// How a release's archive is packed, from its signed file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    TarGz,
+    Zip,
+}
+
+impl Kind {
+    fn of(file: &str) -> Kind {
+        if file.ends_with(".zip") {
+            Kind::Zip
+        } else {
+            Kind::TarGz
         }
-        if entry.path().map_err(|_| Unpack::Bad)?.as_ref() != Path::new(inside) {
-            continue;
-        }
-        let mut out = File::create(to).map_err(Unpack::Disk)?;
-        // A read error comes from the signed content (`Bad`); a write error is the disk's
-        // (`Disk`, tried again), so a full disk never skips a good release.
-        let mut chunk = vec![0u8; 64 * 1024];
-        let mut copied = 0u64;
-        loop {
-            let n = entry.read(&mut chunk).map_err(|_| Unpack::Bad)?;
-            if n == 0 {
-                break;
-            }
-            copied += n as u64;
-            if copied > max {
-                return Err(Unpack::Bad);
-            }
-            out.write_all(&chunk[..n]).map_err(Unpack::Disk)?;
-        }
-        out.sync_all().map_err(Unpack::Disk)?;
-        drop(out);
-        make_executable(to).map_err(Unpack::Disk)?;
-        return Ok(true);
     }
-    Ok(false)
+}
+
+/// Copies the one regular file called `inside` out of the archive into `to` (executable on
+/// Unix). Nothing else is unpacked. `Ok(false)` when the archive has no such file: an entry is
+/// the program only when its name is exactly `inside` (so no `..`, no absolute path, no `\`)
+/// and it is a plain file, not a folder or a link.
+fn unpack(archive: &Path, kind: Kind, inside: &str, to: &Path, max: u64) -> Result<bool, Unpack> {
+    let file = File::open(archive).map_err(Unpack::Disk)?;
+    match kind {
+        Kind::TarGz => {
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            for entry in tar.entries().map_err(|_| Unpack::Bad)? {
+                let entry = entry.map_err(|_| Unpack::Bad)?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                if entry.path().map_err(|_| Unpack::Bad)?.as_ref() != Path::new(inside) {
+                    continue;
+                }
+                return copy_out(entry, to, max).map(|()| true);
+            }
+            Ok(false)
+        }
+        Kind::Zip => {
+            let mut zip = zip::ZipArchive::new(file).map_err(|_| Unpack::Bad)?;
+            for index in 0..zip.len() {
+                let entry = zip.by_index(index).map_err(|_| Unpack::Bad)?;
+                // The raw name, compared byte for byte: the crate's own path cleaning is not
+                // what decides which file is the program.
+                if entry.name_raw() != inside.as_bytes() || !entry.is_file() || entry.is_symlink() {
+                    continue;
+                }
+                if entry.size() > max {
+                    return Err(Unpack::Bad);
+                }
+                return copy_out(entry, to, max).map(|()| true);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Writes one entry's bytes to `to`, at most `max` of them. On any failure nothing is left at
+/// `to`.
+fn copy_out(mut entry: impl Read, to: &Path, max: u64) -> Result<(), Unpack> {
+    let mut out = File::create(to).map_err(Unpack::Disk)?;
+    // A read error comes from the signed content (`Bad`); a write error is the disk's
+    // (`Disk`, tried again), so a full disk never skips a good release.
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    let written = loop {
+        let n = match entry.read(&mut chunk) {
+            Ok(0) => break out.sync_all().map_err(Unpack::Disk),
+            Ok(n) => n,
+            Err(_) => break Err(Unpack::Bad),
+        };
+        copied += n as u64;
+        if copied > max {
+            break Err(Unpack::Bad);
+        }
+        if let Err(error) = out.write_all(&chunk[..n]) {
+            break Err(Unpack::Disk(error));
+        }
+    };
+    drop(out);
+    if let Err(error) = written {
+        let _ = fs::remove_file(to);
+        return Err(error);
+    }
+    make_executable(to).map_err(Unpack::Disk)
 }
 
 #[cfg(unix)]
@@ -635,6 +718,171 @@ fn spawn_retrying(program: &Path) -> Option<std::process::Child> {
     None
 }
 
+/// The archive's name on a platform: a `.zip` for Windows, a `.tar.gz` elsewhere (`plan/19` §4).
+pub fn archive_name(version: &str, platform: &str) -> String {
+    let suffix = if platform.starts_with("windows-") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("zerohead-{version}-{platform}.{suffix}")
+}
+
+/// The program's path inside the archive: `zerohead.exe` for Windows, `zerohead` elsewhere.
+pub fn inside_name(version: &str, platform: &str) -> String {
+    let program = if platform.starts_with("windows-") {
+        "zerohead.exe"
+    } else {
+        "zerohead"
+    };
+    format!("zerohead-{version}-{platform}/{program}")
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const INSIDE: &str = "zerohead-0.2.0-windows-x86_64/zerohead.exe";
+
+    enum Entry<'a> {
+        File(&'a str, &'a [u8]),
+        Dir(&'a str),
+        Link(&'a str, &'a str),
+    }
+
+    fn zip_of(path: &Path, entries: &[Entry]) {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for entry in entries {
+            match entry {
+                Entry::File(name, body) => {
+                    zip.start_file(*name, options).unwrap();
+                    zip.write_all(body).unwrap();
+                }
+                Entry::Dir(name) => zip.add_directory(*name, options).unwrap(),
+                Entry::Link(name, target) => zip.add_symlink(*name, *target, options).unwrap(),
+            }
+        }
+        fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
+    }
+
+    fn unpacked(entries: &[Entry], max: u64) -> (Result<bool, Unpack>, Option<Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        zip_of(&archive, entries);
+        let to = dir.path().join("out");
+        let result = unpack(&archive, Kind::Zip, INSIDE, &to, max);
+        (result, fs::read(&to).ok())
+    }
+
+    #[test]
+    fn the_names_follow_the_platform() {
+        assert_eq!(
+            archive_name("0.2.0", "windows-x86_64"),
+            "zerohead-0.2.0-windows-x86_64.zip"
+        );
+        assert_eq!(
+            archive_name("0.2.0", "macos-aarch64"),
+            "zerohead-0.2.0-macos-aarch64.tar.gz"
+        );
+        assert_eq!(
+            archive_name("0.2.0", "linux-x86_64"),
+            "zerohead-0.2.0-linux-x86_64.tar.gz"
+        );
+        assert_eq!(inside_name("0.2.0", "windows-x86_64"), INSIDE);
+        assert_eq!(
+            inside_name("0.2.0", "macos-aarch64"),
+            "zerohead-0.2.0-macos-aarch64/zerohead"
+        );
+    }
+
+    #[test]
+    fn only_the_one_program_comes_out_of_a_zip() {
+        let (result, out) = unpacked(
+            &[
+                Entry::Dir("zerohead-0.2.0-windows-x86_64/"),
+                Entry::File("zerohead-0.2.0-windows-x86_64/LICENSE", b"MIT"),
+                Entry::File(INSIDE, b"the program"),
+            ],
+            1 << 20,
+        );
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(out.as_deref(), Some(&b"the program"[..]));
+    }
+
+    #[test]
+    fn a_zip_without_the_program_at_its_exact_path_gives_nothing() {
+        for name in [
+            "zerohead-0.2.0-windows-x86_64/zerohead",
+            "zerohead-0.2.0-windows-x86_64/../zerohead-0.2.0-windows-x86_64/zerohead.exe",
+            "/zerohead-0.2.0-windows-x86_64/zerohead.exe",
+            "zerohead-0.2.0-windows-x86_64\\zerohead.exe",
+            "zerohead-0.2.1-windows-x86_64/zerohead.exe",
+            "C:/zerohead-0.2.0-windows-x86_64/zerohead.exe",
+        ] {
+            let (result, out) = unpacked(&[Entry::File(name, b"x")], 1 << 20);
+            assert!(matches!(result, Ok(false)), "{name}");
+            assert!(out.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_link_or_a_folder_at_the_programs_path_is_not_the_program() {
+        let (result, out) = unpacked(&[Entry::Link(INSIDE, "C:/Windows/notepad.exe")], 1 << 20);
+        assert!(matches!(result, Ok(false)));
+        assert!(out.is_none());
+        let (result, out) = unpacked(&[Entry::Dir(&format!("{INSIDE}/"))], 1 << 20);
+        assert!(matches!(result, Ok(false)));
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn a_program_over_the_limit_is_refused() {
+        let (result, _) = unpacked(&[Entry::File(INSIDE, &[7u8; 4096])], 1024);
+        assert!(matches!(result, Err(Unpack::Bad)));
+    }
+
+    /// A zip whose headers say the program is small, while its data unpacks to more than the
+    /// limit, is stopped by the count of bytes written, and nothing of it is left.
+    #[test]
+    fn a_program_whose_header_says_less_than_it_holds_is_stopped_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        zip_of(&archive, &[Entry::File(INSIDE, &[7u8; 4096])]);
+        let mut bytes = fs::read(&archive).unwrap();
+        // The uncompressed size: offset 22 of the local header, 24 of the central one.
+        for (signature, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let start = bytes
+                .windows(4)
+                .position(|window| window == signature)
+                .unwrap();
+            bytes[start + at..start + at + 4].copy_from_slice(&16u32.to_le_bytes());
+        }
+        fs::write(&archive, &bytes).unwrap();
+        let to = dir.path().join("out");
+        let result = unpack(&archive, Kind::Zip, INSIDE, &to, 1024);
+        assert!(matches!(result, Err(Unpack::Bad)), "{:?}", result.ok());
+        assert!(!to.exists(), "a partial program is removed");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_zip_is_bad() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        fs::write(&archive, b"not a zip at all").unwrap();
+        let result = unpack(
+            &archive,
+            Kind::Zip,
+            INSIDE,
+            &dir.path().join("out"),
+            1 << 20,
+        );
+        assert!(matches!(result, Err(Unpack::Bad)));
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -663,6 +911,7 @@ mod tests {
         // `/dev/full` takes the open and refuses every write with "no space left".
         let result = unpack(
             &path,
+            Kind::TarGz,
             "zerohead-0.2.0-linux-x86_64/zerohead",
             Path::new("/dev/full"),
             1 << 20,
