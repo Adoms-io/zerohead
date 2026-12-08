@@ -199,6 +199,7 @@ impl Harness {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                paused: false,
                 independent: false,
             })
             .unwrap()
@@ -1484,6 +1485,7 @@ fn other_company(h: &Harness) -> (Company, Arc<CompanyDb>, Agent) {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();

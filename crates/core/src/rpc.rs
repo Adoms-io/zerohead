@@ -463,6 +463,10 @@ pub struct AgentsCreateParams {
     /// The agent works on its own (`plan/14`). Only with no `reports_to`. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<bool>,
+    /// When true, the agent is created paused (`plan/16`): with `introduce`, its introduction
+    /// task and wakeup are made and wait until the owner resumes it. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

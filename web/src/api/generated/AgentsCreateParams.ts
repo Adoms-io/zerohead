@@ -18,4 +18,9 @@ introduce?: boolean,
 /**
  * The agent works on its own (`plan/14`). Only with no `reports_to`. Defaults to false.
  */
-independent?: boolean, };
+independent?: boolean, 
+/**
+ * When true, the agent is created paused (`plan/16`): with `introduce`, its introduction
+ * task and wakeup are made and wait until the owner resumes it. Defaults to false.
+ */
+paused?: boolean, };

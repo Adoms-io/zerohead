@@ -114,6 +114,7 @@ fn rig() -> Rig {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();

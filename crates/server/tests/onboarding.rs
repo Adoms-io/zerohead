@@ -904,3 +904,131 @@ async fn an_agent_on_its_own_runs_its_introduction_once_and_writes_its_instructi
 
     server.stop().await;
 }
+
+/// "Wait before its first run" (`plan/16` §4): an agent created paused with its introduction has
+/// its task and nothing else. No run starts until the owner resumes it, and then exactly one.
+#[tokio::test]
+async fn a_paused_agent_with_an_introduction_runs_only_after_resume_and_once() {
+    const { assert!(API_LEVEL >= 14) };
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let company_id = setup_company(&mut client).await;
+
+    let created = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Ada",
+                "title": "Builds and tests backend code",
+                "adapter": "claude_code",
+                "adapter_config": {
+                    "env": {
+                        "ZEROHEAD_FAKE_SCENARIO": "introduce",
+                        "ZEROHEAD_FAKE_INSTRUCTIONS": "Read company memory before coding.",
+                    }
+                },
+                "introduce": true,
+                "paused": true,
+            }),
+        )
+        .await;
+    assert_eq!(created["agent"]["status"], "paused");
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    let runs_of = json!({"company_id": company_id, "agent_id": agent_id});
+
+    // The introduction task is there, assigned to Ada and still to do.
+    let tasks = client
+        .ok("tasks.list", json!({"company_id": company_id}))
+        .await["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["assignee_agent_id"], agent_id);
+    assert_eq!(tasks[0]["status"], "todo");
+
+    // Many scheduler ticks later nothing has run, and Run now is refused for a paused agent.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let runs = client.ok("runs.list", runs_of.clone()).await["runs"].clone();
+    assert_eq!(runs, json!([]), "a paused agent must not run");
+    let agent = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(agent["status"], "paused");
+    assert_eq!(agent["instructions"], "");
+
+    // Resume: the wakeup that waited starts the introduction.
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": agent_id, "status": "active"}),
+        )
+        .await;
+    let finished = client.event_named("run.finished").await;
+    assert_eq!(finished["data"]["run"]["status"], "succeeded");
+    assert_eq!(finished["data"]["run"]["task_id"], tasks[0]["id"]);
+
+    // And nothing wakes it a second time.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let runs = client.ok("runs.list", runs_of).await["runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(runs.len(), 1, "expected exactly one run: {runs:?}");
+    let agent = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(agent["instructions"], "Read company memory before coding.");
+
+    server.stop().await;
+}
+
+/// `paused` without an introduction: the agent is made paused, with no task and no run.
+#[tokio::test]
+async fn a_paused_agent_without_an_introduction_is_paused_and_has_nothing_to_do() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let company_id = setup_company(&mut client).await;
+
+    let created = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Bo",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "heartbeat_interval_s": 1,
+                "paused": true,
+            }),
+        )
+        .await;
+    assert_eq!(created["agent"]["status"], "paused");
+    let agent_id = created["agent"]["id"].as_str().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let tasks = client
+        .ok("tasks.list", json!({"company_id": company_id}))
+        .await["tasks"]
+        .clone();
+    assert_eq!(tasks, json!([]));
+    let runs = client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(runs, json!([]));
+
+    server.stop().await;
+}

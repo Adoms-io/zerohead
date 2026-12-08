@@ -577,6 +577,7 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         heartbeat_interval_s: p.heartbeat_interval_s,
         instructions: p.instructions.unwrap_or_default(),
         independent,
+        paused: p.paused == Some(true),
     };
     let agent = if p.introduce == Some(true) {
         let (intro_title, description) = if independent {

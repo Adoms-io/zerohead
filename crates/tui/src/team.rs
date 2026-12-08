@@ -1994,6 +1994,7 @@ fn onboard_key(
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(true),
+                paused: None,
                 independent: None,
             };
             team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
@@ -2480,6 +2481,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             heartbeat_interval_s: parsed_heartbeat,
             instructions: (!form.instructions.is_empty()).then(|| form.instructions.clone()),
             introduce: Some(false),
+            paused: None,
             independent: (form.can_independent && form.independent && form.reports_to.is_none())
                 .then_some(true),
         })

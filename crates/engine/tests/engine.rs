@@ -193,6 +193,7 @@ impl Harness {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         };
         change(&mut new);
@@ -1665,6 +1666,7 @@ async fn prompt_includes_memory_summary_and_handoff_and_omits_them_when_empty() 
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();
@@ -1780,6 +1782,7 @@ async fn prompt_quotes_untrusted_memory_headings_and_handoff_body_after_instruct
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();
@@ -1987,6 +1990,7 @@ async fn low_trust_runs_write_no_handoff_or_proposal_and_multiline_titles_collap
             trust: AgentTrust::Low,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();
@@ -2023,6 +2027,7 @@ async fn low_trust_runs_write_no_handoff_or_proposal_and_multiline_titles_collap
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();
@@ -2095,6 +2100,7 @@ async fn an_unconnected_harness_starts_no_run_and_connecting_it_lets_the_wakeup_
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: false,
         })
         .unwrap();
@@ -2184,6 +2190,7 @@ async fn an_agent_on_its_own_reads_and_hands_off_to_its_own_memory_only() {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            paused: false,
             independent: true,
         })
         .unwrap();

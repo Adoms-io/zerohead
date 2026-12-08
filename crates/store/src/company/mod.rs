@@ -70,6 +70,17 @@ pub struct NewAgent {
     pub heartbeat_interval_s: Option<i64>,
     pub instructions: String,
     pub independent: bool,
+    /// Made paused (`plan/16`): nothing runs for it until the owner resumes it.
+    pub paused: bool,
+}
+
+/// The status a new agent starts with.
+fn new_status(paused: bool) -> AgentStatus {
+    if paused {
+        AgentStatus::Paused
+    } else {
+        AgentStatus::Active
+    }
 }
 
 impl CompanyDb {
@@ -143,8 +154,8 @@ impl CompanyDb {
         self.conn().execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 independent, created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
             params![
                 id.as_str(),
                 new.name,
@@ -159,6 +170,7 @@ impl CompanyDb {
                 updated_at,
                 now,
                 new.independent,
+                enum_str(&new_status(new.paused)),
             ],
         )?;
         self.get_agent(&id)
@@ -187,8 +199,8 @@ impl CompanyDb {
         tx.execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 independent, created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
             params![
                 agent_id.as_str(),
                 new.name,
@@ -203,6 +215,7 @@ impl CompanyDb {
                 instr_updated_at,
                 now,
                 new.independent,
+                enum_str(&new_status(new.paused)),
             ],
         )?;
         tasks::insert_activity(
@@ -573,6 +586,7 @@ pub(crate) mod tests {
             heartbeat_interval_s: None,
             instructions: String::new(),
             independent: false,
+            paused: false,
         }
     }
 
@@ -668,6 +682,32 @@ pub(crate) mod tests {
             write("After the end").is_none(),
             "a closed introduction is over"
         );
+    }
+
+    /// "Wait before its first run" (`plan/16`): the agent is paused from its first row, in the
+    /// same transaction as its introduction task and that task's one wakeup, which waits.
+    #[test]
+    fn a_paused_agent_is_made_paused_together_with_its_introduction_and_its_wakeup() {
+        let (_dir, db) = company_db();
+        let mut new = new_agent("Ada", None);
+        new.paused = true;
+        let (agent, task) = db
+            .create_agent_with_introduction(new, "Intro", "Read memory.")
+            .unwrap();
+        assert_eq!(agent.status, AgentStatus::Paused);
+        assert_eq!(task.assignee_agent_id, Some(agent.id.clone()));
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, agent.id);
+        assert_eq!(pending[0].task_id, Some(task.id));
+
+        // Without an introduction too, and the default stays active.
+        let mut plain = new_agent("Bo", None);
+        plain.paused = true;
+        assert_eq!(db.create_agent(plain).unwrap().status, AgentStatus::Paused);
+        let active = db.create_agent(new_agent("Cy", None)).unwrap();
+        assert_eq!(active.status, AgentStatus::Active);
+        assert_eq!(db.pending_wakeups().unwrap().len(), 1);
     }
 
     #[test]

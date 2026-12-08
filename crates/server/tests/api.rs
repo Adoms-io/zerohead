@@ -1514,6 +1514,7 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                paused: false,
                 independent: false,
             })
             .unwrap();
