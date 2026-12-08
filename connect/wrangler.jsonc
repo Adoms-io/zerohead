@@ -41,6 +41,9 @@
       "new_sqlite_classes": ["ComputerRelay"]
     }
   ],
+  // Every five minutes: changes of an email choice that Resend has not taken yet are tried again
+  // (src/index.ts `scheduled`, plan/18 §5).
+  "triggers": { "crons": ["*/5 * * * *"] },
   // The service's own address. Local development and the tests override BETTER_AUTH_URL and
   // VAPID_SUBJECT (.dev.vars, the test bindings, the interop run).
   "routes": [{ "pattern": "connect.zerohead.app", "custom_domain": true }],

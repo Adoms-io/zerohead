@@ -258,7 +258,7 @@ export async function deletePairedDevice(
  * increment is the check: one statement, so requests that start together are counted one by one
  * and no more than the limit get past.
  */
-async function bump(
+export async function bump(
   db: D1Database,
   bucket: string,
   now: number,
@@ -280,7 +280,7 @@ async function bump(
 }
 
 /** Gives back an attempt that should not count (a right code, a try that was refused). */
-async function giveBack(db: D1Database, buckets: string[]): Promise<void> {
+export async function giveBack(db: D1Database, buckets: string[]): Promise<void> {
   await db.batch(
     buckets.map((bucket) =>
       db.prepare(`UPDATE pairing_attempts SET count = MAX(count - 1, 0) WHERE bucket = ?`).bind(bucket),
