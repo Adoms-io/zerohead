@@ -28,6 +28,10 @@
 //   /install.sh is not served; on, the command is on the home page and the Install page, and
 //   /install.sh is served as public/install.sh; either way, no page outside Contributing shows a
 //   build command (cargo, pnpm, git clone);
+// - checks the words follow the macOS and Windows switch (macos_windows in content/installer.yml):
+//   off, no file of the build mentions /install.ps1 or irm, or holds the words of the install files
+//   not in use, and /install.ps1 is not served; on, the Windows command is on the home page and the
+//   Install page, and /install.ps1 is served as public/install.ps1;
 // - on the phone, Escape and a search opened from the menu return focus to the menu button;
 // - with a folder given, saves screenshots of the home page (full) and Install at
 //   1440x900 and 360x780, and of the top of both, dark, ending -private or -public.
@@ -71,6 +75,7 @@ const failures = []
 const fail = msg => failures.push(msg)
 const INSTALL = '/docs/get-started/install'
 const COMMAND = 'curl -fsSL https://zerohead.app/install.sh | sh'
+const WINDOWS_COMMAND = 'irm https://zerohead.app/install.ps1 | iex'
 
 // The address of every generated page (the 404 page is opened separately, by an unknown address).
 const pagesOfBuild = []
@@ -144,8 +149,11 @@ const caseName = repoUrl ? 'public' : 'private'
   }
 }
 
-// Which installer position this build is in: the command on the home page means on.
+// Which installer position this build is in: the command on the home page means on, and the
+// Windows command there means macOS and Windows are on too (content/installer.yml).
 const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
+const everywhere = indexHtml.includes(WINDOWS_COMMAND)
+const inUse = installer === 'off' ? 'coming' : everywhere ? 'ready-everywhere' : 'ready'
 {
   const files = []
   const walk = async (dir) => {
@@ -156,12 +164,18 @@ const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
     }
   }
   await walk('.output/public')
-  // The sentences of the install words not in use (not their link addresses, which both share).
-  const unused = await readFile(`content/install/${installer === 'on' ? 'coming' : 'ready'}.yml`, 'utf8')
-  const banned = [...unused.matchAll(/^\s*\w+:\s*(.+)$/gm)]
+  // The sentences of the install words not in use (not their link addresses, which they share,
+  // nor a sentence the words in use say too).
+  const sentences = text => [...text.matchAll(/^[\s-]*\w+:\s*(.+)$/gm)]
     .map(m => m[1].trim().replace(/^["']|["']$/g, ''))
     .filter(v => v.length > 20 && !v.startsWith('/'))
+  const used = new Set(sentences(await readFile(`content/install/${inUse}.yml`, 'utf8')))
+  const banned = []
+  for (const other of ['coming', 'ready', 'ready-everywhere'].filter(f => f !== inUse)) {
+    banned.push(...sentences(await readFile(`content/install/${other}.yml`, 'utf8')).filter(v => !used.has(v)))
+  }
   if (installer === 'off') banned.push('/install.sh', 'curl -fsSL')
+  if (!everywhere) banned.push('/install.ps1', 'irm https://zerohead.app')
   for (const p of files) {
     const name = p.replace('.output/public/', '')
     let text = await readFile(p, 'latin1')
@@ -183,6 +197,13 @@ const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
     if (!served) fail('installer on: the build does not serve /install.sh')
     else if (await readFile('.output/public/install.sh', 'utf8') !== await readFile('public/install.sh', 'utf8')) fail('installer on: /install.sh is not public/install.sh')
     if (!(await readFile('.output/public/docs/get-started/install.html', 'utf8')).includes(COMMAND)) fail('installer on: the Install page has no install command')
+  }
+  const servedPs1 = files.includes('.output/public/install.ps1')
+  if (!everywhere && servedPs1) fail('macOS and Windows off: the build serves /install.ps1')
+  if (everywhere) {
+    if (!servedPs1) fail('macOS and Windows on: the build does not serve /install.ps1')
+    else if (await readFile('.output/public/install.ps1', 'utf8') !== await readFile('public/install.ps1', 'utf8')) fail('macOS and Windows on: /install.ps1 is not public/install.ps1')
+    if (!(await readFile('.output/public/docs/get-started/install.html', 'utf8')).includes(WINDOWS_COMMAND)) fail('macOS and Windows on: the Install page has no Windows command')
   }
 }
 
@@ -356,6 +377,11 @@ for (const scheme of ['dark', 'light']) {
     const script = await page.request.get(url + '/install.sh')
     if (installer === 'on' && script.status() !== 200) fail(`${scheme}: /install.sh answered ${script.status()}`)
     if (installer === 'off' && script.status() !== 404) fail(`${scheme}: /install.sh answered ${script.status()} with the installer off`)
+    // /install.ps1 likewise with the macOS and Windows switch. `irm` reads it as text whatever its
+    // content type (scripts/test-install.ps1 serves it as application/octet-stream).
+    const ps1 = await page.request.get(url + '/install.ps1')
+    if (everywhere && ps1.status() !== 200) fail(`${scheme}: /install.ps1 answered ${ps1.status()}`)
+    if (!everywhere && ps1.status() !== 404) fail(`${scheme}: /install.ps1 answered ${ps1.status()} with macOS and Windows off`)
 
     // Copy button (a code block on Pair a browser, there in both positions).
     await page.goto(url + '/docs/get-started/pair-a-browser', { waitUntil: 'networkidle' })
@@ -501,4 +527,4 @@ if (failures.length) {
   console.error(`\n${new Set(failures).size} failure(s).`)
   process.exit(1)
 }
-console.log(`Browser checks passed (${caseName} build, installer ${installer}): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording, install.sh.`)
+console.log(`Browser checks passed (${caseName} build, installer ${installer}, macOS and Windows ${everywhere ? 'on' : 'off'}): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording, install.sh, install.ps1.`)

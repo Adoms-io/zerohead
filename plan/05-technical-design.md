@@ -75,21 +75,23 @@ Each setting is also a flag of `zerohead` (`--home`, `--bind`, `--port`, and for
 
 **Release and install (Linux).** `scripts/release-linux.sh <folder>` builds a static `x86_64-unknown-linux-musl` program with the app inside and writes the bucket's layout: `releases/<version>/zerohead-<version>-linux-x86_64.tar.gz` (program, `LICENSE`, `README`) and its `.sha256`, and `latest/linux-x86_64` (`version=`, `file=`, `sha256=` lines). `scripts/test-install.sh <folder>` (or `--program <binary>`, which packs one itself; CI's `install-test.yml` does that with a debug build) runs `site/public/install.sh` against it in a temporary home. `serve --no-pairing-code` (hidden) is what the unit runs: no code at start, so none reaches the journal. The service is in `runner::platform::service` (`plan/03`, "The server").
 
-**Signed releases (`plan/10` §3).** `scripts/release-sign.sh <release folder>` (the release workflow's `sign` job, the only holder of the secret `RELEASE_SIGNING_KEY`, an Ed25519 private key in PEM) writes `releases/<version>/zerohead-<version>-linux-x86_64.tar.gz.signed`, seven lines, each ended by `\n`:
+**Release and install (macOS and Windows, `plan/19`).** `scripts/release-macos.sh` (on Apple Silicon) and `scripts/release-windows.sh` (Git Bash on Windows x64, a static C runtime) write the same layout for `macos-aarch64` (`.tar.gz`) and `windows-x86_64` (`.zip`, holding `zerohead-<version>-windows-x86_64/zerohead.exe`). Each archive holds one folder `zerohead-<version>-<platform>/` with the program, `LICENSE` and `README`, and nothing else. `.github/workflows/release-build.yml` builds the three; `release.yml` calls it, then signs and uploads only when all three built. `scripts/test-install.sh` also runs on macOS; `scripts/test-install.ps1 -Program <zerohead.exe>` runs `site/public/install.ps1` the same way on Windows.
+
+**Signed releases (`plan/10` §3).** `scripts/release-sign.sh <release folder>` (the release workflow's `sign` job, the only holder of the secret `RELEASE_SIGNING_KEY`, an Ed25519 private key in PEM) writes `releases/<version>/zerohead-<version>-<platform>.<ext>.signed` for each platform (`linux-x86_64` and `macos-aarch64` with `tar.gz`, `windows-x86_64` with `zip`), seven lines, each ended by `\n`:
 
 ```text
 zerohead release
 key=<16 lowercase hex characters>
-platform=linux-x86_64
+platform=<platform>
 version=<version>
-file=zerohead-<version>-linux-x86_64.tar.gz
+file=zerohead-<version>-<platform>.<ext>
 sha256=<the archive's SHA-256, 64 lowercase hex characters>
 signature=<standard base64, with padding, of the 64-byte signature>
 ```
 
 - **The bytes signed** are the statement from its first byte (`zerohead release\n`) up to and including the `\n` that ends the `sha256=` line: six lines, UTF-8, `\n` line ends, no trailing spaces, no byte of the `signature=` line. The signature is plain Ed25519 over those bytes (`openssl pkeyutl -sign -rawin`), not over a hash of them.
 - **`key=`** is the first 16 lowercase hex characters of the SHA-256 of the raw 32-byte Ed25519 public key (the last 32 bytes of its DER `-pubout` form). A program holding up to two built-in public keys finds the one a statement names by this value, then verifies with it.
-- The script signs nothing unless the folder agrees with itself: `latest/linux-x86_64`, the archive, its `.sha256`, a version of three numbers and a file named `zerohead-<version>-linux-x86_64.tar.gz`. With no key, an empty key or a key that is not Ed25519 it exits non-zero and writes no `.signed` file. `scripts/release-upload.sh` uploads `.sha256`, `.signed`, the archive and `latest/`, in that order, and never replaces a published file; a release made before signing has no `.signed` file and gets none later. `scripts/test-release-sign.sh` makes a key when it runs and verifies the statement with `openssl`.
+- The script signs nothing unless the folder agrees with itself, for every platform it is given (by default every one its `latest/` has; the release workflow names all three): `latest/<platform>`, the archive, its `.sha256`, a version of three numbers, the same for every platform, and a file named `zerohead-<version>-<platform>.<ext>`. If one platform fails, no `.signed` file is written for any. With no key, an empty key or a key that is not Ed25519 it exits non-zero and writes no `.signed` file. `scripts/release-upload.sh` checks every platform first (and that no `latest/<platform>` in the bucket is later), then uploads each platform's `.sha256`, `.signed` and archive, in that order, and only then every `latest/<platform>`; it never replaces a published file; a release made before signing has no `.signed` file and gets none later. `scripts/test-release-sign.sh` makes a key when it runs and verifies the statement with `openssl`.
 
 **The update command (`plan/10` §4 and §6, milestone 3).** `zerohead update` works on the data directory and the program's own file, with no server (like `zerohead harness`). Every form needs the `updater` feature, which only `scripts/release-linux.sh` turns on; a build from source says "This zerohead was built from source. Update it with git pull and cargo build." and changes nothing (no database is made).
 

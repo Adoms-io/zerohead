@@ -4,3 +4,11 @@
 # answers), then build and deploy. installer.ts reads this line; content.config.ts and
 # nuxt.config.ts use it.
 ready: true
+# The macOS and Windows switch (needs ready: true). While it is false, the site offers the Linux
+# command only (content/install/ready.yml, docs/1.get-started/1.install.md) and the build does not
+# serve /install.ps1. Set it to true only when a release with all three platforms is in the
+# download bucket (https://zerohead.app/download/latest/macos-aarch64 and latest/windows-x86_64
+# answer), then build and deploy: the site then gives the macOS and Windows commands too
+# (content/install/ready-everywhere.yml, docs/1.get-started/1.install-everywhere.md) and serves
+# /install.ps1.
+macos_windows: false

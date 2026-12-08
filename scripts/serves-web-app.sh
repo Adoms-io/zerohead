@@ -5,8 +5,9 @@
 #   scripts/serves-web-app.sh <program>
 #
 # It starts the program on a data folder and a free port of its own (never 4747), asks for the
-# page and for one of the page's scripts, and stops the program. `scripts/release-linux.sh` runs
-# it on the release program before packing it, so a release without the web app is never made.
+# page and for one of the page's scripts, and stops the program. `scripts/release-linux.sh`,
+# `release-macos.sh` and `release-windows.sh` (in Git Bash) run it on the release program before
+# packing it, so a release without the web app is never made.
 set -euo pipefail
 
 bin="$(realpath "${1:?usage: scripts/serves-web-app.sh <program>}")"
@@ -21,7 +22,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# python3, or python where there is no python3 (a GitHub Windows runner).
+free_port() {
+  local code='import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+  python3 -c "$code" 2>/dev/null || python -c "$code"
+}
 port="$(free_port)"
 while [ "$port" = 4747 ]; do port="$(free_port)"; done
 url="http://127.0.0.1:$port"

@@ -8,6 +8,20 @@ service, and the same signed updates.
 > installers wait (§2); Apple Silicon only for now; the owner installs on the Mac after the release,
 > and the Windows PC is tried from WSL (§7); agents on a Windows install run natively without a
 > sandbox, and a WSL install is the Linux one (§6).
+>
+> **Milestones 4 and 5 built 2026-12-08 (release and install, build 108; the service is build 107):**
+> `scripts/release-macos.sh` and `scripts/release-windows.sh` (Git Bash, Windows' own `tar.exe`
+> for the `.zip`, `+crt-static` checked in the import table), a reusable `release-build.yml` that is
+> also the dry run (Actions, "Release build": builds and checks all three, keeps them a week,
+> publishes nothing), `release.yml` signing and uploading the three all or nothing (one `.signed`
+> each; every `latest/<platform>` only after every archive), the download Worker's `.zip`,
+> `install.sh`'s macOS branch (an Intel Mac under Rosetta gets the Apple Silicon program, a plain
+> Intel Mac one sentence), `install.ps1` (no `param` block, so a download cut short runs nothing;
+> `-Uninstall` read from the arguments; the exit code in `$LASTEXITCODE`, never `exit`, so `iex`
+> never closes the window), `scripts/test-install.ps1` (run on the owner's PC with a stand-in
+> program, 42 checks, `HKCU\Environment` proved unchanged), and the site's second switch
+> `macos_windows` (off: the words and `/install.ps1` wait for the first release with all three
+> archives). The release jobs and the macOS install test have not run on GitHub yet.
 
 ## 1. What there is today
 
