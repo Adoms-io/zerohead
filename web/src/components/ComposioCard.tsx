@@ -162,7 +162,7 @@ export function ComposioCard() {
           <Field
             label="Composio API key"
             htmlFor="composio-api-key"
-            hint="The project API key, which starts with ak_ (in Composio: Settings, Project Settings, API Keys). Typed once, verified with Composio, then sealed on this computer and never shown again."
+            hint="The project API key, which starts with ak_ (in Composio: open your project, then Settings, API Keys). Typed once, verified with Composio, then sealed on this computer and never shown again."
           >
             <Input
               id="composio-api-key"

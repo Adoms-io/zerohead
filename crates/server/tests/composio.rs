@@ -205,7 +205,7 @@ async fn a_connect_or_user_key_is_refused_with_where_to_find_the_project_key() {
             .await
             .unwrap_err();
         assert!(err.message.contains("ak_"), "{}", err.message);
-        assert!(err.message.contains("Project Settings"), "{}", err.message);
+        assert!(err.message.contains("API Keys"), "{}", err.message);
         assert!(!err.message.contains(&wrong));
         assert_eq!(
             rig.standin.requests_count(),

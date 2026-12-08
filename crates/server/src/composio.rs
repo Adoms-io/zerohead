@@ -293,7 +293,7 @@ async fn set_key(
     if let Some(kind) = kind {
         return Err(RpcError::invalid(format!(
             "That is {kind}. zerohead needs the project's API key, which starts with ak_: \
-             in Composio, open Settings → Project Settings and copy it from API Keys."
+             in Composio, open your project, then its Settings, and copy it from API Keys."
         ))
         .into());
     }
