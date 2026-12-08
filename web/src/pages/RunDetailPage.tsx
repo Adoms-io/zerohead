@@ -1,262 +1,331 @@
-import { useMemo, useState } from "react";
-import { Link, useParams } from "react-router";
-import { ArrowLeft, Bot, CheckSquare, StopCircle } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
+import { AlertTriangle, ArrowLeft } from "lucide-react";
 import {
   useAgent,
+  useApprovals,
   useCancelRun,
+  useConnectors,
   useMarkFailedRunsSeen,
+  useMemoryPages,
+  useProjects,
   useRun,
   useRunLog,
   useTask,
 } from "../api/hooks";
-import { agentDisplayName } from "../lib/team";
 import { useApi } from "../api/provider";
-import { RunStatusBadge } from "../components/Badges";
-import { RunLogView } from "../components/RunLogView";
-import {
-  Button,
-  Card,
-  ErrorState,
-  InlineAlert,
-  LoadingState,
-  OfflineState,
-} from "../components/ui";
+import { hasIndependentAgents } from "../api/serverInfo";
+import { AgentFace } from "../components/AgentFace";
+import { ConfirmSheet } from "../components/ConfirmSheet";
+import { RawLog } from "../components/run/RawLog";
+import { Parts, Story } from "../components/run/Story";
+import { ErrorState, LoadingState, OfflineState } from "../components/ui";
+import { clockTime } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import {
-  formatCostE7,
-  formatDuration,
-  formatTimestamp,
-  formatTokens,
-} from "../lib/format";
+import { agentMemoryBase } from "../lib/memoryScope";
+import { formatMoneyE7 } from "../lib/money";
+import { runFacts, tokenWords } from "../lib/runs";
+import { agentDisplayName } from "../lib/team";
 import { useNow } from "../lib/useNow";
+import { describeRun, rawLines, runLead, runStory, type RunInput } from "../lib/whatHappened";
 
+function Frame({ children }: { children: ReactNode }) {
+  return (
+    <div className="home run-page">
+      <div className="home-body">
+        <div className="col">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+const BACK = (
+  <Link
+    to="/runs"
+    className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+  >
+    <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+    Back to runs
+  </Link>
+);
+
+/** The error's last lines: what the lead of a failed run shows of it. */
+const ERROR_LINES = 12;
+
+/**
+ * One run (plan/17 §5): what matters now under the title, then the run in words (the task page's
+ * passages, for this run alone) or as the raw log, which the address chooses (`?view=raw`). What
+ * only a person looking for a fault needs is under Technical details. Stop asks first; nothing
+ * else here acts, and an approval is answered on the task.
+ */
 export function RunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
+  const [searchParams] = useSearchParams();
   const { activeCompanyId, connection, reconnectNow } = useApi();
 
   const runQuery = useRun(activeCompanyId, runId ?? null);
   const logQuery = useRunLog(activeCompanyId, runId ?? null);
   const cancelRun = useCancelRun();
-  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
 
   const run = runQuery.data;
   const shownRuns = useMemo(() => (run ? [run] : undefined), [run]);
+  // Opening a failed run is what marks it seen.
   useMarkFailedRunsSeen(activeCompanyId, shownRuns);
   const agentQuery = useAgent(activeCompanyId, run?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, run?.task_id ?? null);
+  const approvals = useApprovals(activeCompanyId, "pending").data;
+  const projects = useProjects(activeCompanyId).data;
+  const connectors = useConnectors(activeCompanyId).data;
+  const agent = agentQuery.data;
+  const task = taskQuery.data;
+  // An agent that works on its own reads and writes its own memory (plan/14).
+  const ownAgentId = hasIndependentAgents(connection.server) && agent?.independent ? agent.id : null;
+  const memoryBase = ownAgentId ? agentMemoryBase(ownAgentId) : "/memory";
+  const pages = useMemoryPages(activeCompanyId, undefined, ownAgentId).data;
 
-  const isActive =
-    run?.status === "running" || run?.status === "queued";
-  const now = useNow(Boolean(run && isActive && run.finished_at === null));
+  const live = run?.status === "running" || run?.status === "queued";
+  const now = useNow(Boolean(live), 15_000);
+
+  const agentName = agent ? agentDisplayName(agent) : "An agent";
+  const projectPath = task?.project_id ? (projects?.find((p) => p.id === task.project_id)?.path ?? null) : null;
+  // The request this run ended on, while it waits: the lead, in amber.
+  const asked = run ? (approvals?.find((a) => a.run_id === run.id && a.status === "pending") ?? null) : null;
+
+  const told = useMemo(() => {
+    if (!run) return null;
+    const titles = new Map((pages ?? []).map((p) => [p.path, p.title]));
+    const context = {
+      adapter: agent?.adapter ?? null,
+      connectors: (connectors ?? []).map((c) => ({ slug: c.slug, name: c.name })),
+      pageTitle: (path: string) => titles.get(path),
+      projectPath,
+    };
+    const input: RunInput = { run, agentName, adapter: context.adapter, entries: logQuery.data };
+    const steps = describeRun(logQuery.data, context, {
+      live,
+      keyPrefix: `${run.id}:`,
+      // The request that waits is the lead: it is not said a second time in the list.
+      leaveOut: asked ? ["approval_request"] : [],
+    });
+    const lead = runLead(input, steps, { asked, page: "run" });
+    return {
+      lead,
+      story: runStory(input, steps, { answerIsLead: lead?.kind === "answer", asking: asked !== null }),
+      raw: rawLines(logQuery.data, context, { live }),
+    };
+  }, [run, logQuery.data, agent?.adapter, agentName, connectors, pages, projectPath, asked, live]);
 
   if (runQuery.isLoading) {
-    return <LoadingState label="Loading run…" />;
+    return (
+      <Frame>
+        <LoadingState label="Loading run…" />
+      </Frame>
+    );
   }
 
   if (!run && !runQuery.isError && connection.state !== "connected") {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/runs"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to runs
-        </Link>
-        <OfflineState resource="this run" onReconnect={reconnectNow} />
-      </div>
+      <Frame>
+        <div className="space-y-4">
+          {BACK}
+          <OfflineState resource="this run" onReconnect={reconnectNow} />
+        </div>
+      </Frame>
     );
   }
 
-  if (runQuery.isError || !run || !activeCompanyId) {
+  if (runQuery.isError || !run || !activeCompanyId || !told) {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/runs"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to runs
-        </Link>
-        <ErrorState
-          title="Could not load run"
-          message={formatErrorMessage(runQuery.error, "This run may not exist.")}
-          onRetry={() => void runQuery.refetch()}
-        />
-      </div>
+      <Frame>
+        <div className="space-y-4">
+          {BACK}
+          <ErrorState
+            title="Could not load run"
+            message={formatErrorMessage(runQuery.error, "This run may not exist.")}
+            onRetry={() => void runQuery.refetch()}
+          />
+        </div>
+      </Frame>
     );
   }
 
-  // The server only cancels actively running runs (not queued runs)
-  const canCancel = run.status === "running";
-  const isStreaming = run.status === "running" || run.status === "queued";
-  const tokens = formatTokens(run.input_tokens, run.output_tokens);
-  const cost = formatCostE7(run.cost_e7);
-  const estimatedCost = formatCostE7(run.estimated_cost_e7 ?? null);
-  const agent = agentQuery.data;
-  const task = taskQuery.data;
-
-  async function handleCancel() {
-    if (!activeCompanyId || !run) return;
-    setCancelError(null);
-    try {
-      await cancelRun.mutateAsync({
-        company_id: activeCompanyId,
-        run_id: run.id,
-      });
-    } catch (err) {
-      setCancelError(formatErrorMessage(err, "Could not cancel the run."));
-    }
-  }
+  const companyId = activeCompanyId;
+  const { lead, story, raw } = told;
+  const view = searchParams.get("view") === "raw" ? "raw" : "words";
+  const started = run.started_at ?? run.created_at;
+  const facts = runFacts(run, now, { asked: asked !== null });
+  const ended = !live;
+  const tokens = ended ? tokenWords(run.input_tokens, run.output_tokens) : null;
+  // What a run costs is known when it ends. An unknown price is never said as $0.
+  const cost = !ended
+    ? null
+    : run.cost_e7 != null
+      ? formatMoneyE7(run.cost_e7)
+      : run.estimated_cost_e7 != null
+        ? `Estimated ${formatMoneyE7(run.estimated_cost_e7)}`
+        : tokens
+          ? "No price reported"
+          : null;
+  const taskHref = run.task_id ? `/tasks/${run.task_id}` : null;
+  const session = raw.tech.session ?? run.session_id;
+  const process = [raw.tech.pid !== null ? `pid ${raw.tech.pid}` : null, run.exit_code !== null ? `exit ${run.exit_code}` : null]
+    .filter(Boolean)
+    .join(", ");
+  const windows = raw.tech.windows
+    .map(
+      (w) =>
+        `${w.label} ${Math.round(w.used_pct)}% used${w.resets_at !== null ? `, resets ${clockTime(w.resets_at, now)}` : ""}`,
+    )
+    .join(" · ");
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to="/runs"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Runs
-        </Link>
+    <div className="home run-page">
+      <div className="home-body">
+        <div className="col">
+          <header>
+            <p className="crumb">
+              <Link to="/runs">Runs</Link> /{" "}
+              {new Date(started).toLocaleDateString("en-GB", { day: "numeric", month: "long" })},{" "}
+              {new Date(started).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
+            </p>
+            <h1 className="say">{task ? `${agentName} on ${task.title}` : `${agentName}'s run`}</h1>
+            <div className="meta-row">
+              <Link to={`/agents/${run.agent_id}`} className="who">
+                <AgentFace name={agentName} ring={run.status === "running" ? "working" : asked ? "you" : null} small />
+                {agentName}
+              </Link>
+              <span>
+                {facts.live ? null : facts.alert ? (
+                  <AlertTriangle className="alert-icon" aria-hidden="true" />
+                ) : (
+                  <span className="dot" aria-hidden="true" />
+                )}
+                {facts.state}
+              </span>
+              {tokens ? <span>{tokens}</span> : null}
+              {cost ? <span>{cost}</span> : null}
+              {taskHref ? <Link to={taskHref}>Open the task</Link> : null}
+              {/* The computer stops a run that is running, not one that has not started. */}
+              {run.status === "running" ? (
+                <button type="button" className="btn btn-plain meta-end" onClick={() => setStopping(true)}>
+                  Stop
+                </button>
+              ) : null}
+            </div>
+          </header>
 
-        <div className="flex items-center gap-2">
-          <RunStatusBadge status={run.status} />
-          {canCancel ? (
-            <Button
-              size="sm"
-              variant="danger"
-              disabled={cancelRun.isPending}
-              onClick={() => void handleCancel()}
-            >
-              <StopCircle className="h-3.5 w-3.5" aria-hidden="true" />
-              {cancelRun.isPending ? "Cancelling…" : "Cancel run"}
-            </Button>
+          {lead ? (
+            <section className="lead" aria-label="Now">
+              {lead.kind === "live" ? (
+                <p className="lead-now">
+                  <span className="dot" data-tone="alive" aria-hidden="true" />
+                  <Parts parts={lead.step.parts} base={memoryBase} />
+                </p>
+              ) : lead.kind === "asked" ? (
+                <>
+                  <p className="lead-now you-text">
+                    <span className="dot" data-tone="you" aria-hidden="true" />
+                    {lead.text}
+                  </p>
+                  <p className="lead-note">
+                    {/* An approval is decided where its details are: never from a run. */}
+                    <Link to={taskHref ?? `/approvals/${asked?.id ?? ""}`}>
+                      {taskHref ? "Answer on the task" : "Look at the request"}
+                    </Link>
+                  </p>
+                </>
+              ) : lead.kind === "failed" ? (
+                <>
+                  <p className="lead-now">
+                    <AlertTriangle className="alert-icon" aria-hidden="true" />
+                    {lead.text}
+                  </p>
+                  {lead.error.length > 0 ? <pre className="cmd">{lead.error.slice(-ERROR_LINES).join("\n")}</pre> : null}
+                  <p className="lead-note">
+                    {lead.note}
+                    {taskHref ? (
+                      <>
+                        {" "}
+                        <Link to={taskHref}>Write to {agentName} on the task</Link> to have it try again.
+                      </>
+                    ) : null}
+                  </p>
+                </>
+              ) : (
+                <p className="lead-now">{lead.text}</p>
+              )}
+            </section>
           ) : null}
+
+          <nav className="filters" aria-label="Show the run">
+            <Link to={{ search: "" }} className="filter" aria-current={view === "words" ? "true" : undefined}>
+              In words
+            </Link>
+            <Link to={{ search: "?view=raw" }} className="filter" aria-current={view === "raw" ? "true" : undefined}>
+              Raw log
+            </Link>
+          </nav>
+
+          {logQuery.isError ? (
+            <ErrorState
+              message={formatErrorMessage(logQuery.error, "Could not load run log.")}
+              onRetry={() => void logQuery.refetch()}
+            />
+          ) : view === "words" ? (
+            <section aria-label="What happened" className="run-words">
+              {/* Keyed by the run: a fold opened on one run is not open on the next. */}
+              <Story key={run.id} passages={story} now={now} base={memoryBase} />
+            </section>
+          ) : (
+            <RawLog lines={raw.lines} live={live} loading={logQuery.isLoading} agentName={agentName} now={now} />
+          )}
+
+          <details className="tech">
+            <summary>Technical details</summary>
+            <dl>
+              <dt>Run</dt>
+              <dd>{run.id.slice(0, 8)}</dd>
+              {session ? (
+                <>
+                  <dt>Session</dt>
+                  <dd>{session}</dd>
+                </>
+              ) : null}
+              {process ? (
+                <>
+                  <dt>Process</dt>
+                  <dd>{process}</dd>
+                </>
+              ) : null}
+              {windows ? (
+                <>
+                  <dt>Usage window</dt>
+                  <dd>{windows}</dd>
+                </>
+              ) : null}
+              {ended && run.cost_e7 == null && run.estimated_cost_e7 != null ? (
+                <>
+                  <dt>Cost</dt>
+                  <dd>An estimate: the run ended without reporting its usage.</dd>
+                </>
+              ) : null}
+            </dl>
+          </details>
         </div>
       </div>
 
-      {cancelError ? <InlineAlert>{cancelError}</InlineAlert> : null}
-
-      <Card className="space-y-3 p-4">
-        <div className="flex flex-wrap items-center gap-3 text-sm">
-          <Link
-            to={`/agents/${run.agent_id}`}
-            className="inline-flex items-center gap-1.5 font-semibold text-[var(--text)] hover:text-[var(--accent-text)]"
-          >
-            <Bot className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-            {agent ? agentDisplayName(agent) : run.agent_id.slice(0, 8)}
-          </Link>
-
-          {run.task_id ? (
-            <Link
-              to={`/tasks/${run.task_id}`}
-              className="inline-flex min-w-0 items-center gap-1.5 text-[var(--accent-text)] hover:underline break-words"
-            >
-              <CheckSquare className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">
-                {task ? `#${task.number} ${task.title}` : `Task ${run.task_id.slice(0, 8)}`}
-              </span>
-            </Link>
-          ) : (
-            <span className="text-xs text-[var(--text-muted)]">
-              General wakeup (no specific task)
-            </span>
-          )}
-        </div>
-
-        <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-          <div>
-            <dt className="text-[var(--text-muted)]">Started</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {formatTimestamp(run.started_at ?? run.created_at)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-[var(--text-muted)]">Duration</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {formatDuration(run.started_at, run.finished_at, now)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-[var(--text-muted)]">Tokens</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {tokens ?? "—"}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-[var(--text-muted)]">Cost</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {cost ??
-                (estimatedCost ? (
-                  <>
-                    <span>{estimatedCost} (estimate)</span>
-                    <span className="mt-0.5 block font-normal text-[var(--text-muted)]">
-                      Run ended without reporting usage.
-                    </span>
-                  </>
-                ) : tokens ? (
-                  "No price reported"
-                ) : (
-                  "—"
-                ))}
-            </dd>
-          </div>
-        </dl>
-
-        {run.exit_code !== null || run.session_id ? (
-          <div className="flex flex-wrap gap-3 border-t border-[var(--border)] pt-2.5 font-mono text-xs text-[var(--text-muted)]">
-            <span>Run {run.id.slice(0, 8)}</span>
-            {run.exit_code !== null ? <span>exit {run.exit_code}</span> : null}
-            {run.session_id ? (
-              <span className="break-all">session {run.session_id}</span>
-            ) : null}
-          </div>
-        ) : null}
-
-        {run.result_text ? (
-          <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]">
-            <span className="text-xs font-medium text-[var(--text-muted)]">
-              Result:{" "}
-            </span>
-            <span className="whitespace-pre-wrap break-words">
-              {run.result_text}
-            </span>
-          </div>
-        ) : null}
-
-        {run.error ? (
-          <div
-            role="alert"
-            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 font-mono text-xs text-[var(--danger)] break-words"
-          >
-            {run.error}
-          </div>
-        ) : null}
-      </Card>
-
-      <section aria-label="Live log" className="space-y-2">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[var(--text)]">Live log</h2>
-          <span className="text-xs text-[var(--text-muted)] tabular-nums">
-            {(logQuery.data ?? []).length} event
-            {(logQuery.data ?? []).length === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {logQuery.isError ? (
-          <ErrorState
-            message={formatErrorMessage(logQuery.error, "Could not load run log.")}
-            onRetry={() => void logQuery.refetch()}
-          />
-        ) : (
-          <RunLogView
-            entries={logQuery.data ?? []}
-            isRunning={isStreaming}
-            loading={logQuery.isLoading}
-          />
-        )}
-      </section>
+      <ConfirmSheet
+        open={stopping}
+        title={`Stop ${agentName}'s run?`}
+        body="It ends now. What it changed so far stays."
+        action="Stop the run"
+        onConfirm={async () => {
+          await cancelRun.mutateAsync({ company_id: companyId, run_id: run.id });
+          setStopping(false);
+        }}
+        onClose={() => setStopping(false)}
+      />
     </div>
   );
 }

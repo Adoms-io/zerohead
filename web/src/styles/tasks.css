@@ -150,6 +150,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Runs: who on what. The name carries the weight, the task is plain. */
+.task-title[data-by="true"] {
+  font-weight: 400;
+}
+.task-title[data-by="true"] b {
+  font-weight: 650;
+}
+/* When the run started, at the right end of its row. */
+.task-at {
+  flex: none;
+  min-width: 40px;
+  text-align: right;
+  font-size: 13px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
 /* What is happening now, in place of who has the task: a shade stronger than the facts. */
 .task-sub[data-now="true"] {
   color: var(--text-secondary);
@@ -561,4 +577,117 @@ details[open] > summary > .fold-icon {
 }
 .task-page .home-dock {
   padding-top: 10px;
+}
+
+/* ---------- one run (plan/17 §5) ---------- */
+.run-page .who:hover {
+  text-decoration: underline;
+}
+.run-page .meta-row .who {
+  text-decoration: none;
+}
+.run-words {
+  margin-top: 6px;
+}
+/* The raw log: every event, one line each. A call and its result are one line. */
+.rawlog {
+  padding-top: 8px;
+  font: 13px/1.5 var(--font-code);
+  color: var(--text-secondary);
+}
+.ev {
+  display: grid;
+  grid-template-columns: 66px 132px minmax(0, 1fr) auto;
+  column-gap: 12px;
+  padding: 3px 0;
+}
+.ev .t {
+  color: var(--text-muted);
+}
+.ev .n {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ev .s {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ev .o {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.ev .res {
+  grid-column: 3 / -1;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.ev[data-kind="says"] {
+  padding: 7px 0;
+}
+.ev[data-kind="says"] .n {
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.ev[data-kind="says"] .s {
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.rawlog-more {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.tech {
+  margin-top: 22px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.tech > summary {
+  width: max-content;
+  cursor: pointer;
+}
+.tech > summary:hover {
+  color: var(--text-secondary);
+}
+.tech dl {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+}
+.tech dd {
+  font: 12.5px var(--font-code);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 599.98px) {
+  .task-at {
+    display: none;
+  }
+  .ev {
+    grid-template-columns: 62px minmax(0, 1fr);
+    column-gap: 10px;
+  }
+  .ev .s,
+  .ev .o,
+  .ev .res {
+    grid-column: 2;
+  }
+  .tech > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+  .run-page .meta-row a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
 }

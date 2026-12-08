@@ -108,7 +108,7 @@ function runCompanySql(homeDir: string, sql: string): void {
 
 async function runCount(page: Page, vp: Viewport): Promise<number> {
   await openSection(page, vp.isPhone, "Runs");
-  await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
   // Let the list settle before counting.
   await page.waitForTimeout(400);
   return page.locator('main a[href^="/runs/"]').count();
@@ -142,12 +142,11 @@ for (const vp of VIEWPORTS) {
       // 1. A run with a priced usage shows its cost on the run.
       await createTaskForAda(page, vp, "First spending task");
       await openSection(page, vp.isPhone, "Runs");
-      await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator("main a.task-row .task-state", { hasText: /^Finished/ }).first()).toBeVisible({ timeout: 30_000 });
       await page.locator('main a[href^="/runs/"]').first().click();
-      await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
-      const costItem = page.locator("dl div").filter({ hasText: /^Cost/ });
-      await expect(costItem).toContainText("$0.30");
-      await expect(page.locator("dl div").filter({ hasText: /^Tokens/ })).toContainText("10 in / 5 out");
+      const runFacts = page.locator("main .meta-row");
+      await expect(runFacts).toContainText("$0.30");
+      await expect(runFacts).toContainText("10 tokens in, 5 out");
       await assertScreenLayout(page, `${vp.name}-run-cost`, vp);
       await saveScreenshot(page, `${vp.name}-run-cost-light.png`);
 
@@ -449,7 +448,7 @@ for (const vp of VIEWPORTS) {
       await createProjectAndAgent(page, vp, server);
       await createTaskForAda(page, vp, "Report usage");
       await openSection(page, vp.isPhone, "Runs");
-      await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator("main a.task-row .task-state", { hasText: /^Finished/ }).first()).toBeVisible({ timeout: 30_000 });
 
       // Subscription usage: how full each window is, when it resets, when it was observed.
       await openSpending(page, vp);
@@ -559,12 +558,11 @@ for (const vp of VIEWPORTS) {
       // 1. Run without reported usage: estimate shows on the run detail page.
       await createTaskForAda(page, vp, "Unreported usage task");
       await openSection(page, vp.isPhone, "Runs");
-      await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator("main a.task-row .task-state", { hasText: /^Finished/ }).first()).toBeVisible({ timeout: 30_000 });
       await page.locator('main a[href^="/runs/"]').first().click();
-      await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
-      const costItem = page.locator("dl div").filter({ hasText: /^Cost/ });
-      await expect(costItem).toContainText("$0.50 (estimate)");
-      await expect(costItem).toContainText("Run ended without reporting usage.");
+      await expect(page.locator("main .meta-row")).toContainText("Estimated $0.50");
+      await page.locator("details.tech > summary").click();
+      await expect(page.locator("details.tech")).toContainText("An estimate: the run ended without reporting its usage.");
       await assertScreenLayout(page, `${vp.name}-run-estimate`, vp);
       await saveScreenshot(page, `${vp.name}-run-estimate-light.png`);
 

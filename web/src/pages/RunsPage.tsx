@@ -1,236 +1,232 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router";
-import { Bot, Play, X } from "lucide-react";
-import { useKnownAgents, useRuns, useTasks } from "../api/hooks";
+import { useMemo } from "react";
+import { Link, useSearchParams } from "react-router";
+import { AlertTriangle } from "lucide-react";
+import { useApprovals, useKnownAgents, useProjects, useRuns, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { RunStatusBadge } from "../components/Badges";
-import {
-  Button,
-  EmptyState,
-  ErrorState,
-  LoadingState,
-  OfflineState,
-  PageHeader,
-  Select,
-} from "../components/ui";
+import { hasSeenMark } from "../api/serverInfo";
+import type { AgentId, TaskId } from "../api/types";
+import { AgentFace } from "../components/AgentFace";
+import { LiveStep } from "../components/run/LiveStep";
+import { ErrorState, OfflineState } from "../components/ui";
+import { clockTime } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import {
-  formatCostE7,
-  formatDuration,
-  formatRelativeTime,
-  formatTokens,
-} from "../lib/format";
+import { formatMoneyE7 } from "../lib/money";
+import { RUN_FILTERS, filterRuns, parseRunFilter, runCounts, runState, runSub, runsSentence, type RunFilter } from "../lib/runs";
 import { useNow } from "../lib/useNow";
 
-export function RunsPage() {
-  const { activeCompanyId, connection, reconnectNow } = useApi();
-  const [agentFilter, setAgentFilter] = useState<string>("");
-  const [taskFilter, setTaskFilter] = useState<string>("");
+const EMPTY: Record<RunFilter, string> = {
+  all: "No run matches these filters.",
+  going: "No run is going.",
+  failed: "No run failed.",
+};
 
-  const filter = useMemo(
+/**
+ * Runs (plan/17 §6): the newest 100, each a link to its run that says who worked on what, what
+ * it is doing or how it ended, for how long, what it cost and when it started. Only a run that
+ * is going has its log read. Nothing here acts on a run, and nothing here marks one seen.
+ */
+export function RunsPage() {
+  const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filter = parseRunFilter(searchParams.get("show"));
+  const agentFilter = searchParams.get("agent") ?? "";
+  const taskFilter = searchParams.get("task") ?? "";
+  const hasExtra = Boolean(agentFilter || taskFilter);
+
+  const asked = useMemo(
     () => ({
-      ...(agentFilter ? { agent_id: agentFilter } : {}),
-      ...(taskFilter ? { task_id: taskFilter } : {}),
+      ...(agentFilter ? { agent_id: agentFilter as AgentId } : {}),
+      ...(taskFilter ? { task_id: taskFilter as TaskId } : {}),
       limit: 100,
     }),
     [agentFilter, taskFilter],
   );
+  const runsQuery = useRuns(companyId, asked);
+  // Names on past runs include archived agents.
+  const agents = useKnownAgents(companyId).data ?? [];
+  const tasks = useTasks(companyId).data ?? [];
+  const projects = useProjects(companyId).data ?? [];
+  const approvals = useApprovals(companyId, "pending").data ?? [];
+  const runs = runsQuery.data;
+  const now = useNow((runs ?? []).some((run) => run.status === "running"), 15_000);
+  const seenMark = hasSeenMark(connection.server);
 
-  const runsQuery = useRuns(activeCompanyId, filter);
-  const agentsQuery = useKnownAgents(activeCompanyId);
-  const tasksQuery = useTasks(activeCompanyId);
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const tasksById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const projectPaths = useMemo(() => new Map(projects.map((p) => [p.id as string, p.path])), [projects]);
 
-  const agents = agentsQuery.data ?? [];
-  const tasks = tasksQuery.data ?? [];
-  const runs = runsQuery.data ?? [];
+  const search = (change: Record<string, string>) => {
+    const next = new URLSearchParams(searchParams);
+    for (const [key, value] of Object.entries(change)) {
+      if (value) next.set(key, value);
+      else next.delete(key);
+    }
+    const text = next.toString();
+    return text ? `?${text}` : "";
+  };
 
-  const hasActiveRun = runs.some(
-    (run) => run.status === "running" && run.finished_at === null,
-  );
-  const now = useNow(hasActiveRun);
+  const offline = runs === undefined && !runsQuery.isError && connection.state !== "connected";
+  const sentence = runs ? runsSentence(runs, now, { seenMark }) : null;
+  const counts = runs ? runCounts(runs) : null;
+  const shown = runs ? filterRuns(runs, filter) : [];
 
-  const agentsById = useMemo(
-    () => new Map(agents.map((a) => [a.id, a])),
-    [agents],
-  );
-  const tasksById = useMemo(
-    () => new Map(tasks.map((t) => [t.id, t])),
-    [tasks],
-  );
-
-  const hasFilters = Boolean(agentFilter || taskFilter);
-  const isOfflineUnloaded =
-    runsQuery.data === undefined &&
-    !runsQuery.isError &&
-    connection.state !== "connected";
+  if (!companyId) return null;
 
   return (
-    <div>
-      <PageHeader
-        title="Runs"
-        subtitle={
-          runsQuery.data
-            ? `${runs.length} recent run${runs.length === 1 ? "" : "s"}`
-            : undefined
-        }
-      />
+    <div className="home runs-page">
+      <div className="home-body">
+        <div className="col">
+          <header>
+            <h1 className="say">
+              {sentence ? (
+                <>
+                  {sentence.before}
+                  {sentence.underlined ? <u>{sentence.underlined}</u> : null}
+                  {sentence.after}
+                </>
+              ) : runsQuery.isError ? (
+                "Runs"
+              ) : (
+                "One moment."
+              )}
+            </h1>
+            {sentence ? <p className="sub">{sentence.sub}</p> : null}
+          </header>
 
-      <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div>
-          <label htmlFor="runs-filter-agent" className="sr-only">
-            Filter by agent
-          </label>
-          <Select
-            id="runs-filter-agent"
-            aria-label="Filter by agent"
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-          >
-            <option value="">All agents</option>
-            {agents.map((agent) => (
-              <option key={agent.id} value={agent.id}>
-                {agent.name} — {agent.title}
-              </option>
+          <nav className="filters" aria-label="Show runs">
+            {RUN_FILTERS.map(({ key, label }) => (
+              <Link
+                key={key}
+                to={{ search: search({ show: key === "all" ? "" : key }) }}
+                className="filter"
+                aria-current={filter === key ? "true" : undefined}
+              >
+                {label}
+                {counts ? <span className="filter-count">{counts[key]}</span> : null}
+              </Link>
             ))}
-          </Select>
-        </div>
+          </nav>
 
-        <div>
-          <label htmlFor="runs-filter-task" className="sr-only">
-            Filter by task
-          </label>
-          <Select
-            id="runs-filter-task"
-            aria-label="Filter by task"
-            value={taskFilter}
-            onChange={(e) => setTaskFilter(e.target.value)}
-          >
-            <option value="">All tasks</option>
-            {tasks.map((task) => (
-              <option key={task.id} value={task.id}>
-                #{task.number} {task.title}
-              </option>
-            ))}
-          </Select>
+          <details className="more-filters" open={hasExtra || undefined}>
+            <summary>More filters{hasExtra ? " (on)" : ""}</summary>
+            <div className="more-filters-body">
+              <label>
+                <span>Agent</span>
+                <select
+                  aria-label="Filter by agent"
+                  value={agentFilter}
+                  onChange={(e) => setSearchParams(search({ agent: e.target.value }), { replace: true })}
+                >
+                  <option value="">Any agent</option>
+                  {agents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>
+                      {agent.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Task</span>
+                <select
+                  aria-label="Filter by task"
+                  value={taskFilter}
+                  onChange={(e) => setSearchParams(search({ task: e.target.value }), { replace: true })}
+                >
+                  <option value="">Any task</option>
+                  {tasks.map((task) => (
+                    <option key={task.id} value={task.id}>
+                      {task.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {hasExtra ? (
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => setSearchParams(search({ agent: "", task: "" }), { replace: true })}
+                >
+                  Clear filters
+                </button>
+              ) : null}
+            </div>
+          </details>
+
+          {offline ? (
+            <OfflineState resource="runs" onReconnect={reconnectNow} />
+          ) : runsQuery.isError ? (
+            <ErrorState
+              message={formatErrorMessage(runsQuery.error, "Could not load runs.")}
+              onRetry={() => void runsQuery.refetch()}
+            />
+          ) : runs && runs.length > 0 && shown.length === 0 ? (
+            <p className="home-note" role="status">
+              {EMPTY[filter]}
+            </p>
+          ) : runs && runs.length === 0 && hasExtra ? (
+            <p className="home-note" role="status">
+              {EMPTY.all}
+            </p>
+          ) : (
+            <ul className="task-list">
+              {shown.map((run) => {
+                const agent = agentsById.get(run.agent_id);
+                const name = agent?.name ?? "An agent";
+                const task = run.task_id ? tasksById.get(run.task_id) : undefined;
+                const request = approvals.find((a) => a.run_id === run.id && a.status === "pending") ?? null;
+                const state = runState(run, now, { asked: request !== null, seenMark });
+                const cost =
+                  run.cost_e7 != null
+                    ? formatMoneyE7(run.cost_e7)
+                    : run.estimated_cost_e7 != null
+                      ? `Estimated ${formatMoneyE7(run.estimated_cost_e7)}`
+                      : "";
+                const sub = runSub(run, request);
+                return (
+                  <li key={run.id}>
+                    <Link to={`/runs/${run.id}`} className="task-row">
+                      <AgentFace name={name} ring={state.ring} />
+                      <span className="task-main">
+                        <span className="task-title" data-by="true">
+                          <b>{name}</b>
+                          {task ? ` on ${task.title}` : run.task_id ? " on a task" : ", with no task"}
+                        </span>
+                        {run.status === "running" ? (
+                          <LiveStep
+                            companyId={companyId}
+                            runId={run.id}
+                            adapter={agent?.adapter ?? null}
+                            projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
+                          />
+                        ) : sub ? (
+                          <span className="task-sub" data-now={request ? "true" : undefined} title={sub}>
+                            {sub}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="task-state" data-tone={state.tone === "plain" ? undefined : state.tone}>
+                        {state.alert ? (
+                          <AlertTriangle className="alert-icon" aria-hidden="true" />
+                        ) : (
+                          <span
+                            className="dot"
+                            data-tone={state.tone === "plain" ? undefined : state.tone}
+                            aria-hidden="true"
+                          />
+                        )}
+                        {state.text}
+                      </span>
+                      {/* Always there, so the states line up whether or not a cost is known. */}
+                      <span className="task-cost">{cost}</span>
+                      <span className="task-at">{clockTime(run.started_at ?? run.created_at, now)}</span>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
       </div>
-
-      {hasFilters ? (
-        <div className="mb-3 flex justify-end">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setAgentFilter("");
-              setTaskFilter("");
-            }}
-          >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-            Clear filters
-          </Button>
-        </div>
-      ) : null}
-
-      {runsQuery.isLoading ? (
-        <LoadingState label="Loading runs…" />
-      ) : isOfflineUnloaded ? (
-        <OfflineState resource="runs" onReconnect={reconnectNow} />
-      ) : runsQuery.isError ? (
-        <ErrorState
-          message={formatErrorMessage(runsQuery.error, "Could not load runs.")}
-          onRetry={() => void runsQuery.refetch()}
-        />
-      ) : runs.length === 0 ? (
-        <EmptyState
-          icon={<Play className="h-5 w-5" aria-hidden="true" />}
-          title={hasFilters ? "No matching runs" : "No runs yet"}
-          description={
-            hasFilters
-              ? "No runs match the selected agent or task filter."
-              : "Assign a task to an active agent or click Run now on an agent to start a run."
-          }
-          action={
-            hasFilters ? (
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setAgentFilter("");
-                  setTaskFilter("");
-                }}
-              >
-                Clear filters
-              </Button>
-            ) : (
-              <Link to="/agents">
-                <Button variant="primary">Go to agents</Button>
-              </Link>
-            )
-          }
-        />
-      ) : (
-        <div className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          {runs.map((run) => {
-            const agent = agentsById.get(run.agent_id);
-            const task = run.task_id ? tasksById.get(run.task_id) : null;
-            const tokens = formatTokens(run.input_tokens, run.output_tokens);
-            const cost = formatCostE7(run.cost_e7);
-            const estimatedCost =
-              cost === null ? formatCostE7(run.estimated_cost_e7) : null;
-
-            return (
-              <Link
-                key={run.id}
-                to={`/runs/${run.id}`}
-                className="flex flex-col gap-2 px-3.5 py-3 transition-colors hover:bg-[var(--surface-hover)] sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <RunStatusBadge status={run.status} />
-                    <span className="inline-flex items-center gap-1 text-sm font-medium text-[var(--text)]">
-                      <Bot
-                        className="h-3.5 w-3.5 text-[var(--accent)]"
-                        aria-hidden="true"
-                      />
-                      {agent ? agent.name : run.agent_id.slice(0, 8)}
-                    </span>
-                    <span className="truncate text-sm text-[var(--text-secondary)]">
-                      {task
-                        ? `#${task.number} ${task.title}`
-                        : run.task_id
-                          ? `Task ${run.task_id.slice(0, 8)}`
-                          : "General wakeup"}
-                    </span>
-                  </div>
-                  {run.error ? (
-                    <p className="truncate font-mono text-xs text-[var(--danger)]">
-                      {run.error}
-                    </p>
-                  ) : run.result_text ? (
-                    <p className="truncate text-xs text-[var(--text-muted)]">
-                      {run.result_text}
-                    </p>
-                  ) : null}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)] tabular-nums sm:shrink-0">
-                  <span>{formatDuration(run.started_at, run.finished_at, now)}</span>
-                  {tokens ? <span>{tokens}</span> : null}
-                  {cost ? (
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      {cost}
-                    </span>
-                  ) : estimatedCost ? (
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      {estimatedCost} (estimate)
-                    </span>
-                  ) : null}
-                  <span>{formatRelativeTime(run.started_at ?? run.created_at)}</span>
-                </div>
-              </Link>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }

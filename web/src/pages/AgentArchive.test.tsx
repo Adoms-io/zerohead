@@ -174,7 +174,8 @@ describe("a retired agent's name on past records", () => {
       "runs.log": () => ({ entries: [] }),
       "agents.get": () => ({ agent: BO }),
     });
-    expect(await main().findByText("Bo, deleted")).toBeInTheDocument();
+    expect(await main().findByRole("heading", { level: 1, name: "Bo, deleted's run" })).toBeInTheDocument();
+    expect(main().getByRole("link", { name: "Bo, deleted" })).toHaveAttribute("href", `/agents/${BO.id}`);
   });
 
   it("one approval: a deleted agent's decided approval says Bo, deleted", async () => {

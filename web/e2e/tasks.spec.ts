@@ -100,7 +100,7 @@ for (const size of SIZES) {
     try {
       server = await startZeroheadServer({
         env: {
-          ZEROHEAD_FAKE_LINES: "100",
+          ZEROHEAD_FAKE_LINES: "150",
           ZEROHEAD_FAKE_LINES_PER_SECOND: "2",
           ZEROHEAD_FAKE_APPROVAL_TITLE: "Run the database migration",
           ZEROHEAD_FAKE_APPROVAL_DETAILS:
@@ -228,8 +228,53 @@ for (const size of SIZES) {
       // The raw log is one click away.
       await page.getByRole("link", { name: "Show the raw log" }).click();
       await expect(page).toHaveURL(/\/runs\/[^?]+\?view=raw/);
-      await expect(page.getByText("Run live log", { exact: false }).or(page.getByRole("log"))).toBeVisible();
-      await page.goBack();
+      await expect(page.getByRole("log", { name: "Raw log" })).toBeVisible();
+      await expect(page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "Raw log" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+
+      // ---- One run: the raw log, then the same run in words ----
+      const rawLog = page.getByRole("log", { name: "Raw log" });
+      await expect(rawLog.locator('.ev[data-kind="says"]').first()).toContainText(/busy line \d+/);
+      // The process and the session are not lines of the log.
+      await expect(rawLog).not.toContainText(/\bpid\b|Session /);
+      await expect(main(page).locator("details.tech > summary")).toHaveText("Technical details");
+      await shoot(page, size, "run-raw-running");
+      await page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "In words" }).click();
+      await expect(page).toHaveURL(/\/runs\/[^?]+$/);
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Ada on Fix the login redirect");
+      await expect(page.getByRole("region", { name: "Now" }).locator('.dot[data-tone="alive"]')).toBeVisible();
+      await expect(happened(page)).toContainText("Ada started working.");
+      await expect(page.getByRole("log")).toHaveCount(0);
+      // Stop asks first, and the question starts on Go back: Enter sends nothing.
+      await main(page).getByRole("button", { name: "Stop" }).click();
+      const stopRun = page.getByRole("dialog", { name: "Stop Ada's run?" });
+      await expect(stopRun.getByRole("button", { name: "Go back" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(stopRun).toBeHidden();
+      await expect(main(page).getByRole("button", { name: "Stop" })).toBeVisible();
+      await shoot(page, size, "run-running");
+
+      // ---- Runs: every row a link that says its run ----
+      await main(page).locator(".crumb").getByRole("link", { name: "Runs" }).click();
+      await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
+      const going = main(page).locator("a.task-row", { hasText: "Ada on Fix the login redirect" });
+      await expect(going.locator(".task-state")).toContainText(/^Running, /);
+      await expect(going.locator(".task-sub")).toContainText(/busy line \d+/);
+      await expect(
+        main(page).locator("a.task-row", { hasText: "Bo on Migrate the database" }).locator(".task-sub"),
+      ).toContainText("Asked you to approve: Run the database migration.");
+      await expect(
+        main(page).locator("a.task-row", { hasText: "Cy on Tidy the invoice email" }).locator(".task-state"),
+      ).toContainText(/^Finished, /);
+      // No button on a row: the row is the link.
+      await expect(main(page).locator(".task-list").getByRole("button")).toHaveCount(0);
+      await shoot(page, size, "runs");
+      await main(page).getByRole("navigation", { name: "Show runs" }).getByRole("link", { name: /^Failed/ }).click();
+      await expect(page).toHaveURL(/show=failed/);
+      await expect(main(page).locator("a.task-row")).toHaveCount(1);
+      await expect(main(page).locator("a.task-row .task-state")).toContainText(/^Failed, /);
 
       // ---- Waiting on an approval ----
       await openTask(page, size, "Migrate the database");

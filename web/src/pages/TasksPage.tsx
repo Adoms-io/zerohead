@@ -1,10 +1,11 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
-import { useCreateTask, useKnownAgents, useProjects, useRunLog, useTaskCosts, useTasks } from "../api/hooks";
+import { useCreateTask, useKnownAgents, useProjects, useTaskCosts, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { AdapterKind, CompanyId, RunId, Task, TaskStatus } from "../api/types";
+import type { Task, TaskStatus } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
+import { LiveStep } from "../components/run/LiveStep";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ErrorState, OfflineState } from "../components/ui";
@@ -31,7 +32,6 @@ import {
 } from "../lib/tasks";
 import { useAgentsState } from "../lib/useAgentsState";
 import { useNow } from "../lib/useNow";
-import { latestStep } from "../lib/whatHappened";
 
 const EMPTY_WORDS: Record<TaskFilter, string> = {
   open: "Nothing is open.",
@@ -401,27 +401,5 @@ export function TasksPage() {
         </Sheet>
       ) : null}
     </div>
-  );
-}
-
-/** The second line of a row whose run is going: its live step, in the task page's own words. */
-function LiveStep({
-  companyId,
-  runId,
-  adapter,
-  projectPath,
-  title,
-}: {
-  companyId: CompanyId;
-  runId: RunId;
-  adapter: AdapterKind | null;
-  projectPath: string | null;
-  title: string;
-}) {
-  const log = useRunLog(companyId, runId);
-  return (
-    <span className="task-sub" data-now="true" title={title}>
-      {latestStep(log.data, { adapter, projectPath })}
-    </span>
   );
 }

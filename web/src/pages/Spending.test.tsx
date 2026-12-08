@@ -923,7 +923,7 @@ describe("A run's cost", () => {
       handlers: { "runs.get": () => ({ run: RUN }), "runs.log": () => ({ entries: [] }), "agents.get": () => ({ agent: ADA }) },
     });
     expect(await screen.findByText("No price reported")).toBeInTheDocument();
-    expect(screen.getByText("120 in / 30 out")).toBeInTheDocument();
+    expect(screen.getByText("120 tokens in, 30 out")).toBeInTheDocument();
     expect(screen.queryByText("$0.00")).toBeNull();
   });
 
@@ -957,8 +957,8 @@ describe("A run's cost", () => {
         "agents.get": () => ({ agent: ADA }),
       },
     });
-    expect(await screen.findByText("$0.50 (estimate)")).toBeInTheDocument();
-    expect(screen.getByText("Run ended without reporting usage.")).toBeInTheDocument();
+    expect(await screen.findByText("Estimated $0.50")).toBeInTheDocument();
+    expect(screen.getByText("An estimate: the run ended without reporting its usage.")).toBeInTheDocument();
     await act(async () => undefined);
   });
 });
