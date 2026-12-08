@@ -2,7 +2,7 @@
 
 The full agent form goes. An agent is made by the steps and changed on its own page, one line at a time.
 
-> **Status (2026-12-08): approved by the owner.** The owner, on 2026-12-08, about the form **More settings** and **Edit** opened: "The full form shouldn't exist at all." Shown the list of what only that form did, with one recommended replacement per line (§1), the owner answered: "Follow the recommendations." This plan replaces `plan/13` §5. API level 14 (`paused` on `agents.create`); no migration. The terminal UI keeps its own forms.
+> **Status (2026-12-08): approved by the owner, and built the same day.** The owner, on 2026-12-08, about the form **More settings** and **Edit** opened: "The full form shouldn't exist at all." Shown the list of what only that form did, with one recommended replacement per line (§1), the owner answered: "Follow the recommendations." This plan replaces `plan/13` §5. API level 14 (`paused` on `agents.create`); no migration. The terminal UI keeps its own forms.
 >
 > Decided while building: see §6.
 
@@ -21,7 +21,7 @@ The full agent form goes. An agent is made by the steps and changed on its own p
 
 ## 2. Editing in place on the agent's page
 
-`web/src/pages/AgentDetailPage.tsx` draws the agent's lines with `web/src/components/agent/AgentLines.tsx`. The lines are: name, what it does, reports to, works on its own, runs on, each setting of its tool (`agentSettings.ts`), its environment or headers, memory trust, heartbeat, and instructions.
+`web/src/pages/AgentDetailPage.tsx` draws the agent's lines with `web/src/components/agent/AgentLines.tsx`. The lines are, in the page's order: **Instructions**; under **Settings**, Name, What it does, Reports to, Works on its own, Wakes (the heartbeat), Memory trust, and Budget, which is shown and set on the budgets screen; under **How it runs**, Runs on, Use OpenRouter, each setting of its tool (`agentSettings.ts`) and its Environment or Headers.
 
 - **A line is a button.** Pressing it (or Enter on it) turns it into its field. Enter or a quiet **Save** saves it; Esc or **Cancel** puts it back. Instructions is a long field, so Enter makes a new line there and it has its own **Save** and **Cancel**; it keeps "Written by <name> on <date>".
 - **One line is edited at a time.** While a line is changed and not saved, leaving the page asks the app's "Discard unsaved changes?" (`UnsavedGuard`), and so does opening another line.
@@ -56,10 +56,43 @@ A switch on the last step, off by default, shown at level 14. Under it: "It is m
 
 ## 5. Tests
 
-- Unit: `AgentLines.test.tsx` (each kind of line, secrets, exact params of each save, one call per save, the stale notice, the guard, the tool change question, archived means read only), `NewAgentDialog.test.tsx` (the two cards, the switch and its gate, below level 6, no More settings).
+- Unit: `web/src/pages/AgentSettings.test.tsx` (each kind of line, secrets, exact params of each save, one call per save, the stale notice, the guard, the tool change question, archived means read only), `NewAgentDialog.test.tsx` (the two cards, the switch and its gate, below level 6, no More settings).
 - Server: `crates/server/tests/onboarding.rs` (a paused agent created with `introduce: true` has no run until it is resumed, then exactly one); the store's test that the paused agent, its task and its wakeup are made together.
 - Browser: `web/e2e/agent-settings.spec.ts` is the edit-in-place spec, with pictures in both themes at desktop and phone. The specs that made their agents through the form make them through `rpc` or the steps.
 
 ## 6. Decided while building
 
-(Filled in as the build goes.)
+Nobody was asked; each of these was decided in the build and is listed in its report.
+
+**The steps**
+
+1. **The tool step is always there.** With A program and A web service there is never exactly one choice, so the step is no longer skipped, and the first step's "Runs on Claude Code" line with its limit went: the tool step says both.
+2. **With no tool connected nothing is chosen for the owner.** The step says "Connect one first", and Create (or Next) waits until the owner picks A program or A web service and types its line. The two cards also show while the tools are being checked and when they could not be.
+3. **Below level 4** the computer has no `harness.list`, so every CLI tool is a card, as the full form's list was.
+4. **A program and a web service get the introduction too** (`introduce: true`). The line about the first run says only "Its first task is to read your company's memory and write its own instructions.": whether a script does that is the script's business.
+5. **A program's card says "It runs on this computer as you; it is not sandboxed."** under its hint. A web service's address must start with `http://` or `https://` before Create is offered; the computer still refuses an address with a user name or password.
+6. **The step's line under the title** is "A tool you connected on this computer, or a program or web service of your own." The address hint says "put keys in its headers", since the steps have no headers below it.
+7. **With the switch on there is no "Meet <name>".** Nothing is working yet, so the agent's page opens at once.
+8. **Below level 6** "Meet <name>" says "Give it a task when you are ready." and shows no working face.
+9. **`paused` works without `introduce`:** the agent is simply made paused. In the store it is a field of `NewAgent`, so both ways of making an agent share one insert.
+
+**The agent's page**
+
+10. **Three groups, in this order:** Instructions, Settings, How it runs. One quiet sentence, "Press a line to change it.", and a pencil that shows on the line under the pointer or the focus (always, on a phone).
+11. **The trust line is named "Memory trust"**, not "Memory": the page already has a Memory section for an agent's own memory.
+12. **Status is not a line.** Pause and Resume are the buttons they were.
+13. **A save with nothing changed sends nothing** and closes the line.
+14. **Reports to, for an agent that works on its own, also sends `independent: false`** in the same call and says so under the field ("Sol stops working on its own when it reports to someone."): the computer refuses a manager for such an agent.
+15. **A setting that is on or off opens as a switch with Save.** It is not flipped by one press: every change on this page is one deliberate save.
+16. **Every setting of the tool is a line**, set or not. One that is not set says so quietly ("Not set", the default's name, "Off").
+17. **The tool's notes** are under a closed "How Claude Code runs", so the page at rest is lines alone.
+18. **Runs on:** the question no longer says "Nothing changes until you save", because confirming is the save. **Keep Process** leaves the line open with the choice still made.
+19. **A stale list of secrets cannot be saved** until the saved one is loaded, since saving it would bring back a name another device removed. Any other stale line can still be saved: the notice is there, and the owner's value wins.
+20. **"No saved value to keep":** the line asks the computer for the agent again. A list of secrets then starts over from what is saved; any other line keeps what was typed and can be saved again.
+21. **In Instructions, Ctrl+Enter or Cmd+Enter saves**; Enter alone is a new line.
+
+**The rest**
+
+22. **The terminal UI is unchanged.** Its two `agents.create` calls send no `paused`; it has no switch.
+23. **Browser tests** that only need an agent make it through the protocol (`createAgent` in `web/e2e/helpers.ts`: Claude Code with the fake agent as its command). `agent-settings.spec.ts` makes its program through the steps, with Wait before its first run, sets its environment on its page and then resumes it.
+24. **Deleted with the form:** `AgentSettingsView.tsx` (the lines show the settings), `rowsFromConfig` and the page's `.fact*` rules, none of which anything else used, and `openOtherSettings` in the browser tests' helpers.
