@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-agents-state="working">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zerohead: how running work looks (plan 17 mockup)</title>
+<!-- Colours, fonts, corners and spacing come only from the design package. Nothing is loaded
+     from another address. Open this file from the repository so the two links resolve. -->
+<link rel="stylesheet" href="../../design/fonts.css">
+<link rel="stylesheet" href="../../design/tokens.css">
+<style>
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0}
+body{padding:16px;background:var(--side);color:var(--text);font-family:var(--font-body)}
+
+/* ---------- mockup controls (not part of the app) ---------- */
+.ctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;margin:0 0 12px;font-size:13px;color:var(--text-muted)}
+.ctl-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.seg{display:inline-flex;max-width:100%;border:1px solid var(--line);border-radius:var(--rounded-card);overflow:hidden}
+.seg button{appearance:none;border:0;background:transparent;color:var(--text-muted);font:inherit;padding:6px 11px;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button:hover{color:var(--text)}
+.seg button[aria-pressed="true"]{background:var(--current);color:var(--text)}
+.seg button:focus-visible{outline:2px solid var(--text);outline-offset:-2px}
+.ctl-group[data-only]{display:none}
+body[data-screen="task"] .ctl-group[data-only="task"],
+body[data-screen="run"] .ctl-group[data-only="run"]{display:flex}
+
+/* ---------- the app ---------- */
+.screen{
+  position:relative;isolation:isolate;overflow:hidden;
+  display:grid;grid-template-columns:var(--sidebar-width) minmax(0,1fr);
+  height:800px;border-radius:var(--rounded-input);
+  background:var(--page);color:var(--text);
+  font-size:14.5px;line-height:1.5;font-variant-numeric:tabular-nums;
+}
+.screen a{color:inherit;text-decoration:none}
+.screen :focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:6px}
+:where(.screen p,.screen h1,.screen h2,.screen ul,.screen ol,.screen pre,.screen dl,.screen dd){margin:0;padding:0}
+:where(.screen ul,.screen ol){list-style:none}
+svg.i{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.sprite{display:none}
+
+/* one block of content per state: only on plain wrappers */
+[data-for]{display:none}
+.screen[data-state="running"] [data-for~="running"],
+.screen[data-state="waiting"] [data-for~="waiting"],
+.screen[data-state="finished"] [data-for~="finished"],
+.screen[data-state="failed"] [data-for~="failed"]{display:revert}
+/* a failed run the owner has opened is no longer "unseen" */
+.screen[data-seen="1"] [data-unseen]{display:none}
+.screen:not([data-seen="1"]) [data-seen-only]{display:none}
+
+/* ---------- sidebar ---------- */
+.side{position:relative;display:flex;flex-direction:column;min-width:0;padding:14px 10px 12px;background:var(--side)}
+.runline{position:absolute;top:0;bottom:0;right:0;width:1px;background:var(--line)}
+.screen[data-state="waiting"] .runline,.screen[data-state="failed"]:not([data-seen="1"]) .runline{background:var(--light)}
+.runline::after{content:"";position:absolute;left:-.5px;width:2px;height:84px;top:-84px;border-radius:1px;background:var(--water);opacity:0}
+.screen[data-state="running"] .runline::after,.screen[data-state="waiting"] .runline::after{opacity:1;animation:run 6.5s linear infinite}
+@keyframes run{from{top:-84px}to{top:100%}}
+
+.mark{width:21px;height:21px;flex:none;fill:none;stroke:var(--text);stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.mark .life{stroke:none;fill:var(--text-muted)}
+.screen[data-state="running"] .mark .life,.screen[data-state="waiting"] .mark .life{fill:var(--water)}
+.brand{display:inline-flex;align-items:center;gap:8px;padding:4px 8px;font-family:var(--font-title);font-size:20px;font-weight:500;letter-spacing:-.01em}
+.company{appearance:none;border:0;background:transparent;font:inherit;font-size:13.5px;color:var(--text-secondary);display:flex;align-items:center;gap:8px;width:100%;height:36px;margin-top:4px;padding:0 8px;border-radius:var(--rounded-control);cursor:pointer;text-align:left}
+.company:hover{background:var(--hover);color:var(--text)}
+.company .sq{display:grid;place-items:center;width:20px;height:20px;border-radius:5px;background:var(--raised);font-size:10px;font-weight:700;color:var(--text-secondary)}
+.company svg{margin-left:auto;color:var(--text-muted);width:15px;height:15px}
+
+.nav{margin-top:14px;display:grid;gap:2px}
+.nav-item{display:flex;align-items:center;gap:10px;height:34px;padding:0 8px;border-radius:var(--rounded-control);font-size:14px;color:var(--text-secondary)}
+.nav-item svg{color:var(--text-muted)}
+.nav-item:hover{background:var(--hover);color:var(--text)}
+.nav-item[aria-current]{background:var(--current);color:var(--text);font-weight:600}
+.nav-item[aria-current] svg{color:var(--text)}
+.count{margin-left:auto;font-size:12.5px;font-weight:500;color:var(--text-muted)}
+.count.you{color:var(--light);font-weight:700}
+
+.side-label{margin:22px 8px 6px;font-size:12.5px;font-weight:500;color:var(--text-muted)}
+.agent{display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:var(--rounded-control)}
+.agent:hover{background:var(--hover)}
+.agent-text{min-width:0;display:grid;line-height:1.3}
+.agent-text b{font-size:13.5px;font-weight:600;color:var(--text)}
+.doing{font-size:12.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.doing.you{color:var(--light)}
+
+/* an agent's face carries its state: a water ring while it runs, an amber ring when it waits on the owner */
+.av{position:relative;flex:none;display:grid;place-items:center;width:26px;height:26px;border-radius:var(--rounded-agent);background:var(--raised);font-size:12px;font-weight:700;color:var(--text-secondary)}
+.av.working{color:var(--text);box-shadow:0 0 0 1.5px var(--side),0 0 0 3px var(--water)}
+.av.working::after{content:"";position:absolute;inset:-3px;border-radius:50%;border:1px solid var(--water);animation:ring 2.4s cubic-bezier(.16,1,.3,1) infinite}
+.av.you{color:var(--light);box-shadow:0 0 0 1.5px var(--side),0 0 0 3px var(--light)}
+.main .av.working{box-shadow:0 0 0 1.5px var(--page),0 0 0 3px var(--water)}
+.main .av.you{box-shadow:0 0 0 1.5px var(--page),0 0 0 3px var(--light)}
+.av.sm{width:22px;height:22px;font-size:11px}
+@keyframes ring{from{transform:scale(1);opacity:.65}to{transform:scale(1.7);opacity:0}}
+
+.side-foot{margin-top:auto;padding-top:16px;display:grid;gap:2px}
+.quiet-link{padding:3px 8px;font-size:12.5px;color:var(--text-muted);border-radius:6px}
+
+/* ---------- working area ---------- */
+.main{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0}
+.view{display:none;flex:1;flex-direction:column;min-width:0;min-height:0}
+.screen[data-screen="home"] .view[data-view="home"],
+.screen[data-screen="tasks"] .view[data-view="tasks"],
+.screen[data-screen="task"] .view[data-view="task"],
+.screen[data-screen="runs"] .view[data-view="runs"],
+.screen[data-screen="run"] .view[data-view="run"]{display:flex}
+.body{flex:1;min-height:0;overflow:auto;padding:26px 44px 28px}
+.dock{flex:none;padding:10px 44px 22px;background:var(--page)}
+.col{max-width:var(--column-width);margin:0 auto}
+
+.say{font-family:var(--font-title);font-weight:400;font-size:30px;line-height:1.12;letter-spacing:-.015em;padding-top:3px;text-wrap:balance}
+.say u{text-decoration-line:underline;text-decoration-color:var(--light);text-decoration-thickness:2px;text-underline-offset:.17em}
+.sub{margin-top:8px !important;font-size:15.5px;color:var(--text-secondary);text-wrap:pretty}
+
+.slips{margin-top:24px !important;display:grid;gap:8px}
+.slip{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:13px 14px 13px 16px;background:var(--raised);border-radius:var(--rounded-card)}
+.slip-body{flex:1 1 230px;min-width:0}
+.slip-say{font-size:15px;line-height:1.4}
+.slip-say b,.run-title b{font-weight:650}
+.slip-meta{margin-top:2px !important;font-size:13px;line-height:1.4;color:var(--text-secondary)}
+.slip-acts{display:flex;align-items:center;gap:6px;flex:none}
+.slip.tall{align-items:flex-start}
+.slip.tall .slip-acts{padding-top:2px}
+.btn{appearance:none;font:inherit;font-size:13.5px;font-weight:600;line-height:1;height:34px;padding:0 14px;border-radius:var(--rounded-control);cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--text);white-space:nowrap}
+.btn:hover{background:var(--hover)}
+.btn.main-act{background:var(--action);border-color:var(--action);color:var(--action-text)}
+.btn.main-act:hover{background:var(--action-hover);border-color:var(--action-hover)}
+.btn.plain{border-color:transparent;font-weight:500;color:var(--text-secondary);padding:0 9px}
+.btn.plain:hover{color:var(--text)}
+
+.label{margin:26px 0 6px !important;font-size:13px;font-weight:500;color:var(--text-muted)}
+.label.apart{margin-top:var(--space-xl) !important;padding-top:var(--space-md);border-top:1px solid var(--line)}
+
+/* a row of running or finished work: the whole row is the link, no button */
+.run{display:flex;align-items:flex-start;gap:12px;padding:11px 2px;border-top:1px solid var(--line)}
+a.run:hover{background:var(--hover)}
+.run .av{margin-top:3px}
+.run-body{flex:1;min-width:0}
+.run-title{font-size:14.5px;line-height:1.4}
+.run-last{margin-top:1px !important;font-size:13.5px;line-height:1.4;color:var(--text-secondary);text-wrap:pretty}
+.run-time{flex:none;padding-top:2px;font-size:13px;color:var(--text-muted);white-space:nowrap}
+.rows-end{border-bottom:1px solid var(--line)}
+
+.write{display:flex;align-items:center;gap:8px;padding:3px 6px 3px 16px;background:var(--raised);border:1px solid var(--line);border-radius:var(--rounded-input)}
+.write input{flex:1;min-width:0;appearance:none;border:0;background:transparent;color:var(--text);font:inherit;font-size:15.5px;padding:11px 0;outline:0}
+.write input::placeholder{color:var(--text-muted);opacity:1}
+.icon-btn{appearance:none;border:0;background:transparent;color:var(--text-muted);flex:none;width:34px;height:34px;display:inline-grid;place-items:center;border-radius:var(--rounded-control);cursor:pointer}
+.dock-note{margin:0 2px 6px !important;font-size:12.5px;color:var(--text-muted)}
+
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;border:1.5px solid var(--text-muted);vertical-align:1px}
+.dot.alive{border:0;background:var(--water)}
+.dot.you{border:0;background:var(--light)}
+.you-text{color:var(--light)}
+svg.warn{width:15px;height:15px;margin-right:6px;vertical-align:-2px}
+
+/* ---------- one task, one run: the top ---------- */
+.crumb{margin-bottom:4px;font-size:13px;color:var(--text-muted)}
+.crumb a:hover{color:var(--text-secondary)}
+.meta-row{margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;min-height:34px;font-size:13.5px;color:var(--text-secondary)}
+.who{display:inline-flex;align-items:center;gap:8px;color:var(--text);font-weight:600}
+.meta-row .end{margin-left:auto}
+.meta-row a{text-decoration:underline;text-underline-offset:2px}
+
+/* the lead: the one thing that matters now, right under the title */
+.lead{margin-top:14px}
+.lead-now{font-size:17px;line-height:1.45;color:var(--text);text-wrap:pretty}
+.lead-note{margin-top:8px !important;font-size:13.5px;color:var(--text-secondary)}
+.cmd{margin-top:10px;padding:9px 11px;border-radius:6px;background:var(--page);font:13px/1.5 var(--font-code);color:var(--text-secondary);white-space:pre-wrap;overflow-wrap:anywhere}
+.lead .cmd{background:var(--raised)}
+.links{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px 20px;font-size:13px;color:var(--text-muted)}
+.links a:hover{color:var(--text-secondary)}
+
+/* ---------- what happened: the agent's words, and under each what it did ---------- */
+.story{display:grid;gap:15px;padding-top:6px}
+.pass{display:grid;grid-template-columns:40px minmax(0,1fr);column-gap:12px}
+.when{padding-top:2px;font-size:13px;color:var(--text-muted)}
+.said{font-size:14.5px;line-height:1.5;color:var(--text);text-wrap:pretty}
+.said.soft{color:var(--text-secondary)}
+.said b{font-weight:650}
+.did{margin-top:3px;font-size:13.5px;line-height:1.45;color:var(--text-muted)}
+.did a{text-decoration:underline;text-underline-offset:2px}
+.did.bad{color:var(--text-secondary)}
+details.did summary{display:inline-flex;align-items:center;gap:4px;list-style:none;cursor:pointer;border-radius:4px}
+details.did summary::-webkit-details-marker{display:none}
+details.did summary:hover{color:var(--text-secondary)}
+details.did summary svg{width:13px;height:13px;margin-left:-2px;transition:transform var(--motion-fast)}
+details.did[open] summary svg{transform:rotate(90deg)}
+.did ul{margin:4px 0 2px 15px;display:grid;gap:2px}
+.did li{display:flex;gap:10px}
+.did li span{flex:none;width:58px;font-size:12.5px}
+code{font:13px var(--font-code);color:var(--text-secondary)}
+.did code{font-size:12.5px;color:inherit}
+.earlier{font-size:13.5px;color:var(--text-muted)}
+
+/* ---------- lists ---------- */
+.filters{margin-top:18px;display:flex;flex-wrap:wrap;gap:4px}
+.filter{height:30px;display:inline-flex;align-items:center;gap:7px;padding:0 11px;border-radius:var(--rounded-control);font-size:13.5px;color:var(--text-secondary)}
+.filter:hover{background:var(--hover);color:var(--text)}
+.filter[aria-current]{background:var(--current);color:var(--text);font-weight:600}
+.filter span{font-size:12.5px;font-weight:500;color:var(--text-muted)}
+.filter.quiet{color:var(--text-muted)}
+.task-list{margin-top:10px;border-top:1px solid var(--line)}
+.task-row{display:flex;align-items:center;gap:12px;padding:10px 2px;border-bottom:1px solid var(--line)}
+.task-row:hover{background:var(--hover)}
+.task-main{flex:1;min-width:0;display:grid;line-height:1.35}
+.task-title{font-size:14.5px;font-weight:550;color:var(--text)}
+.task-title.by b{font-weight:650}
+.task-title.by{font-weight:400}
+.task-sub{font-size:13px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-sub.now{color:var(--text-secondary)}
+.task-state{flex:none;min-width:150px;font-size:13px;color:var(--text-secondary)}
+.task-cost{flex:none;min-width:58px;white-space:nowrap;text-align:right;font-size:13px;color:var(--text-muted)}
+.task-at{flex:none;min-width:40px;text-align:right;font-size:13px;color:var(--text-muted)}
+
+/* ---------- one run: every event, one line each ---------- */
+.rv{display:none;margin-top:10px}
+.screen[data-rv="words"] .rv[data-rv="words"],.screen[data-rv="raw"] .rv[data-rv="raw"]{display:block}
+.rawlog{padding-top:8px;font:13px/1.5 var(--font-code);color:var(--text-secondary)}
+.ev{display:grid;grid-template-columns:66px 132px minmax(0,1fr) auto;column-gap:12px;padding:3px 0}
+.ev .t{color:var(--text-muted)}
+.ev .n{color:var(--text)}
+.ev .s{overflow-wrap:anywhere}
+.ev .o{color:var(--text-muted);white-space:nowrap}
+.ev .res{grid-column:3/-1;color:var(--text-muted)}
+.ev.says .n{font-family:var(--font-body);font-weight:600;font-size:13.5px}
+.ev.says .s{font-family:var(--font-body);font-size:14px;line-height:1.45;color:var(--text)}
+.ev.says{padding:7px 0}
+details.tech{margin-top:22px;font-size:13px;color:var(--text-muted)}
+details.tech summary{cursor:pointer;width:max-content}
+details.tech summary:hover{color:var(--text-secondary)}
+.tech dl{margin-top:8px;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px}
+.tech dd{font:12.5px var(--font-code);color:var(--text-secondary);overflow-wrap:anywhere}
+
+/* the one choice left to the owner on the task page: the live line above the write box */
+.dock-live{display:none;align-items:center;gap:6px 14px;min-height:34px;margin-bottom:8px;padding:0 2px;font-size:15px}
+.dock-live .end{margin-left:auto}
+.dock-live .for{font-size:13px;color:var(--text-muted)}
+.screen[data-live="dock"][data-state="running"] .dock-live{display:flex}
+.screen[data-live="dock"] .lead[data-for~="running"]{display:none}
+.screen[data-live="dock"] .only-lead{display:none}
+.screen:not([data-live="dock"]) .only-dock{display:none}
+
+.tabs{display:none}
+
+/* narrower windows */
+@media (max-width:900px){
+  .screen{grid-template-columns:206px minmax(0,1fr)}
+  .body{padding:22px 24px 24px}
+  .dock{padding:10px 24px 18px}
+  .say{font-size:27px}
+  .task-state{min-width:120px}
+}
+/* phone: the sidebar becomes a strip of agents, the sections move to a bar at the bottom */
+@media (max-width:600px){
+  .screen{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);padding-bottom:56px}
+  .side{flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px 12px 10px}
+  .company{width:auto;margin:0 0 0 auto}
+  .nav,.side-label,.side-foot{display:none}
+  .side-agents{flex:0 0 100%;margin-top:6px}
+  .agents{display:flex;gap:4px;overflow-x:auto}
+  .agent{padding:6px 10px 6px 6px}
+  .doing{display:none}
+  .runline{top:auto;left:0;width:auto;height:1px}
+  .runline::after{display:none}
+  .body{padding:20px 16px 20px}
+  .dock{padding:8px 16px 14px}
+  .say{font-size:26px}
+  .btn,.filter{height:44px}
+  .icon-btn{width:44px;height:44px}
+  .task-row{min-height:60px}
+  .run{min-height:60px}
+  .task-cost,.task-at{display:none}
+  .task-state{min-width:0}
+  .task-sub{white-space:normal}
+  .pass{grid-template-columns:38px minmax(0,1fr);column-gap:8px}
+  details.did summary{padding:12px 0;margin:-12px 0}
+  .ev{grid-template-columns:62px minmax(0,1fr);column-gap:10px}
+  .ev .s,.ev .o,.ev .res{grid-column:2}
+  .tabs{display:flex;position:absolute;left:0;right:0;bottom:0;height:56px;align-items:center;justify-content:space-around;padding:0 8px;font-size:13.5px;color:var(--text-muted);border-top:1px solid var(--line);background:var(--side)}
+  .tabs a{display:inline-flex;align-items:center;justify-content:center;min-width:56px;height:44px}
+  .tabs a[aria-current]{color:var(--text);font-weight:600}
+  .tabs .count{margin-left:4px}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .runline::after{animation:none !important;opacity:0 !important}
+  .av.working::after{animation:none;opacity:0}
+  details.did summary svg{transition:none}
+}
+
+/* full-window mode for pictures: #full, and #tall for the whole length of a long page */
+html.full body{padding:0}
+html.full .ctl{display:none}
+html.full .screen{border-radius:0;height:100vh}
+html.tall .screen{height:auto;min-height:100vh}
+html.tall .body{overflow:visible}
+</style>
+</head>
+
+<body>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-tasks" viewBox="0 0 24 24"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></symbol>
+  <symbol id="i-team" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+  <symbol id="i-memory" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+  <symbol id="i-switch" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></symbol>
+  <symbol id="i-enter" viewBox="0 0 24 24"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+</svg>
+
+<div class="ctl" role="group" aria-label="Mockup controls, not part of the app">
+  <div class="ctl-group"><span>Screen</span>
+    <div class="seg" data-key="screen">
+      <button type="button" data-v="home">Home</button><button type="button" data-v="tasks">Tasks</button><button type="button" data-v="task">One task</button><button type="button" data-v="runs">Runs</button><button type="button" data-v="run">One run</button>
+    </div>
+  </div>
+  <div class="ctl-group"><span>The work is</span>
+    <div class="seg" data-key="state">
+      <button type="button" data-v="running">Running</button><button type="button" data-v="waiting">Waiting on you</button><button type="button" data-v="finished">Finished</button><button type="button" data-v="failed">Failed</button>
+    </div>
+  </div>
+  <div class="ctl-group"><span>Theme</span>
+    <div class="seg" data-key="theme">
+      <button type="button" data-v="dark">Dark</button><button type="button" data-v="light">Light</button>
+    </div>
+  </div>
+  <div class="ctl-group" data-only="run"><span>Log</span>
+    <div class="seg" data-key="rv">
+      <button type="button" data-v="words">In words</button><button type="button" data-v="raw">Raw log</button>
+    </div>
+  </div>
+  <div class="ctl-group" data-only="task"><span>Live line (the owner's choice)</span>
+    <div class="seg" data-key="live">
+      <button type="button" data-v="lead">Under the title</button><button type="button" data-v="dock">Above the write box</button>
+    </div>
+  </div>
+</div>
+
+<div class="screen" data-state="running" data-screen="task" data-rv="words" data-live="lead">
+
+  <aside class="side" aria-label="Sidebar">
+    <div class="runline" aria-hidden="true"></div>
+    <a class="brand" href="#" aria-label="zerohead"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 19 8.5 7.5l3.5 6 3.5-7.5L22 19"/><circle class="life" cx="12" cy="7.2" r="1.7"/></svg>zerohead</a>
+    <button class="company" type="button"><span class="sq">AR</span>Acme Robotics<svg class="i" aria-hidden="true"><use href="#i-switch"/></svg></button>
+
+    <nav class="nav" aria-label="Main">
+      <a class="nav-item" href="#" data-go="home"><svg class="i" aria-hidden="true"><use href="#i-home"/></svg>Home<span class="count you" data-for="waiting">1</span><span class="count you" data-for="failed" data-unseen>1</span></a>
+      <a class="nav-item" href="#" data-go="tasks"><svg class="i" aria-hidden="true"><use href="#i-tasks"/></svg>Tasks<span class="count" data-for="running waiting failed">3</span><span class="count" data-for="finished">2</span></a>
+      <a class="nav-item" href="#"><svg class="i" aria-hidden="true"><use href="#i-team"/></svg>Team<span class="count">3</span></a>
+      <a class="nav-item" href="#"><svg class="i" aria-hidden="true"><use href="#i-memory"/></svg>Memory<span class="count">4</span></a>
+    </nav>
+
+    <div class="side-agents">
+      <p class="side-label">Agents</p>
+      <div data-for="running"><ul class="agents">
+        <li><a class="agent" href="#"><span class="av working">A</span><span class="agent-text"><b>Ada</b><span class="doing">Fix the login redirect</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av working">B</span><span class="agent-text"><b>Bo</b><span class="doing">Redesign the footer of the invoice email</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
+      </ul></div>
+      <div data-for="waiting"><ul class="agents">
+        <li><a class="agent" href="#"><span class="av you">A</span><span class="agent-text"><b>Ada</b><span class="doing you">Waiting on you</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av working">B</span><span class="agent-text"><b>Bo</b><span class="doing">Redesign the footer of the invoice email</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
+      </ul></div>
+      <div data-for="finished failed"><ul class="agents">
+        <li><a class="agent" href="#"><span class="av">A</span><span class="agent-text"><b>Ada</b><span class="doing">Engineer, idle</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av">B</span><span class="agent-text"><b>Bo</b><span class="doing">Designer, idle</span></span></a></li>
+        <li><a class="agent" href="#"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
+      </ul></div>
+    </div>
+
+    <div class="side-foot">
+      <a class="quiet-link" href="#"><span data-for="running failed">$0.1420 this month</span><span data-for="waiting">$0.4361 this month</span><span data-for="finished">$0.5232 this month</span></a>
+      <a class="nav-item" href="#" data-go="runs" data-more><svg class="i" aria-hidden="true"><use href="#i-more"/></svg>More</a>
+    </div>
+  </aside>
+
+  <div class="main">
+
+    <!-- ================= Home ================= -->
+    <div class="view" data-view="home">
+      <div class="body"><div class="col">
+        <header>
+          <div data-for="running"><h1 class="say">Two agents are at work.</h1><p class="sub">Nothing needs you right now.</p></div>
+          <div data-for="waiting"><h1 class="say"><u>One thing</u> needs you.</h1><p class="sub">Bo keeps working in the meantime.</p></div>
+          <div data-for="finished"><h1 class="say">All quiet.</h1><p class="sub">Nobody is working and nothing needs you.</p></div>
+          <div data-for="failed"><h1 class="say"><u>One thing</u> needs you.</h1><p class="sub">No agent is working right now.</p></div>
+        </header>
+
+        <div data-for="waiting"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say"><b>Ada</b> asks: Run the database migration.</p><p class="slip-meta">Task 4, Fix the login redirect. Asked 2 minutes ago.</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button">Approve</button><button class="btn plain" type="button" data-go="task">Look first</button></div>
+          </li>
+        </ul></div>
+        <div data-for="failed"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say"><b>Ada</b>'s run on Fix the login redirect failed.</p><p class="slip-meta"><span class="you-text">Failed</span> 2 minutes ago. error: could not connect to the test database at localhost:5433</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button" data-go="task">Open</button></div>
+          </li>
+        </ul></div>
+
+        <div data-for="running waiting">
+          <h2 class="label">Running now</h2>
+          <div class="rows-end">
+            <div data-for="running"><a class="run" href="#" data-go="task"><span class="av sm working">A</span><div class="run-body"><p class="run-title"><b>Ada</b> is working on Fix the login redirect</p><p class="run-last">Running the tests.</p></div><span class="run-time">4 min</span></a></div>
+            <a class="run" href="#"><span class="av sm working">B</span><div class="run-body"><p class="run-title"><b>Bo</b> is working on Redesign the footer of the invoice email</p><p class="run-last">Building the project.</p></div><span class="run-time">4 min</span></a>
+          </div>
+        </div>
+
+        <h2 class="label">Finished today</h2>
+        <div class="rows-end">
+          <div data-for="finished"><a class="run" href="#" data-go="task"><span class="av sm">A</span><div class="run-body"><p class="run-title"><b>Ada</b> finished Fix the login redirect</p><p class="run-last">Fixed. An expired session cookie is now cleared before the redirect, and the next parameter is kept. All 14 tests pass.</p></div><span class="run-time">$0.3812 · 09:54</span></a></div>
+          <a class="run" href="#"><span class="av sm">C</span><div class="run-body"><p class="run-title"><b>Cy</b> finished Compare the pricing of three competitors</p><p class="run-last">Wrote the comparison to the memory page Competitor pricing.</p></div><span class="run-time">$0.1420 · 08:15</span></a>
+        </div>
+      </div></div>
+      <div class="dock"><div class="col">
+        <div class="write"><input type="text" placeholder="Write a task for your company" aria-label="Write a task for your company"><button class="icon-btn" type="button" aria-label="Create the task"><svg class="i" aria-hidden="true"><use href="#i-enter"/></svg></button></div>
+      </div></div>
+    </div>
+
+    <!-- ================= Tasks ================= -->
+    <div class="view" data-view="tasks">
+      <div class="body"><div class="col">
+        <header>
+          <div data-for="running"><h1 class="say">Three tasks are open.</h1><p class="sub">Two running.</p></div>
+          <div data-for="waiting"><h1 class="say"><u>One task</u> waits on you.</h1><p class="sub">Three open, one running.</p></div>
+          <div data-for="finished"><h1 class="say">Two tasks are open.</h1><p class="sub">None running.</p></div>
+          <div data-for="failed"><h1 class="say"><u>One task</u> waits on you.</h1><p class="sub">Three open.</p></div>
+        </header>
+        <div class="filters">
+          <span data-for="running waiting failed"><a class="filter" href="#" aria-current="page">Open <span>3</span></a></span><span data-for="finished"><a class="filter" href="#">Open <span>2</span></a></span>
+          <a class="filter" href="#">Waiting on you <span data-for="running finished">0</span><span data-for="waiting failed">1</span></a>
+          <a class="filter" href="#">Finished</a>
+          <span data-for="running waiting failed"><a class="filter" href="#">All</a></span><span data-for="finished"><a class="filter" href="#" aria-current="page">All</a></span>
+          <a class="filter quiet" href="#">More filters</a>
+        </div>
+        <ul class="task-list">
+          <li data-for="running"><a class="task-row" href="#" data-go="task"><span class="av working">A</span><span class="task-main"><span class="task-title">Fix the login redirect</span><span class="task-sub now">Running the tests.</span></span><span class="task-state"><span class="dot alive"></span>Running, 4 min</span><span class="task-cost"></span></a></li>
+          <li data-for="waiting"><a class="task-row" href="#" data-go="task"><span class="av you">A</span><span class="task-main"><span class="task-title">Fix the login redirect</span><span class="task-sub now">Ada asks: Run the database migration.</span></span><span class="task-state you-text"><span class="dot you"></span>Waiting on you</span><span class="task-cost">$0.2941</span></a></li>
+          <li data-for="finished"><a class="task-row" href="#" data-go="task"><span class="av">A</span><span class="task-main"><span class="task-title">Fix the login redirect</span><span class="task-sub">Task 4. Ada, in Website.</span></span><span class="task-state"><span class="dot"></span>Finished 09:54</span><span class="task-cost">$0.3812</span></a></li>
+          <li data-for="failed"><a class="task-row" href="#" data-go="task"><span class="av you">A</span><span class="task-main"><span class="task-title">Fix the login redirect</span><span class="task-sub">Task 4. Ada, in Website.</span></span><span class="task-state you-text"><span class="dot you"></span>Failed</span><span class="task-cost"></span></a></li>
+
+          <li data-for="running waiting"><a class="task-row" href="#"><span class="av working">B</span><span class="task-main"><span class="task-title">Redesign the footer of the invoice email</span><span class="task-sub now">Building the project.</span></span><span class="task-state"><span class="dot alive"></span>Running, 4 min</span><span class="task-cost"></span></a></li>
+          <li data-for="finished failed"><a class="task-row" href="#"><span class="av">?</span><span class="task-main"><span class="task-title">Redesign the footer of the invoice email</span><span class="task-sub">Task 3. Nobody yet, in Website.</span></span><span class="task-state"><span class="dot"></span>Needs an agent</span><span class="task-cost"></span></a></li>
+
+          <li><a class="task-row" href="#"><span class="av">?</span><span class="task-main"><span class="task-title">Write the December changelog</span><span class="task-sub">Task 2. Nobody yet, in Website.</span></span><span class="task-state"><span class="dot"></span>Needs an agent</span><span class="task-cost"></span></a></li>
+          <li data-for="finished"><a class="task-row" href="#"><span class="av">C</span><span class="task-main"><span class="task-title">Compare the pricing of three competitors</span><span class="task-sub">Task 1. Cy.</span></span><span class="task-state"><span class="dot"></span>Finished 08:15</span><span class="task-cost">$0.1420</span></a></li>
+        </ul>
+      </div></div>
+      <div class="dock"><div class="col">
+        <div class="write"><input type="text" placeholder="Write a task for your company" aria-label="Write a task for your company"><button class="icon-btn" type="button" aria-label="Create the task"><svg class="i" aria-hidden="true"><use href="#i-enter"/></svg></button></div>
+      </div></div>
+    </div>
+
+    <!-- ================= One task ================= -->
+    <div class="view" data-view="task">
+      <div class="body"><div class="col">
+        <p class="crumb"><a href="#" data-go="tasks">Tasks</a> / 4</p>
+        <h1 class="say">Fix the login redirect</h1>
+
+        <div data-for="running"><div class="meta-row"><span class="who"><span class="av sm working">A</span>Ada</span><span class="only-lead">4 min</span><span class="only-dock"><span class="dot alive"></span>Running, 4 min</span><span>Website</span><button class="btn plain end only-lead" type="button">Stop</button></div></div>
+        <div data-for="waiting"><div class="meta-row"><span class="who"><span class="av sm you">A</span>Ada</span><span class="you-text"><span class="dot you"></span>Waiting on you</span><span>Website</span><span>$0.2941 so far</span></div></div>
+        <div data-for="finished"><div class="meta-row"><span class="who"><span class="av sm">A</span>Ada</span><span><span class="dot"></span>Finished 09:54, after 5 min</span><span>Website</span><span>$0.3812</span></div></div>
+        <div data-for="failed"><div class="meta-row"><span class="who"><span class="av sm">A</span>Ada</span><span><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Last run failed</span><span>Website</span></div></div>
+
+        <!-- the lead: the one thing that matters now -->
+        <div class="lead" data-for="running"><p class="lead-now"><span class="dot alive"></span>Running the tests.</p></div>
+
+        <div data-for="waiting"><ul class="slips">
+          <li class="slip tall">
+            <div class="slip-body">
+              <p class="slip-say"><b>Ada</b> asks: Run the database migration.</p>
+              <p class="slip-meta">It adds an expiry time to sessions, which is what stops the loop. It changes the production database, so it needs your approval.</p>
+              <pre class="cmd">sqlx migrate run --source migrations/ --database-url $PRODUCTION_DB</pre>
+            </div>
+            <div class="slip-acts"><button class="btn main-act" type="button">Approve</button><button class="btn plain" type="button">Look first</button></div>
+          </li>
+        </ul></div>
+
+        <div class="lead" data-for="finished">
+          <p class="lead-now">Fixed. An expired session cookie is now cleared before the redirect, and the next parameter is kept. All 14 tests pass.</p>
+          <p class="links"><a href="#">3 files changed</a><a href="#">1 memory page written</a><a href="#">Handoff</a></p>
+        </div>
+
+        <div class="lead" data-for="failed">
+          <p class="lead-now"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>The run failed after 3 min. Exited with code 1.</p>
+          <pre class="cmd">error: could not connect to the test database at localhost:5433
+error: process didn't exit successfully</pre>
+          <p class="lead-note">It will not be retried automatically. Write to Ada below to have it try again.</p>
+        </div>
+
+        <h2 class="label">What happened</h2>
+        <div class="story">
+          <div class="pass"><span class="when">09:49</span><div><p class="said"><b>You</b> wrote: The login redirect loops when the session cookie has expired. Fix it and add a test.</p></div></div>
+
+          <div class="pass"><span class="when">09:49</span><div>
+            <p class="said soft"><b>Ada</b> started working.</p>
+            <details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Read the task and the memory page Login flow.</summary>
+              <ul><li><span>09:49:21</span>Read the task.</li><li><span>09:49:26</span><p>Read the memory page <a href="#">Login flow</a>.</p></li></ul>
+            </details>
+          </div></div>
+
+          <div class="pass"><span class="when">09:49</span><div>
+            <p class="said">I will start with the redirect handler and the session code.</p>
+            <details class="did" data-open-when="running"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Read 3 files and searched the code.</summary>
+              <ul>
+                <li><span>09:49:36</span><p>Read <code>src/auth/redirect.rs</code>.</p></li>
+                <li><span>09:49:41</span><p>Read <code>src/auth/session.rs</code>.</p></li>
+                <li><span>09:49:46</span><p>Read <code>src/auth/cookies.rs</code>.</p></li>
+                <li><span>09:49:51</span><p>Searched the code for <code>clear_session</code>.</p></li>
+              </ul>
+            </details>
+          </div></div>
+
+          <div class="pass"><span class="when">09:50</span><div>
+            <p class="said">Found the cause: an expired session cookie is never cleared, so the redirect sends the browser back to /login again and again.</p>
+            <details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files.</summary>
+              <ul><li><span>09:50:01</span><p>Changed <code>src/auth/session.rs</code>.</p></li><li><span>09:50:06</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li></ul>
+            </details>
+            <p class="did bad"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Ran the tests. It did not work.</p>
+          </div></div>
+
+          <!-- running, waiting, finished: the fix goes on -->
+          <div data-for="running waiting finished"><div class="pass"><span class="when">09:51</span><div>
+            <p class="said">One test fails: redirect_keeps_next_param. The next parameter is dropped when the cookie is cleared.</p>
+            <div data-for="running"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files.</summary>
+              <ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li></ul>
+            </details></div>
+            <div data-for="waiting"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files and ran the tests.</summary>
+              <ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li><li><span>09:52:31</span>Ran the tests.</li></ul>
+            </details></div>
+            <div data-for="finished"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files, ran the tests and 1 command, and wrote the memory page Login flow.</summary>
+              <ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li><li><span>09:52:31</span>Ran the tests.</li><li><span>09:53:40</span><p>Ran <code>git status --short</code>.</p></li><li><span>09:53:45</span><p>Wrote the memory page <a href="#">Login flow</a>.</p></li></ul>
+            </details></div>
+          </div></div></div>
+
+          <div data-for="waiting"><div class="pass"><span class="when">09:53</span><div>
+            <p class="said">All 14 tests pass. The fix needs a migration that adds an expiry time to sessions, so I am asking before I run it.</p>
+          </div></div></div>
+          <div data-for="waiting"><div class="pass"><span class="when">09:53</span><div>
+            <p class="said you-text"><span class="dot you"></span>Asked you to approve: Run the database migration. Waiting for you.</p>
+          </div></div></div>
+
+          <div data-for="finished"><div class="pass"><span class="when">09:54</span><div>
+            <p class="said soft">Finished after 5 min. Cost $0.3812.</p>
+          </div></div></div>
+
+          <!-- failed: the run could not go on -->
+          <div data-for="failed"><div class="pass"><span class="when">09:51</span><div>
+            <p class="said">The tests cannot run: the test database is not reachable.</p>
+            <p class="did bad"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Ran <code>docker compose up -d db</code>. It did not work.</p>
+          </div></div></div>
+          <div data-for="failed"><div class="pass"><span class="when">09:52</span><div>
+            <p class="said soft"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Failed after 3 min. Exited with code 1.</p>
+          </div></div></div>
+        </div>
+
+        <div data-for="running waiting failed"><p class="links"><a href="#" data-go="run" data-rv="raw">Show the raw log</a><span data-for="running waiting"><a href="#">3 files changed</a></span><span data-for="failed"><a href="#">2 files changed</a></span><a href="#">1 memory page read</a></p></div>
+        <div data-for="finished"><p class="links"><a href="#" data-go="run" data-rv="raw">Show the raw log</a><a href="#">1 memory page read</a></p></div>
+        <h2 class="label apart">Details</h2>
+      </div></div>
+      <div class="dock"><div class="col">
+        <div class="dock-live"><span><span class="dot alive"></span>Running the tests.</span><span class="for">4 min</span><button class="btn plain end" type="button">Stop</button></div>
+        <p class="dock-note">Sending this wakes Ada.</p>
+        <div class="write"><input type="text" placeholder="Write to Ada about this task" aria-label="Write to Ada about this task"><button class="icon-btn" type="button" aria-label="Send to Ada"><svg class="i" aria-hidden="true"><use href="#i-enter"/></svg></button></div>
+      </div></div>
+    </div>
+
+    <!-- ================= Runs ================= -->
+    <div class="view" data-view="runs">
+      <div class="body"><div class="col">
+        <header>
+          <div data-for="running"><h1 class="say">Two runs are going.</h1><p class="sub">One finished earlier today.</p></div>
+          <div data-for="waiting"><h1 class="say">One run is going.</h1><p class="sub">Two finished today.</p></div>
+          <div data-for="finished"><h1 class="say">No run is going.</h1><p class="sub">Two finished today.</p></div>
+          <div data-for="failed"><h1 class="say"><u>One run</u> failed.</h1><p class="sub">No run is going. One finished today.</p></div>
+        </header>
+        <div class="filters">
+          <a class="filter" href="#" aria-current="page">All <span data-for="running waiting">3</span><span data-for="finished failed">2</span></a>
+          <a class="filter" href="#">Going <span data-for="running">2</span><span data-for="waiting">1</span><span data-for="finished failed">0</span></a>
+          <a class="filter" href="#">Failed <span data-for="running waiting finished">0</span><span data-for="failed">1</span></a>
+          <a class="filter quiet" href="#">More filters</a>
+        </div>
+        <ul class="task-list">
+          <li data-for="running"><a class="task-row" href="#" data-go="run"><span class="av working">A</span><span class="task-main"><span class="task-title by"><b>Ada</b> on Fix the login redirect</span><span class="task-sub now">Running the tests.</span></span><span class="task-state"><span class="dot alive"></span>Running, 4 min</span><span class="task-cost"></span><span class="task-at">09:49</span></a></li>
+          <li data-for="waiting"><a class="task-row" href="#" data-go="run"><span class="av you">A</span><span class="task-main"><span class="task-title by"><b>Ada</b> on Fix the login redirect</span><span class="task-sub now">Asked you to approve: Run the database migration.</span></span><span class="task-state"><span class="dot"></span>Ended, 4 min</span><span class="task-cost">$0.2941</span><span class="task-at">09:49</span></a></li>
+          <li data-for="finished"><a class="task-row" href="#" data-go="run"><span class="av">A</span><span class="task-main"><span class="task-title by"><b>Ada</b> on Fix the login redirect</span><span class="task-sub">Fixed. An expired session cookie is now cleared before the redirect, and the next parameter is kept. All 14 tests pass.</span></span><span class="task-state"><span class="dot"></span>Finished, 5 min</span><span class="task-cost">$0.3812</span><span class="task-at">09:49</span></a></li>
+          <li data-for="failed"><a class="task-row" href="#" data-go="run"><span class="av">A</span><span class="task-main"><span class="task-title by"><b>Ada</b> on Fix the login redirect</span><span class="task-sub">error: could not connect to the test database at localhost:5433</span></span><span class="task-state you-text"><span class="dot you"></span>Failed, 3 min</span><span class="task-cost"></span><span class="task-at">09:49</span></a></li>
+
+          <li data-for="running waiting"><a class="task-row" href="#"><span class="av working">B</span><span class="task-main"><span class="task-title by"><b>Bo</b> on Redesign the footer of the invoice email</span><span class="task-sub now">Building the project.</span></span><span class="task-state"><span class="dot alive"></span>Running, 4 min</span><span class="task-cost"></span><span class="task-at">09:49</span></a></li>
+
+          <li><a class="task-row" href="#"><span class="av">C</span><span class="task-main"><span class="task-title by"><b>Cy</b> on Compare the pricing of three competitors</span><span class="task-sub">Wrote the comparison to the memory page Competitor pricing.</span></span><span class="task-state"><span class="dot"></span>Finished, 3 min</span><span class="task-cost">$0.1420</span><span class="task-at">08:12</span></a></li>
+        </ul>
+      </div></div>
+    </div>
+
+    <!-- ================= One run ================= -->
+    <div class="view" data-view="run">
+      <div class="body"><div class="col">
+        <p class="crumb"><a href="#" data-go="runs">Runs</a> / 8 December, 09:49</p>
+        <h1 class="say">Ada on Fix the login redirect</h1>
+
+        <div data-for="running"><div class="meta-row"><span class="who"><span class="av sm working">A</span>Ada</span><span>4 min</span><a href="#" data-go="task">Open the task</a><button class="btn plain end" type="button">Stop</button></div></div>
+        <div data-for="waiting"><div class="meta-row"><span class="who"><span class="av sm you">A</span>Ada</span><span><span class="dot"></span>Ended 09:53, after 4 min</span><span>48.2k tokens in, 3.1k out</span><span>$0.2941</span></div></div>
+        <div data-for="finished"><div class="meta-row"><span class="who"><span class="av sm">A</span>Ada</span><span><span class="dot"></span>Finished 09:54, after 5 min</span><span>48.2k tokens in, 3.1k out</span><span>$0.3812</span><a href="#" data-go="task">Open the task</a></div></div>
+        <div data-for="failed"><div class="meta-row"><span class="who"><span class="av sm">A</span>Ada</span><span><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Failed 09:52, after 3 min</span><a href="#" data-go="task">Open the task</a></div></div>
+
+        <div class="lead" data-for="running"><p class="lead-now"><span class="dot alive"></span>Running the tests.</p></div>
+        <div class="lead" data-for="waiting">
+          <p class="lead-now you-text"><span class="dot you"></span>It ended by asking you to approve: Run the database migration.</p>
+          <p class="lead-note"><a href="#" data-go="task"><u>Answer on the task</u></a></p>
+        </div>
+        <div class="lead" data-for="finished">
+          <p class="lead-now">Fixed. An expired session cookie is now cleared before the redirect, and the next parameter is kept. All 14 tests pass.</p>
+        </div>
+        <div class="lead" data-for="failed">
+          <p class="lead-now"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>The run failed. Exited with code 1.</p>
+          <pre class="cmd">error: could not connect to the test database at localhost:5433
+error: process didn't exit successfully</pre>
+          <p class="lead-note">It will not be retried automatically. <a href="#" data-go="task"><u>Write to Ada on the task</u></a> to have it try again.</p>
+        </div>
+
+        <div class="filters">
+          <a class="filter" href="#" data-set-rv="words">In words</a>
+          <a class="filter" href="#" data-set-rv="raw">Raw log</a>
+        </div>
+
+        <!-- in words: the same passages as the task page, for this run alone -->
+        <div class="rv" data-rv="words"><div class="story">
+          <div class="pass"><span class="when">09:49</span><div>
+            <p class="said soft"><b>Ada</b> started working.</p>
+            <details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Read the task and the memory page Login flow.</summary>
+              <ul><li><span>09:49:21</span>Read the task.</li><li><span>09:49:26</span><p>Read the memory page <a href="#">Login flow</a>.</p></li></ul>
+            </details>
+          </div></div>
+          <div class="pass"><span class="when">09:49</span><div>
+            <p class="said">I will start with the redirect handler and the session code.</p>
+            <details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Read 3 files and searched the code.</summary>
+              <ul><li><span>09:49:36</span><p>Read <code>src/auth/redirect.rs</code>.</p></li><li><span>09:49:41</span><p>Read <code>src/auth/session.rs</code>.</p></li><li><span>09:49:46</span><p>Read <code>src/auth/cookies.rs</code>.</p></li><li><span>09:49:51</span><p>Searched the code for <code>clear_session</code>.</p></li></ul>
+            </details>
+          </div></div>
+          <div class="pass"><span class="when">09:50</span><div>
+            <p class="said">Found the cause: an expired session cookie is never cleared, so the redirect sends the browser back to /login again and again.</p>
+            <details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files.</summary>
+              <ul><li><span>09:50:01</span><p>Changed <code>src/auth/session.rs</code>.</p></li><li><span>09:50:06</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li></ul>
+            </details>
+            <p class="did bad"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Ran the tests. It did not work.</p>
+          </div></div>
+          <div data-for="running waiting finished"><div class="pass"><span class="when">09:51</span><div>
+            <p class="said">One test fails: redirect_keeps_next_param. The next parameter is dropped when the cookie is cleared.</p>
+            <div data-for="running"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files.</summary><ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li></ul></details></div>
+            <div data-for="waiting"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files and ran the tests.</summary><ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li><li><span>09:52:31</span>Ran the tests.</li></ul></details></div>
+            <div data-for="finished"><details class="did"><summary><svg class="i" aria-hidden="true"><use href="#i-open"/></svg>Changed 2 files, ran the tests and 1 command, and wrote the memory page Login flow.</summary><ul><li><span>09:52:21</span><p>Changed <code>src/auth/redirect.rs</code>.</p></li><li><span>09:52:26</span><p>Changed <code>tests/auth_redirect.rs</code>.</p></li><li><span>09:52:31</span>Ran the tests.</li><li><span>09:53:40</span><p>Ran <code>git status --short</code>.</p></li><li><span>09:53:45</span><p>Wrote the memory page <a href="#">Login flow</a>.</p></li></ul></details></div>
+          </div></div></div>
+          <div data-for="waiting"><div class="pass"><span class="when">09:53</span><div>
+            <p class="said">All 14 tests pass. The fix needs a migration that adds an expiry time to sessions, so I am asking before I run it.</p>
+          </div></div></div>
+          <div data-for="finished"><div class="pass"><span class="when">09:54</span><div><p class="said soft">Finished after 5 min. Cost $0.3812.</p></div></div></div>
+          <div data-for="failed"><div class="pass"><span class="when">09:51</span><div>
+            <p class="said">The tests cannot run: the test database is not reachable.</p>
+            <p class="did bad"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Ran <code>docker compose up -d db</code>. It did not work.</p>
+          </div></div></div>
+          <div data-for="failed"><div class="pass"><span class="when">09:52</span><div><p class="said soft"><svg class="i warn" aria-hidden="true"><use href="#i-warn"/></svg>Failed after 3 min. Exited with code 1.</p></div></div></div>
+        </div></div>
+
+        <!-- raw log: every event, one line each; a call and its result are one line -->
+        <div class="rv" data-rv="raw"><div class="rawlog" role="log" aria-label="Raw log">
+          <div class="ev"><span class="t">09:49:21</span><span class="n">task_get</span><span class="s"></span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:49:26</span><span class="n">memory_read</span><span class="s">product/login-flow.md</span><span class="o"></span></div>
+          <div class="ev says"><span class="t">09:49:31</span><span class="n">Ada</span><span class="s">I will start with the redirect handler and the session code.</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:49:36</span><span class="n">Read</span><span class="s">src/auth/redirect.rs</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:49:41</span><span class="n">Read</span><span class="s">src/auth/session.rs</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:49:46</span><span class="n">Read</span><span class="s">src/auth/cookies.rs</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:49:51</span><span class="n">Grep</span><span class="s">clear_session</span><span class="o"></span></div>
+          <div class="ev says"><span class="t">09:49:56</span><span class="n">Ada</span><span class="s">Found the cause: an expired session cookie is never cleared, so the redirect sends the browser back to /login again and again.</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:50:01</span><span class="n">Edit</span><span class="s">src/auth/session.rs</span><span class="o"></span></div>
+          <div class="ev"><span class="t">09:50:06</span><span class="n">Edit</span><span class="s">src/auth/redirect.rs</span><span class="o"></span></div>
+
+          <div data-for="running waiting finished">
+            <div class="ev"><span class="t">09:50:11</span><span class="n">Bash</span><span class="s">cargo test -p web auth</span><span class="o">failed, 62 s</span><span class="res">test result: FAILED. 13 passed; 1 failed</span></div>
+            <div class="ev says"><span class="t">09:51:14</span><span class="n">Ada</span><span class="s">One test fails: redirect_keeps_next_param. The next parameter is dropped when the cookie is cleared.</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:52:21</span><span class="n">Edit</span><span class="s">src/auth/redirect.rs</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:52:26</span><span class="n">Write</span><span class="s">tests/auth_redirect.rs</span><span class="o"></span></div>
+          </div>
+          <div data-for="running"><div class="ev"><span class="t">09:52:31</span><span class="n">Bash</span><span class="s">cargo test -p web auth</span><span class="o">going, 40 s</span></div></div>
+          <div data-for="waiting finished"><div class="ev"><span class="t">09:52:31</span><span class="n">Bash</span><span class="s">cargo test -p web auth</span><span class="o">64 s</span><span class="res">test result: ok. 14 passed</span></div></div>
+          <div data-for="waiting">
+            <div class="ev says"><span class="t">09:53:36</span><span class="n">Ada</span><span class="s">All 14 tests pass. The fix needs a migration that adds an expiry time to sessions, so I am asking before I run it.</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:53:41</span><span class="n">approval_request</span><span class="s">Run the database migration</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:53:44</span><span class="n">finished</span><span class="s">succeeded, exit 0</span><span class="o"></span></div>
+          </div>
+          <div data-for="finished">
+            <div class="ev"><span class="t">09:53:40</span><span class="n">Bash</span><span class="s">git status --short</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:53:45</span><span class="n">memory_write</span><span class="s">product/login-flow.md</span><span class="o"></span></div>
+            <div class="ev says"><span class="t">09:54:02</span><span class="n">Ada</span><span class="s">Fixed. An expired session cookie is now cleared before the redirect, and the next parameter is kept. All 14 tests pass.</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:54:07</span><span class="n">finished</span><span class="s">succeeded, exit 0</span><span class="o"></span></div>
+          </div>
+          <div data-for="failed">
+            <div class="ev"><span class="t">09:50:11</span><span class="n">Bash</span><span class="s">cargo test -p web auth</span><span class="o">failed, 58 s</span><span class="res">error: could not connect to the test database</span></div>
+            <div class="ev says"><span class="t">09:51:10</span><span class="n">Ada</span><span class="s">The tests cannot run: the test database is not reachable.</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:51:15</span><span class="n">Bash</span><span class="s">docker compose up -d db</span><span class="o">failed, 41 s</span><span class="res">permission denied</span></div>
+            <div class="ev"><span class="t">09:51:56</span><span class="n">stderr</span><span class="s">error: could not connect to the test database at localhost:5433</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:51:56</span><span class="n">stderr</span><span class="s">error: process didn't exit successfully</span><span class="o"></span></div>
+            <div class="ev"><span class="t">09:52:02</span><span class="n">finished</span><span class="s">failed, exit 1</span><span class="o"></span></div>
+          </div>
+        </div></div>
+
+        <details class="tech"><summary>Technical details</summary>
+          <dl>
+            <dt>Run</dt><dd>01a25357</dd>
+            <dt>Session</dt><dd>3f6c1a52-9d0e-4b7a-8c11-5e2f7a90b6d4</dd>
+            <dt>Process</dt><dd>pid 849167<span data-for="waiting finished">, exit 0</span><span data-for="failed">, exit 1</span></dd>
+            <dt>Usage window</dt><dd>five_hour 31% used, resets 11:20 · seven_day 12% used, resets 11 Dec</dd>
+          </dl>
+        </details>
+      </div></div>
+    </div>
+  </div>
+
+  <nav class="tabs" aria-label="Main">
+    <a href="#" data-go="home" data-tab="home">Home<span class="count you" data-for="waiting">1</span><span class="count you" data-for="failed" data-unseen>1</span></a><a href="#" data-go="tasks" data-tab="tasks">Tasks</a><a href="#">Team</a><a href="#">Memory</a><a href="#" data-go="runs" data-tab="more">More</a>
+  </nav>
+</div>
+
+<script>
+(function(){
+  var root=document.documentElement;
+  var screen=document.querySelector('.screen');
+  var now={screen:'task',state:'running',theme:'dark',rv:'words',live:'lead'};
+  // The page tint follows the agents' state, as in the app. A failed run counts as "needs you"
+  // until the owner opens it: on the task and on the run it has been opened.
+  function tint(){
+    var opened=now.state==='failed'&&(now.screen==='task'||now.screen==='run');
+    if(opened)screen.setAttribute('data-seen','1');else screen.removeAttribute('data-seen');
+    var t={running:'working',waiting:'needs',finished:'quiet',failed:opened?'quiet':'needs'}[now.state];
+    root.setAttribute('data-agents-state',t);
+  }
+  function set(key,v){
+    now[key]=v;
+    if(key==='theme')root.setAttribute('data-theme',v);
+    else screen.setAttribute('data-'+key,v);
+    document.body.setAttribute('data-screen',now.screen);
+    document.querySelectorAll('.seg[data-key="'+key+'"] button').forEach(function(b){
+      b.setAttribute('aria-pressed',String(b.getAttribute('data-v')===v));
+    });
+    var section={task:'tasks',run:'more',runs:'more'}[now.screen]||now.screen;
+    document.querySelectorAll('.nav-item').forEach(function(a){
+      var mine=a.hasAttribute('data-more')?'more':a.getAttribute('data-go');
+      if(mine===section)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('.tabs a').forEach(function(a){
+      if(a.getAttribute('data-tab')===section)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('[data-set-rv]').forEach(function(a){
+      if(a.getAttribute('data-set-rv')===now.rv)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('[data-open-when]').forEach(function(d){d.open=d.getAttribute('data-open-when')===now.state;});
+    tint();
+  }
+  document.querySelectorAll('.seg').forEach(function(seg){
+    seg.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(b)set(seg.getAttribute('data-key'),b.getAttribute('data-v'));
+    });
+  });
+  // rows and links really move between the screens
+  screen.addEventListener('click',function(e){
+    var rv=e.target.closest('[data-set-rv]');
+    if(rv){e.preventDefault();set('rv',rv.getAttribute('data-set-rv'));return;}
+    var go=e.target.closest('[data-go]');
+    if(go){e.preventDefault();if(go.getAttribute('data-rv'))set('rv',go.getAttribute('data-rv'));set('screen',go.getAttribute('data-go'));return;}
+    if(e.target.closest('a[href="#"]'))e.preventDefault();
+  });
+  // #full&screen=task&state=waiting&theme=light&rv=raw&live=dock&tall for pictures
+  var opts={};
+  location.hash.slice(1).split('&').forEach(function(p){if(p){var kv=p.split('=');opts[kv[0]]=kv[1]||'1';}});
+  if(opts.full)root.classList.add('full');
+  if(opts.tall)root.classList.add('tall');
+  ['theme','state','rv','live','screen'].forEach(function(k){set(k,opts[k]||now[k]);});
+})();
+</script>
+</body>
+</html>
