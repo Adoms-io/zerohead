@@ -365,20 +365,26 @@ for (const vp of VIEWPORTS) {
       await expect(page.locator(".write")).toHaveCSS("background-color", LIGHT_RAISED);
       await expect(page.locator("#task-detail-title")).toHaveCSS("background-color", LIGHT_RAISED);
 
-      // 7. Visit Run Detail directly from the task's Runs card and verify streamed log
-      await page.locator('main a[href^="/runs/"]').first().click();
-      await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
-      await expect(page.getByText(/Process started/)).toBeVisible();
-      await expect(page.getByText("task_comment", { exact: true })).toBeVisible();
-      await expect(page.getByText("task_comment — ok")).toBeVisible();
-      await expect(page.getByText(/Run finished: succeeded/)).toBeVisible();
+      // 7. Open the run's raw log from the task and verify the stored log: every call on one
+      // line, how the run ended, and the process under Technical details.
+      await page.getByRole("link", { name: "Show the raw log" }).click();
+      const rawLog = page.getByRole("log", { name: "Raw log" });
+      await expect(rawLog).toBeVisible();
+      await expect(rawLog.locator(".ev .n", { hasText: /^task_comment$/ })).toBeVisible();
+      await expect(rawLog.locator('.ev[data-kind="end"]')).toContainText("succeeded, exit 0");
+      await expect(rawLog).not.toContainText(/\bpid\b/);
+      await expect(page.locator("details.tech")).toContainText(/pid \d+, exit 0/);
+      // In words is the same run as the task tells it.
+      await page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "In words" }).click();
+      await expect(page.getByRole("region", { name: "What happened" })).toContainText("started working.");
+      await expect(page.getByRole("log")).toHaveCount(0);
       await assertScreenLayout(page, `${vp.name}-run-detail`, vp);
       await saveScreenshot(page, `${vp.name}-run-detail-light.png`);
 
       // 8. Visit Runs list
       await openSection(page, vp.isPhone, "Runs");
-      await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
-      await expect(page.getByText("Succeeded").first()).toBeVisible();
+      await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
+      await expect(page.locator("main a.task-row .task-state", { hasText: /^Finished/ }).first()).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-runs`, vp);
       await saveScreenshot(page, `${vp.name}-runs-light.png`);
 

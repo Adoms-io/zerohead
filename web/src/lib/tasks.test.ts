@@ -222,14 +222,18 @@ describe("what a task cost", () => {
     expect(taskCostWords({ task_id: "t1", cost_e7: 3_800_000, unpriced: false })).toEqual({
       short: "$0.38",
       long: "$0.38 so far",
+      // A task that is done has cost this, not "so far".
+      total: "$0.38",
     });
     expect(taskCostWords({ task_id: "t1", cost_e7: 3_800_000, unpriced: true })).toEqual({
       short: "$0.38+",
       long: "$0.38 so far, and some usage has no price",
+      total: "$0.38, and some usage has no price",
     });
     expect(taskCostWords({ task_id: "t1", cost_e7: null, unpriced: true })).toEqual({
       short: "No price",
       long: "The cost is not known: its usage has no price",
+      total: "The cost is not known: its usage has no price",
     });
     // A price of exactly nothing is a price.
     expect(taskCostWords({ task_id: "t1", cost_e7: 0, unpriced: false })?.short).toBe("$0.00");

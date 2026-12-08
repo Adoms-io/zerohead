@@ -7,6 +7,7 @@ import {
   useAgents,
   useKnownAgents,
   useApprovals,
+  useCancelRun,
   useConnectors,
   useCreateTask,
   useMarkFailedRunsSeen,
@@ -22,9 +23,11 @@ import {
   useUpdateTask,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, Approval, TaskId } from "../api/types";
+import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { ApproveSheet } from "../components/ApproveSheet";
+import { ConfirmSheet } from "../components/ConfirmSheet";
+import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
 import { TaskCreateForm } from "../components/TaskCreateForm";
@@ -43,7 +46,7 @@ import {
   OfflineState,
   Textarea,
 } from "../components/ui";
-import { asSentence, clockTime } from "../lib/agentsState";
+import { asSentence, clockTime, shortDuration } from "../lib/agentsState";
 import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
@@ -52,9 +55,10 @@ import { taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
-import { whatHappened, type Part, type Step } from "../lib/whatHappened";
+import { spanWords, whatHappened } from "../lib/whatHappened";
 
-/** At most this many of a task's newest runs are read for "What happened"; older ones show only how they began and ended. */
+/** At most this many of a task's newest runs are read for "What happened"; an older one is a line with nothing to open. */
+// ponytail: a task with more runs than the server's page of them shows the newest page only.
 const RUNS_READ = 20;
 
 /** The working area's column, for a task that is loading or cannot be shown. */
@@ -68,67 +72,13 @@ function Frame({ children }: { children: ReactNode }) {
   );
 }
 
-function Parts({ parts, base }: { parts: readonly Part[]; base: string }) {
-  return (
-    <>
-      {parts.map((part, i) => {
-        switch (part.kind) {
-          case "strong":
-            return <b key={i}>{part.text}</b>;
-          case "code":
-            return <code key={i}>{part.text}</code>;
-          case "page":
-            return (
-              <Link key={i} to={memoryPageHref(part.path, base)}>
-                {part.title}
-              </Link>
-            );
-          default:
-            return <span key={i}>{part.text}</span>;
-        }
-      })}
-    </>
-  );
-}
-
-function StepRow({
-  step,
-  now,
-  open,
-  onToggle,
-  base,
-}: {
-  step: Step;
-  now: number;
-  open: boolean;
-  onToggle: () => void;
-  base: string;
-}) {
-  return (
-    <li className="step" data-tone={step.tone}>
-      <span className="when">{step.at === null ? "now" : clockTime(step.at, now)}</span>
-      <span className="step-body">
-        {step.tone === "live" ? <span className="dot" data-tone="alive" aria-hidden="true" /> : null}
-        {step.tone === "you" ? <span className="dot" data-tone="you" aria-hidden="true" /> : null}
-        {step.tone === "failed" ? <AlertTriangle className="alert-icon" aria-hidden="true" /> : null}
-        {step.full && open ? (
-          <span className="step-full">{step.full}</span>
-        ) : (
-          <Parts parts={step.parts} base={base} />
-        )}
-        {step.full ? (
-          <button type="button" className="link-btn" aria-expanded={open} onClick={onToggle}>
-            {open ? "Show less" : "Show all"}
-          </button>
-        ) : null}
-      </span>
-    </li>
-  );
-}
+/** The error's last lines: what the lead of a failed task shows of it. */
+const ERROR_LINES = 12;
 
 /**
- * One task: its title, who has it and in what state, the approval it waits on, what happened in
- * plain sentences (from the runs' structured events), and the box to write to the agent. Every
+ * One task (plan/17 §5.1): its title, the line of facts, the lead (the one thing that matters now:
+ * the request that waits, the live step, the answer, or why it failed), what happened in passages
+ * (from the runs' structured events), and the box to write to the agent. Stop asks first. Every
  * other control of the task lives under Details.
  */
 export function TaskDetailPage() {
@@ -163,6 +113,7 @@ export function TaskDetailPage() {
   const createTask = useCreateTask();
   const addComment = useAddTaskComment();
   const runAgentNow = useRunAgentNow();
+  const cancelRun = useCancelRun();
 
   const task = taskQuery.data;
   const allTasks = allTasksQuery.data ?? [];
@@ -184,8 +135,8 @@ export function TaskDetailPage() {
   const [subtaskOpen, setSubtaskOpen] = useState(false);
   const [approving, setApproving] = useState<Approval | null>(null);
   const [decided, setDecided] = useState<string | null>(null);
-  const [panel, setPanel] = useState<"files" | "pages" | null>(null);
-  const [openSteps, setOpenSteps] = useState<ReadonlySet<string>>(new Set());
+  const [panel, setPanel] = useState<"files" | "pages" | "written" | null>(null);
+  const [stopping, setStopping] = useState<Run | null>(null);
   const [draft, setDraft] = useState("");
   const [dockError, setDockError] = useState<string | null>(null);
   const sending = useRef(false);
@@ -197,7 +148,7 @@ export function TaskDetailPage() {
     setRunNotice(null);
     setDecided(null);
     setPanel(null);
-    setOpenSteps(new Set());
+    setStopping(null);
     setDraft("");
     setDockError(null);
   }, [taskId]);
@@ -234,7 +185,9 @@ export function TaskDetailPage() {
     return whatHappened({
       task,
       comments: commentsQuery.data ?? [],
-      runs: readRuns.map((run, i) => ({
+      // Every run is told; only the newest `RUNS_READ` have a log (`logs` is as long as `readRuns`),
+      // so an older one is its one line with nothing to open.
+      runs: runs.map((run, i) => ({
         run,
         agentName: names(run.agent_id),
         adapter: agentsById.get(run.agent_id)?.adapter ?? null,
@@ -322,11 +275,17 @@ export function TaskDetailPage() {
     now,
   });
 
-  const steps = history?.steps ?? [];
-  const wide = steps.some(
-    (s) => s.at !== null && new Date(s.at).toDateString() !== new Date(now).toDateString(),
-  );
   const latestRun = runs[0] ?? null;
+  /** The run going on now: Stop is offered only while there is one. */
+  const going = runs.find((r) => r.status === "running") ?? null;
+  // The request that waits is the lead, as a slip; otherwise the newest run says what matters now.
+  const lead = pending.length > 0 || history?.lead?.kind === "asked" ? null : (history?.lead ?? null);
+  const done = task.status === "done";
+  // A task that is done says when its last run finished and after how long.
+  const stateText =
+    done && latestRun?.status === "succeeded" && latestRun.finished_at != null
+      ? `Finished ${clockTime(latestRun.finished_at, now)}, after ${spanWords(latestRun.started_at ?? latestRun.created_at, latestRun.finished_at)}`
+      : stateOf.text;
 
   async function patch(changes: TaskPatchFields): Promise<boolean> {
     if (!task) return false;
@@ -412,16 +371,29 @@ export function TaskDetailPage() {
     void send(e);
   }
 
-  const toggleStep = (key: string) =>
-    setOpenSteps((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  const togglePanel = (which: "files" | "pages") => setPanel((p) => (p === which ? null : which));
+  const togglePanel = (which: "files" | "pages" | "written") => setPanel((p) => (p === which ? null : which));
   const files = history?.changedFiles ?? [];
   const pagesRead = history?.pagesRead ?? [];
+  const pagesWritten = history?.pagesWritten ?? [];
+  // The answer has what the run left under it; in every other state those links are under the list.
+  const answered = lead?.kind === "answer";
+  const filesLink =
+    files.length > 0 ? (
+      <button type="button" aria-expanded={panel === "files"} aria-controls="task-files" onClick={() => togglePanel("files")}>
+        {files.length} {files.length === 1 ? "file" : "files"} changed
+      </button>
+    ) : null;
+  const filesPanel =
+    panel === "files" ? (
+      <ul className="raw-panel" id="task-files">
+        {files.map((file) => (
+          <li key={file}>
+            <code>{file}</code>
+          </li>
+        ))}
+      </ul>
+    ) : null;
+  const handoffLink = hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null;
   const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
 
   return (
@@ -433,26 +405,37 @@ export function TaskDetailPage() {
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
             <h1 className="say">{task.title}</h1>
-            <p className="meta-row">
+            <div className="meta-row">
               <span className="who">
                 {assignee ? <AgentFace name={assignee.name} ring={stateOf.ring} small /> : null}
                 {assignee ? assignee.name : "Nobody yet"}
               </span>
-              <span className={stateOf.tone === "you" ? "you-text" : undefined}>
-                {stateOf.alert ? (
-                  <AlertTriangle className="alert-icon" aria-hidden="true" />
-                ) : (
-                  <span
-                    className="dot"
-                    data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
-                    aria-hidden="true"
-                  />
-                )}
-                {stateOf.text}
-              </span>
+              {stateOf.tone === "alive" && going ? (
+                // The lead says it runs, with the water dot; this says for how long.
+                <span>{shortDuration(going.started_at ?? going.created_at, now)}</span>
+              ) : (
+                <span className={stateOf.tone === "you" ? "you-text" : undefined}>
+                  {stateOf.alert ? (
+                    <AlertTriangle className="alert-icon" aria-hidden="true" />
+                  ) : (
+                    <span
+                      className="dot"
+                      data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
+                      aria-hidden="true"
+                    />
+                  )}
+                  {stateText}
+                </span>
+              )}
               {project ? <span>{project.name}</span> : null}
-              {cost ? <span>{cost.long}</span> : null}
-            </p>
+              {/* What a run costs is known when it ends: nothing is said of the cost while one goes. */}
+              {cost && !going ? <span>{done ? cost.total : cost.long}</span> : null}
+              {going ? (
+                <button type="button" className="btn btn-plain meta-end" onClick={() => setStopping(going)}>
+                  Stop
+                </button>
+              ) : null}
+            </div>
             {decided ? (
               <p className="task-note" role="status" data-testid="task-decided">
                 {decided}
@@ -498,39 +481,71 @@ export function TaskDetailPage() {
                 })}
               </ul>
             </section>
+          ) : lead ? (
+            <section className="lead" aria-label="Now">
+              {lead.kind === "live" ? (
+                <p className="lead-now">
+                  <span className="dot" data-tone="alive" aria-hidden="true" />
+                  <Parts parts={lead.step.parts} base={memoryBase} />
+                </p>
+              ) : lead.kind === "failed" ? (
+                <>
+                  <p className="lead-now">
+                    <AlertTriangle className="alert-icon" aria-hidden="true" />
+                    {lead.text}
+                  </p>
+                  {lead.error.length > 0 ? <pre className="cmd">{lead.error.slice(-ERROR_LINES).join("\n")}</pre> : null}
+                  <p className="lead-note">
+                    {lead.note}
+                    {assignee ? ` Write to ${assignee.name} below to have it try again.` : null}
+                  </p>
+                </>
+              ) : (
+                <p className="lead-now">{lead.text}</p>
+              )}
+              {answered && (filesLink || pagesWritten.length > 0 || handoffLink) ? (
+                <>
+                  <div className="raw">
+                    {filesLink}
+                    {pagesWritten.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-expanded={panel === "written"}
+                        aria-controls="task-written"
+                        onClick={() => togglePanel("written")}
+                      >
+                        {pagesWritten.length} memory {pagesWritten.length === 1 ? "page" : "pages"} written
+                      </button>
+                    ) : null}
+                    {handoffLink}
+                  </div>
+                  {filesPanel}
+                  {panel === "written" ? (
+                    <ul className="raw-panel" id="task-written">
+                      {pagesWritten.map((page) => (
+                        <li key={page.path}>
+                          <Link to={memoryPageHref(page.path, memoryBase)}>{page.title}</Link>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </>
+              ) : null}
+            </section>
           ) : null}
 
           <section aria-labelledby="what-happened">
             <h2 className="label" id="what-happened">
               What happened
             </h2>
-            <ol className="steps" data-wide={wide || undefined}>
-              {steps.map((step) => (
-                <StepRow
-                  key={step.key}
-                  step={step}
-                  now={now}
-                  open={openSteps.has(step.key)}
-                  onToggle={() => toggleStep(step.key)}
-                  base={memoryBase}
-                />
-              ))}
-            </ol>
+            {/* Keyed by the task: a fold opened on one task is not open on the next. */}
+            <Story key={task.id} passages={history?.passages ?? []} now={now} base={memoryBase} />
             {!runsQuery.isLoading && runs.length === 0 ? (
               <p className="home-note">No run has worked on this task yet.</p>
             ) : null}
             <div className="raw">
-              {latestRun ? <Link to={`/runs/${latestRun.id}`}>Show the raw log</Link> : null}
-              {files.length > 0 ? (
-                <button
-                  type="button"
-                  aria-expanded={panel === "files"}
-                  aria-controls="task-files"
-                  onClick={() => togglePanel("files")}
-                >
-                  {files.length} {files.length === 1 ? "file" : "files"} changed
-                </button>
-              ) : null}
+              {latestRun ? <Link to={`/runs/${latestRun.id}?view=raw`}>Show the raw log</Link> : null}
+              {answered ? null : filesLink}
               {pagesRead.length > 0 ? (
                 <button
                   type="button"
@@ -541,17 +556,9 @@ export function TaskDetailPage() {
                   {pagesRead.length} memory {pagesRead.length === 1 ? "page" : "pages"} read
                 </button>
               ) : null}
-              {hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null}
+              {answered ? null : handoffLink}
             </div>
-            {panel === "files" ? (
-              <ul className="raw-panel" id="task-files">
-                {files.map((file) => (
-                  <li key={file}>
-                    <code>{file}</code>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
+            {answered ? null : filesPanel}
             {panel === "pages" ? (
               <ul className="raw-panel" id="task-pages">
                 {pagesRead.map((page) => (
@@ -690,6 +697,19 @@ export function TaskDetailPage() {
           </form>
         </div>
       </div>
+
+      <ConfirmSheet
+        open={stopping !== null}
+        title={`Stop ${stopping ? nameOf(stopping.agent_id) : "the agent"}'s run?`}
+        body="It ends now. What it changed so far stays."
+        action="Stop the run"
+        onConfirm={async () => {
+          if (!stopping) return;
+          await cancelRun.mutateAsync({ company_id: companyId, run_id: stopping.id });
+          setStopping(null);
+        }}
+        onClose={() => setStopping(null)}
+      />
 
       {approving ? (
         <ApproveSheet

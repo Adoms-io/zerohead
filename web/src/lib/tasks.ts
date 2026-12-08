@@ -209,6 +209,8 @@ export interface TaskCostWords {
   short: string;
   /** For the task's page, as a sentence part: "$0.38", and what is missing. */
   long: string;
+  /** For a task that is done: the same without "so far". */
+  total: string;
 }
 
 /**
@@ -220,13 +222,16 @@ export function taskCostWords(row: TaskCostRow | undefined): TaskCostWords | nul
   if (!row) return null;
   if (row.cost_e7 === null) {
     return row.unpriced
-      ? { short: "No price", long: "The cost is not known: its usage has no price" }
+      ? (() => {
+          const long = "The cost is not known: its usage has no price";
+          return { short: "No price", long, total: long };
+        })()
       : null;
   }
   const money = formatMoneyE7(row.cost_e7);
   return row.unpriced
-    ? { short: `${money}+`, long: `${money} so far, and some usage has no price` }
-    : { short: money, long: `${money} so far` };
+    ? { short: `${money}+`, long: `${money} so far, and some usage has no price`, total: `${money}, and some usage has no price` }
+    : { short: money, long: `${money} so far`, total: money };
 }
 
 // ---- The sentence that titles the list --------------------------------------------

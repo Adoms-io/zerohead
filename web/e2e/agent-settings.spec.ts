@@ -286,9 +286,9 @@ for (const vp of VIEWPORTS) {
         await expect(taskDialog).toBeHidden();
       }
       await openSection(page, vp.isPhone, "Runs");
-      await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
+      await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
       // Proc's introduction, and the three tasks.
-      await expect(page.getByText("Succeeded")).toHaveCount(4, { timeout: 30_000 });
+      await expect(page.locator("main a.task-row .task-state", { hasText: /^Finished/ })).toHaveCount(4, { timeout: 30_000 });
       expect(httpAgent.requests).toHaveLength(1);
       expect(httpAgent.requests[0]!.authorization).toBe(HEADER_SECRET);
       // The fake agent's task completes through zerohead's own tools; the HTTP agent only

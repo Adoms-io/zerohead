@@ -63,7 +63,7 @@ describe("the seen mark", () => {
         { method: "runs.mark_seen", params: { company_id: "comp-1", run_id: "run-f" } },
       ]),
     );
-    await screen.findAllByText("Failed");
+    await screen.findByText(/^Failed .+, after/);
     expect(calls.filter((c) => c.method === "runs.mark_seen")).toHaveLength(1);
   });
 
@@ -121,7 +121,7 @@ describe("the seen mark", () => {
       handlers: { "runs.get": () => ({ run: failed }), "runs.log": () => ({ entries: [] }) },
       serverApiLevel: 1,
     });
-    await screen.findAllByText("Failed");
+    await screen.findByText(/^Failed .+, after/);
     await new Promise((r) => setTimeout(r, 50));
     expect(calls.some((c) => c.method === "runs.mark_seen")).toBe(false);
   });

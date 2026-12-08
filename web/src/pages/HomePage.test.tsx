@@ -9,6 +9,7 @@ const ROUTES = [
   { index: true, element: <HomePage /> },
   { path: "approvals/:approvalId", element: <div>Approval page</div> },
   { path: "runs/:runId", element: <div>Run page</div> },
+  { path: "tasks/:taskId", element: <div>Task page</div> },
   { path: "memory/proposals", element: <div>Proposals page</div> },
   { path: "connectors/:connectorId", element: <div>Connector page</div> },
 ];
@@ -109,18 +110,33 @@ describe("Home", () => {
     const { calls } = await home({
       "agents.list": () => ({ agents: [ADA] }),
       "runs.list": (p) => ({
-        runs: p.unseen_failed ? [] : [run("done-1", "succeeded", { cost_e7: 4_200_000 }), run("done-2", "succeeded")],
+        runs: p.unseen_failed
+          ? []
+          : [
+              run("done-1", "succeeded", { cost_e7: 4_200_000, result_text: "Fixed. The cookie is cleared now.\n\nAll 14 tests pass." }),
+              run("done-2", "succeeded"),
+              run("done-3", "cancelled", { task_id: null }),
+            ],
       }),
     });
     await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
     expect(screen.getByText("Nobody is working and nothing needs you.")).toBeInTheDocument();
     const finished = screen.getByRole("region", { name: "Finished today" });
     const rows = within(finished).getAllByRole("listitem");
-    expect(rows[0]).toHaveTextContent("Ada worked on Fix the login redirect");
-    expect(rows[0]).toHaveTextContent("Task 14. Cost $0.42.");
+    expect(rows[0]).toHaveTextContent("Ada finished Fix the login redirect");
+    // Under it the agent's answer, from the run itself; at the right what it cost and when.
+    expect(rows[0]).toHaveTextContent("Fixed. The cookie is cleared now. All 14 tests pass.");
+    expect(rows[0]!.querySelector(".run-time")!.textContent).toMatch(/^\$0\.42 · \d\d:\d\d$/);
     // An unknown price is never shown as $0.
     expect(rows[1]).not.toHaveTextContent("$");
-    expect(within(rows[0]!).getByRole("link", { name: "Open Ada's run" })).toHaveAttribute("href", "/runs/done-1");
+    // A row is a link to its task; there is no button on it.
+    expect(within(rows[0]!).getByRole("link")).toHaveAttribute("href", "/tasks/task-14");
+    expect(within(finished).queryByRole("link", { name: /^Open/ })).toBeNull();
+    // A run that was stopped says so in the app's word, and one with no task opens the run.
+    expect(rows[2]).toHaveTextContent("Ada's run was stopped");
+    expect(within(rows[2]!).getByRole("link")).toHaveAttribute("href", "/runs/done-3");
+    // No log is read for a finished row.
+    expect(calls.some((c) => c.method === "runs.log")).toBe(false);
     expect(title().querySelector("u")).toBeNull();
     // The failed runs not yet seen are asked for with the new filter.
     expect(calls.some((c) => c.method === "runs.list" && c.params.unseen_failed === true)).toBe(true);
@@ -132,7 +148,7 @@ describe("Home", () => {
     expect(screen.getByText("Nothing has finished today.")).toBeInTheDocument();
   });
 
-  it("is working: who works on what, the latest step in words, and Watch", async () => {
+  it("is working: who works on what and the latest step in words, each row a link to its task", async () => {
     await home({
       "agents.list": () => ({ agents: [ADA, BO] }),
       "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [run("run-1", "running")] }),
@@ -151,8 +167,81 @@ describe("Home", () => {
     // The latest step the agent took, in one line; pid and usage lines are never shown.
     expect(await within(running).findByText("Reading the memory page Login flow")).toBeInTheDocument();
     expect(running).toHaveTextContent("3 min");
-    expect(within(running).getByRole("link", { name: "Watch Ada's run" })).toHaveAttribute("href", "/runs/run-1");
+    // The whole row opens the task: no Watch button.
+    expect(within(running).getByRole("link")).toHaveAttribute("href", "/tasks/task-14");
+    expect(within(running).queryByText("Watch")).toBeNull();
     expect(document.documentElement).toHaveAttribute("data-agents-state", "working");
+    // Nothing finished and something is on the screen: "Finished today" is not drawn.
+    expect(screen.queryByRole("region", { name: "Finished today" })).toBeNull();
+  });
+
+  it("says a file a run touches from the project's folder", async () => {
+    await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "tasks.list": () => ({ tasks: [{ ...TASK, project_id: "proj-1" }] }),
+      "projects.list": () => ({
+        projects: [{ id: "proj-1", name: "Website", path: "/work/site", environment: "local", created_at: 1, updated_at: 1 }],
+      }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [run("run-1", "running")] }),
+      "runs.log": () => ({
+        entries: [{ seq: 1, at: 1, event: { type: "tool_call", name: "Edit", summary: "/work/site/src/auth/session.rs" } }],
+      }),
+    });
+    const running = await screen.findByRole("region", { name: "Running now" });
+    expect(await within(running).findByText("Changing src/auth/session.rs.")).toBeInTheDocument();
+  });
+
+  it("keeps what finished today on the screen while something needs you", async () => {
+    await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "approvals.list": () => ({ approvals: [approval("ap-1", 10)] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [run("done-1", "succeeded")] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    expect(screen.getByRole("region", { name: "Finished today" })).toHaveTextContent("Ada finished Fix the login redirect");
+  });
+
+  it("says a failed run once: its card, and not again under Finished today", async () => {
+    const failed = run("failed-1", "failed", { seen_at: null });
+    await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "runs.list": () => ({ runs: [failed] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    expect(within(screen.getByRole("main")).getAllByText(/run on Fix the login redirect failed/)).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "Finished today" })).toBeNull();
+  });
+
+  it("does not call a run finished while the approval it ended on waits for you", async () => {
+    const asked = run("asked-1", "succeeded", { result_text: "Approval requested." });
+    const other = run("done-1", "succeeded", { agent_id: BO.id, task_id: null, result_text: "Redrew the footer." });
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "approvals.list": () => ({ approvals: [approval("ap-1", 10, { run_id: "asked-1" })] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [asked, other] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    // The request is the card; the run that asked it is not a second line that says "finished".
+    expect(screen.getByRole("region", { name: "What needs you" })).toHaveTextContent("Ada asks: Run step ap-1.");
+    const finished = screen.getByRole("region", { name: "Finished today" });
+    expect(within(finished).getAllByRole("listitem")).toHaveLength(1);
+    expect(finished).toHaveTextContent("Bo finished a run");
+    expect(finished).not.toHaveTextContent("Ada finished");
+    expect(finished).not.toHaveTextContent("Approval requested.");
+  });
+
+  it("does not let a run that is a card take one of the five places under Finished today", async () => {
+    const asked = run("asked-1", "succeeded", { finished_at: NOW - 1_000 });
+    const others = [1, 2, 3, 4, 5].map((n) =>
+      run(`done-${n}`, "succeeded", { agent_id: BO.id, task_id: null, finished_at: NOW - n * 60_000 }),
+    );
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "approvals.list": () => ({ approvals: [approval("ap-1", 10, { run_id: "asked-1" })] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [asked, ...others] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    expect(within(screen.getByRole("region", { name: "Finished today" })).getAllByRole("listitem")).toHaveLength(5);
   });
 
   it("needs you: at most three cards, the first with the one filled button, then Show all", async () => {
@@ -184,7 +273,11 @@ describe("Home", () => {
           },
         ],
       }),
-      "runs.list": (p) => ({ runs: p.unseen_failed ? [run("failed-1", "failed")] : [run("run-9", "running", { agent_id: BO.id, task_id: null })] }),
+      "runs.list": (p) => ({
+        runs: p.unseen_failed
+          ? [run("failed-1", "failed", { error: "exited with code 1: error: could not connect to the database\nerror: gave up" })]
+          : [run("run-9", "running", { agent_id: BO.id, task_id: null })],
+      }),
     });
     await waitFor(() => expect(title()).toHaveTextContent("Five things need you."));
     expect(title().querySelector("u")).toHaveTextContent("Five things");
@@ -207,10 +300,16 @@ describe("Home", () => {
     expect(cards[3]).toHaveTextContent("Bo wrote a memory page, Refund policy.");
     expect(within(cards[3] as HTMLElement).getByRole("link", { name: "Read it" })).toHaveAttribute("href", "/memory/proposals");
     expect(cards[4]).toHaveTextContent("Ada's run on Fix the login redirect failed.");
-    expect(cards[4]).toHaveTextContent("Failed");
-    expect(within(cards[4] as HTMLElement).getByRole("link", { name: "Open" })).toHaveAttribute("href", "/runs/failed-1");
+    // The failed card says why: when, then the first line of the error. Open goes to the task.
+    expect(cards[4]!.querySelector(".slip-meta")!.textContent).toMatch(
+      /^Failed .+ ago\. error: could not connect to the database$/,
+    );
+    expect(within(cards[4] as HTMLElement).getByRole("link", { name: "Open" })).toHaveAttribute("href", "/tasks/task-14");
     expect(region.querySelectorAll(".btn-main")).toHaveLength(1);
-    expect(within(cards[1] as HTMLElement).getByRole("link", { name: "Look first" })).toHaveAttribute("href", "/approvals/ap-1");
+    // Look first opens the task, where the request is the lead.
+    expect(within(cards[1] as HTMLElement).getByRole("link", { name: "Look first" })).toHaveAttribute("href", "/tasks/task-14");
+    // A run with no task opens the run itself.
+    expect(within(screen.getByRole("region", { name: "Running now" })).getByRole("link")).toHaveAttribute("href", "/runs/run-9");
   });
 
   it("approves only through the app's confirmation, with the details and an optional reason", async () => {

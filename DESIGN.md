@@ -209,7 +209,7 @@ All three are SIL Open Font License fonts, self-hosted as `woff2` files.
 - **App:** a sidebar of 232 px on the left; the working area holds a column of at most 760 px, centred, with 44 px side padding. The box to write a task or a message is docked at the bottom of the working area.
 - **Sidebar, top to bottom:** the mark and name, the company switcher, Home, Tasks, Team and Memory with icons and counts, the agents (a face and what each is doing now), then the month's spend, setup steps left and More at the bottom. More holds Runs, Projects, Spending, Connectors, Activity, Approvals and Settings (decided approvals stay reachable there; pending ones are on Home).
 - **Below 900 px** the sidebar narrows to 206 px. **Below 600 px** (phone) it becomes a strip of agent faces at the top, and a bottom bar holds Home, Tasks, Team, Memory and More.
-- **Rows over cards.** Lists are rows divided by hairlines. Cards are only for things that need the owner.
+- **Rows over cards.** Lists are rows divided by hairlines. Cards are only for things that need the owner. A row of work (a task, a run) is a link to it and carries no button of its own.
 - **Website:** a 1120 px column, top bar, then sections as two-column rows (a short title, then the text). The docs use a tree on the left, the page in a 68-character measure, and "On this page" on the right.
 
 ## Elevation & Depth
@@ -258,7 +258,7 @@ A 26 px circle with the agent's initial. Working: a water ring that slowly pulse
 
 ### What happened (signature)
 
-A task's history is a list of plain sentences with times: what the owner asked, what the agent read, found, changed and ran, and the live step last with a water dot. "Show the raw log" is one link away.
+A task's history is told in passages with times: what was said (by the owner, by an agent), and under each thing an agent said, what it did until it spoke again, folded into one line ("Read 3 files and searched the code.") that opens in place. A step that failed is never folded: it is its own line with the warning icon. The one thing that matters now is not in the list: it is the lead, directly under the title and the line of facts. The lead is the live step with a water dot while a run goes, the request when one waits (amber), the agent's answer when it finished, and why with what to do next when it failed. One run's page tells the same passages for that run alone. "Show the raw log" is one link away: what the agent said and each call, one line each, a call and its result on the same line. The process, the session and the usage lines are not lines of the log; they are under Technical details and in the line of facts.
 
 ## Do's and Don'ts
 

@@ -202,7 +202,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
           ? "Signing in to zerohead… Cached data may be out of date."
           : "Disconnected from the zerohead server. Cached data may be out of date.";
 
-  // The screens drawn after the mockup (Home, Tasks, one task) fill the working area themselves,
+  // The screens drawn after the mockup (Home, Tasks, one task, Runs, one run) fill the working area themselves,
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
   // An agent's own memory (`/agents/:id/memory/...`) is drawn like company memory's screens.
@@ -211,6 +211,8 @@ export function AppShell({ companies }: { companies: Company[] }) {
     isHome ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
+    location.pathname === "/runs" ||
+    location.pathname.startsWith("/runs/") ||
     location.pathname === "/settings/agent-tools" ||
     location.pathname === "/agents" ||
     (location.pathname.startsWith("/agents/") && memoryScreen === null) ||

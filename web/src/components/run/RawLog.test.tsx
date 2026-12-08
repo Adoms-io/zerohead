@@ -3,12 +3,13 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiProvider } from "../api/provider";
-import type { Agent, Run, RunLogEntry } from "../api/types";
-import { ZeroheadClient } from "../api/ws";
-import { RunDetailPage } from "../pages/RunDetailPage";
-import { FakeWebSocket, SAMPLE_DEVICE } from "../test/fakeSocket";
-import { DEFAULT_VISIBLE_LOG_ENTRIES, RunLogView } from "./RunLogView";
+import { ApiProvider } from "../../api/provider";
+import type { Agent, Run, RunLogEntry } from "../../api/types";
+import { ZeroheadClient } from "../../api/ws";
+import type { RawLine } from "../../lib/whatHappened";
+import { RunDetailPage } from "../../pages/RunDetailPage";
+import { FakeWebSocket, SAMPLE_DEVICE } from "../../test/fakeSocket";
+import { RAW_LINES_SHOWN, RawLog } from "./RawLog";
 
 const RUNNING_RUN: Run = {
   id: "run-1",
@@ -43,7 +44,7 @@ const ADA: Agent = {
   updated_at: 1,
 };
 
-describe("RunDetailPage live log", () => {
+describe("one run's raw log", () => {
   afterEach(() => {
     window.localStorage.clear();
   });
@@ -66,7 +67,7 @@ describe("RunDetailPage live log", () => {
     return { client, queryClient, sockets };
   }
 
-  it("loads stored log even after early run.event frames, merges in-flight & live events in order without duplicates, and cancels running runs (I1 & I7 regression)", async () => {
+  it("loads the stored log even after early run.event frames, merges in-flight and live events in order without duplicates, and stops a running run only after its confirmation", async () => {
     const user = userEvent.setup();
     const { client, queryClient, sockets } = setupConnectedClient();
 
@@ -76,7 +77,7 @@ describe("RunDetailPage live log", () => {
     const renderView = render(
       <QueryClientProvider client={queryClient}>
         <ApiProvider client={client}>
-          <MemoryRouter initialEntries={["/runs/run-1"]}>
+          <MemoryRouter initialEntries={["/runs/run-1?view=raw"]}>
             <Routes>
               <Route path="/runs/:runId" element={<RunDetailPage />} />
             </Routes>
@@ -153,17 +154,23 @@ describe("RunDetailPage live log", () => {
       ws.replyOk(pendingLogRequestId!, { entries: storedEntries });
     });
 
+    const log = await screen.findByRole("log", { name: "Raw log" });
     await waitFor(() => {
-      expect(screen.getByText(/Process started \(pid 777\)/)).toBeInTheDocument();
-      expect(screen.getByText("Checking the repository.")).toBeInTheDocument();
-      expect(screen.getByText("task_comment")).toBeInTheDocument();
+      expect(within(log).getByText("Checking the repository.")).toBeInTheDocument();
+      expect(within(log).getByText("task_comment")).toBeInTheDocument();
     });
-    expect(screen.getByText("Streaming live…")).toBeInTheDocument();
+    // The process is not a line: it is under Technical details.
+    expect(log).not.toHaveTextContent("777");
+    expect(document.querySelector("details.tech")).toHaveTextContent("pid 777");
+    // The call has no answer yet, in a run that is going.
+    expect(log.querySelectorAll(".ev")[1]!.querySelector(".o")).toHaveTextContent(/^going, /);
 
-    // Cancel button is available while running
-    const cancelBtn = screen.getByRole("button", { name: "Cancel run" });
-    await user.click(cancelBtn);
-    expect(cancelRequests).toEqual([{ company_id: "comp-1", run_id: "run-1" }]);
+    // Stop is there while it runs, and asks first: nothing is sent until the question is answered.
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    const dialog = await screen.findByRole("dialog", { name: "Stop Ada's run?" });
+    expect(cancelRequests).toEqual([]);
+    await user.click(within(dialog).getByRole("button", { name: "Stop the run" }));
+    await waitFor(() => expect(cancelRequests).toEqual([{ company_id: "comp-1", run_id: "run-1" }]));
 
     // Deliver a duplicate seq 3, plus seq 4, 5, 6 and run.finished through the socket
     await act(async () => {
@@ -259,42 +266,31 @@ describe("RunDetailPage live log", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/Run finished: succeeded \(exit 0\)/)).toBeInTheDocument();
+      expect(within(log).getByText("succeeded, exit 0")).toBeInTheDocument();
     });
 
-    // Verify exact order and absence of duplicates inside role="log"
-    const logContainer = screen.getByRole("log", { name: "Run live log" });
-    const text = logContainer.textContent ?? "";
-    const idxStarted = text.indexOf("Process started (pid 777)");
-    const idxText = text.indexOf("Checking the repository.");
-    const idxCall = text.indexOf("Posting update");
-    const idxResult = text.indexOf("Comment added.");
-    const idxUsage = text.indexOf("Usage:");
-    const idxFinished = text.indexOf("Run finished: succeeded");
-
-    expect(idxStarted).toBeGreaterThanOrEqual(0);
-    expect(idxText).toBeGreaterThan(idxStarted);
-    expect(idxCall).toBeGreaterThan(idxText);
-    expect(idxResult).toBeGreaterThan(idxCall);
-    expect(idxUsage).toBeGreaterThan(idxResult);
-    expect(idxFinished).toBeGreaterThan(idxUsage);
-
-    // No duplicate entries: 6 events total
-    expect(screen.getByText("6 events")).toBeInTheDocument();
+    // Exact order and no duplicates: what it said, the call with its result on the same line,
+    // and how the run ended. The usage is the run's own facts, not a line.
+    const lines = Array.from(log.querySelectorAll<HTMLElement>(".ev"));
+    expect(lines.map((line) => line.getAttribute("data-kind"))).toEqual(["says", "call", "end"]);
+    expect(lines[0]).toHaveTextContent("Checking the repository.");
+    expect(lines[1]).toHaveTextContent("Posting update");
+    expect(lines[1]!.querySelector(".res")).toHaveTextContent("Comment added.");
+    expect(lines[2]!.querySelector(".n")).toHaveTextContent("finished");
     expect(screen.getAllByText("Posting update")).toHaveLength(1);
-    expect(screen.getAllByText("Checking the repository.")).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+    expect(screen.getByText("10 tokens in, 5 out")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
 
     renderView.unmount();
   });
 
-  it("hides Cancel button for queued runs while keeping the streaming indicator (M1 regression)", async () => {
+  it("offers no Stop for a run that has not started, and says that it waits", async () => {
     const { client, queryClient, sockets } = setupConnectedClient();
 
     render(
       <QueryClientProvider client={queryClient}>
         <ApiProvider client={client}>
-          <MemoryRouter initialEntries={["/runs/run-queued"]}>
+          <MemoryRouter initialEntries={["/runs/run-queued?view=raw"]}>
             <Routes>
               <Route path="/runs/:runId" element={<RunDetailPage />} />
             </Routes>
@@ -325,10 +321,10 @@ describe("RunDetailPage live log", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("Queued")).toBeInTheDocument();
+      expect(screen.getByText("Ada is waiting to start.")).toBeInTheDocument();
     });
-    expect(screen.getByText("Waiting for agent output…")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+    expect(screen.getByText("Nothing in the log yet.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
   });
 
   it("renders a clear error state when a run is not found (I7)", async () => {
@@ -369,46 +365,56 @@ describe("RunDetailPage live log", () => {
     });
   });
 
-  it("bounds rendered DOM rows for large logs and lets the user expand or collapse earlier entries (M7)", async () => {
+  it("draws only the newest lines of a long log, and lets the owner show earlier ones and go back", async () => {
     const user = userEvent.setup();
-    const total = DEFAULT_VISIBLE_LOG_ENTRIES + 150;
-    const entries: RunLogEntry[] = Array.from({ length: total }, (_, idx) => ({
-      seq: idx + 1,
-      at: 10_000 + idx,
-      event: { type: "text", text: `Log message #${idx + 1}` },
-    }));
+    const total = RAW_LINES_SHOWN + 150;
+    const line = (n: number): RawLine => ({ key: String(n), at: 10_000 + n, kind: "says", name: "", text: `Log message #${n}` });
+    const lines: RawLine[] = Array.from({ length: total }, (_, idx) => line(idx + 1));
 
-    const { rerender } = render(<RunLogView entries={entries} isRunning={true} />);
-    const log = within(screen.getByRole("log", { name: "Run live log" }));
+    const { rerender } = render(<RawLog lines={lines} live agentName="Ada" now={20_000} />);
+    const log = within(screen.getByRole("log", { name: "Raw log" }));
 
-    // Only the latest DEFAULT_VISIBLE_LOG_ENTRIES rows are mounted initially
-    expect(
-      log.getByText(`Showing latest ${DEFAULT_VISIBLE_LOG_ENTRIES} of ${total} events`),
-    ).toBeInTheDocument();
+    // Only the newest lines are mounted at first.
+    expect(screen.getByText(`Showing the latest ${RAW_LINES_SHOWN} of ${total} lines.`)).toBeInTheDocument();
     expect(log.queryByText("Log message #1")).not.toBeInTheDocument();
     expect(log.queryByText("Log message #150")).not.toBeInTheDocument();
     expect(log.getByText("Log message #151")).toBeInTheDocument();
     expect(log.getByText(`Log message #${total}`)).toBeInTheDocument();
 
-    // Streaming another entry slides the bounded window forward without growing DOM row count
-    const streamed: RunLogEntry[] = [
-      ...entries,
-      { seq: total + 1, at: 20_000, event: { type: "text", text: `Log message #${total + 1}` } },
-    ];
-    rerender(<RunLogView entries={streamed} isRunning={true} />);
+    // Another line moves the window forward without more rows.
+    rerender(<RawLog lines={[...lines, line(total + 1)]} live agentName="Ada" now={20_000} />);
     expect(log.queryByText("Log message #151")).not.toBeInTheDocument();
     expect(log.getByText("Log message #152")).toBeInTheDocument();
     expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
 
-    // User can reveal earlier entries on demand and collapse back to the bounded tail
-    await user.click(log.getByRole("button", { name: "Show 151 earlier" }));
+    // The owner can show the earlier lines, and go back to the newest.
+    await user.click(screen.getByRole("button", { name: "Show 151 earlier" }));
     expect(log.getByText("Log message #1")).toBeInTheDocument();
     expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
 
-    await user.click(
-      log.getByRole("button", { name: `Show latest ${DEFAULT_VISIBLE_LOG_ENTRIES}` }),
-    );
+    await user.click(screen.getByRole("button", { name: `Show the latest ${RAW_LINES_SHOWN}` }));
     expect(log.queryByText("Log message #1")).not.toBeInTheDocument();
     expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
+  });
+
+  it("says how each call went: nothing for a quick one, how long for a slow one, and when it has no answer", () => {
+    const call = (key: string, extra: Partial<RawLine>): RawLine => ({ key, at: 10_000, kind: "call", name: "Bash", text: key, ...extra });
+    render(
+      <RawLog
+        lines={[
+          call("quick", { outcome: "ok", took: 400 }),
+          call("slow", { outcome: "ok", took: 64_000 }),
+          call("bad", { outcome: "failed", took: 62_000, result: "test result: FAILED" }),
+          call("bad-quick", { outcome: "failed", took: 100 }),
+          call("going", { outcome: "going" }),
+          call("lost", { outcome: "unanswered" }),
+        ]}
+        live
+        agentName="Ada"
+        now={50_000}
+      />,
+    );
+    const said = Array.from(screen.getByRole("log").querySelectorAll(".ev")).map((ev) => ev.querySelector(".o")!.textContent);
+    expect(said).toEqual(["", "1 min", "failed, 1 min", "failed", "going, 40 s", "no answer"]);
   });
 });

@@ -600,13 +600,146 @@ function sayFolded(group: Action[], context: SayContext): Part[] {
   return [...say(first, "past", context), t(` ${n} times`)];
 }
 
+/** The files one call changed, as the owner would say them. Codex names several in one call. */
+function fileNames(action: Pick<Action, "raw" | "summary">, context: SayContext): string[] {
+  const names =
+    action.raw === "file_change" && action.summary.includes(", ") ? action.summary.split(", ") : [action.summary];
+  return names.filter((name) => name.trim()).map((name) => shortPath(name, context.projectPath));
+}
+
+/**
+ * One call said by itself. A failed one says so. One that never got an answer is said as started
+ * and not finished once the run is over; while the run goes the answer may simply not have come
+ * yet (calls made side by side), so it is said as going on.
+ */
+function alone(action: Action, context: SayContext, live: boolean): { parts: Part[]; failed: boolean; abandoned: boolean } {
+  if (action.ok === null) {
+    const now = say(action, "now", context);
+    if (live) return { parts: ended(now), failed: false, abandoned: false };
+    const head = now[0]!;
+    // Said as started, not as done: "Started changing src/a.rs. It did not finish."
+    const started: Part =
+      head.kind === "text" ? t(`Started ${head.text.charAt(0).toLowerCase()}${head.text.slice(1)}`) : head;
+    return { parts: [...ended([started, ...now.slice(1)]), t(" It did not finish.")], failed: false, abandoned: true };
+  }
+  const parts = ended(say(action, "past", context));
+  return action.ok ? { parts, failed: false, abandoned: false } : { parts: [...parts, t(" It did not work.")], failed: true, abandoned: false };
+}
+
+// ---- The folded line (plan/17 §5.1) -------------------------------------------
+
+const cap1 = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** What is counted together on the folded line: a kind, a class of command, one connector's tool. */
+function lineKey(action: Action): string {
+  const { tool } = action;
+  if (tool.kind === "command") return `command:${commandClass(action.summary)}`;
+  if (tool.kind === "connector" || tool.kind === "mcp") return `${tool.kind}:${tool.server}:${tool.words}`;
+  if (tool.kind === "task_status" || tool.kind === "approval_request") return `${tool.kind}:${action.summary.trim()}`;
+  return tool.kind;
+}
+
+/** "read" + "3 files": the verb apart, so kinds with the same verb can share it. */
+interface Phrase {
+  verb: string;
+  rest: Part[];
+}
+
+/** The calls of one kind, said once with their count and no names. */
+function phraseOf(group: readonly Action[], context: SayContext): Phrase {
+  const first = group[0]!;
+  const n = group.length;
+  const times = (text: string) => (n > 1 ? `${text} ${n} times` : text);
+  const unique = new Set(group.map((a) => a.summary.trim())).size;
+  const files = () => {
+    const names = new Set(group.flatMap((a) => fileNames(a, context)));
+    return Math.max(1, names.size + group.filter((a) => !a.summary.trim()).length);
+  };
+  const page = (verb: string): Phrase =>
+    unique === 1 && first.summary.trim()
+      ? { verb, rest: [t("the memory page "), pageOf(first, context)] }
+      : { verb, rest: [t(counted(unique, "memory page", "memory pages"))] };
+  switch (first.tool.kind) {
+    case "read_file":
+      return { verb: "read", rest: [t(counted(files(), "file", "files"))] };
+    case "change_file":
+      return { verb: "changed", rest: [t(counted(files(), "file", "files"))] };
+    case "search_code":
+      return { verb: "searched", rest: [t(times("the code"))] };
+    case "command": {
+      const kind = commandClass(first.summary);
+      if (kind === "tests") return { verb: "ran", rest: [t(times("the tests"))] };
+      if (kind === "build") return { verb: "built", rest: [t(times("the project"))] };
+      return { verb: "ran", rest: [t(counted(n, "command", "commands"))] };
+    }
+    case "web_fetch":
+      return { verb: "read", rest: [t(counted(unique, "web page", "web pages"))] };
+    case "web_search":
+      return { verb: "searched", rest: [t(times("the web"))] };
+    case "subagent":
+      return { verb: "started", rest: [t(counted(n, "helper", "helpers"))] };
+    case "memory_read":
+      return page("read");
+    case "memory_write":
+      return page("wrote");
+    case "memory_search":
+      return { verb: "searched", rest: [t(times("the memory"))] };
+    case "task_create":
+      return { verb: "created", rest: [t(counted(n, "task", "tasks"))] };
+    default: {
+      // The call's own sentence, its first word being the verb: "asked" + "GitHub to list pull requests".
+      const parts = say(first, "past", context);
+      const head = parts[0]?.kind === "text" ? parts[0].text : "";
+      const cut = head.indexOf(" ");
+      return {
+        verb: (cut > 0 ? head.slice(0, cut) : head).toLowerCase(),
+        rest: [...(cut > 0 ? [t(head.slice(cut + 1))] : []), ...parts.slice(1), ...(n > 1 ? [t(` ${n} times`)] : [])],
+      };
+    }
+  }
+}
+
+/**
+ * What a run of calls did, as one sentence: each kind once with its count, in the order they first
+ * happened, with no names. Kinds next to each other with the same verb share it ("ran the tests
+ * and 1 command"); three parts or more are said with commas.
+ */
+function foldedLine(group: readonly Action[], context: SayContext): Part[] {
+  const kinds = new Map<string, Action[]>();
+  for (const action of group) {
+    const key = lineKey(action);
+    const have = kinds.get(key);
+    if (have) have.push(action);
+    else kinds.set(key, [action]);
+  }
+  const clusters: Phrase[][] = [];
+  for (const calls of kinds.values()) {
+    const phrase = phraseOf(calls, context);
+    const last = clusters[clusters.length - 1];
+    if (last && last[0]!.verb === phrase.verb) last.push(phrase);
+    else clusters.push([phrase]);
+  }
+  const commas = clusters.length > 2 || (clusters.length === 2 && clusters.some((c) => c.length > 1));
+  const out: Part[] = [];
+  clusters.forEach((cluster, i) => {
+    if (i > 0) out.push(t(i < clusters.length - 1 ? ", " : commas ? ", and " : " and "));
+    out.push(t(`${i === 0 ? cap1(cluster[0]!.verb) : cluster[0]!.verb} `));
+    cluster.forEach((phrase, j) => {
+      if (j > 0) out.push(t(j < cluster.length - 1 ? ", " : " and "));
+      out.push(...phrase.rest);
+    });
+  });
+  return ended(out);
+}
+
 // ---- Events into rows --------------------------------------------------------
 
 /** Pi sends its words in small pieces and a script sends one line at a time: each run of them is one message. */
 const MERGES_TEXT: Partial<Record<AdapterKind, string>> = { pi: "", process: "\n" };
 
 type Item =
-  | { type: "text"; seq: number; at: number; text: string; open: boolean }
+  | { type: "text"; seq: number; at: number; text: string; open: boolean; /** A call came after it. */ acted?: boolean }
   | { type: "action"; action: Action }
   | { type: "end"; seq: number; at: number; event: Extract<RunEvent, { type: "finished" }> };
 
@@ -643,7 +776,11 @@ function toItems(
       }
       case "tool_call": {
         const last = items[items.length - 1];
-        if (last?.type === "text") last.open = false;
+        if (last?.type === "text") {
+          last.open = false;
+          // Also for a tool the words leave out: the agent did something after saying this.
+          last.acted = true;
+        }
         const tool = classify(event.name, context);
         if (!tool || leaveOut.has(tool.kind)) break;
         const action: Action = {
@@ -707,19 +844,120 @@ function messageStep(item: Extract<Item, { type: "text" }>, key: string): Step |
   };
 }
 
-export interface RunSteps {
+/**
+ * A run's log as passages: each thing the agent said, and under it what it did until it spoke
+ * again. Calls that went well fold into one line; a call that failed or never finished is its own
+ * line, in order. The call going on now is the live step, not a line.
+ */
+function passagesOf(
+  items: readonly Item[],
+  context: SayContext,
+  live: boolean,
+  prefix: string,
+): { before: Did[]; passages: Passage[] } {
+  const before: Did[] = [];
+  const passages: Passage[] = [];
+  let did = before;
+  let fold: Action[] = [];
+  const key = (seq: number) => `${prefix}${seq}`;
+  const close = () => {
+    const first = fold[0];
+    if (!first) return;
+    did.push(
+      fold.length === 1
+        ? { key: key(first.seq), tone: "plain", parts: ended(say(first, "past", context)), steps: [] }
+        : {
+            key: key(first.seq),
+            tone: "plain",
+            parts: foldedLine(fold, context),
+            steps: fold.map((a) => ({ key: key(a.seq), at: a.at, tone: "plain", parts: ended(say(a, "past", context)) })),
+          },
+    );
+    fold = [];
+  };
+  items.forEach((item, index) => {
+    if (item.type === "end") return;
+    if (item.type === "text") {
+      const step = messageStep(item, key(item.seq));
+      if (!step) return;
+      close();
+      const passage: Passage = {
+        key: step.key,
+        at: item.at,
+        tone: "said",
+        parts: step.parts,
+        ...(step.full ? { full: step.full } : {}),
+        did: [],
+      };
+      passages.push(passage);
+      did = passage.did;
+      return;
+    }
+    const { action } = item;
+    if (live && action.ok === null && index === items.length - 1) return;
+    if (action.ok === true) {
+      fold.push(action);
+      return;
+    }
+    close();
+    const said = alone(action, context, live);
+    did.push({ key: key(action.seq), tone: said.failed || said.abandoned ? "failed" : "plain", parts: said.parts, steps: [] });
+  });
+  close();
+  return { before, passages };
+}
+
+/** A line under what the agent said: what it did, folded, or one call said whole. */
+export interface Did {
+  key: string;
+  /** `failed`: a call that did not work or never finished. It is never inside a fold. */
+  tone: "plain" | "failed";
+  parts: Part[];
+  /** What a folded line holds, one sentence per call with its time. Empty when the line is one call. */
   steps: Step[];
+}
+
+/**
+ * `said`: someone's own words. `soft`: something that happened (started, finished). `you`: needs
+ * the owner (amber). `failed`: a failure, plain text with an alert icon.
+ */
+export type PassageTone = "said" | "soft" | "you" | "failed";
+
+/** One thing that was said, and under it what the agent did until it spoke again (plan/17 §5.1). */
+export interface Passage {
+  key: string;
+  at: number;
+  tone: PassageTone;
+  parts: Part[];
+  /** The whole text when `parts` show a shortened one. */
+  full?: string;
+  did: Did[];
+  /** An earlier run, said in one line: its own passages, to open. */
+  inside?: Passage[];
+}
+
+export interface RunSteps {
+  /** Every step in a row, calls of one kind folded: Home's one line reads its last. */
+  steps: Step[];
+  /** What the run did before it said anything. */
+  before: Did[];
+  /** What the run said, each with what it did after saying it. */
+  passages: Passage[];
   /** The call going on now, said as it happens ("Running the tests"), when a run is live. */
   pending: Step | null;
   /** Files the run changed, in order, without repeats. */
   changed: string[];
   /** Memory pages the run read, without repeats. */
   pages: PageRef[];
+  /** Memory pages the run wrote, without repeats. */
+  written: PageRef[];
   /** How the run ended, when its log says so. */
   end: Extract<RunEvent, { type: "finished" }> | null;
   endAt: number | null;
   /** Whether the run said anything of its own (a message). */
   saidSomething: boolean;
+  /** The last thing it said, whole, when it did nothing after saying it: its answer when it gave no other. */
+  lastWords: string | null;
 }
 
 /** The steps of one run's log, oldest first. Calls of one kind in a row are one sentence. */
@@ -733,7 +971,9 @@ export function describeRun(
   const steps: Step[] = [];
   const changed: string[] = [];
   const pages = new Map<string, PageRef>();
+  const written = new Map<string, PageRef>();
   let pending: Step | null = null;
+  let lastWords: string | null = null;
   let end: RunSteps["end"] = null;
   let endAt: number | null = null;
   let saidSomething = false;
@@ -746,6 +986,7 @@ export function describeRun(
       if (step) {
         steps.push(step);
         saidSomething = true;
+        lastWords = item.acted ? null : item.text.trim();
       }
       index += 1;
       continue;
@@ -757,6 +998,8 @@ export function describeRun(
       continue;
     }
     const action = item.action;
+    // What the agent said last is its answer only when it did nothing after saying it.
+    lastWords = null;
     // The call going on now is the live step, not a sentence of its own.
     if (options.live && action.ok === null && index === items.length - 1) {
       pending = {
@@ -790,44 +1033,37 @@ export function describeRun(
       // Only a call that was answered and went well counts as a file changed or a page read.
       if (a.ok !== true) continue;
       if (a.tool.kind === "change_file") {
-        const names = a.raw === "file_change" && a.summary.includes(", ") ? a.summary.split(", ") : [a.summary];
-        for (const name of names) {
-          const short = name.trim() ? shortPath(name, context.projectPath) : "";
-          if (short && !changed.includes(short)) changed.push(short);
-        }
+        for (const short of fileNames(a, context)) if (!changed.includes(short)) changed.push(short);
       }
-      if (a.tool.kind === "memory_read" && a.summary.trim()) {
+      if ((a.tool.kind === "memory_read" || a.tool.kind === "memory_write") && a.summary.trim()) {
         const path = a.summary.trim();
-        if (!pages.has(path)) pages.set(path, { path, title: context.pageTitle?.(path) ?? titleFromPath(path) });
+        const into = a.tool.kind === "memory_read" ? pages : written;
+        if (!into.has(path)) into.set(path, { path, title: context.pageTitle?.(path) ?? titleFromPath(path) });
       }
     }
     const only = group.length === 1 ? group[0]! : null;
-    const failed = only?.ok === false;
-    const unanswered = only?.ok === null;
-    let parts: Part[];
-    // In a run that is still going, the answer may simply not have come yet (calls made side by
-    // side), so the call is said as going on. Once the run is over it never finished.
-    const abandoned = unanswered && !options.live;
-    if (unanswered) {
-      const now = say(only!, "now", context);
-      const head = now[0]!;
-      // Said as started, not as done: "Started changing src/a.rs. It did not finish."
-      const started: Part =
-        head.kind === "text" ? t(`Started ${head.text.charAt(0).toLowerCase()}${head.text.slice(1)}`) : head;
-      parts = abandoned ? [started, ...now.slice(1)] : now;
-    } else {
-      parts = only ? say(only, "past", context) : sayFolded(group, context);
-    }
+    const said = only ? alone(only, context, options.live === true) : null;
     steps.push({
       key: `${prefix}${action.seq}`,
       at: action.at,
-      tone: failed ? "failed" : "plain",
-      parts: ended(
-        failed ? [...ended(parts), t(" It did not work.")] : abandoned ? [...ended(parts), t(" It did not finish.")] : parts,
-      ),
+      tone: said?.failed ? "failed" : "plain",
+      parts: said ? said.parts : ended(sayFolded(group, context)),
     });
   }
-  return { steps, pending, changed, pages: [...pages.values()], end, endAt, saidSomething };
+  const { before, passages } = passagesOf(items, context, options.live === true, prefix);
+  return {
+    steps,
+    before,
+    passages,
+    pending,
+    changed,
+    pages: [...pages.values()],
+    written: [...written.values()],
+    end,
+    endAt,
+    saidSomething,
+    lastWords,
+  };
 }
 
 /**
@@ -869,9 +1105,13 @@ export interface WhatHappenedInput {
 }
 
 export interface WhatHappened {
-  steps: Step[];
+  /** The history in passages, oldest first: the newest run's story, earlier runs one line each. */
+  passages: Passage[];
+  /** The one thing that matters now, from the newest run. `null` when there is nothing to lead with. */
+  lead: Lead | null;
   changedFiles: string[];
   pagesRead: PageRef[];
+  pagesWritten: PageRef[];
 }
 
 function minutes(seconds: number): string {
@@ -885,135 +1125,301 @@ function minutes(seconds: number): string {
 /** zerohead never retries a run by itself; a failed run says so, as the engine's own note did. */
 const NOT_RETRIED = "It will not be retried automatically.";
 
-/** The engine's note on a task when a run fails or times out: the ending row says all of it. */
+/** The engine's note on a task when a run fails or times out: the run's ending and the lead say all of it. */
 const RUN_ENDED_NOTE = /^Run (failed|timed out): /;
 
-/** How a run ended, as one sentence. `null` while it has not. */
-function endStep(
-  input: RunInput,
-  run: RunSteps,
-  said: boolean,
-): { step: Step; message: Step | null } | null {
-  const { run: r } = input;
-  const key = `${r.id}:end`;
-  const outcome: string | null =
-    run.end?.outcome ??
-    (["succeeded", "failed", "cancelled", "timed_out"].includes(r.status) ? r.status : null);
-  if (!outcome) return null;
-  const at = run.endAt ?? r.finished_at ?? r.updated_at;
-  const error = run.end?.error ?? r.error ?? null;
-  // A run that sent no message of its own still has its answer, said once.
-  const answer = !said && (run.end?.result_text ?? r.result_text) ? (run.end?.result_text ?? r.result_text)! : null;
-  const message = answer
-    ? messageStep({ type: "text", seq: -1, at, text: answer, open: false }, `${r.id}:answer`)
+/** How long something took, in a few letters: "40 s", "5 min", "1 h 5 min". */
+export function spanWords(from: number, to: number): string {
+  const seconds = Math.max(1, Math.round((to - from) / 1000));
+  if (seconds < 60) return `${seconds} s`;
+  const m = Math.floor(seconds / 60);
+  if (m < 60) return `${m} min`;
+  return m % 60 === 0 ? `${m / 60} h` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** The runner's "exited with code 1: <the last lines of its output>". */
+const FROM_OUTPUT = /^(exited with code -?\d+|killed by a signal|the agent exited before it finished): ([\s\S]+)$/;
+
+export interface ErrorWords {
+  /** What to say on the line: "Exited with code 1." zerohead's own sentences are said whole. */
+  sentence: string;
+  /** The program's own last lines, when the error carries them: shown apart, in the code font. */
+  lines: string[];
+  /** One line for a row: the output's first line, else the sentence. */
+  first: string;
+}
+
+/** A failed run's error, split into what is said and what the program printed. */
+export function errorWords(error: string | null | undefined): ErrorWords {
+  const clean = error?.trim() ?? "";
+  if (!clean) return { sentence: "", lines: [], first: "" };
+  const fromOutput = FROM_OUTPUT.exec(clean);
+  if (!fromOutput) {
+    const sentence = cap1(asSentence(clean.replace(/\s+/g, " ").trim()));
+    return { sentence, lines: [], first: sentence };
+  }
+  const sentence = `${cap1(fromOutput[1]!)}.`;
+  const lines = fromOutput[2]!
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim());
+  return { sentence, lines, first: lines[0]?.trim() ?? sentence };
+}
+
+/** How a run ended: what its log says, else its record. `null` while it has not ended. */
+export function runOutcome(run: Run, end?: RunSteps["end"]): "succeeded" | "failed" | "cancelled" | "timed_out" | null {
+  if (end) return end.outcome;
+  return run.status === "succeeded" || run.status === "failed" || run.status === "cancelled" || run.status === "timed_out"
+    ? run.status
     : null;
+}
+
+function timedOutWords(error: string | null): string {
+  const seconds = /timed out after (\d+) s/.exec(error ?? "")?.[1];
+  return seconds ? ` after ${minutes(Number(seconds))}` : "";
+}
+
+function approvalTitle(approval: Pick<Approval, "title">): string {
+  return shorten(approval.title.replace(/[.!?…]+$/, "").trim(), 100);
+}
+
+/** When a run ended: the record's own time, as its length is counted from the record. */
+function endedAt(input: RunInput, run: RunSteps): number {
+  return input.run.finished_at ?? run.endAt ?? input.run.updated_at;
+}
+
+/** How long a run took, once it has ended. */
+function runSpan(input: RunInput, run: RunSteps): string {
+  return spanWords(input.run.started_at ?? input.run.created_at, endedAt(input, run));
+}
+
+/**
+ * How a run ended, as the last passage of its story: "Finished after 5 min. Cost $0.3812." A
+ * failure says only the cause's own sentence; the lead has the rest.
+ */
+function endPassage(input: RunInput, run: RunSteps): Passage | null {
+  const { run: r } = input;
+  const outcome = runOutcome(r, run.end);
+  if (!outcome) return null;
+  const error = run.end?.error ?? r.error ?? null;
+  const span = runSpan(input, run);
   const cost = r.cost_e7 != null ? ` Cost ${formatMoneyE7(r.cost_e7)}.` : "";
+  const passage = (tone: PassageTone, text: string): Passage => {
+    const shown = shorten(text, 220);
+    return {
+      key: `${r.id}:end`,
+      at: endedAt(input, run),
+      tone,
+      parts: [t(shown)],
+      ...(shown !== text ? { full: text } : {}),
+      did: [],
+    };
+  };
   switch (outcome) {
     case "succeeded":
-      return { step: { key, at, tone: "plain", parts: [t(`Finished.${cost}`)] }, message };
-    case "failed": {
-      // The runner's "exited with code 1: <its last lines of output>" says only the code on the
-      // line; the output is behind "Show all". zerohead's own sentences are said whole.
-      const clean = error ? error.trim() : "";
-      const fromOutput = /^(exited with code -?\d+|killed by a signal|the agent exited before it finished): ([\s\S]+)$/.exec(clean);
-      const cap1 = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
-      const sentence = (text: string) => cap1(asSentence(text.replace(/\s+/g, " ").trim()));
-      const line = fromOutput ? `Failed. ${cap1(fromOutput[1]!)}.` : clean ? `Failed. ${sentence(clean)}` : "Failed.";
-      const text = `${line} ${NOT_RETRIED}`;
-      const whole = fromOutput ? `Failed. ${cap1(clean.replace(/\s+$/, ""))}. ${NOT_RETRIED}` : null;
-      const shown = shorten(text, 220);
-      return {
-        step: {
-          key,
-          at,
-          tone: "failed",
-          parts: [t(shown)],
-          ...(whole ? { full: whole } : shown !== text ? { full: text } : {}),
-        },
-        message,
-      };
-    }
+      return passage("soft", `Finished after ${span}.${cost}`);
+    case "failed":
+      return passage("failed", `Failed after ${span}. ${errorWords(error).sentence}`.trim());
     case "cancelled":
-      return { step: { key, at, tone: "plain", parts: [t(`Stopped before it finished.${cost}`)] }, message };
-    default: {
-      const seconds = /timed out after (\d+) s/.exec(error ?? "")?.[1];
+      return passage("soft", `Stopped before it finished.${cost}`);
+    default:
+      return passage("failed", `Timed out${timedOutWords(error)}.`);
+  }
+}
+
+/** An earlier run of the task, in one line: "Ada worked for 6 min and finished. Cost $0.21." */
+function earlierRun(input: RunInput, run: RunSteps, inside: Passage[] | undefined): Passage | null {
+  const { run: r } = input;
+  const outcome = runOutcome(r, run.end);
+  if (!outcome) return null;
+  const error = run.end?.error ?? r.error ?? null;
+  const cost = r.cost_e7 != null ? ` Cost ${formatMoneyE7(r.cost_e7)}.` : "";
+  const how =
+    outcome === "succeeded"
+      ? `finished.${cost}`
+      : outcome === "failed"
+        ? `failed. ${errorWords(error).sentence}`.trim()
+        : outcome === "cancelled"
+          ? `was stopped.${cost}`
+          : "timed out.";
+  return {
+    key: `${r.id}:run`,
+    at: r.started_at ?? r.created_at,
+    tone: outcome === "failed" || outcome === "timed_out" ? "failed" : "soft",
+    parts: [strong(input.agentName), t(` worked for ${runSpan(input, run)} and ${shorten(how, 200)}`)],
+    did: [],
+    ...(inside ? { inside } : {}),
+  };
+}
+
+// ---- The lead: the one thing that matters now (plan/17 §5.1, §5.5) -----------------
+
+export type Lead =
+  /** The run is going: what it is doing now. */
+  | { kind: "live"; step: Step }
+  /** The run finished: what the agent answered, in full. */
+  | { kind: "answer"; text: string }
+  /** The run failed or timed out: why, the program's own lines, and that nothing retries it. */
+  | { kind: "failed"; text: string; error: string[]; note: string }
+  /** The run ended by asking the owner. The task draws the request itself; the run says this. */
+  | { kind: "asked"; text: string }
+  | { kind: "plain"; text: string };
+
+/**
+ * The lead of one run, for the task (its newest run) and for the run's own page. `asked` is the
+ * request that still waits for the owner, when there is one. On the run's page the facts above
+ * say how long it took, so the failure does not say it again.
+ */
+export function runLead(
+  input: RunInput,
+  run: RunSteps,
+  options: { asked?: Approval | null; page: "task" | "run" },
+): Lead | null {
+  const { run: r } = input;
+  if (options.asked) {
+    return { kind: "asked", text: `It ended by asking you to approve: ${approvalTitle(options.asked)}.` };
+  }
+  if (r.status === "queued") return { kind: "plain", text: `${input.agentName} is waiting to start.` };
+  if (r.status === "running") {
+    return {
+      kind: "live",
+      step: run.pending ?? { key: `${r.id}:working`, at: null, tone: "live", parts: [t("Working.")] },
+    };
+  }
+  const outcome = runOutcome(r, run.end);
+  const error = run.end?.error ?? r.error ?? null;
+  switch (outcome) {
+    case "succeeded": {
+      const answer = (run.end?.result_text ?? r.result_text)?.trim() || run.lastWords;
+      return answer ? { kind: "answer", text: answer } : null;
+    }
+    case "failed": {
+      const words = errorWords(error);
+      const after = options.page === "task" ? ` after ${runSpan(input, run)}` : "";
       return {
-        step: {
-          key,
-          at,
-          tone: "failed",
-          parts: [
-            t(`${seconds ? `Timed out after ${minutes(Number(seconds))}.` : "Timed out."} ${NOT_RETRIED}`),
-          ],
-        },
-        message,
+        kind: "failed",
+        text: `The run failed${after}. ${words.sentence}`.trim(),
+        error: words.lines,
+        note: NOT_RETRIED,
       };
     }
+    case "timed_out":
+      return { kind: "failed", text: `The run timed out${timedOutWords(error)}.`, error: [], note: NOT_RETRIED };
+    case "cancelled":
+      return { kind: "plain", text: "The run was stopped before it finished." };
+    default:
+      return null;
   }
 }
 
 /**
- * The task's history in order, oldest first, across all its runs: what the owner asked and wrote,
- * what each run did and how it ended, the approvals it asked for, and the live step last.
+ * One run's story, oldest first: that it started (with what it did before its first word), what
+ * it said with what it did, and how it ended. The task's page and the run's own page both tell
+ * it. The live step is not in it: that is the lead.
  */
-export function whatHappened(input: WhatHappenedInput): WhatHappened {
-  const rows: { step: Step; order: number }[] = [];
-  let order = 0;
-  const add = (step: Step) => rows.push({ step, order: (order += 1) });
-
-  const request = input.task.description.trim() || input.task.title.trim();
-  if (request) {
-    const message = messageStep(
-      { type: "text", seq: -1, at: input.task.created_at, text: request, open: false },
-      "request",
-    );
+export function runStory(
+  input: RunInput,
+  run: RunSteps,
+  options: { answerIsLead?: boolean; asking?: boolean } = {},
+): Passage[] {
+  const { run: r } = input;
+  const story: Passage[] = [
+    {
+      key: `${r.id}:start`,
+      at: r.started_at ?? r.created_at,
+      tone: "soft",
+      parts: [strong(input.agentName), t(" started working.")],
+      did: run.before,
+    },
+    ...run.passages,
+  ];
+  const live = r.status === "running" || r.status === "queued";
+  const answer = live ? null : (run.end?.result_text ?? r.result_text)?.trim() || null;
+  const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+  if (options.answerIsLead) {
+    // The message that is the answer is not said a second time.
+    const last = story[story.length - 1]!;
+    const lead = answer ?? run.lastWords;
+    if (story.length > 1 && last.did.length === 0 && lead && same(last.full ?? partsText(last.parts), lead)) story.pop();
+  } else if (answer && !run.saidSomething) {
+    // A run that sent no message of its own still has its answer, said once.
+    const at = endedAt(input, run);
+    const message = messageStep({ type: "text", seq: -1, at, text: answer, open: false }, `${r.id}:answer`);
     if (message) {
-      add({ ...message, parts: [strong("You"), t(" wrote: "), ...message.parts] });
+      story.push({ key: message.key, at, tone: "said", parts: message.parts, ...(message.full ? { full: message.full } : {}), did: [] });
     }
   }
+  const end = live || options.asking ? null : endPassage(input, run);
+  if (end) story.push(end);
+  return story;
+}
+
+/**
+ * The task's history in passages, oldest first, across all its runs: what the owner asked and
+ * wrote, what each run said and did and how it ended, and the approvals it asked for. With it,
+ * the lead: the one thing that matters now, from the newest run.
+ */
+export function whatHappened(input: WhatHappenedInput): WhatHappened {
+  const told: { passage: Passage; order: number }[] = [];
+  const tell = (passage: Passage) => told.push({ passage, order: told.length });
+  /** Somebody's words at a time, as a passage with nothing under it. */
+  const words = (key: string, at: number, text: string): Passage | null => {
+    const message = messageStep({ type: "text", seq: -1, at, text, open: false }, key);
+    return message
+      ? { key, at, tone: "said", parts: message.parts, ...(message.full ? { full: message.full } : {}), did: [] }
+      : null;
+  };
+
+  const request = words("request", input.task.created_at, input.task.description.trim() || input.task.title.trim());
+  if (request) tell({ ...request, parts: [strong("You"), t(" wrote: "), ...request.parts] });
 
   // The agents' own comments are said here; the call that wrote one is left out.
   for (const comment of input.comments) {
     if (comment.author === "system" && RUN_ENDED_NOTE.test(comment.body)) continue;
+    const said = words(`comment:${comment.id}`, comment.created_at, comment.body);
+    if (!said) continue;
     const own = comment.author === "user";
-    const message = messageStep(
-      { type: "text", seq: -1, at: comment.created_at, text: comment.body, open: false },
-      `comment:${comment.id}`,
-    );
-    if (!message) continue;
     const who = own ? "You" : comment.author === "system" ? null : input.nameOf(comment.author);
-    add({
-      ...message,
-      parts: who
-        ? [strong(who), t(own ? " wrote: " : " commented: "), ...message.parts]
-        : message.parts,
-    });
+    tell(
+      who
+        ? { ...said, parts: [strong(who), t(own ? " wrote: " : " commented: "), ...said.parts] }
+        : { ...said, tone: "soft" },
+    );
   }
 
   for (const approval of input.approvals) {
-    const title = shorten(approval.title.replace(/[.!?…]+$/, "").trim(), 100);
-    add({
+    // A request that still waits is told after its run, below.
+    if (approval.status === "pending") continue;
+    tell({
       key: `approval:${approval.id}`,
       at: approval.created_at,
-      tone: approval.status === "pending" ? "you" : "plain",
-      parts: [
-        t(`Asked you to approve: ${title}.`),
-        ...(approval.status === "pending" ? [t(" Waiting for you.")] : []),
-      ],
+      tone: "soft",
+      parts: [t(`Asked you to approve: ${approvalTitle(approval)}.`)],
+      did: [],
     });
-    if (approval.status !== "pending" && approval.decided_at !== null) {
-      add({
+    if (approval.decided_at !== null) {
+      tell({
         key: `approval:${approval.id}:decided`,
         at: approval.decided_at,
-        tone: "plain",
+        tone: "said",
         parts: [t(approval.status === "approved" ? "You approved it." : `You ${approval.status === "rejected" ? "declined" : "decided"} it.`)],
+        did: [],
       });
     }
   }
+  /** The request that still waits for the owner: the newest one. */
+  const waiting = input.approvals
+    .filter((a) => a.status === "pending")
+    .reduce<Approval | null>((newest, a) => (!newest || a.created_at > newest.created_at ? a : newest), null);
 
   const changed: string[] = [];
   const pages = new Map<string, PageRef>();
+  const written = new Map<string, PageRef>();
   const runs = [...input.runs].sort((a, b) => a.run.created_at - b.run.created_at);
+  const newest = runs[runs.length - 1];
+  let lead: Lead | null = null;
+  /** When each run last said something: a request that waits comes after all of it. */
+  const lastWord = new Map<string, number>();
   for (const input_ of runs) {
     const { run } = input_;
     const live = run.status === "running" || run.status === "queued";
@@ -1024,36 +1430,165 @@ export function whatHappened(input: WhatHappenedInput): WhatHappened {
       // records (with their times and their answers), not twice.
       { live, keyPrefix: `${run.id}:`, leaveOut: ["task_comment", "approval_request"] },
     );
-    add(
-      run.status === "queued"
-        ? { key: `${run.id}:start`, at: run.created_at, tone: "plain", parts: [t(`${input_.agentName} is waiting to start.`)] }
-        : {
-            key: `${run.id}:start`,
-            at: run.started_at ?? run.created_at,
-            tone: "plain",
-            parts: [strong(input_.agentName), t(" started working.")],
-          },
-    );
-    // The agent's own comments are in the list already; the call that wrote one adds nothing.
-    for (const step of described.steps) add(step);
-    const ending = live ? null : endStep(input_, described, described.saidSomething);
-    if (ending?.message) add(ending.message);
-    if (ending) add(ending.step);
-    if (run.status === "running") {
-      add(
-        described.pending ?? {
-          key: `${run.id}:working`,
-          at: null,
-          tone: "live",
-          parts: [t("Working.")],
-        },
-      );
-    }
     for (const file of described.changed) if (!changed.includes(file)) changed.push(file);
     for (const page of described.pages) if (!pages.has(page.path)) pages.set(page.path, page);
+    for (const page of described.written) if (!written.has(page.path)) written.set(page.path, page);
+
+    const isNewest = input_ === newest;
+    if (isNewest) lead = runLead(input_, described, { asked: waiting, page: "task" });
+    // A run that waits to start has nothing to tell yet: the lead says it waits.
+    if (run.status === "queued") continue;
+    const story = runStory(input_, described, {
+      // The answer is the lead of the task: the list does not say it a second time.
+      answerIsLead: isNewest && lead?.kind === "answer",
+      // While the request a run ended on waits for the owner, the request is its last word.
+      asking: input.approvals.some((a) => a.status === "pending" && a.run_id === run.id),
+    });
+    lastWord.set(run.id, Math.max(...story.map((passage) => passage.at)));
+    // The newest run, and any run still going, is told in passages; an earlier one is one line that opens.
+    const line = isNewest || live ? null : earlierRun(input_, described, input_.entries ? story : undefined);
+    if (line) tell(line);
+    else for (const passage of story) tell(passage);
   }
 
-  const key = (row: { step: Step; order: number }) => row.step.at ?? Number.POSITIVE_INFINITY;
-  rows.sort((a, b) => key(a) - key(b) || a.order - b.order);
-  return { steps: rows.map((r) => r.step), changedFiles: changed, pagesRead: [...pages.values()] };
+  // The request that waits is the last word of the run that asked it, whatever the agent said
+  // after asking: nothing of that run follows it.
+  for (const approval of input.approvals) {
+    if (approval.status !== "pending") continue;
+    tell({
+      key: `approval:${approval.id}`,
+      at: Math.max(approval.created_at, (approval.run_id && lastWord.get(approval.run_id)) || 0),
+      tone: "you",
+      parts: [t(`Asked you to approve: ${approvalTitle(approval)}. Waiting for you.`)],
+      did: [],
+    });
+  }
+
+  told.sort((a, b) => a.passage.at - b.passage.at || a.order - b.order);
+  return {
+    passages: told.map((r) => r.passage),
+    lead,
+    changedFiles: changed,
+    pagesRead: [...pages.values()],
+    pagesWritten: [...written.values()],
+  };
+}
+
+// ---- The raw view (plan/17 §5.5) -------------------------------------------------
+
+export interface RawLine {
+  key: string;
+  at: number;
+  /** `call`: a tool call with its result. `says`: the agent's own words. `end`: how the run ended. */
+  kind: "call" | "says" | "stderr" | "end";
+  /** The tool's own name (zerohead's without its prefix), "stderr" or "finished"; empty for words. */
+  name: string;
+  /** The call's one line (a file from the project's folder), the words, the line of stderr, or the ending. */
+  text: string;
+  /** `going`: no answer yet, in a run that is live. `unanswered`: the run ended without one. */
+  outcome?: "ok" | "failed" | "going" | "unanswered";
+  /** Milliseconds from the call to its result. */
+  took?: number;
+  /** What the result said, when it says more than that it worked. */
+  result?: string;
+}
+
+/** What only a person looking for a fault needs: kept apart from the lines. */
+export interface RunTech {
+  pid: number | null;
+  session: string | null;
+  /** Each usage window as the run last said it. */
+  windows: { label: string; used_pct: number; resets_at: number | null }[];
+}
+
+/**
+ * Every event of a run for the raw view, a call and its result on one line. Unlike the words,
+ * this keeps every tool, a result with no call, stderr and the ending; the process, the session
+ * and the usage windows are `tech`, and the token counts are the run's own facts.
+ */
+export function rawLines(
+  entries: readonly RunLogEntry[] | undefined,
+  context: SayContext = {},
+  options: { live?: boolean } = {},
+): { lines: RawLine[]; tech: RunTech } {
+  const lines: RawLine[] = [];
+  const waiting: RawLine[] = [];
+  const windows = new Map<string, RunTech["windows"][number]>();
+  const tech: RunTech = { pid: null, session: null, windows: [] };
+  const merge = context.adapter ? MERGES_TEXT[context.adapter] : undefined;
+  /** The last line while it is words that may still get another piece. */
+  let open: RawLine | null = null;
+  const nameOf = (raw: string) => raw.replace(/^mcp__zerohead__/, "");
+  const said = (summary: string) => (summary.trim() && !/^ok$/i.test(summary.trim()) ? { result: summary.trim() } : {});
+  for (const entry of entries ?? []) {
+    const { event } = entry;
+    const key = String(entry.seq);
+    if (event.type !== "text") open = null;
+    switch (event.type) {
+      case "started":
+        tech.pid = event.pid;
+        break;
+      case "session":
+        tech.session = event.id;
+        break;
+      case "usage_window":
+        windows.set(event.label, { label: event.label, used_pct: event.used_pct, resets_at: event.resets_at });
+        break;
+      case "usage":
+        break;
+      case "text":
+        if (open && merge !== undefined) {
+          open.text += merge + event.text;
+        } else {
+          open = { key, at: entry.at, kind: "says", name: "", text: event.text };
+          lines.push(open);
+        }
+        break;
+      case "tool_call": {
+        const kind = classify(event.name, context)?.kind;
+        const file = kind === "read_file" || kind === "change_file";
+        const summary = event.summary.trim() === "{}" ? "" : event.summary.trim();
+        const line: RawLine = {
+          key,
+          at: entry.at,
+          kind: "call",
+          name: nameOf(event.name),
+          // A call with no arguments is summarised as "{}": that says nothing.
+          // Each file from the project's folder: one call can name several (see `fileNames`).
+          text: file && summary ? fileNames({ raw: event.name, summary }, context).join(", ") : summary,
+          outcome: options.live ? "going" : "unanswered",
+        };
+        waiting.push(line);
+        lines.push(line);
+        break;
+      }
+      case "tool_result": {
+        const name = nameOf(event.name);
+        const at = waiting.findIndex((line) => line.name === name || event.name === "");
+        const outcome = event.ok ? "ok" : "failed";
+        if (at >= 0) {
+          const line = waiting.splice(at, 1)[0]!;
+          Object.assign(line, { outcome, took: entry.at - line.at, ...said(event.summary) });
+        } else {
+          // A result with no call before it (Codex's file changes).
+          lines.push({ key, at: entry.at, kind: "call", name, text: "", outcome, ...said(event.summary) });
+        }
+        break;
+      }
+      case "stderr":
+        lines.push({ key, at: entry.at, kind: "stderr", name: "stderr", text: event.line });
+        break;
+      case "finished":
+        lines.push({
+          key,
+          at: entry.at,
+          kind: "end",
+          name: "finished",
+          text: `${event.outcome.replace(/_/g, " ")}${event.exit_code != null ? `, exit ${event.exit_code}` : ""}`,
+        });
+        break;
+    }
+  }
+  tech.windows = [...windows.values()];
+  return { lines, tech };
 }

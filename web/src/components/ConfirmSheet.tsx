@@ -4,8 +4,9 @@ import { Sheet } from "./Sheet";
 import { InlineAlert } from "./ui";
 
 /**
- * A question with two answers: the action and Go back. The action is sent once per press (a
- * second press while it is on its way does nothing), and an error is said under the question.
+ * A question with two answers: the action and Go back. It starts on Go back, so Enter held or
+ * pressed twice sends nothing. The action is sent once per press (a second press while it is on
+ * its way does nothing), and an error is said under the question.
  */
 export function ConfirmSheet({
   open,
@@ -62,6 +63,8 @@ export function ConfirmSheet({
           <button
             type="button"
             className="btn btn-plain"
+            // The sheet keeps the focus where it already is when it opens.
+            autoFocus
             disabled={busy}
             onClick={() => {
               setError(null);

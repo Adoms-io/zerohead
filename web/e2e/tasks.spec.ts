@@ -74,6 +74,14 @@ async function tabThrough(page: Page, count: number) {
   }
   return seen;
 }
+/** A row's second line shows all of its words: none is cut off at the side or below. */
+async function expectWhole(line: Locator) {
+  await expect(line).toBeVisible();
+  const cut = await line.evaluate(
+    (el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+  );
+  expect(cut, `"${await line.innerText()}" is cut off`).toBe(false);
+}
 const happened = (page: Page): Locator => page.getByRole("region", { name: "What happened" });
 const row = (page: Page, title: string): Locator =>
   main(page).getByRole("link", { name: new RegExp(title) });
@@ -100,7 +108,7 @@ for (const size of SIZES) {
     try {
       server = await startZeroheadServer({
         env: {
-          ZEROHEAD_FAKE_LINES: "100",
+          ZEROHEAD_FAKE_LINES: "150",
           ZEROHEAD_FAKE_LINES_PER_SECOND: "2",
           ZEROHEAD_FAKE_APPROVAL_TITLE: "Run the database migration",
           ZEROHEAD_FAKE_APPROVAL_DETAILS:
@@ -150,6 +158,13 @@ for (const size of SIZES) {
       await expect(row(page, "Migrate the database")).toContainText("Waiting on you", { timeout: 60_000 });
       await expect(row(page, "Answer the refund question from Marta")).toContainText("Failed", { timeout: 60_000 });
       await expect(row(page, "Fix the login redirect")).toContainText("Running", { timeout: 60_000 });
+      // What matters now is the row's second line: the question that waits, the live step of the
+      // run that is going. The other rows say who has the task.
+      await expect(row(page, "Migrate the database")).toContainText("Bo asks: Run the database migration.");
+      // On a phone the question wraps: it is not cut short with an ellipsis.
+      await expectWhole(row(page, "Migrate the database").locator(".task-sub"));
+      await expect(row(page, "Fix the login redirect")).toContainText(/busy line \d+/, { timeout: 15_000 });
+      await expect(row(page, "Answer the refund question from Marta")).toContainText("Dee, in Website.");
       // The finished one is not "open": it is on the Finished filter, below.
       await expect(main(page).getByRole("link", { name: /Tidy the invoice email/ })).toHaveCount(0);
       await expect(row(page, "Write the December changelog")).toContainText("Needs an agent");
@@ -203,17 +218,76 @@ for (const size of SIZES) {
       await expect(happened(page)).toContainText("You wrote: The login redirect loops");
       await expect(happened(page)).toContainText("Ada started working.");
       await expect(happened(page).getByText(/busy line \d+/).first()).toBeVisible({ timeout: 30_000 });
-      await expect(happened(page).locator('[data-tone="live"]')).toContainText("Working.");
-      await expect(main(page)).toContainText("Running");
+      // The lead, under the title, says what it is doing now, with the water dot; the list does not.
+      const now = page.getByRole("region", { name: "Now" });
+      await expect(now).toContainText("Working.");
+      await expect(now.locator('.dot[data-tone="alive"]')).toBeVisible();
+      await expect(happened(page)).not.toContainText("Working.");
+      // Stop asks first, and the question starts on Go back: Enter sends nothing.
+      await main(page).getByRole("button", { name: "Stop" }).click();
+      const stop = page.getByRole("dialog", { name: "Stop Ada's run?" });
+      await expect(stop).toContainText("It ends now. What it changed so far stays.");
+      await expect(stop.getByRole("button", { name: "Go back" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(stop).toBeHidden();
+      await expect(now.locator('.dot[data-tone="alive"]')).toBeVisible();
       // No raw event names, JSON or process lines in the sentences.
       await expect(happened(page)).not.toContainText(/\bpid\b|\busage\b|stderr|"type"|Session [0-9a-f-]{8}/i);
       await shoot(page, size, "task-running");
 
       // The raw log is one click away.
       await page.getByRole("link", { name: "Show the raw log" }).click();
-      await expect(page).toHaveURL(/\/runs\//);
-      await expect(page.getByText("Run live log", { exact: false }).or(page.getByRole("log"))).toBeVisible();
-      await page.goBack();
+      await expect(page).toHaveURL(/\/runs\/[^?]+\?view=raw/);
+      await expect(page.getByRole("log", { name: "Raw log" })).toBeVisible();
+      await expect(page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "Raw log" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+
+      // ---- One run: the raw log, then the same run in words ----
+      const rawLog = page.getByRole("log", { name: "Raw log" });
+      await expect(rawLog.locator('.ev[data-kind="says"]').first()).toContainText(/busy line \d+/);
+      // The process and the session are not lines of the log.
+      await expect(rawLog).not.toContainText(/\bpid\b|Session /);
+      await expect(main(page).locator("details.tech > summary")).toHaveText("Technical details");
+      // While the run goes, the page follows the newest line.
+      await expect(rawLog.locator(".ev").last()).toBeInViewport();
+      await shoot(page, size, "run-raw-running");
+      await page.getByRole("navigation", { name: "Show the run" }).getByRole("link", { name: "In words" }).click();
+      await expect(page).toHaveURL(/\/runs\/[^?]+$/);
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Ada on Fix the login redirect");
+      await expect(page.getByRole("region", { name: "Now" }).locator('.dot[data-tone="alive"]')).toBeVisible();
+      await expect(happened(page)).toContainText("Ada started working.");
+      await expect(page.getByRole("log")).toHaveCount(0);
+      // Stop asks first, and the question starts on Go back: Enter sends nothing.
+      await main(page).getByRole("button", { name: "Stop" }).click();
+      const stopRun = page.getByRole("dialog", { name: "Stop Ada's run?" });
+      await expect(stopRun.getByRole("button", { name: "Go back" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(stopRun).toBeHidden();
+      await expect(main(page).getByRole("button", { name: "Stop" })).toBeVisible();
+      await shoot(page, size, "run-running");
+
+      // ---- Runs: every row a link that says its run ----
+      await main(page).locator(".crumb").getByRole("link", { name: "Runs" }).click();
+      await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
+      const going = main(page).locator("a.task-row", { hasText: "Ada on Fix the login redirect" });
+      await expect(going.locator(".task-state")).toContainText(/^Running, /);
+      await expect(going.locator(".task-sub")).toContainText(/busy line \d+/);
+      await expect(
+        main(page).locator("a.task-row", { hasText: "Bo on Migrate the database" }).locator(".task-sub"),
+      ).toContainText("Asked you to approve: Run the database migration.");
+      await expectWhole(main(page).locator("a.task-row", { hasText: "Bo on Migrate the database" }).locator(".task-sub"));
+      await expect(
+        main(page).locator("a.task-row", { hasText: "Cy on Tidy the invoice email" }).locator(".task-state"),
+      ).toContainText(/^Finished, /);
+      // No button on a row: the row is the link.
+      await expect(main(page).locator(".task-list").getByRole("button")).toHaveCount(0);
+      await shoot(page, size, "runs");
+      await main(page).getByRole("navigation", { name: "Show runs" }).getByRole("link", { name: /^Failed/ }).click();
+      await expect(page).toHaveURL(/show=failed/);
+      await expect(main(page).locator("a.task-row")).toHaveCount(1);
+      await expect(main(page).locator("a.task-row .task-state")).toContainText(/^Failed, /);
 
       // ---- Waiting on an approval ----
       await openTask(page, size, "Migrate the database");
@@ -221,7 +295,10 @@ for (const size of SIZES) {
       await expect(card).toContainText("Bo asks: Run the database migration.");
       await expect(card).toContainText("It adds an expiry time to sessions, which is what stops the loop.");
       await expect(card.locator("pre")).toContainText("sqlx migrate run --source migrations/");
-      await expect(happened(page)).toContainText("Waiting for you.");
+      // The request is the last line of the list, and no "Finished" follows it.
+      await expect(happened(page).locator(":scope > ol.story > li").last()).toContainText("Waiting for you.");
+      await expect(happened(page)).not.toContainText("Finished after");
+      await expect(page.getByRole("region", { name: "Now" })).toHaveCount(0);
       await shoot(page, size, "task-needs");
 
       // Keyboard: from the crumb, Tab reaches the card's buttons, the raw log, Details, then the
@@ -249,15 +326,24 @@ for (const size of SIZES) {
 
       // ---- Finished ----
       await openTask(page, size, "Tidy the invoice email");
-      await expect(happened(page)).toContainText("Finished.");
-      await expect(happened(page)).toContainText("Cost $0.0123.");
+      await expect(happened(page).locator(":scope > ol.story > li").last()).toContainText(/Finished after \d+ (s|min)\. Cost \$0\.0123\./);
+      // The task is done: when, after how long, and what it cost, without "so far".
+      await expect(main(page).locator(".meta-row")).toContainText(/Finished \d\d:\d\d, after \d+ (s|min)/);
+      await expect(main(page).locator(".meta-row")).not.toContainText("so far");
+      // The agent's answer is the lead.
+      await expect(page.getByRole("region", { name: "Now" }).locator(".lead-now")).not.toBeEmpty();
       await expect(happened(page)).toContainText("Cy commented: Done by the fake agent.");
       await expect(happened(page)).toContainText("Set the task to done.");
       await shoot(page, size, "task-finished");
 
       // ---- Failed ----
       await openTask(page, size, "Answer the refund question from Marta");
-      await expect(happened(page)).toContainText("Failed.");
+      await expect(happened(page)).toContainText(/Failed after \d+ (s|min)\./);
+      // The lead says why and what to do next; a failure the owner has opened is plain text.
+      const failedLead = page.getByRole("region", { name: "Now" });
+      await expect(failedLead).toContainText(/The run failed after \d+ (s|min)\./);
+      await expect(failedLead).toContainText("It will not be retried automatically. Write to Dee below to have it try again.");
+      await expect(main(page).getByRole("button", { name: "Stop" })).toHaveCount(0);
       await shoot(page, size, "task-failed");
 
       // ---- Writing to the agent, from the box at the bottom ----
@@ -267,8 +353,9 @@ for (const size of SIZES) {
 
       // ---- The running task ends: its page says how, in a sentence ----
       await openTask(page, size, "Fix the login redirect");
-      await expect(happened(page)).toContainText("Finished.", { timeout: 150_000 });
-      await expect(happened(page).locator('[data-tone="live"]')).toHaveCount(0);
+      await expect(happened(page)).toContainText(/Finished after \d+ (s|min)\./, { timeout: 150_000 });
+      await expect(main(page).locator('.dot[data-tone="alive"]')).toHaveCount(0);
+      await expect(main(page).getByRole("button", { name: "Stop" })).toHaveCount(0);
 
       watch.assertClean();
     } finally {
