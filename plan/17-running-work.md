@@ -1,7 +1,8 @@
 # Plan 17: how running work looks
 
-**Status: Approved 2026-12-08 with the recommended choices (every line of section 11), being
-built.**
+**Status: Approved 2026-12-08 with the recommended choices (every line of section 11), and built
+the same day (web only, no server change, no new API level). Section 14 says what was decided
+while building and what was left out.**
 
 The owner's words (2026-12-08): "Also update the design of the running tasks, it looks very
 weird, look at how others are building agents and use a nicer UI." The owner chose all four
@@ -425,3 +426,93 @@ this build):
   `running`, `waiting`, `finished`, `failed`.
 - `after/`: the mockup, 136 pictures, with the same names, plus `run-raw-…` for the raw view and
   `task-running-alt-dock-…` for the other way of section 11.
+
+## 14. As built (2026-12-08)
+
+Built in the order of section 12, web only, from the events the computer already sends. The
+terminal UI is not changed. The pictures of the real screens are in the build's `screens/104/`
+folder, with the names of section 13.
+
+### Where it is
+
+- `web/src/lib/whatHappened.ts`: passages (`Passage`, `Did`), the folded line, the endings
+  (`runStory`), the leads (`runLead`, `Lead`), `errorWords`, `spanWords` and the raw view's lines
+  (`rawLines`). `whatHappened` returns passages and the lead.
+- `web/src/components/run/`: `Story.tsx` draws passages (folds are `details`, closed), `RawLog.tsx`
+  the raw view, `LiveStep.tsx` a running row's second line.
+- `web/src/lib/runs.ts`: the Runs list's title, filters, a run's state and second line, one run's
+  line of facts.
+- The pages: `TaskDetailPage.tsx`, `HomePage.tsx`, `TasksPage.tsx`, `RunsPage.tsx`,
+  `RunDetailPage.tsx`. Runs and one run fill the working area (`drawn` in `AppShell.tsx`).
+
+### Decided while building
+
+**What happened**
+
+- A fold holds only calls that worked. A failed call, and one the run ended without answering,
+  is its own line with the warning icon. A fold of one call is that call's sentence, with no arrow.
+- A message in a passage is shortened as before (its first line, at most 180 characters, with
+  "Show all"). The answer in the lead is shown whole, with its own line breaks.
+- A run that reported no result leads with the last thing the agent said, but only when it did
+  nothing after saying it. The message that is the lead is not said again in the list.
+- The request that waits is the last line of the list, after everything its run said, with the
+  later of the two times.
+- An earlier run is one line that opens to its own passages. Only the newest 20 runs of a task
+  have their logs read; an older one has nothing to open.
+
+**One task**
+
+- No cost is said while a run goes (it is not known until the run ends). A done task whose newest
+  run ended well says "Finished 09:54, after 5 min" and its cost without "so far".
+- Stop is shown whenever a run of the task is running, whatever the lead is.
+- `ConfirmSheet` starts on Go back in every place it is used (Stop, the archive, removing a key).
+- The lead of a failed run shows the last 12 lines of the error.
+- The other way of section 11 (the live step on the write box) is not built.
+
+**Home**
+
+- "Look first" on an approval's card and "Open" on a failed run's card open the task; with no task
+  they open the approval and the run. On the task's own card "Look first" still opens the approval.
+- A row opens its task, or the run when it has no task.
+- A run that was stopped says "was stopped" (it said "was cancelled").
+- A finished row's answer is at most three lines. A cost that is an estimate says "Estimated".
+- "Finished today" is drawn whenever something finished, also while something needs the owner
+  (section 5.2 hid it only when empty). "Nothing has finished today." is said only when the screen
+  would otherwise be empty. A failed run that is a card is not also a row under it.
+
+**Tasks**
+
+- The second line is the question for a row that waits on an approval and the live step for a row
+  that runs; every other row keeps its line. The replaced line stays as the row's hover title.
+- Only a row that runs reads a log, one call each.
+
+**Runs**
+
+- The title leads with failures the owner has not opened, which only a computer with the seen mark
+  (API level 2) can say. "Finished today" counts runs that ended well.
+- A run that has not started says "Starting"; one that ended by asking says "Ended"; a stopped one
+  "Stopped". A failure is amber until it is opened, then plain with the icon.
+- All, Going and Failed are counted over the newest 100 runs. Agent and task, under More filters,
+  are asked of the computer and kept in the address.
+- A run with no task is titled "Ada, with no task". On a phone the cost and the start time are
+  left off the row; both are on the run.
+- The list marks no run seen and stops none.
+
+**One run**
+
+- The view is in the address: In words by default, `?view=raw` for the raw log.
+- An approval is never decided on a run: the lead links to the task. While the request waits it is
+  left out of the words; once decided it is said there.
+- In the raw log a quick call that worked says nothing more; from two seconds it says how long;
+  a failed one says "failed"; a call still going "going, 40 s"; one the run ended without
+  answering "no answer". The newest 300 lines are drawn, with "Show 150 earlier".
+- The process, the session and the usage windows are under Technical details, with why a cost is
+  an estimate. Token counts and the cost are in the line of facts, once the run has ended.
+
+### Left out, because the computer does not send it
+
+Everything section 9 lists as needing a server change: the agent's plan as a checklist, the size
+of each change ("+42 −18"), ids that pair a call with its result (they are paired by tool name, in
+order), the cost while a run goes, and what the agent is writing before it is sent. A failed
+command's own output is not quoted in the sentences either: it is in the raw log, on the call's
+line.
