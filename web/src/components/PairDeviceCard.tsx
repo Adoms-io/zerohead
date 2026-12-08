@@ -9,10 +9,11 @@ import {
   usePairStart,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasPairing } from "../api/serverInfo";
+import { hasMarketingOptIn, hasPairing } from "../api/serverInfo";
 import { formatErrorMessage } from "../lib/errors";
 import { useNow } from "../lib/useNow";
 import { CopyCommand } from "./CopyCommand";
+import { NewsByEmailBox } from "./NewsByEmailBox";
 import { Button, Card, ErrorState, Field, InlineAlert, Input, LoadingState } from "./ui";
 
 /** The code, the way the person types it, and where it was made. Only `connect.pair_start` returns it. */
@@ -36,6 +37,9 @@ function minutesLeft(expiresAt: number, now: number): string {
 /** Sign in or create the account this computer links to. The password goes in one request and is cleared. */
 function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: () => void }) {
   const account = useConnectAccount();
+  const { connection } = useApi();
+  // An older computer would not pass the choice on, so it is not offered there.
+  const canAskForNews = hasMarketingOptIn(connection.server);
   // The password goes over this page's connection to the server in the clear unless the page is
   // secure (https, or this computer itself). Nothing is asked of a page that is not.
   const secure = typeof window === "undefined" || window.isSecureContext !== false;
@@ -43,6 +47,7 @@ function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: (
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [news, setNews] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit(event: FormEvent) {
@@ -54,6 +59,8 @@ function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: (
         email: email.trim(),
         password,
         ...(mode === "sign_up" && name.trim() ? { name: name.trim() } : {}),
+        // Only a tick is said, and only to a computer that knows the field.
+        ...(mode === "sign_up" && canAskForNews && news ? { marketing_opt_in: true } : {}),
       });
       setPassword("");
       onLinked();
@@ -145,6 +152,9 @@ function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: (
             required
           />
         </Field>
+        {mode === "sign_up" && canAskForNews ? (
+          <NewsByEmailBox checked={news} onChange={setNews} disabled={busy} />
+        ) : null}
         {error ? <InlineAlert>{error}</InlineAlert> : null}
         <Button type="submit" variant="primary" disabled={busy}>
           {busy ? (
@@ -327,6 +337,10 @@ export function PairDeviceCard() {
               </Button>
             ) : null}
           </div>
+          {/* The computer keeps no account session, so the choice is changed at the service. */}
+          <p className="text-xs text-[var(--text-muted)]">
+            News by email is set in Settings at {addressOf(serviceUrl)}.
+          </p>
         </div>
       )}
 

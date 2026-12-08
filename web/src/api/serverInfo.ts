@@ -128,6 +128,18 @@ export function hasPausedCreate(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level `connect.account` takes `marketing_opt_in` on a sign-up ("Email me news about
+ * zerohead", plan/18) and passes it to the service. Below it the form shows no box and sends
+ * nothing, which the service reads as "no".
+ */
+export const MARKETING_API_LEVEL = 15;
+
+/** Whether the computer passes the sign-up's choice about email on. */
+export function hasMarketingOptIn(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= MARKETING_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.
