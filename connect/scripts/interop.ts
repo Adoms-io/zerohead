@@ -304,6 +304,18 @@ async function main(): Promise<void> {
     stage.once("error", reject);
     stage.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`the pairing stage failed (exit ${code})`))));
   });
+
+  // The email stage: "Email me news about zerohead" from the sign-up to the confirmed contact,
+  // with a stand-in for Resend on loopback (see scripts/interop-email.ts).
+  console.log("\nemail stage: news by email, confirmed from the address");
+  await new Promise<void>((resolve, reject) => {
+    const stage = spawn(process.execPath, [path.join(connectDir, "node_modules", "tsx", "dist", "cli.mjs"), path.join(connectDir, "scripts", "interop-email.ts")], {
+      cwd: connectDir,
+      stdio: "inherit",
+    });
+    stage.once("error", reject);
+    stage.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`the email stage failed (exit ${code})`))));
+  });
 }
 
 async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Promise<void> {

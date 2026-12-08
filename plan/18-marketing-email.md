@@ -94,4 +94,9 @@ From `https://resend.com/docs` (the pages named below, fetched as Markdown) and 
 - **The confirmation screen is drawn before anything about a session is asked**: `/confirm-email` renders by itself, reads `#t=` once and takes it out of the address.
 - **The local line names the service the computer is linked to**, not always `connect.zerohead.app`: "News by email is set in Settings at <address>."
 - **The terminal UI's field says its own limits in its hint** ("only for a new account · you confirm by email first"); Yes on a sign-in is not sent.
+- **A call to Resend never follows a redirect** (`redirect: "manual"`, as the push relay does): a redirect answer is a failed call.
+- **The counts of confirmation emails are deleted once their day is over**, by the Cron Trigger's run, so the privacy policy's "for a day" holds.
+- **The whole flow runs in the email stage of `pnpm --dir connect interop`** (`connect/scripts/interop-email.ts`): the service in the local Workers runtime with its migrations applied by wrangler, the real `zerohead serve`, two browsers, and a stand-in for Resend on loopback (`RESEND_API_URL`).
+- **The box's label starts with "Email"**, so a browser test that looks for the address field by its label asks for it exactly (`getByLabel("Email", { exact: true })`); the interop stages do.
+- **The box in Settings shows what the service holds**: it changes when the service has answered, not at the press.
 - **Not built:** nothing shows the date of the choice on screen (it is stored and returned as `changed_at`); nothing emails on a bounce or a complaint; no account-deletion route was added.

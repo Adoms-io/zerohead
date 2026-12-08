@@ -209,6 +209,21 @@ Screenshots of every screen and state are written to `connect/interop-screenshot
 
 Screenshots go to `connect/interop-screenshots/` as `pair-code-<phone|desktop>-<screen>.png` (and to `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR`).
 
+### The email stage
+
+`scripts/interop-email.ts` runs after the pairing stage (or alone: `pnpm --dir connect exec tsx scripts/interop-email.ts`), with its own service, computer and browsers, and a stand-in for Resend: a small listener on loopback that the service is pointed at with `RESEND_API_URL`, with a key, a webhook secret, a sender and a segment made up when the stage runs. The real Resend is never contacted. At 360×740 and 1280×800:
+
+| Step | What is checked |
+|---|---|
+| The computer's sign-up | Settings → Pair a device has the box, unticked. A sign-up with it ticked links the computer, and the card then says where the choice is changed. |
+| The email | Exactly one `POST /emails` reaches the stand-in, with the key, a `User-Agent` and an idempotency key, from the sender that was set, with a link to this service's `/confirm-email#t=…`. No contact is made. |
+| The service's forms | Create account has the box, unticked. Settings → News by email shows the choice ticked with "Check your email to confirm." and **Send it again**, and a second email inside five minutes is refused in words and not sent. |
+| The link | Opening it asks the service nothing and confirms nothing, and takes the token out of the address. Pressing **Yes, email me news** confirms; then `POST /contacts` arrives, unsubscribed `false`, in the segment. Opened again, the link changes nothing. |
+| Opting out | Unticking in Settings sends `DELETE /contacts/<email>`. |
+| The webhook | For a second account: a wrongly signed unsubscribe is `401` and changes nothing; a signed one (Svix's scheme, sent as a server sends it) turns the choice off and removes the contact, and the same message again does nothing. |
+
+No console error and no Content-Security-Policy violation on the hosted screens. Screenshots go to `connect/interop-screenshots/` as `email-<screen>-<phone|desktop>-<dark|light>.png` (and to `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR`).
+
 ### What it does not prove
 
 Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node in the stages above, and in Chromium in the browser stage; no Safari, Firefox or phone is involved. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).

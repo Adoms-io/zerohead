@@ -368,13 +368,16 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const found = await target.evaluate((isPhone: boolean) => {
         const issues: string[] = [];
         if (document.documentElement.scrollWidth > window.innerWidth) issues.push("the page scrolls sideways");
-        for (const el of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+        for (const found of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+          // A checkbox is pressed through its label, which is the target that is measured.
+          const isBox = found.tagName === "INPUT" && (found as HTMLInputElement).type === "checkbox";
+          const el = isBox ? ((found.closest("label") as HTMLElement | null) ?? found) : found;
           const box = el.getBoundingClientRect();
           if (box.width === 0 || box.height === 0) continue;
           const label = (el.getAttribute("aria-label") ?? el.textContent ?? el.getAttribute("name") ?? "").trim().slice(0, 30);
           if (box.right > window.innerWidth + 1) issues.push(`${label} runs off the screen`);
           if (isPhone && box.height < 43.5) issues.push(`${label} is ${Math.round(box.height)} px tall`);
-          if (el.tagName === "INPUT" && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
+          if (el.tagName === "INPUT" && !isBox && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
         }
         return issues;
       }, viewport.name === "phone");
@@ -457,7 +460,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.getByRole("tab", { name: "Create account" }).click();
       await shot("02-create-account", page, true);
       await page.getByLabel("Your name").fill(account.name);
-      await page.getByLabel("Email").fill(account.email);
+      await page.getByLabel("Email", { exact: true }).fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Create account" }).last().click();
       await page.getByRole("heading", { name: "This device" }).waitFor();
@@ -522,7 +525,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(/script-src 'sha256-[A-Za-z0-9+/=]+'/.test(headers["content-security-policy"] ?? ""), "the page for approving a code has no policy with a hash");
       assert(headers["x-frame-options"] === "DENY" && headers["x-content-type-options"] === "nosniff", "the page for approving a code has no framing protection");
       if (signInInThePage) {
-        await devicePage.getByLabel("Email").fill(account.email);
+        await devicePage.getByLabel("Email", { exact: true }).fill(account.email);
         await devicePage.getByLabel("Password").fill(account.password);
         await shot("04b-device-page-signed-out", devicePage);
         await devicePage.getByRole("button", { name: "Sign in" }).click();
@@ -927,7 +930,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       cleanups.push(() => second.close());
       const other = await second.newPage();
       await other.goto("/");
-      await other.getByLabel("Email").fill(account.email);
+      await other.getByLabel("Email", { exact: true }).fill(account.email);
       await other.getByLabel("Password").fill(account.password);
       await other.getByRole("button", { name: "Sign in" }).last().click();
       await other.getByRole("heading", { name: "This device" }).waitFor();
@@ -994,7 +997,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
           const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
           return btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         });
-      await page.getByLabel("Email").fill(account.email);
+      await page.getByLabel("Email", { exact: true }).fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Sign in" }).last().click();
       // The same device: no registration screen, and the only computer opens. Signing out forgot which
