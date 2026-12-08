@@ -120,14 +120,13 @@ const CONFIRM_EMAIL_PATH = "/confirm-email";
 
 /**
  * The token a confirmation link carries, `#t=<token>`: a fragment, as a pairing code is, so the
- * service's logs never see it. Read once and taken out of the address at once.
+ * service's logs never see it. Reading it changes nothing, so a render that React makes twice or
+ * throws away and makes again reads the same token; `HostedApp` takes it out of the address.
  */
 function confirmTokenInAddress(): string | null {
   try {
     if (window.location.pathname !== CONFIRM_EMAIL_PATH) return null;
-    const token = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("t")?.slice(0, 64) ?? "";
-    window.history.replaceState(null, "", window.location.pathname);
-    return token;
+    return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("t")?.slice(0, 64) ?? "";
   } catch {
     return null;
   }
@@ -140,6 +139,15 @@ function confirmTokenInAddress(): string | null {
  */
 export default function HostedApp() {
   const [confirmToken] = useState(confirmTokenInAddress);
+  // Once the screen holds the token it leaves the address bar, the history and any bookmark.
+  useEffect(() => {
+    if (confirmToken === null) return;
+    try {
+      window.history.replaceState(null, "", window.location.pathname);
+    } catch {
+      // Not a page that can change its address.
+    }
+  }, [confirmToken]);
   return confirmToken === null ? <HostedSessionApp /> : <ConfirmEmailScreen token={confirmToken} />;
 }
 

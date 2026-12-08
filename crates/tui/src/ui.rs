@@ -5701,7 +5701,22 @@ mod tests {
                 "Password",
                 "••••",
                 "Email me news about zerohead",
+                // Who sends the email and how to stop it, and the button still on the screen.
+                "Resend",
+                "confirm",
+                "unsubscribe",
+                "Sign in and link",
             ],
+            &[password.as_str()],
+        );
+        // What the service answered is still on the screen under the longer form.
+        if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut() {
+            form.error = Some("That email or password is not right.".into());
+        }
+        m7_shot(
+            &app,
+            "settings-account-refused",
+            &["Sign in and link", "That email or password is not right."],
             &[password.as_str()],
         );
     }

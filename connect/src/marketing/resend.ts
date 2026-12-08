@@ -82,6 +82,11 @@ export type Confirmation = "sent" | "limited" | "unavailable" | "failed";
  * account's older links stop working. Nothing a person typed goes into the email, so a stranger
  * whose address was entered never receives someone else's words. It is tried once; when it does
  * not go, the link is dropped again and the limits do not count it.
+ *
+ * `not_pending`: the choice was no longer `pending` when the link was to be made (an opt-out came
+ * first, as it can after a sign-up, whose email goes after the answer). No link, no email, and
+ * the limits do not count it. An opt-out that comes while the email is on its way deletes the
+ * link, so that email's link does nothing.
  */
 export async function sendConfirmation(
   env: Env,
@@ -89,12 +94,16 @@ export async function sendConfirmation(
   user: { id: string; email: string },
   address: string,
   now = Date.now(),
-): Promise<{ confirmation: Confirmation; retryAfterMs?: number }> {
+): Promise<{ confirmation: Confirmation | "not_pending"; retryAfterMs?: number }> {
   const settings = resendSettings(env);
   if (!settings) return { confirmation: "unavailable" };
   const allowance = await allowSend(env, user.id, address, now);
   if (!allowance.allowed) return { confirmation: "limited", retryAfterMs: allowance.retryAfterMs };
   const link = await createLink(env.DB, user.id, now);
+  if (!link) {
+    await allowance.giveBack();
+    return { confirmation: "not_pending" };
+  }
   const url = `${getIssuer(env)}/confirm-email#t=${link.token}`;
   const status = await call(
     settings,
@@ -156,9 +165,13 @@ async function subscribe(
     segments: [{ id: settings.segmentId }],
   });
   if (ok(created)) return null;
-  // What Resend answers for an address that is already a contact is not in its docs. Any refusal
-  // is taken for that, and the update decides: a key or a rate that is refused fails there too.
-  if (created >= 500) return `create ${created}`;
+  // What Resend answers for an address that is already a contact is not in its docs, so a refusal
+  // is taken for that and the update decides. Not these, which are never about the contact and
+  // would only cost a second call against the rate: a redirect, a refused key (401, 403), the
+  // rate itself (429), and a failure of the service or the call (500 and up).
+  if (created < 400 || created === 401 || created === 403 || created === 429 || created >= 500) {
+    return `create ${created}`;
+  }
   const updated = await call(settings, fetcher, "PATCH", contactPath(email), {
     first_name: name,
     unsubscribed: false,

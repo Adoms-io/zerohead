@@ -97,17 +97,27 @@ export function isLinkToken(value: unknown): value is string {
   return typeof value === "string" && TOKEN_SHAPE.test(value);
 }
 
-/** A new link for the account. Only the hash of its token is kept. Older links stay until `endOlderLinks`. */
-export async function createLink(db: D1Database, userId: string, now: number): Promise<{ token: string; hash: string }> {
+/**
+ * A new link for the account, or `null` when its choice is not `pending`: the one statement that
+ * makes the link is the check, so an opt-out that came first leaves no link behind and no email
+ * is sent for it. Only the hash of the token is kept. Older links stay until `endOlderLinks`.
+ */
+export async function createLink(
+  db: D1Database,
+  userId: string,
+  now: number,
+): Promise<{ token: string; hash: string } | null> {
   const token = generateRandomToken("", 32);
   const hash = await sha256Hex(token);
-  await db
+  const made = await db
     .prepare(
-      `INSERT INTO marketing_confirmations (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
+      `INSERT INTO marketing_confirmations (token_hash, user_id, created_at, expires_at)
+       SELECT ?1, ?2, ?3, ?4
+        WHERE EXISTS (SELECT 1 FROM marketing_choices WHERE user_id = ?2 AND status = 'pending')`,
     )
     .bind(hash, userId, now, now + CONFIRM_LINK_MS)
     .run();
-  return { token, hash };
+  return (made.meta.changes ?? 0) > 0 ? { token, hash } : null;
 }
 
 /** Once a new link is on its way, the account's older ones stop working. */

@@ -603,7 +603,9 @@ export function createApp(options: AppOptions = {}) {
     if (optIn) {
       // A tick is only ever pending: the address confirms it from an email (plan/18 §4).
       if (await tick(c.env.DB, user.id, now)) {
-        confirmation = (await sendConfirmation(c.env, resendFetch, user, clientAddress(c), now)).confirmation;
+        const sent = (await sendConfirmation(c.env, resendFetch, user, clientAddress(c), now)).confirmation;
+        // Opted out again before the email was made: none was due, and the answer shows the choice.
+        confirmation = sent === "not_pending" ? null : sent;
       }
     } else if (await optOut(c.env.DB, user.id, now)) {
       // Opting out is done; telling the email service is tried now and again until it takes it.
@@ -621,6 +623,9 @@ export function createApp(options: AppOptions = {}) {
       throw new ConnectError(409, "not_pending", "There is nothing to confirm");
     }
     const sent = await sendConfirmation(c.env, resendFetch, user, clientAddress(c));
+    if (sent.confirmation === "not_pending") {
+      throw new ConnectError(409, "not_pending", "There is nothing to confirm");
+    }
     if (sent.confirmation === "limited") {
       throw new ConnectError(429, "rate_limited", "Too many confirmation emails. Try again later.", {
         retry_after_s: Math.ceil((sent.retryAfterMs ?? 0) / 1000),

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { sha256Hex } from "../src/crypto/encoding.js";
 import type { Env } from "../src/env.js";
-import { runMarketingCron, syncOutbox, type ResendFetch } from "../src/marketing/resend.js";
+import { runMarketingCron, sendConfirmation, syncOutbox, type ResendFetch } from "../src/marketing/resend.js";
 import { BASE_URL, extractSessionCookie } from "./helpers.js";
 
 // Email about zerohead with the email service set up (plan/18 §4, §5). Nothing here leaves the
@@ -296,6 +296,37 @@ describe("Email about zerohead: double opt-in", () => {
     expect(resend.calls).toEqual(["POST /emails"]);
   });
 
+  it("makes no link and sends no email once the choice is no longer pending, and counts nothing", async () => {
+    const resend = resendStandIn();
+    const call = service(resend);
+    const who = await signUp(call, { ticked: true });
+    expect((await choose(call, who, false)).marketing.status).toBe("off");
+    const counted = async () =>
+      (
+        await env.DB.prepare(`SELECT count FROM pairing_attempts WHERE bucket = ?`)
+          .bind(`marketing:account:1d:${who.id}`)
+          .first<{ count: number }>()
+      )?.count;
+    expect(await counted()).toBe(1);
+    // A sign-up's email goes after the answer. Here it is due after the opt-out, past the
+    // five minutes between two emails, so nothing but the choice can hold it back.
+    const sent = await sendConfirmation(live, resend.fetch, who, ip(), Date.now() + 6 * 60 * 1000);
+    expect(sent.confirmation).toBe("not_pending");
+    expect(resend.calls).toEqual(["POST /emails"]);
+    const links = await env.DB.prepare(`SELECT COUNT(*) AS n FROM marketing_confirmations WHERE user_id = ?`).bind(who.id).first<{ n: number }>();
+    expect(links?.n).toBe(0);
+    expect(await counted()).toBe(1);
+  });
+
+  it("makes no link and sends no email for an account that never ticked the box", async () => {
+    const resend = resendStandIn();
+    const who = await signUp(service(resend));
+    expect((await sendConfirmation(live, resend.fetch, who, ip())).confirmation).toBe("not_pending");
+    expect(resend.calls).toEqual([]);
+    const links = await env.DB.prepare(`SELECT COUNT(*) AS n FROM marketing_confirmations WHERE user_id = ?`).bind(who.id).first<{ n: number }>();
+    expect(links?.n).toBe(0);
+  });
+
   it("a used link is harmless after an opt-out: it does not opt the person in again", async () => {
     const resend = resendStandIn();
     const call = service(resend);
@@ -575,6 +606,19 @@ describe("Email about zerohead: the outbox", () => {
     await syncOutbox(live, resend.fetch, { now: Date.now() + 24 * 60 * 60 * 1000 });
     expect(resend.contacts.has(who.email)).toBe(true);
     expect(await outbox(who.email)).toBeNull();
+  });
+
+  it("a create that is refused for the rate, the key or a redirect is not followed by an update: one call, and the row waits", async () => {
+    for (const refused of [429, 401, 403, 302]) {
+      const resend = resendStandIn();
+      const who = await optedIn(service(resend), resend);
+      await env.DB.prepare(`INSERT INTO marketing_outbox (email, next_attempt_at, created_at) VALUES (?, 0, 0)`).bind(who.email).run();
+      resend.calls.length = 0;
+      resend.failing = refused;
+      await syncOutbox(live, resend.fetch, { email: who.email });
+      expect(resend.calls, `after a ${refused}`).toEqual(["POST /contacts"]);
+      expect(await outbox(who.email)).toMatchObject({ attempts: 1, last_error: `create ${refused}` });
+    }
   });
 
   it("waits while the settings are missing, and is sent once they are there", async () => {

@@ -283,6 +283,8 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await card.getByLabel("Your name").fill(owner.name);
       await card.getByLabel("Email", { exact: true }).fill(owner.email);
       await card.getByLabel("Password").fill(owner.password);
+      // The box is the last thing in the form: the picture is of the form with the box in it.
+      await box.scrollIntoViewIfNeeded();
       await shot(computerPage, "local-sign-up");
       await box.check();
       await shot(computerPage, "local-sign-up-ticked");

@@ -1060,7 +1060,7 @@ All three answer `401 unauthenticated` without an account session; a Device Cred
 #### `PUT /v1/me/marketing`
 - **Request body:** `{"opt_in": true|false}` (anything else is `400 invalid_request`).
 - `true` makes `off` into `pending` and sends one confirmation email (§13.3); an account that is already `pending` or `on` is left as it is and no email is sent. `false` is immediate from any state: the choice is `off`, every confirmation link of the account stops working, and an account that was `on` is removed from the email service (§13.5).
-- **Response `200`:** `{"marketing": {...}, "confirmation": "sent"|"limited"|"unavailable"|"failed"|null}`. `confirmation` is `null` when no email was due; `limited` when a limit of §13.3 refused it; `unavailable` when the service cannot send email; `failed` when the email service did not take it. In all four the choice is stored.
+- **Response `200`:** `{"marketing": {...}, "confirmation": "sent"|"limited"|"unavailable"|"failed"|null}`. `confirmation` is `null` when no email was due (also when the account opted out again before the email was made, §13.3); `limited` when a limit of §13.3 refused it; `unavailable` when the service cannot send email; `failed` when the email service did not take it. In all four the choice is stored.
 
 #### `POST /v1/me/marketing/resend`
 - A new confirmation email for a choice that is `pending`, under the same limits. **Response `200`:** as `PUT`. **Errors:** `409 not_pending`; `429 rate_limited` with `Retry-After` and `retry_after_s`.
@@ -1070,6 +1070,7 @@ All three answer `401 unauthenticated` without an account session; a Device Cred
 - The email carries one link, `<service>/confirm-email#t=<token>`. `token` is 32 random bytes, `base64url` (43 characters). The service keeps only its SHA-256 (D1 `marketing_confirmations`). It works **once**, for **48 hours**. A newer link, or opting out, ends the account's older ones. The email holds nothing a person typed.
 - The token is in the fragment, so no request carries it until the person acts. `/confirm-email` is a screen of the hosted app (§ "The hosted app" in `plan/05`), under its Content-Security-Policy, that needs no session. **Opening the link changes nothing** (mail scanners open links): the screen's one button posts the token.
 - **Limits:** for one account, 1 confirmation email in 5 minutes and 3 in 24 hours; for one network address (§10.4's rule: a keyed hash of `CF-Connecting-IP`, an IPv6 /64 as one), 5 in 24 hours, sign-ups included. An email the email service did not take does not count.
+- **A link is made, and its email sent, only for a choice that is `pending` at that moment.** The statement that stores the link checks the choice, so an opt-out that came first (a sign-up's email goes after the answer) leaves no link and no email, and counts for no limit. An opt-out that comes while the email is on its way deletes the link, so that email's link is `not_valid`.
 - The email is tried once and never again by itself: the link's token is not kept, and a late email is worse than none.
 
 #### `POST /v1/marketing/confirm` (public)

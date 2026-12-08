@@ -2277,7 +2277,10 @@ pub fn account_form(news: bool) -> Form<AddKind> {
     if news {
         fields.push(FormField {
             label: "Email me news about zerohead",
-            hint: Some("only for a new account · you confirm by email first"),
+            // The words under the app's box, short enough for two rows of an 80-column terminal.
+            hint: Some(
+                "for a new account · Resend sends the email · you confirm by email first · unsubscribe at any time",
+            ),
             kind: FieldKind::Pick {
                 options: vec!["No", "Yes"],
                 index: 0,
@@ -2775,6 +2778,19 @@ mod tests {
         assert_eq!(form.fields.len(), 5);
         let last = form.fields.last().unwrap();
         assert_eq!(last.label, "Email me news about zerohead");
+        // The words the app's box has under it: who sends the email, and how to stop it.
+        let hint = last.hint.unwrap_or_default();
+        for words in [
+            "for a new account",
+            "Resend sends the email",
+            "you confirm by email first",
+            "unsubscribe at any time",
+        ] {
+            assert!(
+                hint.contains(words),
+                "the hint does not say {words:?}: {hint}"
+            );
+        }
         // Never chosen for anyone: No comes first.
         assert!(matches!(
             &last.kind,
