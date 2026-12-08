@@ -150,6 +150,11 @@ for (const size of SIZES) {
       await expect(row(page, "Migrate the database")).toContainText("Waiting on you", { timeout: 60_000 });
       await expect(row(page, "Answer the refund question from Marta")).toContainText("Failed", { timeout: 60_000 });
       await expect(row(page, "Fix the login redirect")).toContainText("Running", { timeout: 60_000 });
+      // What matters now is the row's second line: the question that waits, the live step of the
+      // run that is going. The other rows say who has the task.
+      await expect(row(page, "Migrate the database")).toContainText("Bo asks: Run the database migration.");
+      await expect(row(page, "Fix the login redirect")).toContainText(/busy line \d+/, { timeout: 15_000 });
+      await expect(row(page, "Answer the refund question from Marta")).toContainText("Dee, in Website.");
       // The finished one is not "open": it is on the Finished filter, below.
       await expect(main(page).getByRole("link", { name: /Tidy the invoice email/ })).toHaveCount(0);
       await expect(row(page, "Write the December changelog")).toContainText("Needs an agent");

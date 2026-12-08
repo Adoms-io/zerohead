@@ -150,6 +150,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* What is happening now, in place of who has the task: a shade stronger than the facts. */
+.task-sub[data-now="true"] {
+  color: var(--text-secondary);
+}
 .task-state {
   flex: none;
   min-width: 158px;

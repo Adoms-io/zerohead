@@ -664,6 +664,42 @@
   font-size: 13px;
   color: var(--text-muted);
 }
+/* A row that is a link (plan/17 §4): the whole line opens the task. What the agent is doing, or
+   what it answered, is under the title in up to three lines. */
+.rows-end {
+  border-bottom: 1px solid var(--line);
+}
+.run-link {
+  align-items: flex-start;
+  color: inherit;
+}
+.run-link:hover {
+  background: var(--hover);
+}
+.run-link .face {
+  margin-top: 3px;
+}
+.run-link .run-last {
+  margin-top: 1px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  white-space: normal;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+.run-link .run-last .alert-icon {
+  display: inline;
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+.run-link .run-time {
+  padding-top: 2px;
+  white-space: nowrap;
+}
 .home-note {
   padding: 11px 2px;
   border-top: 1px solid var(--line);
@@ -859,6 +895,14 @@
     width: 100%;
     padding-left: 38px;
     justify-content: space-between;
+  }
+  /* A link row keeps its time at the right: there is no button to make room for. */
+  .run-link {
+    flex-wrap: nowrap;
+    min-height: 60px;
+  }
+  .run-link .run-body {
+    flex: 1;
   }
   .tab[aria-current="page"],
   .tab[data-current="true"] {

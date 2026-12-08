@@ -116,7 +116,7 @@ async function tasks(handlers: RpcHandlers = FULL, entry = "/tasks", serverApiLe
 }
 
 const title = () => screen.getByRole("heading", { level: 1 });
-const rows = () => within(screen.getByRole("main")).queryAllByRole("link", { name: /Task \d+/ });
+const rows = () => Array.from(screen.getByRole("main").querySelectorAll<HTMLElement>("a.task-row"));
 const rowOf = (name: RegExp) => within(screen.getByRole("main")).getByRole("link", { name });
 
 describe("Tasks", () => {
@@ -163,8 +163,10 @@ describe("Tasks", () => {
   it("says each state in words, with the agent, the project and the cost", async () => {
     await tasks();
     await waitFor(() => expect(rows()).toHaveLength(4));
+    // A row that waits says the question, in place of who has it: the face says who.
     const waiting = rowOf(/Fix the login redirect/);
-    expect(waiting).toHaveTextContent("Task 14. Ada.");
+    expect(waiting).toHaveTextContent("Ada asks: Run the migration.");
+    expect(waiting).not.toHaveTextContent("Task 14.");
     expect(waiting).toHaveTextContent("Waiting on you");
     expect(waiting).toHaveAttribute("href", "/tasks/task-14");
     // A failed run not yet opened is amber "Failed".
@@ -172,6 +174,8 @@ describe("Tasks", () => {
     // A run going says how long; its cost is priced, and some usage is not.
     const running = rowOf(/Compare competitor pricing/);
     expect(running).toHaveTextContent("Running, 3 min");
+    // A failed row stays as it was.
+    expect(rowOf(/Answer the refund question/)).toHaveTextContent("Task 15. Ada.");
     expect(within(running).getByLabelText("$0.038 so far, and some usage has no price")).toHaveTextContent("$0.038+");
     expect(rowOf(/Write the December changelog/)).toHaveTextContent("Nobody yet.");
     expect(rowOf(/Write the December changelog/)).toHaveTextContent("Needs an agent");
@@ -179,6 +183,25 @@ describe("Tasks", () => {
     expect(rowOf(/Write the December changelog/)).not.toHaveTextContent("$");
     // Usage with no price at all says so.
     expect(rowOf(/Answer the refund question/)).toHaveTextContent("No price");
+  });
+
+  it("says the live step on a row that is running, and reads a log only for such a row", async () => {
+    const { calls } = await tasks({
+      ...FULL,
+      "runs.log": () => ({
+        entries: [
+          { seq: 1, at: 1, event: { type: "text", text: "Looking at the prices." } },
+          { seq: 2, at: 2, event: { type: "tool_call", name: "Bash", summary: "cargo test" } },
+        ],
+      }),
+    });
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const running = rowOf(/Compare competitor pricing/);
+    await waitFor(() => expect(running).toHaveTextContent("Running the tests."));
+    expect(running).not.toHaveTextContent("Task 16.");
+    // The run that is going is the only one whose log is asked for.
+    const logs = calls.filter((c) => c.method === "runs.log");
+    expect(logs.map((c) => c.params.run_id)).toEqual(["run-r"]);
   });
 
   it("keeps the filter in the address, and each filter shows what it names", async () => {

@@ -138,7 +138,7 @@ for (const size of SIZES) {
       await openSection(page, size.isPhone, "Home");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("All quiet.", { timeout: 60_000 });
       await expect(page.getByRole("region", { name: "Finished today" })).toContainText(
-        "Ada worked on Ship the thing",
+        "Ada finished Ship the thing",
       );
 
       // Disconnect asks first and says what stops. The program stays where it is, so the row says

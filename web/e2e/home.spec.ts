@@ -101,7 +101,9 @@ for (const size of SIZES) {
       const running = page.getByRole("region", { name: "Running now" });
       await expect(running).toContainText(`Ada is working on ${title}`);
       await expect(running.getByText(/busy line \d+/)).toBeVisible({ timeout: 15_000 });
-      await expect(running.getByRole("link", { name: "Watch Ada's run" })).toBeVisible();
+      // The whole row is a link to the task: no button on it.
+      await expect(running.getByRole("link")).toHaveAttribute("href", /\/tasks\//);
+      await expect(running.getByText("Watch")).toHaveCount(0);
       if (size.isPhone) {
         await expect(page.getByRole("link", { name: `Ada: ${title}` })).toBeVisible();
       } else {
@@ -114,8 +116,9 @@ for (const size of SIZES) {
       // The run ends: Finished today lists it, and Home is quiet again.
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("All quiet.", { timeout: 60_000 });
       const finished = page.getByRole("region", { name: "Finished today" });
-      await expect(finished).toContainText(`Ada worked on ${title}`);
-      await expect(finished.getByRole("link", { name: "Open Ada's run" })).toBeVisible();
+      await expect(finished).toContainText(`Ada finished ${title}`);
+      await expect(finished.getByRole("link")).toHaveAttribute("href", /\/tasks\//);
+      await expect(finished.locator(".run-time")).toHaveText(/\d\d:\d\d$/);
       await shoot(page, size, "home-quiet");
 
       // The other screens keep their content inside the new shell.

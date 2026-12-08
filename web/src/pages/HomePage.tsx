@@ -36,8 +36,8 @@ import {
   finishedToday,
   homeSentence,
   NEEDS_SHOWN,
+  clockTime,
   proposalTitle,
-  shortAgo,
   shortDuration,
   visibleNeeds,
   type NeedItem,
@@ -48,7 +48,7 @@ import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
 import { holdSentence } from "../lib/updates";
-import { latestStep } from "../lib/whatHappened";
+import { errorWords, latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
 import { useAgentsState } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
@@ -94,6 +94,10 @@ export function HomePage() {
     [known, state.agents],
   );
   const nameOf = (id: string) => namesById.get(id) ?? "An agent";
+  const projectPaths = useMemo(
+    () => new Map((projectsQuery.data ?? []).map((p) => [p.id as string, p.path])),
+    [projectsQuery.data],
+  );
   const close = () => setDialog(null);
 
   if (!companyId) return null;
@@ -128,7 +132,9 @@ export function HomePage() {
     state.budgets.budgets.find((b) => b.scope === "agent" && b.agent_id === agentId);
 
   const shown = result ? visibleNeeds(result.needs, showAll) : [];
-  const done = result ? finishedToday(state.runs, now) : [];
+  // A failed run that still needs the owner is a card above: it is not said a second time below.
+  const carded = new Set(result?.needs.flatMap((n) => (n.kind === "failed_run" ? [n.run.id] : [])));
+  const done = result ? finishedToday(state.runs, now).filter((run) => !carded.has(run.id)) : [];
 
   function card(item: NeedItem, first: boolean) {
     const main = first ? "btn btn-main" : "btn";
@@ -207,7 +213,7 @@ export function HomePage() {
             <button type="button" className={main} onClick={() => setDialog({ type: "approve", approval })}>
               Approve
             </button>
-            <Link to={`/approvals/${approval.id}`} className="btn btn-plain">
+            <Link to={task ? `/tasks/${task.id}` : `/approvals/${approval.id}`} className="btn btn-plain">
               Look first
             </Link>
           </Slip>
@@ -293,6 +299,8 @@ export function HomePage() {
       case "failed_run": {
         const { run } = item;
         const task = run.task_id ? tasksById.get(run.task_id) : undefined;
+        // Why it failed, in the program's own first line: the card says it before it is opened.
+        const why = errorWords(run.error).first;
         return (
           <Slip
             say={
@@ -303,11 +311,11 @@ export function HomePage() {
             meta={
               <>
                 <span className="text-[var(--light)]">Failed</span>{" "}
-                {agoWords(run.finished_at ?? run.updated_at, now)}. Open it to see what happened.
+                {agoWords(run.finished_at ?? run.updated_at, now)}.{why ? ` ${why}` : ""}
               </>
             }
           >
-            <Link to={`/runs/${run.id}`} className={main}>
+            <Link to={task ? `/tasks/${task.id}` : `/runs/${run.id}`} className={main}>
               Open
             </Link>
           </Slip>
@@ -380,23 +388,29 @@ export function HomePage() {
               <h2 className="label" id="running-now">
                 Running now
               </h2>
-              <ul>
-                {result.running.map((run) => (
-                  <RunningRow
-                    key={run.id}
-                    companyId={companyId}
-                    run={run}
-                    name={nameOf(run.agent_id)}
-                    adapter={agentsById.get(run.agent_id)?.adapter ?? null}
-                    taskTitle={run.task_id ? (tasksById.get(run.task_id)?.title ?? null) : null}
-                    now={now}
-                  />
-                ))}
+              <ul className="rows-end">
+                {result.running.map((run) => {
+                  const task = run.task_id ? tasksById.get(run.task_id) : undefined;
+                  return (
+                    <RunningRow
+                      key={run.id}
+                      companyId={companyId}
+                      run={run}
+                      name={nameOf(run.agent_id)}
+                      adapter={agentsById.get(run.agent_id)?.adapter ?? null}
+                      task={task}
+                      projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
+                      now={now}
+                    />
+                  );
+                })}
               </ul>
             </section>
           ) : null}
 
-          {result && result.state !== "needs" ? (
+          {/* What finished stays on the screen whatever else is on it; the note that nothing
+              finished is said only when the screen would otherwise be empty. */}
+          {result && (done.length > 0 || (result.needs.length === 0 && result.running.length === 0)) ? (
             <section aria-labelledby="finished-today">
               <h2 className="label" id="finished-today">
                 Finished today
@@ -404,7 +418,7 @@ export function HomePage() {
               {done.length === 0 ? (
                 <p className="home-note">Nothing has finished today.</p>
               ) : (
-                <ul>
+                <ul className="rows-end">
                   {done.map((run) => (
                     <FinishedRow
                       key={run.id}
@@ -535,48 +549,50 @@ function Slip({ say, meta, children }: { say: ReactNode; meta: ReactNode; childr
   );
 }
 
+/** A row is a link (plan/17 §4): the whole line opens the task, or the run when it has none. */
+function rowHref(run: Run, task: Task | undefined): string {
+  return task ? `/tasks/${task.id}` : `/runs/${run.id}`;
+}
+
 function RunningRow({
   companyId,
   run,
   name,
   adapter,
-  taskTitle,
+  task,
+  projectPath,
   now,
 }: {
   companyId: CompanyId;
   run: Run;
   name: string;
   adapter: AdapterKind | null;
-  taskTitle: string | null;
+  task: Task | undefined;
+  projectPath: string | null;
   now: number;
 }) {
   const log = useRunLog(companyId, run.id);
   // The same words as the task's page ("What happened"), so both say the same thing.
-  const step = latestStep(log.data, { adapter });
+  const step = latestStep(log.data, { adapter, projectPath });
   return (
-    <li className="run-row">
-      <AgentFace name={name} ring="working" />
-      <div className="run-body">
-        <p className="run-title">
-          <b>{name}</b> is working{taskTitle ? ` on ${taskTitle}` : ""}
-        </p>
-        <p className="run-last" title={step}>
-          {step}
-        </p>
-      </div>
-      <div className="run-side">
+    <li>
+      <Link to={rowHref(run, task)} className="run-row run-link">
+        <AgentFace name={name} ring="working" />
+        <div className="run-body">
+          <p className="run-title">
+            <b>{name}</b> is working{task ? ` on ${task.title}` : ""}
+          </p>
+          <p className="run-last">{step}</p>
+        </div>
         <span className="run-time">{shortDuration(run.started_at ?? run.created_at, now)}</span>
-        <Link to={`/runs/${run.id}`} className="btn" aria-label={`Watch ${name}'s run`}>
-          Watch
-        </Link>
-      </div>
+      </Link>
     </li>
   );
 }
 
 const ENDED: Record<string, string> = {
   failed: "failed",
-  cancelled: "was cancelled",
+  cancelled: "was stopped",
   timed_out: "timed out",
 };
 
@@ -592,49 +608,46 @@ function FinishedRow({
   now: number;
 }) {
   const ended = ENDED[run.status];
+  // An unknown price is said as nothing, never as $0.
   const cost =
     run.cost_e7 != null
-      ? `Cost ${formatMoneyE7(run.cost_e7)}.`
+      ? formatMoneyE7(run.cost_e7)
       : run.estimated_cost_e7 != null
-        ? `Estimated cost ${formatMoneyE7(run.estimated_cost_e7)}.`
+        ? `Estimated ${formatMoneyE7(run.estimated_cost_e7)}`
         : null;
+  const at = clockTime(run.finished_at ?? run.updated_at, now);
   const failed = run.status === "failed" || run.status === "timed_out";
+  // Under the title: the agent's answer, or the first line of why it failed.
+  const under = failed ? errorWords(run.error).first : ended ? "" : (run.result_text?.trim() ?? "");
   return (
-    <li className="run-row">
-      <AgentFace name={name} />
-      <div className="run-body">
-        <p className="run-title">
-          {ended ? (
-            <>
-              <b>{name}</b>&apos;s run{task ? ` on ${task.title}` : ""} {ended}
-            </>
-          ) : task ? (
-            <>
-              <b>{name}</b> worked on {task.title}
-            </>
-          ) : (
-            <>
-              <b>{name}</b> finished a run
-            </>
-          )}
-        </p>
-        <p className="run-last">
-          {failed ? (
-            <span className="inline-flex items-center gap-1">
-              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-              {run.status === "failed" ? "Failed." : "Timed out."}
-            </span>
+    <li>
+      <Link to={rowHref(run, task)} className="run-row run-link">
+        <AgentFace name={name} />
+        <div className="run-body">
+          <p className="run-title">
+            {ended ? (
+              <>
+                <b>{name}</b>&apos;s run{task ? ` on ${task.title}` : ""} {ended}
+              </>
+            ) : task ? (
+              <>
+                <b>{name}</b> finished {task.title}
+              </>
+            ) : (
+              <>
+                <b>{name}</b> finished a run
+              </>
+            )}
+          </p>
+          {under ? (
+            <p className="run-last">
+              {failed ? <AlertTriangle className="alert-icon" aria-hidden="true" /> : null}
+              {under}
+            </p>
           ) : null}
-          {failed ? " " : ""}
-          {[task ? `Task ${task.number}.` : null, cost].filter(Boolean).join(" ")}
-        </p>
-      </div>
-      <div className="run-side">
-        <span className="run-time">{shortAgo(run.finished_at ?? run.updated_at, now)}</span>
-        <Link to={`/runs/${run.id}`} className="btn" aria-label={`Open ${name}'s run`}>
-          Open
-        </Link>
-      </div>
+        </div>
+        <span className="run-time">{cost ? `${cost} · ${at}` : at}</span>
+      </Link>
     </li>
   );
 }
