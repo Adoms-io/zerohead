@@ -13,6 +13,8 @@ set -euo pipefail
 bin="${1:?usage: scripts/check-windows-imports.sh <program.exe>}"
 runtime='^(vcruntime|msvcp)[0-9]|^ucrtbase|^api-ms-win-crt-'
 sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+# In Git Bash, a C:\ path as a glob would not match: give it as /c/.
+if [ -n "$sysroot" ] && command -v cygpath >/dev/null 2>&1; then sysroot="$(cygpath -u "$sysroot")"; fi
 tool=""
 for candidate in llvm-objdump "$sysroot"/lib/rustlib/*/bin/llvm-objdump.exe "$sysroot"/lib/rustlib/*/bin/llvm-objdump objdump; do
   if command -v "$candidate" >/dev/null 2>&1; then

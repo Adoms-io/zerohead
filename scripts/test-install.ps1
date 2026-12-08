@@ -50,6 +50,13 @@ function Pass([string]$Text) { Write-Host "PASS $Text" }
 function Failed([string]$Text) { Write-Host "FAIL $Text"; $script:failures++ }
 function Check([string]$Text, [bool]$Ok) { if ($Ok) { Pass $Text } else { Failed $Text } }
 function Has([string]$Words, [string]$Out) { return $Out.Contains($Words) }
+# What the program prints, read as the UTF-8 it writes (PowerShell would read the console's code
+# page, and the folders here are named outside ASCII).
+function Read-Program([string]$Program, [string[]]$Arguments) {
+  $saved = [Console]::OutputEncoding
+  [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+  try { return (& $Program @Arguments 2>&1 | Out-String) } finally { [Console]::OutputEncoding = $saved }
+}
 function Show([string]$Out) { foreach ($line in ($Out -split "`r?`n")) { Write-Host "  | $line" } }
 
 # The user's PATH as it is stored, and the names of every value beside it.
@@ -307,7 +314,7 @@ while ($true) {
     Check 'install: prints the pairing link' (Has "Open http://localhost:$port/pair#code=" $r.Out)
     Check 'install: the server answers on its port' (Test-Health $port)
     Check 'install: the data folder is the one given' (Test-Path -LiteralPath "$data\instance.sqlite")
-    $status = (& $exe service status 2>&1 | Out-String)
+    $status = Read-Program $exe @('service', 'status')
     Check 'status: reads back the port and data folder' ((Has "Address: http://127.0.0.1:$port" $status) -and (Has "Data folder: $data" $status))
   }
 
@@ -329,7 +336,7 @@ while ($true) {
     Check 'update: restarted the service' ($pidAfter -ne 0 -and $pidAfter -ne $pidBefore)
     Check 'update: the server answers on its port' (Test-Health $port)
     # 7. `zerohead restart` restarts this test task (ZEROHEAD_SERVICE_NAME names it).
-    $out = (& $exe restart 2>&1 | Out-String)
+    $out = Read-Program $exe @('restart')
     Check 'restart: succeeds' ($LASTEXITCODE -eq 0)
     Check 'restart: says so' (Has "Restarted $name." $out)
     foreach ($i in 1..100) { if (Test-Health $port) { break }; Start-Sleep -Milliseconds 100 }

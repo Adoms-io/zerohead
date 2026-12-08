@@ -275,10 +275,12 @@ for case_ in "Linux aarch64:installs zerohead on Linux x86_64 and on Macs with A
 done
 
 # 1b. install.ps1 under PowerShell 7 on this system (when it has pwsh) says it is for Windows and
-# changes nothing, both to install and to uninstall. pwsh gets a HOME of its own for its caches.
+# changes nothing, both to install and to uninstall. pwsh gets a HOME and a TMPDIR of its own for
+# its caches and pipes (so the checks that TMPDIR is empty hold), and sends no telemetry.
 ps1="$repo/site/public/install.ps1"
 if command -v pwsh >/dev/null 2>&1; then
-  pwsh() { HOME="$tmp/pwsh-home" command pwsh "$@"; }
+  mkdir -p "$tmp/pwsh-home" "$tmp/pwsh-tmp"
+  pwsh() { HOME="$tmp/pwsh-home" TMPDIR="$tmp/pwsh-tmp" POWERSHELL_TELEMETRY_OPTOUT=1 command pwsh "$@"; }
   out="$(ZEROHEAD_DOWNLOAD_URL="$(url good)" pwsh -NoProfile -NonInteractive -Command "Get-Content -Raw -LiteralPath '$ps1' | Invoke-Expression; exit \$LASTEXITCODE" 2>&1)"
   refused "install.ps1 in pwsh" "install.ps1 is for Windows" "$out" $?
   out="$(pwsh -NoProfile -NonInteractive -Command "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '$ps1'))) -Uninstall; exit \$LASTEXITCODE" 2>&1)"
