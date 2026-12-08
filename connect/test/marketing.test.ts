@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import worker from "../src/index.js";
 import { apiFetch, extractSessionCookie, generateP256PublicKey, signUpUser } from "./helpers.js";
 
 // Email about zerohead (plan/18, PROTOCOL.md §13). The test bindings have no Resend settings, so
@@ -129,5 +130,29 @@ describe("Email about zerohead: the choice", () => {
     expect((await apiFetch("/v1/me/marketing", { headers: asDevice })).status).toBe(401);
     expect((await apiFetch("/v1/me/marketing", { method: "PUT", headers: { ...asDevice, "Content-Type": "application/json" }, body: JSON.stringify({ opt_in: true }) })).status).toBe(401);
     expect((await stored(owner.user.id))?.status).toBe("off");
+  });
+});
+
+describe("Email about zerohead: the Cron Trigger", () => {
+  it("runs the outbox's cleanup from the Worker's scheduled entry, and sends nothing while dormant", async () => {
+    const old = Date.now() - 3 * 24 * 60 * 60 * 1000;
+    const id = `msg_${crypto.randomUUID()}`;
+    await env.DB.prepare(`INSERT INTO marketing_webhook_ids (id, seen_at) VALUES (?, ?)`).bind(id, old).run();
+    const waiting = `waiting-${crypto.randomUUID()}@example.com`;
+    await env.DB.prepare(`INSERT INTO marketing_outbox (email, next_attempt_at, created_at) VALUES (?, 0, ?)`)
+      .bind(waiting, old)
+      .run();
+
+    const work: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void work.push(p), passThroughOnException: () => undefined };
+    worker.scheduled({} as ScheduledController, env as never, ctx as unknown as ExecutionContext);
+    expect(work).toHaveLength(1);
+    await Promise.all(work);
+
+    expect(await env.DB.prepare(`SELECT 1 FROM marketing_webhook_ids WHERE id = ?`).bind(id).first()).toBeNull();
+    // With no Resend settings the row is not tried and not dropped: it waits.
+    const row = await env.DB.prepare(`SELECT attempts FROM marketing_outbox WHERE email = ?`).bind(waiting).first<{ attempts: number }>();
+    expect(row?.attempts).toBe(0);
+    await env.DB.prepare(`DELETE FROM marketing_outbox WHERE email = ?`).bind(waiting).run();
   });
 });
