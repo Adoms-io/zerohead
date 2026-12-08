@@ -3,10 +3,11 @@
 zerohead installs on macOS and Windows the way it does on Linux: one command, a per-user background
 service, and the same signed updates.
 
-> **Status: Draft 2026-12-08, for the owner to approve.** The owner's answers so far: unsigned script
-> installs first, signed installers later (§2); the owner has an Apple Silicon Mac and a Windows PC to
-> try it on (§7); agents on a Windows install run natively without a sandbox, and a WSL install is
-> the Linux one (§6).
+> **Status: Approved by the owner 2026-12-08; being built.** The owner's answers: unsigned script
+> installs are published first so people can use zerohead on macOS and Windows now, and signed
+> installers wait (§2); Apple Silicon only for now; the owner installs on the Mac after the release,
+> and the Windows PC is tried from WSL (§7); agents on a Windows install run natively without a
+> sandbox, and a WSL install is the Linux one (§6).
 
 ## 1. What there is today
 
