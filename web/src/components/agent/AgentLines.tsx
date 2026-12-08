@@ -1,0 +1,1058 @@
+import { ChevronDown, CircleAlert, Pencil } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import { Link } from "react-router";
+import type { AdapterKind, Agent, AgentTrust, AgentsUpdateParams, JsonValue } from "../../api/types";
+import {
+  AVAILABLE_KINDS,
+  KIND_SPECS,
+  rowsToConfig,
+  specFor,
+  type SecretRow,
+  type SettingField,
+} from "../../lib/agentSettings";
+import { formatErrorMessage } from "../../lib/errors";
+import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord, getAgentSubtreeIds } from "../../lib/format";
+import { limitNote } from "../../lib/limitNote";
+import {
+  KEY_VAR,
+  OPENROUTER_ADAPTERS,
+  OPENROUTER_SETTINGS_PATH,
+  configForOpenRouter,
+  modelSlug,
+  slugProblem,
+} from "../../lib/openrouter";
+import { trustWords } from "../../lib/team";
+import { ConfirmDialog } from "../memory/ConfirmDialog";
+import { ToolNotice } from "../ToolNotice";
+import { Ticked } from "../ui";
+import { useUnsavedGuard } from "../UnsavedGuard";
+import { SecretListEditor } from "./SecretListEditor";
+
+/**
+ * An agent's page, line by line (`plan/16` §2). Every line is a button: pressing it turns it into
+ * its field, Enter or Save saves it, Esc or Cancel puts it back. One line is open at a time, and
+ * each save is one `agents.update` that carries only that line.
+ */
+
+/** What one save changes: `agents.update` without who it is for. */
+export type AgentPatch = Omit<AgentsUpdateParams, "company_id" | "agent_id">;
+
+/** The owner kept the tool it runs on: not a failure, and the line stays open. */
+const KEPT = Symbol("kept");
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Which line is open, and whether it holds a change that is not saved. */
+interface Editor {
+  open: string | null;
+  request: (id: string) => void;
+  close: () => void;
+  setDirty: (dirty: boolean) => void;
+}
+
+interface LineProps<T> {
+  editor: Editor;
+  id: string;
+  label: string;
+  /** The line at rest. */
+  shown: ReactNode;
+  /** The value as it is saved now. A change of it under an open line is what "stale" means. */
+  saved: T;
+  /** The field. Its first input, select or textarea takes the focus, and `id` names it. */
+  field: (p: { draft: T; set: (value: T) => void; id: string; busy: boolean }) => ReactNode;
+  hint?: (draft: T) => ReactNode;
+  /** What is wrong with what was typed, in words, or null. */
+  check?: (draft: T) => string | null;
+  /** What is typed, as it would be saved (trimmed): nothing is sent when it equals `saved`. */
+  clean?: (draft: T) => T;
+  /** Sends the one call. */
+  save: (value: T) => Promise<unknown>;
+  /** Loads the agent again, for when the computer says a kept value is gone. */
+  reload?: () => Promise<unknown>;
+  /** A long field: Enter is a new line there. */
+  long?: boolean;
+  /** Several fields under one name (a list, a switch): the name is not a label of one field. */
+  group?: boolean;
+  /** A stale line that would overwrite what another device saved cannot be saved until loaded. */
+  mustReload?: boolean;
+  readOnly: boolean;
+  /** Drawn as a block of text, not a row (the instructions). */
+  prose?: boolean;
+}
+
+function Line<T>(props: LineProps<T>) {
+  const { editor, id, label, shown, readOnly, prose } = props;
+  const isOpen = !readOnly && editor.open === id;
+  const button = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  // The line gets the focus back when it closes, unless another line opened instead.
+  useEffect(() => {
+    if (wasOpen.current && !isOpen && editor.open === null) button.current?.focus();
+    wasOpen.current = isOpen;
+  }, [isOpen, editor.open]);
+
+  const Tag = prose ? "div" : "li";
+  if (isOpen) {
+    return (
+      <Tag className={prose ? "line line-prose" : "line"} data-open="true">
+        <OpenLine {...props} />
+      </Tag>
+    );
+  }
+  const body = prose ? (
+    <span className="line-value">{shown}</span>
+  ) : (
+    <>
+      <span className="line-name">{label}</span>
+      <span className="line-value">{shown}</span>
+    </>
+  );
+  return (
+    <Tag className={prose ? "line line-prose" : "line"}>
+      {readOnly ? (
+        <div className="line-row">{body}</div>
+      ) : (
+        <button
+          ref={button}
+          type="button"
+          className="line-row line-btn"
+          aria-label={prose ? `${label}. Press to change.` : undefined}
+          onClick={() => editor.request(id)}
+        >
+          {body}
+          <Pencil className="line-pencil" aria-hidden="true" />
+        </button>
+      )}
+    </Tag>
+  );
+}
+
+/** A line while it is its field. Mounted only then, so it starts from what is saved. */
+function OpenLine<T>({
+  editor,
+  id,
+  label,
+  saved,
+  field,
+  hint,
+  check,
+  clean,
+  save,
+  reload,
+  long = false,
+  group = false,
+  mustReload = false,
+}: LineProps<T>) {
+  const [base, setBase] = useState(saved);
+  const [draft, setDraft] = useState(saved);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // The computer said a value this line kept is no longer saved.
+  const [refused, setRefused] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  // One press, one call: `busy` arrives a render late.
+  const sending = useRef(false);
+  const latest = useRef(saved);
+  latest.current = saved;
+
+  const dirty = !same(draft, base);
+  const stale = refused || !same(saved, base);
+  const { setDirty } = editor;
+  useEffect(() => setDirty(dirty), [dirty, setDirty]);
+  useEffect(() => {
+    form.current?.querySelector<HTMLElement>("input, select, textarea")?.focus();
+  }, []);
+
+  function change(value: T) {
+    setDraft(value);
+    setError(null);
+  }
+
+  // The saved list was asked for again after a refusal; it arrives with a later render.
+  const [reloaded, setReloaded] = useState(false);
+  useEffect(() => {
+    if (!reloaded || same(saved, base)) return;
+    setBase(saved);
+    setDraft(saved);
+    setRefused(false);
+    setReloaded(false);
+  }, [reloaded, saved, base]);
+
+  async function loadSaved() {
+    if (refused) {
+      // What this line kept is gone, so ask the computer. A list starts again from what is
+      // saved; any other line keeps what was typed and can be saved again.
+      await reload?.();
+      if (mustReload) setReloaded(true);
+      else setRefused(false);
+      return;
+    }
+    setBase(latest.current);
+    setDraft(latest.current);
+    setError(null);
+  }
+
+  async function submit(e?: FormEvent) {
+    e?.preventDefault();
+    if (sending.current || (stale && mustReload)) return;
+    const problem = check?.(draft) ?? null;
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    const value = clean ? clean(draft) : draft;
+    // Nothing to save: no call, and a held Enter sends nothing either.
+    if (same(value, latest.current)) {
+      editor.close();
+      return;
+    }
+    sending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await save(value);
+      editor.close();
+    } catch (err) {
+      if (err !== KEPT) {
+        const message = formatErrorMessage(err, "Could not save.");
+        if (message.includes("no saved value to keep")) setRefused(true);
+        else setError(message);
+      }
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLFormElement>) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busy) editor.close();
+      return;
+    }
+    if (e.key !== "Enter") return;
+    const target = e.target as HTMLElement;
+    if (target.tagName === "BUTTON") return;
+    // In a long field Enter is a new line; Ctrl or Cmd with it saves.
+    if (target.tagName === "TEXTAREA" && !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    void submit();
+  }
+
+  const fieldId = `line-${id}`;
+  return (
+    <form
+      ref={form}
+      className="line-form"
+      onSubmit={(e) => void submit(e)}
+      onKeyDown={onKeyDown}
+      noValidate
+    >
+      {long ? null : group ? (
+        <span className="line-name">{label}</span>
+      ) : (
+        <label className="line-name" htmlFor={fieldId}>
+          {label}
+        </label>
+      )}
+      <div className="line-edit">
+        {long ? (
+          <label className="sr-only" htmlFor={fieldId}>
+            {label}
+          </label>
+        ) : null}
+        {field({ draft, set: change, id: fieldId, busy })}
+        {hint ? <div className="line-hint">{hint(draft)}</div> : null}
+        {stale ? (
+          <p className="line-note" role="status">
+            This changed on another device.{" "}
+            <button type="button" className="line-link" onClick={() => void loadSaved()}>
+              Load the saved value
+            </button>
+          </p>
+        ) : null}
+        {error ? (
+          <p className="line-note" role="alert">
+            <CircleAlert aria-hidden="true" />
+            <span>{error}</span>
+          </p>
+        ) : null}
+        <div className="line-acts">
+          <button type="submit" className="btn" disabled={busy || (stale && mustReload)}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+          <button type="button" className="btn btn-plain" onClick={editor.close} disabled={busy}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+/** A select with the page's own chevron (an element, not an image, for the hosted app's policy). */
+function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <span className="line-select">
+      <select className="line-input" {...props} />
+      <ChevronDown aria-hidden="true" />
+    </span>
+  );
+}
+
+/** A checkbox drawn as a switch, named by its line. */
+function Switch({
+  id,
+  label,
+  checked,
+  onChange,
+  disabled,
+}: {
+  id: string;
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled: boolean;
+}) {
+  return (
+    <label className="line-switch" htmlFor={id}>
+      <input
+        id={id}
+        type="checkbox"
+        role="switch"
+        aria-label={label}
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        disabled={disabled}
+      />
+      <span className="line-track" aria-hidden="true" />
+      <span>{checked ? "On" : "Off"}</span>
+    </label>
+  );
+}
+
+/** A value that is not set: said quietly. */
+const quiet = (text: string) => <span className="line-quiet">{text}</span>;
+
+/**
+ * The tool's settings as they are saved, in the shape `agents.update` takes them back: every
+ * setting that has a value, and the list with each saved value as its marker. `agents.update`
+ * replaces `adapter_config` as a whole, so every save of one setting starts from this.
+ */
+export function savedSettings(agent: Agent): Record<string, JsonValue> {
+  const spec = specFor(agent.adapter);
+  const out: Record<string, JsonValue> = {};
+  if (!spec) return out;
+  const config = getAdapterConfigRecord(agent.adapter_config);
+  for (const field of spec.fields) {
+    const value = config[field.key];
+    if ((typeof value === "string" && value !== "") || typeof value === "number" || typeof value === "boolean") {
+      out[field.key] = value;
+    }
+  }
+  const list = config[spec.list.key];
+  if (typeof list === "object" && list !== null && !Array.isArray(list) && Object.keys(list).length > 0) {
+    out[spec.list.key] = list as JsonValue;
+  }
+  return out;
+}
+
+/** The saved command and model of an agent whose kind has no adapter: shown, never edited. */
+function UnavailableSettings({ config }: { config: Record<string, unknown> }) {
+  const shown = (["command", "model"] as const).flatMap((key) =>
+    typeof config[key] === "string" && config[key] !== ""
+      ? [{ key, label: key === "command" ? "Command" : "Model", text: config[key] as string }]
+      : [],
+  );
+  if (shown.length === 0) return null;
+  return (
+    <ul className="lines" data-testid="unavailable-settings">
+      {shown.map((item) => (
+        <li key={item.key} className="line">
+          <div className="line-row">
+            <span className="line-name">{item.label}</span>
+            <span className="line-value">
+              <span className="path">{item.text}</span> {quiet("saved, read-only")}
+            </span>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export interface AgentLinesProps {
+  agent: Agent;
+  /** The team (`agents.list`): who it can report to. */
+  agents: Agent[];
+  /** Its manager, who may be archived by now. */
+  manager: Agent | null;
+  /** Archived or deleted: every line is plain text. */
+  readOnly: boolean;
+  /** The computer is at `INDEPENDENT_API_LEVEL`. */
+  canWorkOnItsOwn: boolean;
+  /** The computer is at `OPENROUTER_API_LEVEL`: whether its key is set (undefined while not known). */
+  openRouter?: { keySet: boolean | undefined } | undefined;
+  /** One `agents.update` for this agent. */
+  onUpdate: (patch: AgentPatch) => Promise<unknown>;
+  /** Asks the computer for the agent again. */
+  onReload: () => Promise<unknown>;
+  /** What the instructions box says while there are none. */
+  noInstructions: ReactNode;
+  writtenBy: { name: string; date: string } | null;
+  /** The Budget line's words: set on the budgets screen, so it is not a line to edit. */
+  budget: ReactNode;
+}
+
+export function AgentLines({
+  agent,
+  agents,
+  manager,
+  readOnly,
+  canWorkOnItsOwn,
+  openRouter,
+  onUpdate,
+  onReload,
+  noInstructions,
+  writtenBy,
+  budget,
+}: AgentLinesProps) {
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const [open, setOpen] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    setUnsavedGuard(dirty);
+    return () => setUnsavedGuard(false);
+  }, [dirty, setUnsavedGuard]);
+  // An agent archived while a line was open has nothing to edit any more.
+  useEffect(() => {
+    if (readOnly) {
+      setOpen(null);
+      setDirty(false);
+    }
+  }, [readOnly]);
+  const editor: Editor = {
+    open,
+    // Another line while this one holds a change: the app's own question first.
+    request: (id) =>
+      confirmLeave(() => {
+        setDirty(false);
+        setOpen(id);
+      }),
+    close: () => {
+      setDirty(false);
+      setOpen(null);
+    },
+    setDirty,
+  };
+
+  // What is saved now, for the saves that send the whole settings.
+  const now = useRef(agent);
+  now.current = agent;
+  /** The settings as saved now, with one change over them. */
+  const settingsWith = (change: (settings: Record<string, JsonValue>) => void) => {
+    const settings = savedSettings(now.current);
+    change(settings);
+    return onUpdate({ adapter_config: settings });
+  };
+
+  const spec = specFor(agent.adapter);
+  const config = getAdapterConfigRecord(agent.adapter_config);
+  const toolName = ADAPTER_LABELS[agent.adapter];
+  const trust = trustWords(agent.trust);
+  const line = { editor, readOnly, reload: onReload };
+
+  // Who it can report to: nobody below it, nobody on their own (and nobody archived: they are
+  // not in the team's list).
+  const below = getAgentSubtreeIds(agents, agent.id);
+  const bosses = agents.filter((other) => !below.has(other.id) && !other.independent);
+  if (manager && !bosses.some((boss) => boss.id === manager.id)) bosses.push(manager);
+
+  // Changing what it runs on asks first; the answer settles the save.
+  const [asking, setAsking] = useState<{
+    kind: AdapterKind;
+    patch: AgentPatch;
+    resolve: (value: unknown) => void;
+    reject: (reason: unknown) => void;
+  } | null>(null);
+
+  // OpenRouter (`plan/15`): a switch over Pi's and OpenCode's own model settings.
+  const offersOpenRouter = openRouter !== undefined && OPENROUTER_ADAPTERS.includes(agent.adapter);
+  const slug = modelSlug(agent.adapter, config);
+  const plainModel = typeof config.model === "string" ? config.model : "";
+  const ownKey = typeof config.env === "object" && config.env !== null && KEY_VAR in config.env;
+
+  const names =
+    spec && typeof config[spec.list.key] === "object" && config[spec.list.key] !== null
+      ? Object.keys(config[spec.list.key] as Record<string, unknown>)
+      : [];
+
+  function setting(field: SettingField) {
+    const stored = config[field.key];
+    const hint = () => <Ticked text={field.hint} />;
+    if (field.input === "checkbox") {
+      const saved = typeof stored === "boolean" ? stored : field.defaultValue;
+      return (
+        <Line<boolean>
+          key={field.key}
+          {...line}
+          id={`setting-${field.key}`}
+          label={field.label}
+          group
+          shown={saved ? "On" : quiet("Off")}
+          saved={saved}
+          field={({ draft, set, id, busy }) => (
+            <Switch id={id} label={field.label} checked={draft} onChange={set} disabled={busy} />
+          )}
+          hint={hint}
+          save={(value) =>
+            settingsWith((settings) => {
+              if (value === field.defaultValue) delete settings[field.key];
+              else settings[field.key] = value;
+            })
+          }
+        />
+      );
+    }
+    const saved = typeof stored === "string" || typeof stored === "number" ? String(stored) : "";
+    const required = "required" in field && field.required === true;
+    const mono = "mono" in field && field.mono === true;
+    return (
+      <Line<string>
+        key={field.key}
+        {...line}
+        id={`setting-${field.key}`}
+        label={field.label}
+        shown={
+          saved !== "" ? (
+            <span className={mono ? "path" : undefined}>{saved}</span>
+          ) : (
+            quiet(field.input === "select" ? field.defaultLabel : "Not set")
+          )
+        }
+        saved={saved}
+        clean={(draft) => draft.trim()}
+        check={(draft) => {
+          const text = draft.trim();
+          if (text === "") return required ? `${field.label} is required.` : null;
+          if (field.input === "number" && !(Number.isInteger(Number(text)) && Number(text) > 0)) {
+            return `${field.label} must be a positive whole number.`;
+          }
+          return null;
+        }}
+        field={({ draft, set, id, busy }) =>
+          field.input === "select" ? (
+            <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
+              <option value="">{field.defaultLabel}</option>
+              {field.options.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </Pick>
+          ) : (
+            <input
+              id={id}
+              className={mono ? "line-input line-mono" : "line-input"}
+              type="text"
+              inputMode={field.input === "number" ? "numeric" : undefined}
+              placeholder={field.placeholder}
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              value={draft}
+              onChange={(e) => set(e.target.value)}
+              disabled={busy}
+            />
+          )
+        }
+        hint={hint}
+        save={(value) =>
+          settingsWith((settings) => {
+            if (value === "") delete settings[field.key];
+            else settings[field.key] = field.input === "number" ? Number(value) : value;
+          })
+        }
+      />
+    );
+  }
+
+  return (
+    <>
+      <section data-testid="agent-instructions">
+        <h2 className="label">Instructions</h2>
+        <div className="prose-box">
+          <Line<string>
+            {...line}
+            id="instructions"
+            label="Instructions"
+            prose
+            long
+            shown={
+              agent.instructions ? <span className="line-text">{agent.instructions}</span> : noInstructions
+            }
+            saved={agent.instructions}
+            field={({ draft, set, id, busy }) => (
+              <textarea
+                id={id}
+                className="line-input line-long"
+                rows={8}
+                placeholder="Focus on clean, tested changes and leave short progress comments."
+                value={draft}
+                onChange={(e) => set(e.target.value)}
+                disabled={busy}
+              />
+            )}
+            hint={() => "Added to its prompt on every run."}
+            save={(value) => onUpdate({ instructions: value })}
+          />
+          {writtenBy ? (
+            <p className="prose-by">
+              Written by {writtenBy.name} on {writtenBy.date}
+            </p>
+          ) : null}
+        </div>
+      </section>
+
+      <section aria-labelledby="agent-settings-title">
+        <h2 className="label" id="agent-settings-title">
+          Settings
+        </h2>
+        {readOnly ? null : <p className="lines-how">Press a line to change it.</p>}
+        <ul className="lines" data-testid="agent-lines">
+          <Line<string>
+            {...line}
+            id="name"
+            label="Name"
+            shown={agent.name}
+            saved={agent.name}
+            clean={(draft) => draft.trim()}
+            check={(draft) => (draft.trim() ? null : "Name is required.")}
+            field={({ draft, set, id, busy }) => (
+              <input
+                id={id}
+                className="line-input"
+                type="text"
+                autoComplete="off"
+                value={draft}
+                onChange={(e) => set(e.target.value)}
+                disabled={busy}
+              />
+            )}
+            save={(value) => onUpdate({ name: value })}
+          />
+          <Line<string>
+            {...line}
+            id="title"
+            label="What it does"
+            shown={agent.title.trim() || quiet("Not said")}
+            saved={agent.title}
+            clean={(draft) => draft.trim()}
+            check={(draft) => (draft.trim() ? null : "Say what it does in a few words.")}
+            field={({ draft, set, id, busy }) => (
+              <input
+                id={id}
+                className="line-input"
+                type="text"
+                autoComplete="off"
+                maxLength={200}
+                value={draft}
+                onChange={(e) => set(e.target.value)}
+                disabled={busy}
+              />
+            )}
+            save={(value) => onUpdate({ title: value })}
+          />
+          <Line<string>
+            {...line}
+            id="reports-to"
+            label="Reports to"
+            shown={manager ? `${manager.name}, ${manager.title}` : "You"}
+            saved={agent.reports_to ?? ""}
+            field={({ draft, set, id, busy }) => (
+              <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
+                <option value="">You</option>
+                {bosses.map((boss) => (
+                  <option key={boss.id} value={boss.id}>
+                    {boss.name}, {boss.title}
+                  </option>
+                ))}
+              </Pick>
+            )}
+            hint={(draft) =>
+              agent.independent && draft !== ""
+                ? `${agent.name} stops working on its own when it reports to someone.`
+                : "It can see tasks assigned to itself and anyone below it in the tree."
+            }
+            // An agent on its own takes no manager, so the two change together.
+            save={(value) =>
+              onUpdate({
+                reports_to: value || null,
+                ...(now.current.independent && value ? { independent: false } : {}),
+              })
+            }
+          />
+          {canWorkOnItsOwn && agent.reports_to == null ? (
+            <Line<boolean>
+              {...line}
+              id="independent"
+              label="Works on its own"
+              group
+              shown={
+                agent.independent ? (
+                  <>
+                    On {quiet("outside the team, with its own memory and its own folder")}
+                  </>
+                ) : (
+                  quiet("Off")
+                )
+              }
+              saved={Boolean(agent.independent)}
+              field={({ draft, set, id, busy }) => (
+                <Switch id={id} label="Works on its own" checked={draft} onChange={set} disabled={busy} />
+              )}
+              hint={(draft) =>
+                draft
+                  ? "It works for you outside the team, with a memory of its own. Its memory tools do not reach company memory; it is not sandboxed."
+                  : "Off: it is on the team and uses company memory."
+              }
+              save={(value) => onUpdate({ independent: value })}
+            />
+          ) : null}
+          <Line<string>
+            {...line}
+            id="heartbeat"
+            label="Wakes"
+            shown={formatHeartbeat(agent.heartbeat_interval_s)}
+            saved={agent.heartbeat_interval_s != null ? String(agent.heartbeat_interval_s) : ""}
+            clean={(draft) => draft.trim()}
+            check={(draft) => {
+              const text = draft.trim();
+              return text === "" || (Number.isInteger(Number(text)) && Number(text) > 0)
+                ? null
+                : "Wakes takes a positive whole number of seconds.";
+            }}
+            field={({ draft, set, id, busy }) => (
+              <input
+                id={id}
+                className="line-input"
+                type="text"
+                inputMode="numeric"
+                placeholder="Only when woken"
+                autoComplete="off"
+                value={draft}
+                onChange={(e) => set(e.target.value)}
+                disabled={busy}
+              />
+            )}
+            hint={() => "Seconds between wake-ups. Leave blank to run only when woken by a task or comment."}
+            save={(value) => onUpdate({ heartbeat_interval_s: value === "" ? null : Number(value) })}
+          />
+          <Line<AgentTrust>
+            {...line}
+            id="trust"
+            label="Memory trust"
+            shown={
+              <>
+                {trust.main} {quiet(trust.note)}
+              </>
+            }
+            saved={agent.trust}
+            field={({ draft, set, id, busy }) => (
+              <Pick id={id} value={draft} onChange={(e) => set(e.target.value as AgentTrust)} disabled={busy}>
+                <option value="trusted">Trusted</option>
+                <option value="low">Low</option>
+              </Pick>
+            )}
+            hint={(draft) =>
+              draft === "trusted"
+                ? "Trusted: writes to memory directly."
+                : "Low: its changes wait for your approval."
+            }
+            save={(value) => onUpdate({ trust: value })}
+          />
+          <li className="line">
+            <div className="line-row">
+              <span className="line-name">Budget</span>
+              <span className="line-value">{budget}</span>
+            </div>
+          </li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="agent-tool-title" data-testid="agent-settings">
+        <h2 className="label" id="agent-tool-title">
+          How it runs
+        </h2>
+        <ul className="lines">
+          <Line<{ kind: AdapterKind; need: string }>
+            {...line}
+            id="adapter"
+            label="Runs on"
+            shown={spec ? toolName : `${toolName} ${"(not available yet)"}`}
+            saved={{ kind: agent.adapter, need: "" }}
+            clean={(draft) => ({ kind: draft.kind, need: draft.kind === agent.adapter ? "" : draft.need.trim() })}
+            check={(draft) => {
+              const needs = requiredOf(draft.kind);
+              if (draft.kind === agent.adapter || !needs) return null;
+              const text = draft.need.trim();
+              if (text === "") return `${needs.label} is required.`;
+              return draft.kind === "http" && !/^https?:\/\/\S+$/i.test(text)
+                ? "An address starts with http:// or https://."
+                : null;
+            }}
+            field={({ draft, set, id, busy }) => {
+              const needs = draft.kind === agent.adapter ? null : requiredOf(draft.kind);
+              return (
+                <>
+                  <Pick
+                    id={id}
+                    value={draft.kind}
+                    onChange={(e) => set({ kind: e.target.value as AdapterKind, need: "" })}
+                    disabled={busy}
+                  >
+                    {spec ? null : (
+                      <option value={agent.adapter} disabled>
+                        {toolName} (not available yet)
+                      </option>
+                    )}
+                    {AVAILABLE_KINDS.map((kind) => (
+                      <option key={kind} value={kind}>
+                        {ADAPTER_LABELS[kind]}
+                      </option>
+                    ))}
+                  </Pick>
+                  {needs ? (
+                    <>
+                      <label className="line-sub" htmlFor={`${id}-need`}>
+                        {needs.label}
+                      </label>
+                      <input
+                        id={`${id}-need`}
+                        className="line-input line-mono"
+                        type="text"
+                        placeholder={"placeholder" in needs ? needs.placeholder : undefined}
+                        autoComplete="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        value={draft.need}
+                        onChange={(e) => set({ ...draft, need: e.target.value })}
+                        disabled={busy}
+                      />
+                      <p className="line-hint">
+                        <Ticked text={needs.hint} />
+                      </p>
+                    </>
+                  ) : null}
+                </>
+              );
+            }}
+            hint={(draft) => {
+              const note = limitNote(draft.kind);
+              return (
+                <>
+                  {draft.kind !== agent.adapter ? (
+                    <p>Settings do not carry over to another tool. Its own are set here once it is changed.</p>
+                  ) : null}
+                  {note ? <p data-testid="limit-note">{note}</p> : null}
+                  <ToolNotice adapter={draft.kind} who={agent.name} />
+                </>
+              );
+            }}
+            save={(value) =>
+              new Promise((resolve, reject) => {
+                const needs = requiredOf(value.kind);
+                setAsking({
+                  kind: value.kind,
+                  patch: {
+                    adapter: value.kind,
+                    ...(needs ? { adapter_config: { [needs.key]: value.need } } : {}),
+                  },
+                  resolve,
+                  reject,
+                });
+              })
+            }
+          />
+          {offersOpenRouter ? (
+            <Line<{ on: boolean; model: string }>
+              {...line}
+              id="openrouter"
+              label="Use OpenRouter"
+              group
+              shown={slug !== null ? <>On {quiet(slug)}</> : quiet("Off")}
+              saved={{
+                on: slug !== null,
+                model: slug ?? (plainModel.startsWith("openrouter/") ? plainModel.slice(11) : plainModel),
+              }}
+              clean={(draft) => ({ on: draft.on, model: draft.model.trim() })}
+              check={(draft) => (draft.on ? slugProblem(draft.model.trim()) : null)}
+              field={({ draft, set, id, busy }) => (
+                <>
+                  <Switch
+                    id={id}
+                    label="Use OpenRouter"
+                    checked={draft.on}
+                    onChange={(on) => set({ ...draft, on })}
+                    disabled={busy}
+                  />
+                  {draft.on ? (
+                    <>
+                      <label className="line-sub" htmlFor={`${id}-model`}>
+                        OpenRouter model
+                      </label>
+                      <input
+                        id={`${id}-model`}
+                        className="line-input"
+                        type="text"
+                        placeholder="anthropic/claude-sonnet-4-5"
+                        autoComplete="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        value={draft.model}
+                        onChange={(e) => set({ ...draft, model: e.target.value })}
+                        disabled={busy}
+                      />
+                    </>
+                  ) : null}
+                </>
+              )}
+              hint={(draft) =>
+                draft.on && !ownKey && openRouter?.keySet === false ? (
+                  <p data-testid="openrouter-key-notice">
+                    No OpenRouter key is set, so this agent will wait.{" "}
+                    <Link to={OPENROUTER_SETTINGS_PATH} className="line-link">
+                      Add your OpenRouter key in Settings
+                    </Link>
+                  </p>
+                ) : null
+              }
+              save={(value) => {
+                const settings = savedSettings(now.current);
+                if (value.on) {
+                  return onUpdate({ adapter_config: configForOpenRouter(agent.adapter, value.model, settings) });
+                }
+                // Off: the tool's own provider and model again.
+                delete settings.provider;
+                if (value.model) settings.model = value.model;
+                else delete settings.model;
+                return onUpdate({ adapter_config: settings });
+              }}
+            />
+          ) : null}
+          {spec ? spec.fields.map(setting) : null}
+          {spec ? (
+            <Line<SecretRow[]>
+              {...line}
+              id="list"
+              label={spec.list.label}
+              group
+              mustReload
+              shown={
+                names.length === 0 ? (
+                  quiet("None")
+                ) : (
+                  <span className="line-secrets">
+                    {names.map((name) => (
+                      <span key={name}>
+                        <span className="path">{name}</span> {quiet("set")}
+                      </span>
+                    ))}
+                  </span>
+                )
+              }
+              // Only the names are known: a saved value is never sent to the app.
+              saved={names.map((name, i) => ({ id: -1 - i, name, saved: true, replacing: false, value: "" }))}
+              check={(rows) => {
+                const built = rowsToConfig(rows, spec.list);
+                return built.ok ? null : built.error;
+              }}
+              clean={(rows) => {
+                // As it would be saved: the names kept, in order, when nothing was typed.
+                const built = rowsToConfig(rows, spec.list);
+                const kept =
+                  built.ok && Object.values(built.value).every((value) => typeof value !== "string");
+                return kept
+                  ? Object.keys(built.value).map((name, i) => ({ id: -1 - i, name, saved: true, replacing: false, value: "" }))
+                  : rows;
+              }}
+              field={({ draft, set, busy }) => (
+                <SecretListEditor spec={spec.list} rows={draft} onChange={set} disabled={busy} />
+              )}
+              hint={() => spec.list.hint}
+              save={(rows) =>
+                settingsWith((settings) => {
+                  const built = rowsToConfig(rows, spec.list);
+                  if (!built.ok) throw new Error(built.error);
+                  if (Object.keys(built.value).length > 0) settings[spec.list.key] = built.value;
+                  else delete settings[spec.list.key];
+                })
+              }
+            />
+          ) : null}
+        </ul>
+        {/* The limit that applies to the tool it runs on now. */}
+        {spec && limitNote(agent.adapter, { openrouter: slug !== null }) && open !== "adapter" ? (
+          <p className="lines-note" data-testid="limit-note">
+            {limitNote(agent.adapter, { openrouter: slug !== null })}
+          </p>
+        ) : null}
+        {spec ? null : (
+          <>
+            <p className="home-note" role="status">
+              {toolName} is not available yet, so this agent cannot run. Choose something else for it
+              to run on to give it settings.
+            </p>
+            <UnavailableSettings config={config} />
+          </>
+        )}
+        {spec && spec.notes.length > 0 ? (
+          <details className="task-details lines-about">
+            <summary>How {toolName} runs</summary>
+            <div className="lines-notes" data-testid="adapter-notes">
+              {spec.notes.map((text) => (
+                <p key={text}>
+                  <Ticked text={text} />
+                </p>
+              ))}
+            </div>
+          </details>
+        ) : null}
+      </section>
+
+      <ConfirmDialog
+        open={asking !== null}
+        onOpenChange={(isOpen) => {
+          if (isOpen || !asking) return;
+          asking.reject(KEPT);
+          setAsking(null);
+        }}
+        title={`Change what ${agent.name} runs on?`}
+        description={`Settings do not carry over. Changing ${agent.name} to ${
+          asking ? ADAPTER_LABELS[asking.kind] : ""
+        } clears its command, model, environment and the other settings of ${toolName}.`}
+        confirmLabel={`Change to ${asking ? ADAPTER_LABELS[asking.kind] : ""}`}
+        cancelLabel={`Keep ${toolName}`}
+        confirmVariant="primary"
+        onConfirm={() => {
+          if (!asking) return;
+          const { patch, resolve, reject } = asking;
+          setAsking(null);
+          onUpdate(patch).then(resolve, reject);
+        }}
+      />
+    </>
+  );
+}
+
+/** The one setting a tool cannot run without (a program's command, a web service's address). */
+function requiredOf(kind: AdapterKind): SettingField | null {
+  return KIND_SPECS[kind].fields.find((field) => "required" in field && field.required === true) ?? null;
+}

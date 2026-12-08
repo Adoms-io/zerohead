@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { useArchivedAgents, useCostsSummary, useCreateAgent, useHarnesses, useOpenRouterStatus } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAgentOnboarding, hasIndependentAgents, hasOpenRouter } from "../api/serverInfo";
+import {
+  hasAgentOnboarding,
+  hasHarnesses,
+  hasIndependentAgents,
+  hasOpenRouter,
+  hasPausedCreate,
+} from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
-import { AgentForm } from "../components/AgentForm";
 import { NewAgentDialog } from "../components/NewAgentDialog";
-import { AgentFormScreen } from "../components/agent/AgentFormScreen";
-import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ErrorState, OfflineState } from "../components/ui";
 import { ADAPTER_LABELS } from "../lib/format";
 import {
@@ -38,7 +41,6 @@ export function AgentsPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { confirmLeave } = useUnsavedGuard();
   const createAgent = useCreateAgent();
   const tools = useHarnesses();
   const openRouter = useOpenRouterStatus();
@@ -47,17 +49,16 @@ export function AgentsPage() {
   const costs = useCostsSummary(companyId, month, "agent");
   const archived = useArchivedAgents(companyId).data ?? [];
 
-  const useOnboardDialog = hasAgentOnboarding(connection.server);
-  const [createMode, setCreateMode] = useState<"closed" | "dialog" | "sheet">("closed");
-  const openNewAgent = () => setCreateMode(useOnboardDialog ? "dialog" : "sheet");
+  // New agent is always the steps (`plan/16`): there is no other way to make one.
+  const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     const flag = location.state as { openNewAgent?: boolean } | null;
     if (flag?.openNewAgent || searchParams.get("new") === "1") {
-      setCreateMode(useOnboardDialog ? "dialog" : "sheet");
+      setCreating(true);
       void navigate("/agents", { replace: true, state: null });
     }
-  }, [location.state, searchParams, navigate, useOnboardDialog]);
+  }, [location.state, searchParams, navigate]);
 
   const agents = state.agents;
   // The first answer of the agents' state is what the title waits for.
@@ -96,7 +97,7 @@ export function AgentsPage() {
               {sub ? <p className="sub">{sub}</p> : null}
             </div>
             <div className="top-acts">
-              <button type="button" className="btn btn-main" onClick={openNewAgent}>
+              <button type="button" className="btn btn-main" onClick={() => setCreating(true)}>
                 New agent
               </button>
             </div>
@@ -174,8 +175,8 @@ export function AgentsPage() {
       </div>
 
       <NewAgentDialog
-        open={createMode === "dialog"}
-        onOpenChange={(open) => setCreateMode(open ? "dialog" : "closed")}
+        open={creating}
+        onOpenChange={setCreating}
         companyId={companyId}
         agents={agents}
         harnesses={tools.data}
@@ -183,30 +184,12 @@ export function AgentsPage() {
         onRetryHarnesses={() => void tools.refetch()}
         submitting={createAgent.isPending}
         onCreate={(params) => createAgent.mutateAsync(params)}
-        onMoreSettings={() => setCreateMode("sheet")}
+        introduces={hasAgentOnboarding(connection.server)}
+        canWait={hasPausedCreate(connection.server)}
+        everyTool={!hasHarnesses(connection.server)}
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
         openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
       />
-      <AgentFormScreen
-        open={createMode === "sheet"}
-        onOpenChange={(open) =>
-          open ? setCreateMode("sheet") : confirmLeave(() => setCreateMode("closed"))
-        }
-        title="New agent"
-      >
-        <AgentForm
-          companyId={companyId}
-          agents={agents}
-          submitting={createAgent.isPending}
-          onCreate={async (params) => {
-            await createAgent.mutateAsync(params);
-            setCreateMode("closed");
-          }}
-          onCancel={() => setCreateMode("closed")}
-          canWorkOnItsOwn={hasIndependentAgents(connection.server)}
-          openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
-        />
-      </AgentFormScreen>
     </div>
   );
 }

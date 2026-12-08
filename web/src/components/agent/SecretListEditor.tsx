@@ -20,12 +20,13 @@ const SECRET_INPUT = {
   "data-1p-ignore": true,
   "data-lpignore": "true",
   spellCheck: false,
-  className: "onboard-input af-mono",
+  className: "line-input line-mono",
 } as const;
 
 /**
  * A list of names and secret values. A saved value is never known here: the row says it is set
- * and offers Replace and Remove. A new value is typed into a field that hides it.
+ * and offers Replace and Remove. A new value is typed into a field that hides it. The line it
+ * is on (`AgentLines`) says its name and its hint.
  */
 export function SecretListEditor({
   spec,
@@ -43,9 +44,8 @@ export function SecretListEditor({
     ]);
 
   return (
-    <fieldset className="af-list" disabled={disabled}>
-      <legend className="onboard-label">{spec.label}</legend>
-      <p className="onboard-note">{spec.hint}</p>
+    <fieldset className="secrets" disabled={disabled}>
+      <legend className="sr-only">{spec.label}</legend>
 
       {rows.length > 0 ? (
         <ul aria-label={spec.label}>
@@ -55,16 +55,16 @@ export function SecretListEditor({
               <li key={row.id}>
                 {row.saved ? (
                   <>
-                    <div className="af-saved">
-                      <span className="af-saved-name">
+                    <div className="secret-saved">
+                      <span className="secret-name">
                         <span>{row.name}</span>
-                        {!row.replacing ? <span className="af-set">set</span> : null}
+                        {!row.replacing ? <span className="line-quiet">set</span> : null}
                       </span>
-                      <span className="af-saved-acts">
+                      <span className="secret-acts">
                         {row.replacing ? (
                           <button
                             type="button"
-                            className="af-text-btn"
+                            className="line-link"
                             onClick={() => update(row.id, { replacing: false, value: "" })}
                             aria-label={`Keep the saved value of ${label}`}
                           >
@@ -73,7 +73,7 @@ export function SecretListEditor({
                         ) : (
                           <button
                             type="button"
-                            className="af-text-btn"
+                            className="line-link"
                             onClick={() => update(row.id, { replacing: true })}
                             aria-label={`Replace ${label}`}
                           >
@@ -82,7 +82,7 @@ export function SecretListEditor({
                         )}
                         <button
                           type="button"
-                          className="af-text-btn"
+                          className="line-link"
                           onClick={() => remove(row.id)}
                           aria-label={`Remove ${label}`}
                         >
@@ -101,9 +101,9 @@ export function SecretListEditor({
                     ) : null}
                   </>
                 ) : (
-                  <div className="af-new">
+                  <div className="secret-new">
                     <input
-                      className="onboard-input af-mono"
+                      className="line-input line-mono"
                       aria-label={`${spec.nameLabel} ${index + 1}`}
                       placeholder={spec.namePlaceholder}
                       autoComplete="off"
@@ -121,7 +121,7 @@ export function SecretListEditor({
                     />
                     <button
                       type="button"
-                      className="af-text-btn"
+                      className="line-link"
                       onClick={() => remove(row.id)}
                       aria-label={`Remove ${label}`}
                     >
@@ -130,7 +130,7 @@ export function SecretListEditor({
                   </div>
                 )}
                 {isShortSecret(row.value) ? (
-                  <p className="onboard-note" data-testid="short-value-hint">
+                  <p className="line-hint" data-testid="short-value-hint">
                     This value is shorter than 8 characters. It stays private in this app, but
                     zerohead cannot remove it from what the agent prints (the run log, comments
                     and memory).
@@ -142,7 +142,7 @@ export function SecretListEditor({
         </ul>
       ) : null}
 
-      <button type="button" className="af-text-btn af-add" onClick={add}>
+      <button type="button" className="line-link secret-add" onClick={add}>
         <Plus aria-hidden="true" />
         {spec.addLabel}
       </button>

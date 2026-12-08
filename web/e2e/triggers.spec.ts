@@ -15,7 +15,7 @@ import {
   ensureScreenshotDirs,
   openSection,
   watchPage,
-  openOtherSettings,
+  createAgent,
 } from "./helpers";
 
 // Composio triggers (`plan/11` milestones 5–6) end to end: a real `zerohead serve` built with
@@ -97,14 +97,11 @@ async function setUp(page: Page, server: RunningServer, isPhone: boolean) {
   await page.getByRole("button", { name: "Create project" }).click();
 
   await openSection(page, isPhone, "Agents");
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await page.getByLabel("Name").fill("Ada");
-  await page.getByLabel("What it does").fill("Inbox Lead");
-  await page.getByLabel("Runs on").selectOption("claude_code");
-  await openOtherSettings(page);
-  await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-  await page.getByRole("button", { name: "Create agent" }).click();
+  await createAgent(page, {
+    name: "Ada",
+    title: "Inbox Lead",
+    command: FAKE_AGENT_BIN,
+  });
   await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 

@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown, Route, X } from "lucide-react";
+import { Check, ChevronDown, Globe, Route, Terminal, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -19,8 +19,10 @@ import type {
   CompanyId,
   HarnessInfo,
 } from "../api/types";
+import { KIND_SPECS } from "../lib/agentSettings";
 import { formatErrorMessage } from "../lib/errors";
-import { AGENT_TOOLS_PATH, isHarnessAdapter, toolLine } from "../lib/harness";
+import { ADAPTER_LABELS } from "../lib/format";
+import { AGENT_TOOLS_PATH, HARNESS_ADAPTERS, isHarnessAdapter, toolLine } from "../lib/harness";
 import { limitNote } from "../lib/limitNote";
 import {
   OPENROUTER_ADAPTERS,
@@ -30,6 +32,7 @@ import {
 } from "../lib/openrouter";
 import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
+import { Ticked } from "./ui";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
 type StepId = "role" | "tool" | "manager";
@@ -43,7 +46,7 @@ const STEP_TITLES: Record<StepId, string> = {
 
 const STEP_SUBTITLES: Record<StepId, string> = {
   role: "Give it a name and one line so you and the team know what to hand it.",
-  tool: "Each run uses the command-line tool you connected on this computer.",
+  tool: "A tool you connected on this computer, or a program or web service of your own.",
   manager: "It can see tasks assigned to itself and anyone below it in the tree.",
 };
 
@@ -51,10 +54,21 @@ const MAX_TITLE_CHARS = 200;
 const STEP_TRANSITION_MS = 220;
 const CLOSE_TRANSITION_MS = 150;
 const PICK_SETTLE_MS = 160;
-/** What is sent when the tools could not be checked: it waits for the tool, as the full form's default. */
+/** What is sent when the tools could not be checked: the agent waits for the tool. */
 const FALLBACK_ADAPTER: AdapterKind = "claude_code";
 /** The OpenRouter card's value among the tools' (`plan/15`). */
 const OPENROUTER = "openrouter";
+/**
+ * The two cards that are always there (`plan/16` §3): each sends its adapter and asks for the one
+ * line that adapter cannot run without. The rest is set on the agent's page.
+ */
+const OWN_TOOLS = [
+  { value: "process", label: "A program", icon: Terminal, key: "command" },
+  { value: "http", label: "A web service", icon: Globe, key: "url" },
+] as const;
+type OwnTool = (typeof OWN_TOOLS)[number];
+/** What a program's line adds to its hint: the owner chooses what runs, and nothing fences it. */
+const NOT_SANDBOXED = "It runs on this computer as you; it is not sandboxed.";
 
 /** Follows prefers-reduced-motion so CSS and step transitions stop together. */
 function useReducedMotion(): boolean {
@@ -108,9 +122,13 @@ function orderAgentsTree(agents: readonly Agent[]): Agent[] {
   return ordered;
 }
 
-/** What the new agent does first, or what it waits for: only what is true is said. */
-function firstWords(onItsOwn: boolean, waits: string | null): string {
+/**
+ * What the new agent does first, or what it waits for: only what is true is said. A program or a
+ * web service is given the same first task, but what it does with it is its own.
+ */
+function firstWords(onItsOwn: boolean, waits: string | null, own = false): string {
   const memory = onItsOwn ? "its own memory" : "your company's memory";
+  if (own) return `Its first task is to read ${memory} and write its own instructions.`;
   return waits
     ? `${waits} Then it reads ${memory} and writes its own instructions.`
     : `It starts by reading ${memory} and writing its own instructions.`;
@@ -127,7 +145,14 @@ export interface NewAgentDialogProps {
   onRetryHarnesses?: () => void;
   submitting: boolean;
   onCreate: (params: AgentsCreateParams) => Promise<Agent>;
-  onMoreSettings: () => void;
+  /** The computer is at `ONBOARD_API_LEVEL`: Create sends `introduce: true`. Below it the agent
+   * is made with no first task. */
+  introduces?: boolean;
+  /** The computer is at `PAUSED_CREATE_API_LEVEL`: "Wait before its first run" shows. */
+  canWait?: boolean;
+  /** The computer is below `HARNESS_API_LEVEL`: it has no list of connected tools, so every
+   * tool can be chosen. */
+  everyTool?: boolean;
   /** The computer is at `INDEPENDENT_API_LEVEL`: the "Works on its own" switch shows. */
   canWorkOnItsOwn?: boolean;
   /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set (`keySet` is
@@ -139,7 +164,8 @@ export interface NewAgentDialogProps {
 /**
  * New agent: a full-screen flow of up to three steps (what it does, which tool runs it, who it
  * reports to), then "Meet <name>". Create sends one `agents.create {introduce: true}` per press.
- * `plan/13` tells how the steps came back and what was kept from the small sheet.
+ * `plan/13` tells how the steps came back; `plan/16` §3 and §4 what they took over from the full
+ * form: a program, a web service, and waiting before the first run.
  */
 export function NewAgentDialog(props: NewAgentDialogProps) {
   if (!props.open) return null;
@@ -161,7 +187,9 @@ function NewAgentDialogBody({
   onRetryHarnesses,
   submitting,
   onCreate,
-  onMoreSettings,
+  introduces = true,
+  canWait = false,
+  everyTool = false,
   canWorkOnItsOwn = false,
   openRouter,
 }: NewAgentDialogProps) {
@@ -177,35 +205,36 @@ function NewAgentDialogBody({
       ),
     [harnesses],
   );
-  // Archived agents and agents on their own take no reports (`AgentForm`'s rule).
+  // Archived agents and agents on their own take no reports.
   const managers = useMemo(
     () => orderAgentsTree(agents.filter((a) => !a.archived_at && !a.deleted_at && !a.independent)),
     [agents],
   );
   const firstRootId = managers[0]?.id ?? "";
 
+  // The tools an agent can run on: the connected ones, or every one on a computer too old to
+  // connect them.
+  const tools: { harness: AdapterKind; label: string }[] = everyTool
+    ? HARNESS_ADAPTERS.map((kind) => ({ harness: kind, label: ADAPTER_LABELS[kind] }))
+    : connectedTools;
   // OpenRouter is a card of its own when Pi or OpenCode is connected; it runs through one of them.
-  const routers = connectedTools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
-  const options = [
-    ...connectedTools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
+  const routers = tools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
+  const options: { value: string; label: string; harness: AdapterKind | null; own?: OwnTool }[] = [
+    ...tools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
     ...(openRouter && routers.length > 0
       ? [{ value: OPENROUTER, label: "OpenRouter", harness: null }]
       : []),
+    ...OWN_TOOLS.map((own) => ({ value: own.value as string, label: own.label, harness: null, own })),
   ];
   const optionCount = options.length;
   // `harness.list` failed: the tools are not known, and the agent is made on the fallback.
-  const toolsUnknown = harnesses === undefined && harnessesFailed;
+  const toolsUnknown = !everyTool && harnesses === undefined && harnessesFailed;
 
-  const steps = useMemo<StepId[]>(() => {
-    const list: StepId[] = ["role"];
-    if (harnesses === undefined || optionCount !== 1) {
-      list.push("tool");
-    }
-    if (managers.length > 0) {
-      list.push("manager");
-    }
-    return list;
-  }, [harnesses, optionCount, managers.length]);
+  // The tool step is always there: a program and a web service can always be chosen.
+  const steps = useMemo<StepId[]>(
+    () => (managers.length > 0 ? ["role", "tool", "manager"] : ["role", "tool"]),
+    [managers.length],
+  );
 
   const [stepIndex, setStepIndex] = useState(0);
   const [stepDir, setStepDir] = useState<StepDir>("none");
@@ -218,6 +247,9 @@ function NewAgentDialogBody({
   const [roleSentence, setRoleSentence] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
   const [model, setModel] = useState("");
+  // The one line of a program (its command) and of a web service (its address).
+  const [ownLines, setOwnLines] = useState<Record<string, string>>({});
+  const [waitFirst, setWaitFirst] = useState(false);
   const [through, setThrough] = useState<AdapterKind | null>(null);
   const [reportsTo, setReportsTo] = useState<string>(firstRootId);
   const [onItsOwn, setOnItsOwn] = useState(false);
@@ -234,7 +266,7 @@ function NewAgentDialogBody({
   // create that worked.
   const sending = useRef(false);
   // The control that opened the flow gets the focus back when the owner closes it: there is no
-  // Dialog.Trigger to do it. Not when it hands over to the full form or to another screen.
+  // Dialog.Trigger to do it. Not when it hands over to another screen.
   const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const handedOver = useRef(false);
 
@@ -268,21 +300,36 @@ function NewAgentDialogBody({
   const onOpenRouter = picked === OPENROUTER && options.some((o) => o.value === OPENROUTER);
   const router =
     routers.find((t) => t.harness === through) ?? routers.find((t) => t.harness === "pi") ?? routers[0];
+  const own = OWN_TOOLS.find((o) => o.value === picked) ?? null;
   const chosenAdapter: AdapterKind | null =
     onOpenRouter && router
       ? router.harness
-      : (connectedTools.find((t) => t.harness === picked)?.harness ??
-        connectedTools[0]?.harness ??
+      : (own?.value ??
+        tools.find((t) => t.harness === picked)?.harness ??
+        tools[0]?.harness ??
         (toolsUnknown ? FALLBACK_ADAPTER : null));
   const chosen = onOpenRouter ? OPENROUTER : chosenAdapter;
   const selectedToolInfo = onOpenRouter
     ? null
     : (connectedTools.find((h) => h.harness === chosenAdapter) ?? null);
   const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
+  // The one line a program or a web service cannot run without, as the agent's page asks it.
+  const ownField = own ? KIND_SPECS[own.value].fields.find((f) => f.key === own.key)! : null;
+  const ownLine = own ? (ownLines[own.value] ?? "").trim() : "";
+  const ownProblem = !own
+    ? null
+    : ownLine === ""
+      ? `${ownField!.label} is required.`
+      : own.value === "http" && !/^https?:\/\/\S+$/i.test(ownLine)
+        ? "An address starts with http:// or https://."
+        : null;
+  // Only a tool on the list has a limit line: not the fallback, a program or a web service.
   const note =
-    chosenAdapter && connectedTools.length > 0
+    chosenAdapter && tools.some((t) => t.harness === chosenAdapter)
       ? limitNote(chosenAdapter, { openrouter: onOpenRouter })
       : null;
+  // Made paused, with its introduction waiting for Resume (`plan/16` §4).
+  const paused = canWait && waitFirst;
 
   // Only an agent that reports to the owner can work on its own (`plan/14`).
   const manager = managers.find((a) => a.id === reportsTo) ?? null;
@@ -294,7 +341,9 @@ function NewAgentDialogBody({
     manager === null &&
     (step === "manager" || (!steps.includes("manager") && isLastStep));
   // Why its first run does not start at once, when that is so.
-  const waits = toolsUnknown
+  const waits = own
+    ? null
+    : toolsUnknown
     ? "It waits if Claude Code is not connected."
     : onOpenRouter && openRouter?.keySet === false
       ? "It waits for your OpenRouter key."
@@ -302,7 +351,10 @@ function NewAgentDialogBody({
 
   const dirty =
     createdAgent === null &&
-    (name.trim().length > 0 || roleSentence.trim().length > 0 || model.trim().length > 0);
+    (name.trim().length > 0 ||
+      roleSentence.trim().length > 0 ||
+      model.trim().length > 0 ||
+      Object.values(ownLines).some((line) => line.trim().length > 0));
 
   useEffect(() => {
     setUnsavedGuard(dirty);
@@ -431,12 +483,6 @@ function NewAgentDialogBody({
     cards?.[nextIndex]?.focus();
   }
 
-  function handleMoreSettings() {
-    handedOver.current = true;
-    setUnsavedGuard(false);
-    onMoreSettings();
-  }
-
   /** A link out of the flow (Agent tools, the OpenRouter key): the flow closes behind it. */
   function handleLeaveByLink() {
     handedOver.current = true;
@@ -453,7 +499,7 @@ function NewAgentDialogBody({
   }
 
   const noToolAvailable = chosenAdapter === null;
-  const toolReady = !noToolAvailable && modelProblem === null;
+  const toolReady = !noToolAvailable && modelProblem === null && ownProblem === null;
   const canProceed = step === "tool" || isLastStep ? toolReady : true;
 
   async function handleSubmit(e: FormEvent) {
@@ -490,12 +536,21 @@ function NewAgentDialogBody({
         ...(manager ? { reports_to: manager.id } : {}),
         adapter: chosenAdapter,
         ...(onOpenRouter ? { adapter_config: configForOpenRouter(chosenAdapter, model) } : {}),
+        ...(own ? { adapter_config: { [own.key]: ownLine } } : {}),
         trust: "trusted",
         ...(independent ? { independent: true } : {}),
-        introduce: true,
+        ...(introduces ? { introduce: true } : {}),
+        ...(paused ? { paused: true } : {}),
       });
       // The latch stays closed: the agent exists, and nothing may send a second create.
       setUnsavedGuard(false);
+      if (paused) {
+        // Nothing is working yet, so there is nobody to meet: its page says what Resume starts.
+        handedOver.current = true;
+        onClose();
+        void navigate(`/agents/${agent.id}`);
+        return;
+      }
       if (stepTimerRef.current !== null) {
         window.clearTimeout(stepTimerRef.current);
         stepTimerRef.current = null;
@@ -601,14 +656,19 @@ function NewAgentDialogBody({
                     data-step-dir={stepDir !== "none" ? stepDir : undefined}
                   >
                     <div className="onboard-meet-face">
-                      <AgentFace name={createdAgent.name} ring={waits ? null : "working"} />
+                      <AgentFace
+                        name={createdAgent.name}
+                        ring={waits || !introduces ? null : "working"}
+                      />
                     </div>
                     <div className="onboard-meet-text">
                       <Dialog.Title className="onboard-title">
                         Meet {createdAgent.name}
                       </Dialog.Title>
                       <Dialog.Description className="onboard-subtitle">
-                        {firstWords(independent, waits)}
+                        {introduces
+                          ? firstWords(independent, waits, own !== null)
+                          : "Give it a task when you are ready."}
                       </Dialog.Description>
                     </div>
                     <div className="onboard-meet-actions">
@@ -704,53 +764,39 @@ function NewAgentDialogBody({
                               required
                             />
                           </div>
-
-                          {/* One tool connected: there is no tool step, so its limit is said here. */}
-                          {!steps.includes("tool") && selectedToolInfo ? (
-                            <div className="onboard-tool-section">
-                              <p className="onboard-tool-status">Runs on {selectedToolInfo.label}</p>
-                              {note ? (
-                                <p className="onboard-note" data-testid="limit-note">
-                                  {note}
-                                </p>
-                              ) : null}
-                            </div>
-                          ) : null}
                         </div>
                       ) : null}
 
                       {step === "tool" ? (
-                        toolsUnknown ? (
-                          <div className="onboard-empty">
-                            <p className="onboard-empty-text">
-                              Could not check your tools. A new agent runs on Claude Code, and waits
-                              if it is not connected.
-                            </p>
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={onRetryHarnesses}
-                              disabled={submitting}
-                            >
-                              Try again
-                            </button>
-                          </div>
-                        ) : harnesses === undefined ? (
-                          <p className="onboard-note">Checking connected agent tools…</p>
-                        ) : connectedTools.length === 0 ? (
-                          <div className="onboard-empty">
-                            <p className="onboard-empty-text">
-                              No agent tool is connected yet. Connect one first so this agent can run.
-                            </p>
-                            <Link
-                              to={AGENT_TOOLS_PATH}
-                              className="btn"
-                              onClick={handleLeaveByLink}
-                            >
-                              Open Agent tools
-                            </Link>
-                          </div>
-                        ) : (
+                        <>
+                          {toolsUnknown ? (
+                            <div className="onboard-empty">
+                              <p className="onboard-empty-text">
+                                Could not check your tools. A new agent runs on Claude Code, and
+                                waits if it is not connected.
+                              </p>
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={onRetryHarnesses}
+                                disabled={submitting}
+                              >
+                                Try again
+                              </button>
+                            </div>
+                          ) : !everyTool && harnesses === undefined ? (
+                            <p className="onboard-note">Checking connected agent tools…</p>
+                          ) : tools.length === 0 ? (
+                            <div className="onboard-empty">
+                              <p className="onboard-empty-text">
+                                No agent tool is connected yet. Connect one first so this agent can
+                                run.
+                              </p>
+                              <Link to={AGENT_TOOLS_PATH} className="btn" onClick={handleLeaveByLink}>
+                                Open Agent tools
+                              </Link>
+                            </div>
+                          ) : null}
                           <div className="onboard-tool-section">
                             <div
                               ref={toolGridRef}
@@ -783,6 +829,8 @@ function NewAgentDialogBody({
                                         harness={option.harness}
                                         className="onboard-tool-icon"
                                       />
+                                    ) : option.own ? (
+                                      <option.own.icon className="onboard-tool-icon" aria-hidden="true" />
                                     ) : (
                                       <Route className="onboard-tool-icon" aria-hidden="true" />
                                     )}
@@ -875,13 +923,50 @@ function NewAgentDialogBody({
                                 ) : null}
                               </div>
                             ) : null}
+                            {own && ownField ? (
+                              <div className="onboard-field onboard-openrouter">
+                                <label htmlFor="onboard-agent-own" className="onboard-label">
+                                  {ownField.label}
+                                </label>
+                                <input
+                                  id="onboard-agent-own"
+                                  className="onboard-input onboard-mono"
+                                  type="text"
+                                  placeholder={"placeholder" in ownField ? ownField.placeholder : undefined}
+                                  autoComplete="off"
+                                  autoCapitalize="off"
+                                  spellCheck={false}
+                                  value={ownLines[own.value] ?? ""}
+                                  onChange={(e) => {
+                                    setOwnLines((lines) => ({ ...lines, [own.value]: e.target.value }));
+                                    setError(null);
+                                  }}
+                                  aria-invalid={ownLine !== "" && ownProblem !== null}
+                                  aria-describedby="onboard-own-hint"
+                                  disabled={submitting}
+                                />
+                                <p className="onboard-note" id="onboard-own-hint">
+                                  {ownLine !== "" && ownProblem ? (
+                                    ownProblem
+                                  ) : (
+                                    <>
+                                      <Ticked text={ownField.hint.replace(/^Required\. /, "")} />
+                                      {own.value === "process" ? ` ${NOT_SANDBOXED}` : null}
+                                    </>
+                                  )}
+                                </p>
+                                <p className="onboard-note">
+                                  The rest of its settings are on its page once it is made.
+                                </p>
+                              </div>
+                            ) : null}
                             {note ? (
                               <p className="onboard-note" data-testid="limit-note">
                                 {note}
                               </p>
                             ) : null}
                           </div>
-                        )
+                        </>
                       ) : null}
 
                       {step === "manager" ? (
@@ -962,8 +1047,29 @@ function NewAgentDialogBody({
                         </button>
                       ) : null}
 
-                      {isLastStep && !noToolAvailable ? (
-                        <p className="onboard-note">{firstWords(independent, waits)}</p>
+                      {isLastStep && canWait ? (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={waitFirst}
+                          className="onboard-switch"
+                          onClick={() => setWaitFirst((on) => !on)}
+                          disabled={submitting}
+                        >
+                          <span className="onboard-switch-text">
+                            <span>Wait before its first run</span>
+                            <span className="onboard-note">
+                              It is made paused. Its introduction starts when you resume it.
+                            </span>
+                          </span>
+                          <span className="onboard-track" aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      {isLastStep && !noToolAvailable && introduces && !paused ? (
+                        <p className="onboard-note">
+                          {firstWords(independent, waits, own !== null)}
+                        </p>
                       ) : null}
                     </div>
                   </div>
@@ -978,16 +1084,7 @@ function NewAgentDialogBody({
 
               <div className="onboard-foot-bar">
                 <div className="onboard-foot">
-                  {safeIndex === 0 ? (
-                    <button
-                      type="button"
-                      className="onboard-more"
-                      onClick={handleMoreSettings}
-                      disabled={submitting}
-                    >
-                      More settings
-                    </button>
-                  ) : (
+                  {safeIndex === 0 ? null : (
                     <button
                       type="button"
                       className="btn"

@@ -843,6 +843,11 @@
   justify-items: start;
 }
 
+/* A command or an address (plan/16): typed as code. */
+.onboard-mono {
+  font-family: var(--font-code);
+}
+
 .onboard-openrouter .onboard-tool-status {
   margin: 0;
 }

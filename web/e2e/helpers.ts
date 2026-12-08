@@ -74,13 +74,33 @@ export async function saveDarkScreenshot(page: Page, filename: string): Promise<
 const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory"];
 
 /**
- * Opens "Other settings" in the full agent form (the tool's own settings, its environment or
- * headers, heartbeat, memory trust and status). It starts closed.
+ * Makes an agent through the protocol, for a test that needs one that runs a command of its own
+ * (the fake agent) from its first run. The New agent steps do not ask for a command: they make
+ * the agent, and its page sets the rest (`plan/16`). Returns the agent's id.
  */
-export async function openOtherSettings(scope: Page | Locator): Promise<void> {
-  const toggle = scope.getByTestId("agent-form-more");
-  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+export async function createAgent(
+  page: Page,
+  agent: {
+    name: string;
+    title: string;
+    command: string;
+    instructions?: string;
+    trust?: "trusted" | "low";
+  },
+): Promise<string> {
+  const active = await page.evaluate(() => window.localStorage.getItem("zerohead.active_company_id"));
+  const company_id =
+    active ?? (await rpc<{ companies: { id: string }[] }>(page, "companies.list")).companies[0]!.id;
+  const made = await rpc<{ agent: { id: string } }>(page, "agents.create", {
+    company_id,
+    name: agent.name,
+    title: agent.title,
+    adapter: "claude_code",
+    adapter_config: { command: agent.command },
+    trust: agent.trust ?? "trusted",
+    ...(agent.instructions ? { instructions: agent.instructions } : {}),
+  });
+  return made.agent.id;
 }
 
 /**

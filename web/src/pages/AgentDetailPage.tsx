@@ -23,19 +23,16 @@ import {
 import { useApi } from "../api/provider";
 import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
-import { AgentForm } from "../components/AgentForm";
-import { AgentFormScreen } from "../components/agent/AgentFormScreen";
-import { AgentSettingsView } from "../components/agent/AgentSettingsView";
+import { AgentLines } from "../components/agent/AgentLines";
 import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
-import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
-import { ADAPTER_LABELS, formatHeartbeat, formatCostE7 } from "../lib/format";
+import { ADAPTER_LABELS, formatCostE7 } from "../lib/format";
 import { OPENROUTER_SETTINGS_PATH, modelSlug, needsInstallKey, openRouterLine } from "../lib/openrouter";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
@@ -45,11 +42,11 @@ import {
   archivedDeletedOn,
   deleteQuestion,
   introductionUnderway,
+  introductionWaits,
   runDurationWords,
   runStateWords,
   spendWords,
   spentByAgent,
-  trustWords,
 } from "../lib/team";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
@@ -57,7 +54,8 @@ import { agentMemoryBase } from "../lib/memoryScope";
 
 /**
  * One agent: who it is and what it does now, what needs the owner (a hold, an approval), its
- * instructions, its settings (a secret is only ever "set"), what it spends and its recent runs.
+ * instructions and its settings, each a line that is changed in place (`plan/16`; a secret is only
+ * ever "set"), what it spends and its recent runs.
  * Every other control of the old page (assigned tasks, direct reports, connectors) is under
  * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
  */
@@ -91,7 +89,6 @@ export function AgentDetailPage() {
   );
 
   const updateAgent = useUpdateAgent();
-  const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
@@ -104,7 +101,6 @@ export function AgentDetailPage() {
   // Restore is sent once per press: a second press before the page draws again sends nothing.
   const restoring = useRef(false);
 
-  const [editOpen, setEditOpen] = useState(false);
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
@@ -224,7 +220,6 @@ export function AgentDetailPage() {
     openRouterStatus.data?.key.set === false &&
     agent.status === "active" &&
     needsInstallKey(agent.adapter, agent.adapter_config);
-  const trust = trustWords(agent.trust);
   const archived = agent.archived_at != null && agent.deleted_at == null;
   const deleted = agent.deleted_at != null;
   // Archived or deleted: nothing here starts, wakes or changes it, but Restore and Delete now.
@@ -235,6 +230,9 @@ export function AgentDetailPage() {
     runs,
     Boolean(toolWaiting) || holds.length > 0,
   );
+  // Made with "Wait before its first run" (`plan/16` §4): Resume is what starts its introduction.
+  const waitsForResume = introductionWaits(agent, tasksQuery.data ?? [], runs);
+  const memoryWords = agent.independent ? "its own memory" : "company memory";
   const openTasks = (tasksQuery.data ?? []).filter(
     (t) => t.status !== "done" && t.status !== "cancelled",
   ).length;
@@ -311,9 +309,6 @@ export function AgentDetailPage() {
               >
                 {agent.status === "active" ? "Pause" : "Resume"}
               </button>
-              <button type="button" className="btn btn-plain" onClick={() => setEditOpen(true)}>
-                Edit
-              </button>
               {canArchive ? (
                 <button type="button" className="btn btn-plain" onClick={() => setAsking("archive")}>
                   Archive
@@ -373,6 +368,12 @@ export function AgentDetailPage() {
               </Link>
             </p>
           ) : null}
+          {waitsForResume ? (
+            <p className="home-note" role="status">
+              {agent.name} is paused. Resume starts its introduction: it reads {memoryWords} and
+              writes its instructions.
+            </p>
+          ) : null}
           {actionError ? <InlineAlert className="mt-4">{actionError}</InlineAlert> : null}
 
           {/* A retired agent's holds are inert: nothing to say and nothing to act on. */}
@@ -411,84 +412,45 @@ export function AgentDetailPage() {
             </ul>
           ) : null}
 
-          <section data-testid="agent-instructions">
-            <h2 className="label">Instructions</h2>
-            <div className="prose-box">
-              {agent.instructions ? (
-                <p>{agent.instructions}</p>
-              ) : introducing ? (
-                <p>
-                  {agent.name} is reading {agent.independent ? "its own memory" : "company memory"}{" "}
-                  and writing its instructions.
-                </p>
+          <AgentLines
+            agent={agent}
+            agents={agents}
+            manager={manager}
+            readOnly={retired}
+            canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+            openRouter={
+              hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
+            }
+            onUpdate={(patch) =>
+              updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
+            }
+            onReload={() => agentQuery.refetch()}
+            writtenBy={writtenByAgent}
+            noInstructions={
+              introducing
+                ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
+                : `No instructions yet. ${agent.name} works from the task and from ${memoryWords} alone.`
+            }
+            budget={
+              budget ? (
+                <>
+                  {spend ?? ""}{" "}
+                  <span className="line-quiet">
+                    {budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}
+                  </span>
+                </>
+              ) : agent.independent ? (
+                <>
+                  None of its own yet, so only the company's budget caps it{" "}
+                  <Link to="/budgets">Give it a budget</Link>
+                </>
               ) : (
-                <p>
-                  No instructions yet. {agent.name} works from the task and from{" "}
-                  {agent.independent ? "its own memory" : "company memory"} alone.
-                </p>
-              )}
-              {writtenByAgent ? (
-                <p className="prose-by">
-                  Written by {writtenByAgent.name} on {writtenByAgent.date}
-                </p>
-              ) : null}
-              {retired ? null : (
-                <button type="button" className="inline-link" onClick={() => setEditOpen(true)}>
-                  Edit instructions
-                </button>
-              )}
-            </div>
-          </section>
-
-          <section aria-labelledby="agent-settings-title">
-            <h2 className="label" id="agent-settings-title">
-              Settings
-            </h2>
-            <dl className="facts">
-              <div className="fact">
-                <dt>Runs with</dt>
-                <dd>{slug !== null ? openRouterLine(ADAPTER_LABELS[agent.adapter], slug) : ADAPTER_LABELS[agent.adapter]}</dd>
-              </div>
-              <div className="fact">
-                <dt>Wakes</dt>
-                <dd>{formatHeartbeat(agent.heartbeat_interval_s)}</dd>
-              </div>
-              <div className="fact">
-                <dt>Memory</dt>
-                <dd>
-                  {trust.main} <span>{trust.note}</span>
-                </dd>
-              </div>
-              {agent.independent ? (
-                <div className="fact">
-                  <dt>Works</dt>
-                  <dd>
-                    On its own <span>outside the team, with its own memory and its own folder</span>
-                  </dd>
-                </div>
-              ) : null}
-              <div className="fact">
-                <dt>Budget</dt>
-                <dd>
-                  {budget ? (
-                    <>
-                      {spend ?? ""} <span>{budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}</span>
-                    </>
-                  ) : agent.independent ? (
-                    <>
-                      None of its own yet, so only the company's budget caps it{" "}
-                      <Link to="/budgets">Give it a budget</Link>
-                    </>
-                  ) : (
-                    <>
-                      No budget of its own <Link to="/budgets">Open budgets</Link>
-                    </>
-                  )}
-                </dd>
-              </div>
-            </dl>
-            <AgentSettingsView agent={agent} />
-          </section>
+                <>
+                  No budget of its own <Link to="/budgets">Open budgets</Link>
+                </>
+              )
+            }
+          />
 
           {!deleted && (agent.independent || hasOwnMemory) ? (
             <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
@@ -645,29 +607,6 @@ export function AgentDetailPage() {
           void navigate("/agents");
         }}
       />
-
-      <AgentFormScreen
-        open={editOpen}
-        onOpenChange={(open) => (open ? setEditOpen(true) : confirmLeave(() => setEditOpen(false)))}
-        title={`Edit ${agent.name}`}
-      >
-        <AgentForm
-          companyId={activeCompanyId}
-          agents={agents}
-          agent={agent}
-          submitting={updateAgent.isPending}
-          onUpdate={async (params) => {
-            await updateAgent.mutateAsync(params);
-            setEditOpen(false);
-          }}
-          onCancel={() => setEditOpen(false)}
-          onReload={async () => (await agentQuery.refetch()).data}
-          canWorkOnItsOwn={hasIndependentAgents(connection.server)}
-          openRouter={
-            hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
-          }
-        />
-      </AgentFormScreen>
 
       <Sheet
         open={taskTitle !== null}

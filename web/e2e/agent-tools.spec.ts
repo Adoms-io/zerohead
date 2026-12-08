@@ -8,7 +8,7 @@ import {
   openSection,
   saveScreenshot,
   watchPage,
-  openOtherSettings,
+  createAgent,
 } from "./helpers";
 
 // Agent tools against the real server and the stand-in program: nothing is connected after an
@@ -56,18 +56,26 @@ for (const size of SIZES) {
 
       // An agent whose tool is not connected.
       await openSection(page, size.isPhone, "Team");
+      // The steps say so on the tool step, and still offer a program and a web service.
       await page.getByRole("button", { name: "New agent" }).click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await page.getByLabel("Name").fill("Ada");
-      await page.getByLabel("What it does").fill("Engineer");
-      await page.getByLabel("Runs on").selectOption("claude_code");
-      await openOtherSettings(page);
-      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await expect(page.getByRole("dialog").getByTestId("tool-notice")).toContainText(
-        "Connect Claude Code first.",
-      );
-      await page.getByRole("button", { name: "Create agent" }).click();
-      await expect(page.getByRole("dialog")).toBeHidden();
+      const steps = page.getByRole("dialog");
+      await steps.getByLabel("Name").fill("Ada");
+      await steps.getByLabel("What it does").fill("Engineer");
+      await steps.getByRole("button", { name: "Next" }).click();
+      await expect(
+        steps.getByText("No agent tool is connected yet. Connect one first so this agent can run."),
+      ).toBeVisible();
+      await expect(steps.getByRole("link", { name: /Agent tools/ })).toBeVisible();
+      await expect(steps.getByRole("radio", { name: "A program" })).toBeVisible();
+      await expect(steps.getByRole("radio", { name: "A web service" })).toBeVisible();
+      await expect(steps.getByRole("button", { name: "Create" })).toBeDisabled();
+      await steps.getByRole("button", { name: "Cancel" }).click();
+      await page
+        .getByRole("dialog", { name: "Discard unsaved changes?" })
+        .getByRole("button", { name: "Discard changes" })
+        .click();
+      await expect(steps).toBeHidden();
+      await createAgent(page, { name: "Ada", title: "Engineer", command: FAKE_AGENT_BIN });
       await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
       await expect(page.getByRole("button", { name: "Run now" })).toBeDisabled();
       await expect(page.getByRole("main").getByTestId("tool-notice")).toContainText(

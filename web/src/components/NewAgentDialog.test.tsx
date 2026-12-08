@@ -137,14 +137,15 @@ describe("NewAgentDialog and agent onboarding", () => {
     expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
     expect(within(dialog).getByText("1 of 3")).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "1/3");
-    expect(within(dialog).getByRole("button", { name: "More settings" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "More settings" })).toBeNull();
     expect(within(dialog).getByLabelText("Name")).toHaveFocus();
 
     await user.type(within(dialog).getByLabelText("Name"), "Cy");
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
-    // Step 2: square icon cards in an accessible radiogroup (no HTTP or process, no radio inputs).
+    // Step 2: square icon cards in an accessible radiogroup (no radio inputs); a program and a
+    // web service are cards by those names, never "HTTP" or "Process".
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
     expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
@@ -164,7 +165,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     // Description line sits below the grid for the selected tool only, not inside the card.
     expect(claudeCard.textContent).toBe("Claude Code");
     expect(within(dialog).getByTestId("onboard-tool-status")).toHaveTextContent(/Connected/);
-    // The chosen tool's limit, in the words the full form uses.
+    // The chosen tool's limit, in the words the agent's page uses.
     expect(within(dialog).getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
 
     // Arrow keys move the selection and focus; Space and Enter pick a card.
@@ -230,7 +231,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
   });
 
-  it("skips step 2 when exactly one tool is connected and skips step 3 when there are no agents", async () => {
+  it("always has the tool step, and skips the last one when there is nobody to report to", async () => {
     const user = userEvent.setup();
     const sent: Record<string, unknown>[] = [];
 
@@ -251,16 +252,22 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("1 of 1")).toBeInTheDocument();
-    // With no tool step, the one tool and its limit are said on this one.
-    expect(within(dialog).getByText("Runs on Claude Code")).toBeInTheDocument();
+    expect(within(dialog).getByText("1 of 2")).toBeInTheDocument();
+    // The tool is chosen on its own step, so this one says nothing of it.
+    expect(within(dialog).queryByText("Runs on Claude Code")).toBeNull();
+    expect(within(dialog).queryByTestId("limit-note")).toBeNull();
+
+    await user.type(within(dialog).getByLabelText("Name"), "Ada");
+    await user.type(within(dialog).getByLabelText("What it does"), "Builds the product");
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
+
+    // The one connected tool is chosen already, with its limit.
+    expect(within(dialog).getByText("2 of 2")).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: "Claude Code" })).toHaveAttribute("aria-checked", "true");
     expect(within(dialog).getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
     expect(
       within(dialog).getByText(/reading your company's memory and writing its own instructions/i),
     ).toBeInTheDocument();
-
-    await user.type(within(dialog).getByLabelText("Name"), "Ada");
-    await user.type(within(dialog).getByLabelText("What it does"), "Builds the product");
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
     await waitFor(() => expect(sent).toHaveLength(1));
@@ -317,7 +324,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     }
   });
 
-  it("skips only step 2 when one tool is connected and agents already exist", async () => {
+  it("has all three steps when one tool is connected and agents already exist", async () => {
     const user = userEvent.setup();
     await renderInShell({
       entry: "/agents",
@@ -331,13 +338,15 @@ describe("NewAgentDialog and agent onboarding", () => {
 
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("1 of 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("1 of 3")).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText("Name"), "Bo");
     await user.type(within(dialog).getByLabelText("What it does"), "Designs screens");
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
+    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
     expect(within(dialog).getByRole("heading", { name: "Who does it report to?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("2 of 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("3 of 3")).toBeInTheDocument();
   });
 
   it("says when no tool is connected, links to Agent tools, and disables Create", async () => {
@@ -423,46 +432,6 @@ describe("NewAgentDialog and agent onboarding", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("More settings on step 1 opens the full AgentForm sheet", async () => {
-    const user = userEvent.setup();
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 6,
-      handlers: {
-        "agents.list": () => ({ agents: [] }),
-        "harness.list": () => ({ harnesses: ONE_CONNECTED }),
-      },
-    });
-
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    await user.click(await screen.findByRole("button", { name: "More settings" }));
-    expect(await screen.findByLabelText("Runs on")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
-    // The focus stays in the full form: the steps do not hand it back behind it.
-    const form = screen.getByRole("dialog", { name: "New agent" });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(form.contains(document.activeElement)).toBe(true);
-  });
-
-  it("gates the dialog on API level 6 and keeps the sheet on an older computer", async () => {
-    const user = userEvent.setup();
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 5,
-      handlers: {
-        "agents.list": () => ({ agents: [] }),
-        "harness.list": () => ({ harnesses: ONE_CONNECTED }),
-      },
-    });
-
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    expect(await screen.findByLabelText("Runs on")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "What should it do?" })).toBeNull();
-  });
-
   it("opens the dialog from the Setup sheet 'Add an agent' step", async () => {
     const user = userEvent.setup();
     await renderInShell({
@@ -501,7 +470,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     expect(await screen.findByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
   });
 
-  it("shows 'Written by <name> on <date>' with Edit on the agent page and removes it after owner edit", async () => {
+  it("shows 'Written by <name> on <date>' on the agent page and removes it after the owner changes the instructions", async () => {
     const user = userEvent.setup();
     let currentAgent: Agent = {
       ...ADA,
@@ -532,78 +501,88 @@ describe("NewAgentDialog and agent onboarding", () => {
     const writtenLine = await screen.findByText(/Written by Ada on 2 December 2026/);
     expect(writtenLine).toBeInTheDocument();
 
-    // Click Edit instructions under the Written by line to open the existing form.
-    const instrSection = writtenLine.closest("[data-testid='agent-instructions']")!;
-    await user.click(within(instrSection as HTMLElement).getByRole("button", { name: "Edit instructions" }));
+    // The instructions are a line: pressing them turns them into their field, on the page.
+    const instrSection = writtenLine.closest("[data-testid='agent-instructions']") as HTMLElement;
+    await user.click(within(instrSection).getByRole("button", { name: /^Instructions/ }));
 
     const field = await screen.findByLabelText("Instructions");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Who wrote them stays in view while they are changed.
+    expect(screen.getByText(/Written by Ada on 2 December 2026/)).toBeInTheDocument();
     await user.clear(field);
     await user.type(field, "Owner-written instructions.");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await user.click(within(instrSection).getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByText("Owner-written instructions.")).toBeInTheDocument();
     expect(screen.queryByText(/Written by Ada/)).toBeNull();
   });
 });
 
-describe("NewAgentDialog: what the steps keep from the small sheet", () => {
-  const CY: Agent = {
-    ...ADA,
-    id: "agent-3",
-    name: "Cy",
-    title: "Writes backend tests",
-    reports_to: null,
-    adapter: "claude_code",
-    created_at: 40,
-  };
+const CY: Agent = {
+  ...ADA,
+  id: "agent-3",
+  name: "Cy",
+  title: "Writes backend tests",
+  reports_to: null,
+  adapter: "claude_code",
+  created_at: 40,
+};
 
-  async function openSteps(options: {
-    agents?: Agent[];
-    harnesses?: HarnessInfo[];
-    level?: number;
-    create?: (params: Record<string, unknown>) => unknown;
-    harnessList?: () => unknown;
-    /** Whether the computer's OpenRouter key is set (asked at API level 13). */
-    openRouterSet?: boolean;
-  }) {
-    const user = userEvent.setup();
-    const sent: Record<string, unknown>[] = [];
-    let created: Agent = CY;
-    let exists = false;
-    const rendered = await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: options.level ?? 10,
-      handlers: {
-        "agents.list": () => ({ agents: options.agents ?? [ADA, BO] }),
-        "agents.get": () => ({ agent: created }),
-        "tasks.list": () => ({ tasks: exists ? [introTask(created)] : [] }),
-        "runs.list": () => ({ runs: exists ? [introRun(created, "running")] : [] }),
-        "harness.list":
-          options.harnessList ?? (() => ({ harnesses: options.harnesses ?? ONE_CONNECTED })),
-        "openrouter.status": () => ({ key: { set: options.openRouterSet ?? false } }),
-        "agents.create": (params) => {
-          sent.push(params);
-          if (options.create) return options.create(params);
-          created = { ...CY, independent: params.independent === true };
-          exists = true;
-          return { agent: created };
-        },
+async function openSteps(options: {
+  agents?: Agent[];
+  harnesses?: HarnessInfo[];
+  level?: number;
+  create?: (params: Record<string, unknown>) => unknown;
+  harnessList?: () => unknown;
+  /** Whether the computer's OpenRouter key is set (asked at API level 13). */
+  openRouterSet?: boolean;
+}) {
+  const user = userEvent.setup();
+  const sent: Record<string, unknown>[] = [];
+  let created: Agent = CY;
+  let exists = false;
+  const rendered = await renderInShell({
+    entry: "/agents",
+    routes: ROUTES,
+    serverApiLevel: options.level ?? 10,
+    handlers: {
+      "agents.list": () => ({ agents: options.agents ?? [ADA, BO] }),
+      "agents.get": () => ({ agent: created }),
+      "tasks.list": () => ({ tasks: exists ? [introTask(created)] : [] }),
+      "runs.list": () => ({
+        runs: exists && created.status === "active" ? [introRun(created, "running")] : [],
+      }),
+      "harness.list":
+        options.harnessList ?? (() => ({ harnesses: options.harnesses ?? ONE_CONNECTED })),
+      "openrouter.status": () => ({ key: { set: options.openRouterSet ?? false } }),
+      "agents.create": (params) => {
+        sent.push(params);
+        if (options.create) return options.create(params);
+        created = {
+          ...CY,
+          independent: params.independent === true,
+          status: params.paused === true ? "paused" : "active",
+        };
+        exists = true;
+        return { agent: created };
       },
-    });
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText("Name"), "Cy");
-    await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
-    const next = () => user.click(within(dialog).getByRole("button", { name: "Next" }));
-    return { user, sent, dialog, next, ...rendered };
-  }
+    },
+  });
+  await user.click(await screen.findByRole("button", { name: "New agent" }));
+  const dialog = await screen.findByRole("dialog");
+  await user.type(within(dialog).getByLabelText("Name"), "Cy");
+  await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
+  const next = () => user.click(within(dialog).getByRole("button", { name: "Next" }));
+  return { user, sent, dialog, next, ...rendered };
+}
+
+describe("NewAgentDialog: what the steps keep from the small sheet", () => {
 
   it("lists the team and then You, never an archived agent or one on its own; the switch is only under You", async () => {
     const archived: Agent = { ...ADA, id: "agent-9", name: "Old", archived_at: 5 };
     const ownWay: Agent = { ...ADA, id: "agent-8", name: "Solo", independent: true };
     const { user, sent, dialog, next } = await openSteps({ agents: [ADA, BO, archived, ownWay] });
+    await next();
     await next();
 
     expect(within(dialog).getByRole("heading", { name: "Who does it report to?" })).toBeInTheDocument();
@@ -636,6 +615,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
   it("sends independent: true with introduce: true, and the agent's page says it reads its own memory", async () => {
     const { user, sent, dialog, next, router } = await openSteps({});
     await next();
+    await next();
     await user.click(within(dialog).getByRole("radio", { name: /^You/ }));
     await user.click(within(dialog).getByRole("switch", { name: /Works on its own/ }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
@@ -662,8 +642,9 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
   });
 
   it("has the switch on the last step when there is nobody to report to", async () => {
-    const { user, sent, dialog } = await openSteps({ agents: [] });
-    expect(within(dialog).getByText("1 of 1")).toBeInTheDocument();
+    const { user, sent, dialog, next } = await openSteps({ agents: [] });
+    expect(within(dialog).getByText("1 of 2")).toBeInTheDocument();
+    await next();
     await user.click(within(dialog).getByRole("switch", { name: /Works on its own/ }));
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(sent).toHaveLength(1));
@@ -673,6 +654,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
 
   it("hides the switch on a computer below INDEPENDENT_API_LEVEL", async () => {
     const { user, sent, dialog, next } = await openSteps({ level: 9 });
+    await next();
     await next();
     await user.click(within(dialog).getByRole("radio", { name: /^You/ }));
     expect(within(dialog).queryByRole("switch")).toBeNull();
@@ -691,7 +673,8 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     const { user, sent, dialog, next } = await openSteps({ harnesses: tools, level: 13, agents: [] });
     await next();
     const group = within(dialog).getByRole("radiogroup", { name: "Which tool runs it?" });
-    expect(within(group).getAllByRole("radio")).toHaveLength(4);
+    // Three tools, OpenRouter, then a program and a web service.
+    expect(within(group).getAllByRole("radio")).toHaveLength(6);
     await user.click(within(group).getByRole("radio", { name: "OpenRouter" }));
     const create = within(dialog).getByRole("button", { name: "Create" });
     // The model is needed, and must look like vendor/model.
@@ -753,18 +736,23 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     cleanup();
 
     const old = await openSteps({ harnesses: pi, level: 12, agents: [] });
-    expect(within(old.dialog).getByText("1 of 1")).toBeInTheDocument();
-    expect(within(old.dialog).getByText("Runs on Pi")).toBeInTheDocument();
+    await old.next();
+    expect(within(old.dialog).getAllByRole("radio").map((radio) => radio.textContent)).toEqual([
+      "Pi",
+      "A program",
+      "A web service",
+    ]);
     cleanup();
 
     const other = await openSteps({ harnesses: TWO_CONNECTED, level: 13, agents: [] });
     await other.next();
-    expect(within(other.dialog).getAllByRole("radio")).toHaveLength(2);
+    expect(within(other.dialog).getAllByRole("radio")).toHaveLength(4);
     expect(within(other.dialog).queryByRole("radio", { name: "OpenRouter" })).toBeNull();
   });
 
   it("sends one agents.create per press, however often it is pressed", async () => {
-    const { user, sent, dialog } = await openSteps({ agents: [], create: () => NEVER_ANSWERED });
+    const { user, sent, dialog, next } = await openSteps({ agents: [], create: () => NEVER_ANSWERED });
+    await next();
     const create = within(dialog).getByRole("button", { name: "Create" });
     await user.keyboard("{Enter}");
     await user.click(create);
@@ -792,7 +780,6 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
             sent.push(params);
             return new Promise<Agent>(() => {});
           }}
-          onMoreSettings={() => {}}
         />
       );
     }
@@ -804,6 +791,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Name"), "Cy");
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
     const create = within(dialog).getByRole("button", { name: "Create" });
     expect(create).toBeEnabled();
     await user.click(create);
@@ -815,7 +803,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
 
   it("shows a failed create as an alert and sends again on the next press", async () => {
     let tries = 0;
-    const { user, sent, dialog } = await openSteps({
+    const { user, sent, dialog, next } = await openSteps({
       agents: [],
       create: () => {
         tries += 1;
@@ -823,6 +811,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
         return { agent: CY };
       },
     });
+    await next();
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Name taken.");
     await user.click(within(dialog).getByRole("button", { name: "Create" }));
@@ -942,5 +931,256 @@ describe("NewAgentDialog: what the agent's page says of the introduction", () =>
     expect(await screen.findByText(/Connect Claude Code first/)).toBeInTheDocument();
     expect(await screen.findByText(/No instructions yet/)).toBeInTheDocument();
     expect(screen.queryByText(/is reading/)).toBeNull();
+  });
+});
+
+describe("NewAgentDialog: no full form (plan 16)", () => {
+  const cards = (dialog: HTMLElement) =>
+    within(dialog)
+      .getAllByRole("radio")
+      .map((card) => card.textContent);
+
+  it("has no More settings, and always a tool step with A program and A web service", async () => {
+    const { dialog, next } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
+    expect(within(dialog).queryByRole("button", { name: "More settings" })).toBeNull();
+    // One tool connected: there is still a tool step, and the first step names no tool.
+    expect(within(dialog).getByText("1 of 2")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Runs on Claude Code")).toBeNull();
+    await next();
+    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
+    expect(cards(dialog)).toEqual(["Claude Code", "A program", "A web service"]);
+    expect(within(dialog).getByRole("radio", { name: "Claude Code" })).toBeChecked();
+    expect(within(dialog).queryByRole("button", { name: "More settings" })).toBeNull();
+  });
+
+  it("A program asks only for its Command and sends process with that line; no limit line", async () => {
+    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
+    await next();
+    await user.click(within(dialog).getByRole("radio", { name: "A program" }));
+    expect(within(dialog).queryByTestId("limit-note")).toBeNull();
+    const command = within(dialog).getByLabelText("Command");
+    expect(within(dialog).getByText(/takes no arguments/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/not sandboxed/)).toBeInTheDocument();
+    // Nothing else of the tool is asked here.
+    expect(within(dialog).queryByLabelText("Model")).toBeNull();
+    expect(within(dialog).queryByText("Environment")).toBeNull();
+    // Create waits for the one line.
+    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
+    await user.type(command, "/opt/agents/run.sh");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      company_id: "comp-1",
+      name: "Cy",
+      title: "Writes backend tests",
+      adapter: "process",
+      adapter_config: { command: "/opt/agents/run.sh" },
+      trust: "trusted",
+      introduce: true,
+    });
+  });
+
+  it("A web service asks only for its Address, says it is not a secret, and sends http", async () => {
+    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
+    await next();
+    await user.click(within(dialog).getByRole("radio", { name: "A web service" }));
+    expect(within(dialog).queryByTestId("limit-note")).toBeNull();
+    const address = within(dialog).getByLabelText("Address");
+    expect(within(dialog).getByText(/is not a secret/)).toBeInTheDocument();
+    expect(within(dialog).queryByText("Headers")).toBeNull();
+    await user.type(address, "agent.example.com/run");
+    // Not an http or https address yet.
+    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
+    await user.clear(address);
+    await user.type(address, "https://agent.example.com/run");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      company_id: "comp-1",
+      name: "Cy",
+      title: "Writes backend tests",
+      adapter: "http",
+      adapter_config: { url: "https://agent.example.com/run" },
+      trust: "trusted",
+      introduce: true,
+    });
+  });
+
+  it("with no tool connected it still asks to connect one, and A program still creates", async () => {
+    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: NONE_CONNECTED });
+    await next();
+    expect(within(dialog).getByText(/No agent tool is connected yet. Connect one first/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: "Open Agent tools" })).toBeInTheDocument();
+    expect(cards(dialog)).toEqual(["A program", "A web service"]);
+    // Nothing is chosen for the owner.
+    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("radio", { name: "A program" }));
+    await user.type(within(dialog).getByLabelText("Command"), "run-agent");
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ adapter: "process", adapter_config: { command: "run-agent" } });
+  });
+
+  it("the two cards are there while the tools are checked and when they could not be", async () => {
+    const pending = await openSteps({ agents: [], harnessList: () => NEVER_ANSWERED });
+    await pending.next();
+    expect(within(pending.dialog).getByText("Checking connected agent tools…")).toBeInTheDocument();
+    expect(cards(pending.dialog)).toEqual(["A program", "A web service"]);
+    cleanup();
+
+    const failed = await openSteps({
+      agents: [],
+      harnessList: () => {
+        throw new RpcFailure("internal", "boom");
+      },
+    });
+    await failed.next();
+    expect(await within(failed.dialog).findByText(/Could not check your tools/)).toBeInTheDocument();
+    expect(cards(failed.dialog)).toEqual(["A program", "A web service"]);
+  });
+
+  describe("Wait before its first run", () => {
+    it("is a switch on the last step at level 14, off by default, with what it means under it", async () => {
+      const { user, dialog, next } = await openSteps({ level: 14, harnesses: ONE_CONNECTED });
+      expect(within(dialog).queryByRole("switch", { name: /Wait before its first run/ })).toBeNull();
+      await next();
+      expect(within(dialog).queryByRole("switch", { name: /Wait before its first run/ })).toBeNull();
+      await next();
+      const wait = within(dialog).getByRole("switch", { name: /Wait before its first run/ });
+      expect(wait).toHaveAttribute("aria-checked", "false");
+      expect(within(dialog).getByText(/It starts by reading your company's memory/)).toBeInTheDocument();
+      await user.click(wait);
+      expect(wait).toHaveAttribute("aria-checked", "true");
+      expect(
+        within(dialog).getByText("It is made paused. Its introduction starts when you resume it."),
+      ).toBeInTheDocument();
+      // The line about starting at once would not be true now.
+      expect(within(dialog).queryByText(/It starts by reading/)).toBeNull();
+    });
+
+    it("on: sends paused with the introduction, once, and opens the agent's page, which says Resume starts it", async () => {
+      const { user, dialog, next, sent, router } = await openSteps({
+        level: 14,
+        agents: [],
+        harnesses: ONE_CONNECTED,
+      });
+      await next();
+      await user.click(within(dialog).getByRole("switch", { name: /Wait before its first run/ }));
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        company_id: "comp-1",
+        name: "Cy",
+        title: "Writes backend tests",
+        adapter: "claude_code",
+        trust: "trusted",
+        introduce: true,
+        paused: true,
+      });
+      // No "Meet Cy": nothing is working. The agent's page opens instead.
+      await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(
+        await screen.findByText(
+          "Cy is paused. Resume starts its introduction: it reads company memory and writes its instructions.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/is reading/)).toBeNull();
+      expect(sent).toHaveLength(1);
+    });
+
+    it("off: paused is not sent", async () => {
+      const { user, dialog, next, sent } = await openSteps({ level: 14, agents: [], harnesses: ONE_CONNECTED });
+      await next();
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).not.toHaveProperty("paused");
+      expect(await within(dialog).findByRole("heading", { name: "Meet Cy" })).toBeInTheDocument();
+    });
+
+    it("is not offered below level 14", async () => {
+      const { user, dialog, next, sent } = await openSteps({ level: 13, agents: [], harnesses: ONE_CONNECTED });
+      await next();
+      expect(within(dialog).queryByRole("switch", { name: /Wait before its first run/ })).toBeNull();
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).not.toHaveProperty("paused");
+    });
+  });
+
+  describe("an older computer", () => {
+    it("below level 6 gets the steps, with no introduction and no switch", async () => {
+      const { user, dialog, next, sent } = await openSteps({ level: 5, agents: [], harnesses: ONE_CONNECTED });
+      expect(dialog).toHaveAttribute("data-fullscreen", "true");
+      await next();
+      expect(within(dialog).queryByRole("switch")).toBeNull();
+      expect(within(dialog).queryByText(/writing its own instructions/)).toBeNull();
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        company_id: "comp-1",
+        name: "Cy",
+        title: "Writes backend tests",
+        adapter: "claude_code",
+        trust: "trusted",
+      });
+      expect(await within(dialog).findByRole("heading", { name: "Meet Cy" })).toBeInTheDocument();
+      expect(within(dialog).queryByText(/writing its own instructions/)).toBeNull();
+      expect(within(dialog).getByText("Give it a task when you are ready.")).toBeInTheDocument();
+    });
+
+    it("below level 4, where tools are not connected, offers every tool", async () => {
+      const { user, dialog, next, sent } = await openSteps({ level: 3, agents: [] });
+      await next();
+      expect(cards(dialog)).toEqual([
+        "Claude Code",
+        "Codex",
+        "Cursor",
+        "OpenCode",
+        "Pi",
+        "A program",
+        "A web service",
+      ]);
+      await user.click(within(dialog).getByRole("radio", { name: "Codex" }));
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toMatchObject({ adapter: "codex" });
+      expect(sent[0]).not.toHaveProperty("introduce");
+    });
+  });
+});
+
+describe("the agent's page: an introduction that waits for Resume (plan 16)", () => {
+  const CY_PAUSED: Agent = { ...CY, status: "paused" };
+
+  function pageWith(options: { agent: Agent; tasks: Task[]; runs: Run[] }) {
+    return renderInShell({
+      entry: `/agents/${options.agent.id}`,
+      routes: ROUTES,
+      serverApiLevel: 14,
+      handlers: {
+        "agents.list": () => ({ agents: [options.agent] }),
+        "agents.get": () => ({ agent: options.agent }),
+        "tasks.list": () => ({ tasks: options.tasks }),
+        "runs.list": () => ({ runs: options.runs }),
+        "harness.list": () => ({ harnesses: ONE_CONNECTED }),
+      },
+    });
+  }
+
+  it("says so from the page's own queries, so a reload says the same", async () => {
+    await pageWith({ agent: CY_PAUSED, tasks: [introTask(CY_PAUSED)], runs: [] });
+    expect(await screen.findByText(/Cy is paused. Resume starts its introduction/)).toBeInTheDocument();
+    expect(screen.queryByText(/is reading/)).toBeNull();
+  });
+
+  it("says nothing of it for a paused agent whose introduction already ran, or that has none", async () => {
+    await pageWith({ agent: CY_PAUSED, tasks: [introTask(CY_PAUSED)], runs: [introRun(CY_PAUSED, "failed")] });
+    expect(await screen.findByText(/No instructions yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/Resume starts its introduction/)).toBeNull();
+    cleanup();
+    await pageWith({ agent: CY_PAUSED, tasks: [], runs: [] });
+    expect(await screen.findByText(/No instructions yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/Resume starts its introduction/)).toBeNull();
   });
 });

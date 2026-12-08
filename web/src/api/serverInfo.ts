@@ -117,6 +117,17 @@ export function hasOpenRouter(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level `agents.create` takes `paused` (`plan/16` §4): the agent is made paused and its
+ * introduction waits for Resume. Below it the steps show no "Wait before its first run".
+ */
+export const PAUSED_CREATE_API_LEVEL = 14;
+
+/** Whether the computer can make an agent paused. */
+export function hasPausedCreate(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= PAUSED_CREATE_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

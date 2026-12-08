@@ -239,7 +239,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
       {
         key: "url",
         label: "Address",
-        hint: "Required. The http or https address that receives each run. It is shown on every paired device and is not a secret: put keys in the headers below, not in the address or its query.",
+        hint: "Required. The http or https address that receives each run. It is shown on every paired device and is not a secret: put keys in its headers, not in the address or its query.",
         input: "text",
         placeholder: "https://agent.example.com/run",
         required: true,
@@ -303,19 +303,6 @@ export function isSecretMarker(value: unknown): boolean {
 let nextRowId = 1;
 export function newRowId(): number {
   return nextRowId++;
-}
-
-/** The rows for the list an agent was saved with. */
-export function rowsFromConfig(config: Record<string, unknown>, key: string): SecretRow[] {
-  const list = config[key];
-  if (typeof list !== "object" || list === null || Array.isArray(list)) return [];
-  return Object.keys(list as Record<string, unknown>).map((name) => ({
-    id: newRowId(),
-    name,
-    saved: true,
-    replacing: false,
-    value: "",
-  }));
 }
 
 /** The runner keeps a secret out of the agent's output only from this many characters. */

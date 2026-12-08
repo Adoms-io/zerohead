@@ -103,14 +103,15 @@ for (const vp of VIEWPORTS) {
       await dialog.getByLabel("What it does").fill("Builds and tests backend services");
       await shoot(page, vp, "onboard-step-1");
 
-      // Step 2: Which tool runs it? The five connected tools as square icon cards, and
-      // OpenRouter (Pi and OpenCode are connected, `plan/15`), with the chosen tool's limit.
+      // Step 2: Which tool runs it? The five connected tools as square icon cards, OpenRouter
+      // (Pi and OpenCode are connected, `plan/15`), then A program and A web service
+      // (`plan/16`), with the chosen tool's limit.
       await dialog.getByRole("button", { name: "Next" }).click();
       await expect(dialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
       await expect(dialog.getByText("2 of 3")).toBeVisible();
       await expect(dialog.getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
       const toolGroup = dialog.getByRole("radiogroup", { name: "Which tool runs it?" });
-      await expect(toolGroup.getByRole("radio")).toHaveCount(6);
+      await expect(toolGroup.getByRole("radio")).toHaveCount(8);
       await expect(toolGroup.getByRole("radio", { name: "OpenRouter" })).toBeVisible();
       const claudeCard = toolGroup.getByRole("radio", { name: "Claude Code" });
       await expect(claudeCard).toHaveAttribute("aria-checked", "true");
@@ -121,6 +122,23 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByTestId("limit-note")).toContainText("five-hour and seven-day");
       await shoot(page, vp, "onboard-step-2-five");
 
+      // A program asks for its one line, the command, and says it is not sandboxed; a web
+      // service asks for its address. Neither has a limit line.
+      await toolGroup.getByRole("radio", { name: "A program" }).click();
+      await expect(dialog.getByLabel("Command")).toBeVisible();
+      await expect(dialog.getByText(/it is not sandboxed/)).toBeVisible();
+      await expect(dialog.getByTestId("limit-note")).toHaveCount(0);
+      await expect(dialog.getByRole("button", { name: "Next" })).toBeDisabled();
+      await dialog.getByLabel("Command").fill("./agents/reviewer.sh");
+      await expect(dialog.getByRole("button", { name: "Next" })).toBeEnabled();
+      await shoot(page, vp, "onboard-step-2-program");
+      await toolGroup.getByRole("radio", { name: "A web service" }).click();
+      await expect(dialog.getByLabel("Address")).toBeVisible();
+      await expect(dialog.getByText(/is not a secret/)).toBeVisible();
+      await dialog.getByLabel("Address").fill("https://agents.example.com/run");
+      await shoot(page, vp, "onboard-step-2-web-service");
+      await claudeCard.click();
+
       // Step 3: Who does it report to?
       await dialog.getByRole("button", { name: "Next" }).click();
       await expect(dialog.getByRole("heading", { name: "Who does it report to?" })).toBeVisible();
@@ -129,7 +147,13 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByRole("radio", { name: /Ada/ })).toBeChecked();
       // The team, then You; never the archived agent or the one on its own.
       await expect(dialog.locator(".onboard-choice-name")).toHaveText(["Ada", "You"]);
-      await expect(dialog.getByRole("switch")).toHaveCount(0);
+      await expect(dialog.getByRole("switch", { name: /Works on its own/ })).toHaveCount(0);
+      // The last step has the switch that makes the agent paused; it is off.
+      const wait = dialog.getByRole("switch", { name: "Wait before its first run" });
+      await expect(wait).toHaveAttribute("aria-checked", "false");
+      await expect(
+        dialog.getByText("It is made paused. Its introduction starts when you resume it."),
+      ).toBeVisible();
       await expect(
         dialog.getByText(/reading your company's memory and writing its own instructions/i),
       ).toBeVisible();
@@ -143,7 +167,7 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByText(/reading its own memory and writing its own instructions/)).toBeVisible();
       await shoot(page, vp, "onboard-step-3-on-its-own");
       await dialog.getByRole("radio", { name: /Ada/ }).check({ force: true });
-      await expect(dialog.getByRole("switch")).toHaveCount(0);
+      await expect(dialog.getByRole("switch", { name: /Works on its own/ })).toHaveCount(0);
 
       // Create the agent and inspect the "Meet Bo" screen.
       await dialog.getByRole("button", { name: "Create" }).click();
@@ -168,12 +192,11 @@ for (const vp of VIEWPORTS) {
       await expect(instructionsSection).toContainText(/Written by Bo on /);
       await shoot(page, vp, "onboard-agent-detail");
 
-      // Editing instructions via Edit removes the "Written by" line.
-      await instructionsSection.getByRole("button", { name: "Edit" }).click();
-      const editDialog = page.getByRole("dialog");
-      await editDialog.getByLabel("Instructions").fill("Owner updated instructions.");
-      await editDialog.getByRole("button", { name: "Save changes" }).click();
-      await expect(editDialog).toBeHidden();
+      // The owner changing the instructions, in place, removes the "Written by" line.
+      await instructionsSection.getByRole("button", { name: /^Instructions/ }).click();
+      await instructionsSection.getByLabel("Instructions").fill("Owner updated instructions.");
+      await instructionsSection.getByRole("button", { name: "Save" }).click();
+      await expect(instructionsSection.getByRole("button", { name: "Save" })).toHaveCount(0);
       await expect(instructionsSection).toContainText("Owner updated instructions.");
       await expect(instructionsSection).not.toContainText(/Written by Bo on /);
 
@@ -204,11 +227,49 @@ for (const vp of VIEWPORTS) {
         "Get to know the owner and write your instructions",
       );
 
+      // Wait before its first run (`plan/16`): the agent is made paused, its page opens and
+      // says what Resume starts, and nothing runs until then.
+      await openSection(page, vp.isPhone, "Team");
+      await page.getByRole("main").getByRole("button", { name: "New agent" }).click();
+      const waits = page.getByRole("dialog");
+      await waits.getByLabel("Name").fill("Fi");
+      await waits.getByLabel("What it does").fill("Checks the numbers");
+      await waits.getByRole("button", { name: "Next" }).click();
+      await waits.getByRole("button", { name: "Next" }).click();
+      await waits.getByRole("switch", { name: "Wait before its first run" }).click();
+      await expect(waits.getByRole("switch", { name: "Wait before its first run" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      await expect(waits.getByText(/It starts by reading/)).toHaveCount(0);
+      await shoot(page, vp, "onboard-step-3-wait");
+      await waits.getByRole("button", { name: "Create" }).click();
+      await expect(waits).toBeHidden();
+      const fiMain = page.getByRole("main");
+      await expect(fiMain.getByRole("heading", { level: 1, name: "Fi" })).toBeVisible();
+      await expect(
+        fiMain.getByText(
+          "Fi is paused. Resume starts its introduction: it reads company memory and writes its instructions.",
+        ),
+      ).toBeVisible();
+      await expect(fiMain.getByText(/is reading company memory/)).toHaveCount(0);
+      await page.waitForTimeout(2_500);
+      await expect(fiMain.getByText("Fi has not run yet.")).toBeVisible();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await shoot(page, vp, "onboard-paused-page");
+      await fiMain.getByRole("button", { name: "Resume" }).click();
+      await expect(page.getByTestId("agent-instructions")).toContainText(/Written by Fi on /, {
+        timeout: 30_000,
+      });
+      await expect(fiMain.getByText(/Resume starts its introduction/)).toHaveCount(0);
+      await expect(fiMain.getByRole("list", { name: "Recent runs" }).getByRole("listitem")).toHaveCount(1);
+
       // Check that the introduction task appears on Tasks.
       await openSection(page, vp.isPhone, "Tasks");
       await page.getByRole("link", { name: "All" }).click();
       await expect(
-        page.getByRole("main").getByText("Get to know the company and write your instructions"),
+        // Bo's and Fi's: the same title.
+        page.getByRole("main").getByText("Get to know the company and write your instructions").first(),
       ).toBeVisible({ timeout: 30_000 });
 
       // Check reused icons on Settings -> Agent tools.
@@ -217,7 +278,8 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByTestId("tool-claude_code").locator("svg")).toBeVisible();
       await shoot(page, vp, "onboard-agent-tools");
 
-      // Disconnect OpenCode and Pi -> 3 tools connected on Step 2, and no OpenRouter card.
+      // Disconnect OpenCode and Pi -> 3 tools connected on Step 2 (and the two that are always
+      // there), and no OpenRouter card.
       await rpc(page, "harness.disconnect", { harness: "opencode" });
       await rpc(page, "harness.disconnect", { harness: "pi" });
       await page.goto(`${server.baseUrl}/agents`);
@@ -230,7 +292,7 @@ for (const vp of VIEWPORTS) {
       await expect(threeDialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
       await expect(
         threeDialog.getByRole("radiogroup", { name: "Which tool runs it?" }).getByRole("radio"),
-      ).toHaveCount(3);
+      ).toHaveCount(5);
       await shoot(page, vp, "onboard-step-2-three");
       await threeDialog.getByRole("button", { name: "Cancel" }).click();
       await page
@@ -239,23 +301,27 @@ for (const vp of VIEWPORTS) {
         .click();
       await expect(threeDialog).toBeHidden();
 
-      // Disconnect Cursor and Codex -> 1 tool connected skips Step 2 automatically.
+      // Disconnect Cursor and Codex -> 1 tool connected: the tool step is still there, with
+      // that tool chosen.
       await rpc(page, "harness.disconnect", { harness: "cursor" });
       await rpc(page, "harness.disconnect", { harness: "codex" });
       await page.reload();
       await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
       const oneDialog = page.getByRole("dialog");
-      await expect(oneDialog.getByText("1 of 2")).toBeVisible();
-      // With no tool step, the one tool and its limit are said on the first.
-      await expect(oneDialog.getByText("Runs on Claude Code")).toBeVisible();
-      await expect(oneDialog.getByTestId("limit-note")).toContainText("five-hour and seven-day");
+      await expect(oneDialog.getByText("1 of 3")).toBeVisible();
       await oneDialog.getByLabel("Name").fill("Di");
       await oneDialog.getByLabel("What it does").fill("Keeps docs current");
       await oneDialog.getByRole("button", { name: "Next" }).click();
+      await expect(oneDialog.getByRole("radio", { name: "Claude Code" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      await expect(oneDialog.getByTestId("limit-note")).toContainText("five-hour and seven-day");
+      await shoot(page, vp, "onboard-step-2-one");
+      await oneDialog.getByRole("button", { name: "Next" }).click();
       await expect(oneDialog.getByRole("heading", { name: "Who does it report to?" })).toBeVisible();
-      await expect(oneDialog.getByText("2 of 2")).toBeVisible();
-      await shoot(page, vp, "onboard-step-2-one-skipped");
+      await expect(oneDialog.getByText("3 of 3")).toBeVisible();
       await oneDialog.getByRole("button", { name: "Cancel" }).click();
       await page
         .getByRole("dialog", { name: "Discard unsaved changes?" })
@@ -263,7 +329,8 @@ for (const vp of VIEWPORTS) {
         .click();
       await expect(oneDialog).toBeHidden();
 
-      // No tool connected: the tool step says so, and Create waits for one.
+      // No tool connected: the tool step says so, and waits for one, or for a program or a web
+      // service, which need none.
       await rpc(page, "harness.disconnect", { harness: "claude_code" });
       await page.reload();
       await page.getByRole("main").getByRole("button", { name: "New agent" }).click();
@@ -275,6 +342,9 @@ for (const vp of VIEWPORTS) {
       await expect(noneDialog.getByRole("link", { name: "Open Agent tools" })).toBeVisible();
       await expect(noneDialog.getByRole("button", { name: "Next" })).toBeDisabled();
       await shoot(page, vp, "onboard-none");
+      await noneDialog.getByRole("radio", { name: "A program" }).click();
+      await noneDialog.getByLabel("Command").fill("./agents/reviewer.sh");
+      await expect(noneDialog.getByRole("button", { name: "Next" })).toBeEnabled();
       await noneDialog.getByRole("button", { name: "Cancel" }).click();
       await page
         .getByRole("dialog", { name: "Discard unsaved changes?" })

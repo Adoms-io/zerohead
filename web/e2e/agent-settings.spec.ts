@@ -1,25 +1,28 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { FAKE_AGENT_BIN, startZeroheadServer, type RunningServer } from "./server";
 import {
+  DARK_PAGES,
+  LIGHT_PAGES,
   VIEWPORTS,
   assertScreenLayout,
+  createAgent,
   ensureScreenshotDirs,
-  saveDarkScreenshot,
   saveScreenshot,
   watchPage,
   type Viewport,
   openSection,
   openNewTaskForm,
-  openOtherSettings,
+  rpc,
 } from "./helpers";
 
-// The settings of each kind of agent in a real browser, against the real server and the fake
-// agent: a `process` agent with an environment value, a `cursor` agent (the Cursor adapter, which
-// runs the fake agent) with an API key and an `http` agent with a header, all run to success, and afterwards no secret anywhere the browser has been: not in the page, not
+// An agent's page, changed line by line (`plan/16`), in a real browser against the real server
+// and the fake agent. A program made by the steps with "Wait before its first run" gets its
+// environment value on its page before it is resumed; a `cursor` agent (the Cursor adapter, which
+// runs the fake agent) gets an API key and an `http` agent a header, each on its own line. All
+// run to success, and afterwards no secret is anywhere the browser has been: not in the page, not
 // in a field, not in storage, and not in any message the server sent.
 
 const ENV_SECRET = "e2e-env-secret-value-8842";
@@ -50,31 +53,6 @@ async function startHttpAgent() {
   };
 }
 
-function runCompanySql(homeDir: string, sql: string): void {
-  const companiesDir = path.join(homeDir, "companies");
-  const [companyDir] = fs.readdirSync(companiesDir);
-  if (!companyDir) throw new Error("no company folder");
-  execFileSync(
-    process.execPath,
-    [
-      "--no-warnings",
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]); db.exec("PRAGMA busy_timeout = 10000;"); db.exec(process.argv[2]); db.close();`,
-      path.join(companiesDir, companyDir, "company.sqlite"),
-      sql,
-    ],
-    { stdio: "inherit" },
-  );
-}
-
-async function openNewAgent(page: Page, vp: Viewport) {
-  await openSection(page, vp.isPhone, "Agents");
-  await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
-  await page.getByRole("button", { name: "New agent" }).click();
-  await page.getByRole("button", { name: "More settings" }).click();
-  await expect(page.getByRole("dialog")).toBeVisible();
-}
-
 /** Everything in the page a person could read or a script could reach. */
 async function pageText(page: Page): Promise<string> {
   return page.evaluate(() => {
@@ -88,21 +66,22 @@ async function pageText(page: Page): Promise<string> {
   });
 }
 
-/**
- * A sheet scrolls inside itself, so a normal screenshot would show only its top. Make the window
- * tall enough for the whole form first, then put it back.
- */
-async function sheetShot(page: Page, vp: Viewport, filename: string, dark = false) {
-  await page.setViewportSize({ width: vp.width, height: vp.isPhone ? 2400 : 2000 });
-  await page.waitForTimeout(250);
-  if (dark) await saveDarkScreenshot(page, filename);
-  else await saveScreenshot(page, filename);
-  await page.setViewportSize({ width: vp.width, height: vp.height });
-  await page.waitForTimeout(150);
+/** Light, then dark, with the layout checked in each. */
+async function shoot(page: Page, vp: Viewport, name: string) {
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
+    await expect(page.locator("body")).toHaveCSS(
+      "background-color",
+      scheme === "light" ? LIGHT_PAGES : DARK_PAGES,
+    );
+    await assertScreenLayout(page, `${vp.name}-${name}-${scheme}`, vp);
+    await saveScreenshot(page, `${name}-${vp.name}-${scheme}.png`);
+  }
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
 }
 
 for (const vp of VIEWPORTS) {
-  test(`agent settings for every kind, with secrets that stay on the server, at ${vp.name} (${vp.width}x${vp.height})`, async ({
+  test(`an agent's page is changed line by line, with secrets that stay on the server, at ${vp.name} (${vp.width}x${vp.height})`, async ({
     browser,
   }) => {
     ensureScreenshotDirs();
@@ -120,6 +99,15 @@ for (const vp of VIEWPORTS) {
     page.on("websocket", (socket) => {
       socket.on("framereceived", (frame) => received.push(String(frame.payload)));
     });
+    const main = page.getByRole("main");
+    /** A line at rest: a button whose name starts with the line's name. */
+    const line = (name: string) => main.getByRole("button", { name: new RegExp(`^${name}`) });
+    const save = () => main.getByRole("button", { name: "Save", exact: true });
+    const openAgent = async (name: string) => {
+      await openSection(page, vp.isPhone, "Agents");
+      await main.getByRole("link", { name: new RegExp(`^${name}`) }).click();
+      await expect(main.getByRole("heading", { level: 1, name })).toBeVisible();
+    };
 
     try {
       server = await startZeroheadServer();
@@ -130,6 +118,9 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Company name").fill("Acme");
       await page.getByRole("button", { name: "Create company" }).click();
       await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
+      const companyId = await page.evaluate(() =>
+        window.localStorage.getItem("zerohead.active_company_id"),
+      );
 
       await openSection(page, vp.isPhone, "Projects");
       await page.getByRole("button", { name: "New project" }).click();
@@ -138,105 +129,143 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Create project" }).click();
       await expect(page.getByText("Core Platform")).toBeVisible();
 
-      // 1. The form for each kind: the choice has only kinds that have an adapter.
-      await openNewAgent(page, vp);
-      const dialog = page.getByRole("dialog");
-      // Other settings starts closed: nothing of the tool's own settings shows until it is opened.
-      await expect(dialog.getByTestId("agent-form-more")).toHaveAttribute("aria-expanded", "false");
-      await expect(dialog.getByRole("group", { name: "Environment" })).toBeHidden();
-      await assertScreenLayout(page, `${vp.name}-agent-form-closed`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-closed-light.png`);
-      await openOtherSettings(dialog);
-      const kinds = await dialog
+      // 1. A program, made by the steps: its one line is its command, and it waits before its
+      //    first run so its environment can be set on its page first.
+      await openSection(page, vp.isPhone, "Agents");
+      await main.getByRole("button", { name: "New agent" }).click();
+      const steps = page.getByRole("dialog");
+      await expect(steps.getByRole("button", { name: "More settings" })).toHaveCount(0);
+      await steps.getByLabel("Name").fill("Proc");
+      await steps.getByLabel("What it does").fill("Script runner");
+      await steps.getByRole("button", { name: "Next" }).click();
+      await steps.getByRole("radio", { name: "A program" }).click();
+      await steps.getByLabel("Command").fill(FAKE_AGENT_BIN);
+      await steps.getByRole("switch", { name: "Wait before its first run" }).click();
+      await shoot(page, vp, "agent-steps-program-wait");
+      await steps.getByRole("button", { name: "Create" }).click();
+      await expect(steps).toBeHidden();
+
+      // Its page opens, paused, and says what Resume starts. Nothing has run.
+      await expect(main.getByRole("heading", { level: 1, name: "Proc" })).toBeVisible();
+      await expect(main.getByText(/Proc is paused\. Resume starts its introduction/)).toBeVisible();
+      await expect(main.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+      await expect(main.getByRole("button", { name: "Edit instructions" })).toHaveCount(0);
+      await expect(main.getByText("Press a line to change it.")).toBeVisible();
+      await expect(line("Runs on")).toContainText("Process");
+      await expect(line("Command")).toContainText(FAKE_AGENT_BIN);
+      await expect(line("Environment")).toContainText("None");
+      await shoot(page, vp, "agent-page-paused");
+
+      // Runs on offers only the kinds that have an adapter. Esc puts the line back.
+      await line("Runs on").click();
+      const kinds = await main
         .getByLabel("Runs on", { exact: true })
         .locator("option")
         .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
       expect(kinds).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
-      for (const kind of kinds) {
-        await dialog.getByLabel("Runs on", { exact: true }).selectOption(kind);
-        await expect(dialog.getByRole("group", { name: kind === "http" ? "Headers" : "Environment" })).toBeVisible();
-        if (kind === "claude_code") {
-          await expect(dialog.getByLabel("Load my personal Claude Code settings")).not.toBeChecked();
-        }
-        if (kind === "cursor") {
-          const notes = dialog.getByTestId("adapter-notes");
-          await expect(notes).toContainText("adds one entry named “zerohead”");
-          await expect(notes).toContainText("holds no secret");
-          await expect(notes).toContainText("cursor-agent mcp enable zerohead");
-          await expect(notes).toContainText("Not yet run with the real Cursor tool");
-          expect(await notes.textContent()).not.toContain("`");
-          await expect(dialog.getByLabel("Command", { exact: true })).toHaveAttribute("placeholder", "cursor-agent");
-        }
-        if (kind === "pi") {
-          await expect(dialog.getByTestId("adapter-notes")).toContainText("signs in only through API keys");
-        }
-        await assertScreenLayout(page, `${vp.name}-agent-form-${kind}`, vp);
-        await sheetShot(page, vp, `${vp.name}-agent-form-${kind.replace("_", "-")}-light.png`);
-      }
+      await page.keyboard.press("Escape");
+      await expect(line("Runs on")).toBeFocused();
 
-      // 2. A process agent that runs the fake agent, with one environment value.
-      await dialog.getByLabel("Name", { exact: true }).fill("Proc");
-      await dialog.getByLabel("What it does").fill("Script runner");
-      await dialog.getByLabel("Runs on", { exact: true }).selectOption("process");
-      await dialog.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await openOtherSettings(dialog);
-      await dialog.getByRole("button", { name: "Add variable" }).click();
-      await dialog.getByLabel("Variable name 1", { exact: true }).fill("ZEROHEAD_FAKE_EXTRA");
-      await dialog.getByLabel("Value 1", { exact: true }).fill(ENV_SECRET);
-      await expect(dialog.getByLabel("Value 1", { exact: true })).toHaveAttribute("type", "password");
-      await assertScreenLayout(page, `${vp.name}-agent-form-process-filled`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-process-filled-light.png`);
-      await sheetShot(page, vp, `${vp.name}-agent-form-process-dark.png`, true);
-      await dialog.getByRole("button", { name: "Create agent" }).click();
-      await expect(dialog).toBeHidden();
-      await expect(page.getByRole("main").getByRole("link", { name: /Proc/ })).toBeVisible();
+      // A line becomes its field in place: the name, saved with Enter.
+      await line("Name").click();
+      await expect(main.getByLabel("Name", { exact: true })).toBeFocused();
+      await shoot(page, vp, "agent-line-edit");
+      await main.getByLabel("Name", { exact: true }).fill("Proc");
+      await page.keyboard.press("Enter");
+      await expect(line("Name")).toBeVisible();
 
-      // 2b. A Cursor agent that runs the fake agent in Cursor's format, with an API key.
-      await page.getByRole("button", { name: "New agent" }).first().click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await dialog.getByLabel("Name", { exact: true }).fill("Cura");
-      await dialog.getByLabel("What it does").fill("Cursor engineer");
-      await dialog.getByLabel("Runs on", { exact: true }).selectOption("cursor");
-      await openOtherSettings(dialog);
-      await dialog.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
-      await dialog.getByLabel("Model", { exact: true }).fill("auto");
-      await dialog.getByRole("button", { name: "Add variable" }).click();
-      await dialog.getByLabel("Variable name 1", { exact: true }).fill("CURSOR_API_KEY");
-      await dialog.getByLabel("Value 1", { exact: true }).fill(CURSOR_SECRET);
-      await expect(dialog.getByLabel("Value 1", { exact: true })).toHaveAttribute("type", "password");
-      await assertScreenLayout(page, `${vp.name}-agent-form-cursor-filled`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-cursor-filled-light.png`);
-      await sheetShot(page, vp, `${vp.name}-agent-form-cursor-dark.png`, true);
-      await dialog.getByRole("button", { name: "Create agent" }).click();
-      await expect(dialog).toBeHidden();
-      await expect(page.getByRole("main").getByRole("link", { name: /Cura/ })).toBeVisible();
+      // Its environment, before its first run. A value is typed into a field that hides it, and
+      // a short one is flagged.
+      await line("Environment").click();
+      await main.getByRole("button", { name: "Add variable" }).click();
+      await main.getByLabel("Variable name 1", { exact: true }).fill("ZEROHEAD_FAKE_EXTRA");
+      await main.getByLabel("Value 1", { exact: true }).fill("short");
+      await expect(main.getByLabel("Value 1", { exact: true })).toHaveAttribute("type", "password");
+      await expect(main.getByTestId("short-value-hint")).toBeVisible();
+      await main.getByLabel("Value 1", { exact: true }).fill(ENV_SECRET);
+      await expect(main.getByTestId("short-value-hint")).toBeHidden();
+      await shoot(page, vp, "agent-line-secrets");
+      await save().click();
+      await expect(line("Environment")).toContainText("ZEROHEAD_FAKE_EXTRA");
+      await expect(line("Environment")).toContainText("set");
 
-      // 3. An http agent against the loopback server, with one header.
-      await page.getByRole("button", { name: "New agent" }).first().click();
-      await page.getByRole("button", { name: "More settings" }).click();
-      await dialog.getByLabel("Name", { exact: true }).fill("Web");
-      await dialog.getByLabel("What it does").fill("Remote agent");
-      await dialog.getByLabel("Runs on", { exact: true }).selectOption("http");
-      // The address is required, and it is not a place for a credential.
-      await dialog.getByRole("button", { name: "Create agent" }).click();
-      await expect(dialog.getByRole("alert")).toContainText("Address is required.");
-      await expect(dialog.getByText(/shown on every paired device and is not a secret/)).toBeVisible();
-      await dialog.getByLabel("Address").fill("http://user:pw-e2e-url-1234@127.0.0.1:1/run");
-      await dialog.getByRole("button", { name: "Create agent" }).click();
-      await expect(dialog.getByRole("alert")).toContainText("adapter_config.url");
-      await expect(dialog.getByRole("alert")).toContainText("Authorization");
-      await expect(dialog.getByRole("alert")).not.toContainText("pw-e2e-url-1234");
-      await dialog.getByLabel("Address").fill(httpAgent.url);
-      await openOtherSettings(dialog);
-      await dialog.getByRole("button", { name: "Add header" }).click();
-      await dialog.getByLabel("Header name 1", { exact: true }).fill("Authorization");
-      await dialog.getByLabel("Value 1", { exact: true }).fill(HEADER_SECRET);
-      await assertScreenLayout(page, `${vp.name}-agent-form-http-filled`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-http-filled-light.png`);
-      await sheetShot(page, vp, `${vp.name}-agent-form-http-dark.png`, true);
-      await dialog.getByRole("button", { name: "Create agent" }).click();
-      await expect(dialog).toBeHidden();
-      await expect(page.getByRole("main").getByRole("link", { name: /Web/ })).toBeVisible();
+      // The instructions are a long field with its own Save and Cancel.
+      await line("Instructions").click();
+      await main.getByLabel("Instructions", { exact: true }).fill("Run the script.\nReport what it printed.");
+      await shoot(page, vp, "agent-instructions-edit");
+      await save().click();
+      await expect(main.getByTestId("agent-instructions")).toContainText("Report what it printed.");
+
+      // Still nothing has run. Resume starts its one waiting run, with the value in place.
+      const none = await rpc<{ runs: unknown[] }>(page, "runs.list", { company_id: companyId });
+      expect(none.runs).toHaveLength(0);
+      await main.getByRole("button", { name: "Resume" }).click();
+      await expect(main.getByText(/Resume starts its introduction/)).toHaveCount(0);
+      await expect(
+        main.getByRole("list", { name: "Recent runs" }).getByText(/Succeeded|Finished/),
+      ).toHaveCount(1, { timeout: 30_000 });
+
+      // 2. A Cursor agent that runs the fake agent in Cursor's format: its API key, on its page.
+      const made = await rpc<{ agent: { id: string } }>(page, "agents.create", {
+        company_id: companyId,
+        name: "Cura",
+        title: "Cursor engineer",
+        adapter: "cursor",
+        adapter_config: { command: FAKE_AGENT_BIN, model: "auto" },
+        trust: "trusted",
+      });
+      expect(made.agent.id).toBeTruthy();
+      await openAgent("Cura");
+      await line("Command").click();
+      await expect(main.getByLabel("Command", { exact: true })).toHaveAttribute("placeholder", "cursor-agent");
+      await page.keyboard.press("Escape");
+      await main.getByText("How Cursor runs").click();
+      const notes = main.getByTestId("adapter-notes");
+      await expect(notes).toContainText("adds one entry named “zerohead”");
+      await expect(notes).toContainText("holds no secret");
+      await expect(notes).toContainText("cursor-agent mcp enable zerohead");
+      expect(await notes.textContent()).not.toContain("`");
+      await line("Environment").click();
+      await main.getByRole("button", { name: "Add variable" }).click();
+      await main.getByLabel("Variable name 1", { exact: true }).fill("CURSOR_API_KEY");
+      await main.getByLabel("Value 1", { exact: true }).fill(CURSOR_SECRET);
+      await save().click();
+      await expect(line("Environment")).toContainText("CURSOR_API_KEY");
+
+      // 3. A web service against the loopback server. Its address is required and is not a place
+      //    for a credential; its header is a secret like any other.
+      await rpc(page, "agents.create", {
+        company_id: companyId,
+        name: "Web",
+        title: "Remote agent",
+        adapter: "http",
+        adapter_config: { url: httpAgent.url },
+        trust: "trusted",
+      });
+      await openAgent("Web");
+      await line("Address").click();
+      await expect(main.getByText(/shown on every paired device and is not a secret/)).toBeVisible();
+      await main.getByLabel("Address", { exact: true }).fill("");
+      await save().click();
+      await expect(main.getByRole("alert")).toContainText("Address is required.");
+      await main.getByLabel("Address", { exact: true }).fill("http://user:pw-e2e-url-1234@127.0.0.1:1/run");
+      await save().click();
+      await expect(main.getByRole("alert")).toContainText("adapter_config.url");
+      await expect(main.getByRole("alert")).toContainText("Authorization");
+      await expect(main.getByRole("alert")).not.toContainText("pw-e2e-url-1234");
+      await main.getByRole("button", { name: "Cancel" }).click();
+      await expect(line("Address")).toContainText(httpAgent.url);
+      await line("Headers").click();
+      await main.getByRole("button", { name: "Add header" }).click();
+      await main.getByLabel("Header name 1", { exact: true }).fill("Authorization");
+      await main.getByLabel("Value 1", { exact: true }).fill(HEADER_SECRET);
+      await save().click();
+      await expect(line("Headers")).toContainText("Authorization");
+
+      // A setting that is on or off is a switch, off unless the owner turned it on.
+      await createAgent(page, { name: "Ada", title: "Engineer", command: FAKE_AGENT_BIN });
+      await openAgent("Ada");
+      await expect(line("Load my personal Claude Code settings")).toContainText("Off");
 
       // 4. Every agent runs its task to success.
       for (const [agent, title] of [
@@ -255,7 +284,8 @@ for (const vp of VIEWPORTS) {
       }
       await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
-      await expect(page.getByText("Succeeded")).toHaveCount(3, { timeout: 30_000 });
+      // Proc's introduction, and the three tasks.
+      await expect(page.getByText("Succeeded")).toHaveCount(4, { timeout: 30_000 });
       expect(httpAgent.requests).toHaveLength(1);
       expect(httpAgent.requests[0]!.authorization).toBe(HEADER_SECRET);
       // The fake agent's task completes through zerohead's own tools; the HTTP agent only
@@ -270,8 +300,8 @@ for (const vp of VIEWPORTS) {
       expect(cursorSettings).not.toContain(CURSOR_SECRET);
       expect(fs.readdirSync(server.projectDir)).toEqual([]);
 
-      // Everything the server has sent so far (the creation answers and events, the runs) holds
-      // no secret. Nothing is thrown away: what arrives after the reload is added to it.
+      // Everything the server has sent so far (the answers to each save, the events, the runs)
+      // holds no secret. Nothing is thrown away: what arrives after the reload is added to it.
       expect(received.length).toBeGreaterThan(0);
       const beforeReload = received.join("\n");
       for (const secret of [ENV_SECRET, HEADER_SECRET, CURSOR_SECRET, "pw-e2e-url-1234"]) {
@@ -280,86 +310,58 @@ for (const vp of VIEWPORTS) {
       expect(beforeReload).toContain("agent.created");
       expect(beforeReload).toContain("ZEROHEAD_FAKE_EXTRA");
 
-      // 5. Reload so nothing typed is still in the page, then open each agent: its settings
-      //    say "set" and no secret is anywhere.
+      // 5. Reload so nothing typed is still in the page, then open each agent: its lines say
+      //    "set" and no secret is anywhere.
       await page.reload();
-      await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("main").getByRole("link", { name: /Cura/ }).click();
-      const cursorView = page.getByTestId("agent-settings");
-      await expect(cursorView.getByText("CURSOR_API_KEY")).toBeVisible();
-      await expect(cursorView.getByText("set", { exact: true })).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-detail-cursor`, vp);
-      await saveScreenshot(page, `${vp.name}-agent-detail-cursor-light.png`);
-      await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("main").getByRole("link", { name: /Proc/ }).click();
+      await openAgent("Cura");
+      await expect(line("Environment")).toContainText("CURSOR_API_KEY");
+      await expect(line("Environment").getByText("set", { exact: true })).toBeVisible();
+      await openAgent("Proc");
       const settings = page.getByTestId("agent-settings");
-      await expect(settings).toBeVisible();
       await expect(settings.getByText("ZEROHEAD_FAKE_EXTRA")).toBeVisible();
       await expect(settings.getByText("set", { exact: true })).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-detail-process`, vp);
-      await saveScreenshot(page, `${vp.name}-agent-detail-process-light.png`);
+      await shoot(page, vp, "agent-page-rest");
 
-      await page.getByRole("button", { name: "Edit", exact: true }).click();
-      const editDialog = page.getByRole("dialog");
-      // Closed on edit too, and its line says what it holds without a value.
-      await expect(editDialog.getByTestId("agent-form-more")).toContainText("1 variable");
-      await openOtherSettings(editDialog);
-      await expect(editDialog.getByText("ZEROHEAD_FAKE_EXTRA")).toBeVisible();
-      await expect(editDialog.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
-      await expect(editDialog.getByRole("button", { name: "Remove ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-form-process-saved`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-process-saved-light.png`);
+      // The saved value is never in its field: the row offers Replace and Remove.
+      await line("Environment").click();
+      await expect(main.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
+      await expect(main.getByRole("button", { name: "Remove ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
       for (const secret of [ENV_SECRET, HEADER_SECRET]) {
-        expect(await pageText(page), "secret in the open form").not.toContain(secret);
+        expect(await pageText(page), "secret in the open line").not.toContain(secret);
       }
 
-      // A short value is flagged, a long one is not.
-      await editDialog.getByRole("button", { name: "Add variable" }).click();
-      await editDialog.getByLabel("Value 2", { exact: true }).fill("short");
-      await expect(editDialog.getByTestId("short-value-hint")).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-form-short-value`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-short-value-light.png`);
-      await editDialog.getByRole("button", { name: "Remove Variable name 2" }).click();
-      await expect(editDialog.getByTestId("short-value-hint")).toBeHidden();
-
-      // Changing the kind asks first; keeping the current one changes nothing.
-      await editDialog.getByLabel("Runs on", { exact: true }).selectOption("codex");
-      const confirm = page.getByRole("dialog", { name: "Change what Proc runs on?" });
-      await expect(confirm).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-kind-change`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-kind-change-light.png`);
-      await confirm.getByRole("button", { name: "Keep Process" }).click();
-      await expect(editDialog.getByLabel("Runs on", { exact: true })).toHaveValue("process");
-
-      // An unsaved change is guarded; a replacement saves and still shows only "set".
-      await editDialog.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" }).click();
-      await editDialog.getByLabel("New value for ZEROHEAD_FAKE_EXTRA").fill(ENV_REPLACEMENT);
-      await editDialog.getByRole("button", { name: "Cancel" }).click();
+      // An unsaved change is guarded, on the way to another screen and to another line; a
+      // replacement saves and still shows only "set".
+      await main.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" }).click();
+      await main.getByLabel("New value for ZEROHEAD_FAKE_EXTRA").fill(ENV_REPLACEMENT);
+      await openSection(page, vp.isPhone, "Tasks");
       const guard = page.getByRole("dialog", { name: "Discard unsaved changes?" });
       await expect(guard).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-unsaved-guard`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-unsaved-guard-light.png`);
+      await shoot(page, vp, "agent-line-unsaved-guard");
       await guard.getByRole("button", { name: "Keep editing" }).click();
-      await expect(editDialog.getByLabel("New value for ZEROHEAD_FAKE_EXTRA")).toHaveValue(ENV_REPLACEMENT);
-      await editDialog.getByRole("button", { name: "Save changes" }).click();
-      await expect(editDialog).toBeHidden();
-      await expect(settings.getByText("set", { exact: true })).toBeVisible();
+      await expect(main.getByLabel("New value for ZEROHEAD_FAKE_EXTRA")).toHaveValue(ENV_REPLACEMENT);
+      await save().click();
+      await expect(line("Environment")).toContainText("set");
+
+      // Changing what it runs on asks first; keeping the current one changes nothing.
+      await line("Runs on").click();
+      await main.getByLabel("Runs on", { exact: true }).selectOption("codex");
+      await save().click();
+      const confirm = page.getByRole("dialog", { name: "Change what Proc runs on?" });
+      await expect(confirm).toBeVisible();
+      await shoot(page, vp, "agent-kind-change");
+      await confirm.getByRole("button", { name: "Keep Process" }).click();
+      await main.getByRole("button", { name: "Cancel" }).click();
+      await expect(line("Runs on")).toContainText("Process");
 
       await page.reload();
-      await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("main").getByRole("link", { name: /Web/ }).click();
+      await openAgent("Web");
       const webSettings = page.getByTestId("agent-settings");
       await expect(webSettings.getByText(httpAgent.url)).toBeVisible();
       await expect(webSettings.getByText("Authorization")).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-detail-http`, vp);
-      await saveScreenshot(page, `${vp.name}-agent-detail-http-light.png`);
-      await page.getByRole("button", { name: "Edit", exact: true }).click();
-      await openOtherSettings(page);
-      await expect(page.getByRole("button", { name: "Replace Authorization" })).toBeVisible();
-      await assertScreenLayout(page, `${vp.name}-agent-form-http-saved`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-http-saved-light.png`);
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await expect(page.getByRole("dialog")).toBeHidden();
+      await line("Headers").click();
+      await expect(main.getByRole("button", { name: "Replace Authorization" })).toBeVisible();
+      await main.getByRole("button", { name: "Cancel" }).click();
 
       // 6. No secret reached the browser at any point: not in any message the server sent
       //    (before or after the reload), and not anywhere in the page.
