@@ -402,14 +402,10 @@ fn commands(
         (None, _) => line("Update", "curl -fsSL https://zerohead.app/install.sh | sh"),
     }
     match system {
-        // Says only what this program does: the service goes, then its folder by hand.
-        System::Windows => {
-            line("Remove (keeps your data)", "zerohead service uninstall");
-            line(
-                "  then delete the program",
-                r"Remove-Item -Recurse $env:LOCALAPPDATA\Programs\zerohead",
-            );
-        }
+        System::Windows => line(
+            "Remove (keeps your data)",
+            "& ([scriptblock]::Create((irm https://zerohead.app/install.ps1))) -Uninstall",
+        ),
         System::Linux | System::MacOs => line(
             "Remove (keeps your data)",
             "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
