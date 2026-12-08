@@ -46,6 +46,8 @@ import {
   sealHook,
   type HookHeaders,
 } from "./hooks/seal.js";
+import { getChoice, optOut, tick, writeSignUpChoice } from "./marketing/record.js";
+import { resendSettings } from "./marketing/resend.js";
 import { devicePageHeaders, renderDeviceApprovalPage } from "./pages/device.js";
 import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
@@ -361,6 +363,35 @@ async function readCappedBody(request: Request, max: number): Promise<Uint8Array
   return out;
 }
 
+/**
+ * A sign-up may carry `marketing_opt_in` (PROTOCOL.md §13). The field is the service's own: it is
+ * taken out here, so Better Auth never reads it, and only `true` is a ticked box. The request is
+ * handed on with the rest of its body as it was.
+ */
+async function takeMarketingChoice(request: Request): Promise<{ request: Request; ticked: boolean }> {
+  const text = await request.text();
+  let body = text;
+  let ticked = false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "marketing_opt_in" in parsed) {
+      const { marketing_opt_in: choice, ...rest } = parsed as Record<string, unknown>;
+      ticked = choice === true;
+      body = JSON.stringify(rest);
+    }
+  } catch {
+    // Not JSON: Better Auth says so.
+  }
+  const headers = new Headers(request.headers);
+  headers.delete("content-length");
+  return { request: new Request(request.url, { method: request.method, headers, body }), ticked };
+}
+
+/** What an account sees of its choice. `can_send` is false while the email service is not set up. */
+async function marketingView(env: Env, userId: string) {
+  return { ...(await getChoice(env.DB, userId)), can_send: resendSettings(env) !== null };
+}
+
 export function createApp(options: AppOptions = {}) {
   // Not strict about a trailing slash: `/device/` and `/health/` are the service's routes too, and
   // must never fall through to the app's page.
@@ -502,9 +533,44 @@ export function createApp(options: AppOptions = {}) {
     if (normalizedPath === "/api/auth/device") {
       return rejectDirectDeviceEndpoint();
     }
-    const auth = createAuth(c.env);
-    const answer = await auth.handler(c.req.raw);
+    // A sign-up writes the new account's choice about email in the same request (plan/18 §3).
+    const signUp = c.req.method === "POST" && normalizedPath === "/api/auth/sign-up/email";
+    const taken = signUp ? await takeMarketingChoice(c.req.raw) : { request: c.req.raw, ticked: false };
+    const auth = createAuth(
+      c.env,
+      signUp
+        ? { onUserCreated: (user) => writeSignUpChoice(c.env.DB, user.id, taken.ticked, Date.now()) }
+        : {},
+    );
+    const answer = await auth.handler(taken.request);
     return fromBrowser(c.req.raw) ? withoutSessionToken(answer) : answer;
+  });
+
+  // --- Email about zerohead: the account's own choice (PROTOCOL.md §13) ---
+
+  app.get("/v1/me/marketing", async (c) => {
+    const user = await requireUserSession(c);
+    return c.json({ marketing: await marketingView(c.env, user.id) }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.put("/v1/me/marketing", async (c) => {
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const optIn = body["opt_in"];
+    if (typeof optIn !== "boolean") {
+      throw new ConnectError(400, "invalid_request", "opt_in must be true or false");
+    }
+    const now = Date.now();
+    let confirmation: "unavailable" | null = null;
+    if (optIn) {
+      // A tick is only ever pending: the address confirms it from an email (plan/18 §4).
+      if (await tick(c.env.DB, user.id, now)) confirmation = "unavailable";
+    } else {
+      await optOut(c.env.DB, user.id, now);
+    }
+    return c.json({ marketing: await marketingView(c.env, user.id), confirmation }, 200, {
+      "Cache-Control": "no-store",
+    });
   });
 
   // --- Account & plan info ---

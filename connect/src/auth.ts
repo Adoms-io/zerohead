@@ -27,7 +27,16 @@ function parseTimeString(raw: string | undefined, fallback: TimeString): TimeStr
   return fallback;
 }
 
-export function createAuth(env: Env) {
+/** What a request may ask of the instance it makes. */
+export interface AuthHooks {
+  /**
+   * Called once Better Auth has made a user, inside the request that made it. A failure here is
+   * logged and does not fail the sign-up: the account then has no choice stored, which is "off".
+   */
+  onUserCreated?: (user: { id: string; email: string; name: string }) => Promise<void>;
+}
+
+export function createAuth(env: Env, hooks: AuthHooks = {}) {
   const baseURL = getIssuer(env);
   const pollInterval = parseTimeString(env.DEVICE_AUTH_POLL_INTERVAL, "5s");
 
@@ -41,6 +50,19 @@ export function createAuth(env: Env) {
     },
     disabledPaths: ["/token"],
     trustedOrigins: [baseURL],
+    databaseHooks: {
+      user: {
+        create: {
+          after: async (user) => {
+            try {
+              await hooks.onUserCreated?.({ id: user.id, email: user.email, name: user.name });
+            } catch {
+              console.error(JSON.stringify({ event: "auth.user_created_hook_failed" }));
+            }
+          },
+        },
+      },
+    },
     plugins: [
       bearer(),
       deviceAuthorization({
