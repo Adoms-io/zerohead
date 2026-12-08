@@ -144,8 +144,8 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
-    // Step 2: square icon cards in an accessible radiogroup (no radio inputs); a program and a
-    // web service are cards by those names, never "HTTP" or "Process".
+    // Step 2: square icon cards in an accessible radiogroup (no radio inputs), one for each
+    // connected tool and none for a program or a web service.
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
     expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
@@ -673,8 +673,8 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     const { user, sent, dialog, next } = await openSteps({ harnesses: tools, level: 13, agents: [] });
     await next();
     const group = within(dialog).getByRole("radiogroup", { name: "Which tool runs it?" });
-    // Three tools, OpenRouter, then a program and a web service.
-    expect(within(group).getAllByRole("radio")).toHaveLength(6);
+    // Three tools, then OpenRouter.
+    expect(within(group).getAllByRole("radio")).toHaveLength(4);
     await user.click(within(group).getByRole("radio", { name: "OpenRouter" }));
     const create = within(dialog).getByRole("button", { name: "Create" });
     // The model is needed, and must look like vendor/model.
@@ -739,14 +739,12 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     await old.next();
     expect(within(old.dialog).getAllByRole("radio").map((radio) => radio.textContent)).toEqual([
       "Pi",
-      "A program",
-      "A web service",
     ]);
     cleanup();
 
     const other = await openSteps({ harnesses: TWO_CONNECTED, level: 13, agents: [] });
     await other.next();
-    expect(within(other.dialog).getAllByRole("radio")).toHaveLength(4);
+    expect(within(other.dialog).getAllByRole("radio")).toHaveLength(2);
     expect(within(other.dialog).queryByRole("radio", { name: "OpenRouter" })).toBeNull();
   });
 
@@ -994,7 +992,7 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
       .getAllByRole("radio")
       .map((card) => card.textContent);
 
-  it("has no More settings, and always a tool step with A program and A web service", async () => {
+  it("has no More settings, and always a tool step, with only the connected tools on it", async () => {
     const { dialog, next } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
     expect(within(dialog).queryByRole("button", { name: "More settings" })).toBeNull();
     // One tool connected: there is still a tool step, and the first step names no tool.
@@ -1002,91 +1000,44 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
     expect(within(dialog).queryByText("Runs on Claude Code")).toBeNull();
     await next();
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-    expect(cards(dialog)).toEqual(["Claude Code", "A program", "A web service"]);
+    expect(within(dialog).getByText("An agent tool you connected on this computer.")).toBeInTheDocument();
+    expect(cards(dialog)).toEqual(["Claude Code"]);
     expect(within(dialog).getByRole("radio", { name: "Claude Code" })).toBeChecked();
     expect(within(dialog).queryByRole("button", { name: "More settings" })).toBeNull();
   });
 
-  it("A program asks only for its Command and sends process with that line; no limit line", async () => {
-    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
-    await next();
-    await user.click(within(dialog).getByRole("radio", { name: "A program" }));
-    expect(within(dialog).queryByTestId("limit-note")).toBeNull();
-    const command = within(dialog).getByLabelText("Command");
-    expect(within(dialog).getByText(/takes no arguments/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/not sandboxed/)).toBeInTheDocument();
-    // Nothing else of the tool is asked here.
-    expect(within(dialog).queryByLabelText("Model")).toBeNull();
-    expect(within(dialog).queryByText("Environment")).toBeNull();
-    // Create waits for the one line.
-    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
-    await user.type(command, "/opt/agents/run.sh");
-    await user.click(within(dialog).getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({
-      company_id: "comp-1",
-      name: "Cy",
-      title: "Writes backend tests",
-      adapter: "process",
-      adapter_config: { command: "/opt/agents/run.sh" },
-      trust: "trusted",
-      introduce: true,
-    });
+  it("offers no program and no web service, whatever is connected (2026-12-08)", async () => {
+    const two = await openSteps({ agents: [], harnesses: TWO_CONNECTED });
+    await two.next();
+    expect(cards(two.dialog)).toEqual(["Claude Code", "Codex"]);
+    expect(within(two.dialog).queryByRole("radio", { name: "A program" })).toBeNull();
+    expect(within(two.dialog).queryByRole("radio", { name: "A web service" })).toBeNull();
+    expect(within(two.dialog).queryByLabelText("Command")).toBeNull();
+    expect(within(two.dialog).queryByLabelText("Address")).toBeNull();
+    expect(two.dialog.textContent).not.toMatch(/program or web service/);
   });
 
-  it("A web service asks only for its Address, says it is not a secret, and sends http", async () => {
-    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: ONE_CONNECTED });
-    await next();
-    await user.click(within(dialog).getByRole("radio", { name: "A web service" }));
-    expect(within(dialog).queryByTestId("limit-note")).toBeNull();
-    const address = within(dialog).getByLabelText("Address");
-    expect(within(dialog).getByText(/is not a secret/)).toBeInTheDocument();
-    expect(within(dialog).queryByText("Headers")).toBeNull();
-    await user.type(address, "agent.example.com/run");
-    // Not an http or https address yet.
-    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
-    await user.clear(address);
-    await user.type(address, "https://agent.example.com/run");
-    await user.click(within(dialog).getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({
-      company_id: "comp-1",
-      name: "Cy",
-      title: "Writes backend tests",
-      adapter: "http",
-      adapter_config: { url: "https://agent.example.com/run" },
-      trust: "trusted",
-      introduce: true,
-    });
-  });
-
-  it("with no tool connected it still asks to connect one, and A program still creates", async () => {
-    const { user, dialog, next, sent } = await openSteps({ agents: [], harnesses: NONE_CONNECTED });
+  it("with no tool connected it asks to connect one, has no card, and Create waits", async () => {
+    const { dialog, next, sent, user } = await openSteps({ agents: [], harnesses: NONE_CONNECTED });
     await next();
     expect(within(dialog).getByText(/No agent tool is connected yet. Connect one first/)).toBeInTheDocument();
-    expect(within(dialog).getByRole("link", { name: "Open Agent tools" })).toBeInTheDocument();
-    expect(cards(dialog)).toEqual(["A program", "A web service"]);
-    // Nothing is chosen for the owner.
-    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
-    await user.click(within(dialog).getByRole("radio", { name: "A program" }));
-    await user.type(within(dialog).getByLabelText("Command"), "run-agent");
-    await user.click(within(dialog).getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toMatchObject({ adapter: "process", adapter_config: { command: "run-agent" } });
+    const link = within(dialog).getByRole("link", { name: "Open Agent tools" });
+    // The link is where the keyboard starts: there is no card to land on.
+    await waitFor(() => expect(link).toHaveFocus());
+    expect(within(dialog).queryByRole("radiogroup")).toBeNull();
+    expect(within(dialog).queryByRole("radio")).toBeNull();
+    const create = within(dialog).getByRole("button", { name: "Create" });
+    expect(create).toBeDisabled();
+    await user.click(create);
+    expect(sent).toHaveLength(0);
   });
 
-  it("shows no switch on the last step until a tool is chosen", async () => {
+  it("shows no switch on the last step while no tool is connected or the tools are being checked", async () => {
     // No agents yet, so the tool step is the last one; nothing is connected, so nothing is chosen.
     const none = await openSteps({ level: 14, agents: [], harnesses: NONE_CONNECTED });
     await none.next();
     expect(within(none.dialog).getByText(/Connect one first/)).toBeInTheDocument();
     expect(within(none.dialog).queryByRole("switch")).toBeNull();
-    // Choosing a program is choosing a tool: the switches are there.
-    await none.user.click(within(none.dialog).getByRole("radio", { name: "A program" }));
-    expect(within(none.dialog).getByRole("switch", { name: /Works on its own/ })).toBeInTheDocument();
-    expect(
-      within(none.dialog).getByRole("switch", { name: /Wait before its first run/ }),
-    ).toBeInTheDocument();
     cleanup();
 
     // The same while the tools are still being checked.
@@ -1094,15 +1045,11 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
     await pending.next();
     expect(within(pending.dialog).getByText("Checking connected agent tools…")).toBeInTheDocument();
     expect(within(pending.dialog).queryByRole("switch")).toBeNull();
+    expect(within(pending.dialog).queryByRole("radio")).toBeNull();
+    expect(within(pending.dialog).getByRole("button", { name: "Create" })).toBeDisabled();
   });
 
-  it("the two cards are there while the tools are checked and when they could not be", async () => {
-    const pending = await openSteps({ agents: [], harnessList: () => NEVER_ANSWERED });
-    await pending.next();
-    expect(within(pending.dialog).getByText("Checking connected agent tools…")).toBeInTheDocument();
-    expect(cards(pending.dialog)).toEqual(["A program", "A web service"]);
-    cleanup();
-
+  it("when the tools could not be checked there is no card, and Create still makes it on Claude Code", async () => {
     const failed = await openSteps({
       agents: [],
       harnessList: () => {
@@ -1111,56 +1058,12 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
     });
     await failed.next();
     expect(await within(failed.dialog).findByText(/Could not check your tools/)).toBeInTheDocument();
-    expect(cards(failed.dialog)).toEqual(["A program", "A web service"]);
-  });
-
-  it("the keyboard reaches A program and A web service while no card is chosen", async () => {
-    // Nothing connected: the focus starts on the link above the cards, and Tab goes on to them.
-    const none = await openSteps({ agents: [], harnesses: NONE_CONNECTED });
-    await none.next();
-    await waitFor(() =>
-      expect(within(none.dialog).getByRole("link", { name: "Open Agent tools" })).toHaveFocus(),
-    );
-    await none.user.tab();
-    const program = within(none.dialog).getByRole("radio", { name: "A program" });
-    expect(program).toHaveFocus();
-    // Reaching a card chooses nothing; Space does.
-    expect(program).not.toBeChecked();
-    await none.user.keyboard(" ");
-    expect(program).toBeChecked();
-    expect(within(none.dialog).getByLabelText("Command")).toBeInTheDocument();
-    // An arrow key goes on to the other card and chooses it.
-    await none.user.keyboard("{ArrowRight}");
-    const service = within(none.dialog).getByRole("radio", { name: "A web service" });
-    expect(service).toHaveFocus();
-    expect(service).toBeChecked();
-    expect(within(none.dialog).getByLabelText("Address")).toBeInTheDocument();
-    cleanup();
-
-    // The tools could not be checked: the agent would run on Claude Code, which is not a card.
-    const failed = await openSteps({
-      agents: [],
-      harnessList: () => {
-        throw new RpcFailure("internal", "boom");
-      },
-    });
-    await failed.next();
-    (await within(failed.dialog).findByRole("button", { name: "Try again" })).focus();
-    await failed.user.tab();
-    expect(within(failed.dialog).getByRole("radio", { name: "A program" })).toHaveFocus();
-    cleanup();
-
-    // The tools are still being checked: the cards are one stop, there and back.
-    const pending = await openSteps({ agents: [], harnessList: () => NEVER_ANSWERED });
-    await pending.next();
-    const first = within(pending.dialog).getByRole("radio", { name: "A program" });
-    await waitFor(() => expect(first).toHaveFocus());
-    await pending.user.tab({ shift: true });
-    expect(first).not.toHaveFocus();
-    await pending.user.tab();
-    expect(first).toHaveFocus();
-    await pending.user.tab();
-    expect(within(pending.dialog).getByRole("radio", { name: "A web service" })).not.toHaveFocus();
+    expect(within(failed.dialog).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(within(failed.dialog).queryByRole("radio")).toBeNull();
+    await failed.user.click(within(failed.dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(failed.sent).toHaveLength(1));
+    expect(failed.sent[0]).toMatchObject({ adapter: "claude_code" });
+    expect(failed.sent[0]).not.toHaveProperty("adapter_config");
   });
 
   describe("Wait before its first run", () => {
@@ -1262,8 +1165,6 @@ describe("NewAgentDialog: no full form (plan 16)", () => {
         "Cursor",
         "OpenCode",
         "Pi",
-        "A program",
-        "A web service",
       ]);
       await user.click(within(dialog).getByRole("radio", { name: "Codex" }));
       await user.click(within(dialog).getByRole("button", { name: "Create" }));

@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown, Globe, Route, Terminal, X } from "lucide-react";
+import { Check, ChevronDown, Route, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -19,7 +19,6 @@ import type {
   CompanyId,
   HarnessInfo,
 } from "../api/types";
-import { KIND_SPECS } from "../lib/agentSettings";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS } from "../lib/format";
 import { AGENT_TOOLS_PATH, HARNESS_ADAPTERS, isHarnessAdapter, toolLine } from "../lib/harness";
@@ -32,7 +31,6 @@ import {
 } from "../lib/openrouter";
 import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
-import { Ticked } from "./ui";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
 type StepId = "role" | "tool" | "manager";
@@ -46,7 +44,7 @@ const STEP_TITLES: Record<StepId, string> = {
 
 const STEP_SUBTITLES: Record<StepId, string> = {
   role: "Give it a name and one line so you and the team know what to hand it.",
-  tool: "A tool you connected on this computer, or a program or web service of your own.",
+  tool: "An agent tool you connected on this computer.",
   manager: "It can see tasks assigned to itself and anyone below it in the tree.",
 };
 
@@ -58,17 +56,6 @@ const PICK_SETTLE_MS = 160;
 const FALLBACK_ADAPTER: AdapterKind = "claude_code";
 /** The OpenRouter card's value among the tools' (`plan/15`). */
 const OPENROUTER = "openrouter";
-/**
- * The two cards that are always there (`plan/16` §3): each sends its adapter and asks for the one
- * line that adapter cannot run without. The rest is set on the agent's page.
- */
-const OWN_TOOLS = [
-  { value: "process", label: "A program", icon: Terminal, key: "command" },
-  { value: "http", label: "A web service", icon: Globe, key: "url" },
-] as const;
-type OwnTool = (typeof OWN_TOOLS)[number];
-/** What a program's line adds to its hint: the owner chooses what runs, and nothing fences it. */
-const NOT_SANDBOXED = "It runs on this computer as you; it is not sandboxed.";
 
 /** Follows prefers-reduced-motion so CSS and step transitions stop together. */
 function useReducedMotion(): boolean {
@@ -122,13 +109,9 @@ function orderAgentsTree(agents: readonly Agent[]): Agent[] {
   return ordered;
 }
 
-/**
- * What the new agent does first, or what it waits for: only what is true is said. A program or a
- * web service is given the same first task, but what it does with it is its own.
- */
-function firstWords(onItsOwn: boolean, waits: string | null, own = false): string {
+/** What the new agent does first, or what it waits for: only what is true is said. */
+function firstWords(onItsOwn: boolean, waits: string | null): string {
   const memory = onItsOwn ? "its own memory" : "your company's memory";
-  if (own) return `Its first task is to read ${memory} and write its own instructions.`;
   return waits
     ? `${waits} Then it reads ${memory} and writes its own instructions.`
     : `It starts by reading ${memory} and writing its own instructions.`;
@@ -165,7 +148,7 @@ export interface NewAgentDialogProps {
  * New agent: a full-screen flow of up to three steps (what it does, which tool runs it, who it
  * reports to), then "Meet <name>". Create sends one `agents.create {introduce: true}` per press.
  * `plan/13` tells how the steps came back; `plan/16` §3 and §4 what they took over from the full
- * form: a program, a web service, and waiting before the first run.
+ * form (waiting before the first run) and why they make agents only for a connected tool.
  */
 export function NewAgentDialog(props: NewAgentDialogProps) {
   if (!props.open) return null;
@@ -219,18 +202,17 @@ function NewAgentDialogBody({
     : connectedTools;
   // OpenRouter is a card of its own when Pi or OpenCode is connected; it runs through one of them.
   const routers = tools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
-  const options: { value: string; label: string; harness: AdapterKind | null; own?: OwnTool }[] = [
+  const options: { value: string; label: string; harness: AdapterKind | null }[] = [
     ...tools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
     ...(openRouter && routers.length > 0
       ? [{ value: OPENROUTER, label: "OpenRouter", harness: null }]
       : []),
-    ...OWN_TOOLS.map((own) => ({ value: own.value as string, label: own.label, harness: null, own })),
   ];
   const optionCount = options.length;
   // `harness.list` failed: the tools are not known, and the agent is made on the fallback.
   const toolsUnknown = !everyTool && harnesses === undefined && harnessesFailed;
 
-  // The tool step is always there: a program and a web service can always be chosen.
+  // The tool step is always there: it says which tool runs the agent and the limit that applies.
   const steps = useMemo<StepId[]>(
     () => (managers.length > 0 ? ["role", "tool", "manager"] : ["role", "tool"]),
     [managers.length],
@@ -247,8 +229,6 @@ function NewAgentDialogBody({
   const [roleSentence, setRoleSentence] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
   const [model, setModel] = useState("");
-  // The one line of a program (its command) and of a web service (its address).
-  const [ownLines, setOwnLines] = useState<Record<string, string>>({});
   const [waitFirst, setWaitFirst] = useState(false);
   const [through, setThrough] = useState<AdapterKind | null>(null);
   const [reportsTo, setReportsTo] = useState<string>(firstRootId);
@@ -300,34 +280,20 @@ function NewAgentDialogBody({
   const onOpenRouter = picked === OPENROUTER && options.some((o) => o.value === OPENROUTER);
   const router =
     routers.find((t) => t.harness === through) ?? routers.find((t) => t.harness === "pi") ?? routers[0];
-  const own = OWN_TOOLS.find((o) => o.value === picked) ?? null;
   const chosenAdapter: AdapterKind | null =
     onOpenRouter && router
       ? router.harness
-      : (own?.value ??
-        tools.find((t) => t.harness === picked)?.harness ??
+      : (tools.find((t) => t.harness === picked)?.harness ??
         tools[0]?.harness ??
         (toolsUnknown ? FALLBACK_ADAPTER : null));
   const chosen = onOpenRouter ? OPENROUTER : chosenAdapter;
-  // Whether a card shows as chosen: not with nothing connected, nor on the fallback.
-  const anyChosen = options.some((o) => o.value === chosen);
-  // Nothing connected (or still being checked) and neither a program nor a web service picked.
+  // Nothing connected, or the tools are still being checked.
   const noToolAvailable = chosenAdapter === null;
   const selectedToolInfo = onOpenRouter
     ? null
     : (connectedTools.find((h) => h.harness === chosenAdapter) ?? null);
   const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
-  // The one line a program or a web service cannot run without, as the agent's page asks it.
-  const ownField = own ? KIND_SPECS[own.value].fields.find((f) => f.key === own.key)! : null;
-  const ownLine = own ? (ownLines[own.value] ?? "").trim() : "";
-  const ownProblem = !own
-    ? null
-    : ownLine === ""
-      ? `${ownField!.label} is required.`
-      : own.value === "http" && !/^https?:\/\/\S+$/i.test(ownLine)
-        ? "An address starts with http:// or https://."
-        : null;
-  // Only a tool on the list has a limit line: not the fallback, a program or a web service.
+  // Only a tool on the list has a limit line: not the fallback.
   const note =
     chosenAdapter && tools.some((t) => t.harness === chosenAdapter)
       ? limitNote(chosenAdapter, { openrouter: onOpenRouter })
@@ -347,9 +313,7 @@ function NewAgentDialogBody({
     manager === null &&
     (step === "manager" || (!steps.includes("manager") && isLastStep));
   // Why its first run does not start at once, when that is so.
-  const waits = own
-    ? null
-    : toolsUnknown
+  const waits = toolsUnknown
     ? "It waits if Claude Code is not connected."
     : onOpenRouter && openRouter?.keySet === false
       ? "It waits for your OpenRouter key."
@@ -357,10 +321,7 @@ function NewAgentDialogBody({
 
   const dirty =
     createdAgent === null &&
-    (name.trim().length > 0 ||
-      roleSentence.trim().length > 0 ||
-      model.trim().length > 0 ||
-      Object.values(ownLines).some((line) => line.trim().length > 0));
+    (name.trim().length > 0 || roleSentence.trim().length > 0 || model.trim().length > 0);
 
   useEffect(() => {
     setUnsavedGuard(dirty);
@@ -506,7 +467,7 @@ function NewAgentDialogBody({
     void navigate(`/agents/${createdAgent.id}`);
   }
 
-  const toolReady = !noToolAvailable && modelProblem === null && ownProblem === null;
+  const toolReady = !noToolAvailable && modelProblem === null;
   const canProceed = step === "tool" || isLastStep ? toolReady : true;
 
   async function handleSubmit(e: FormEvent) {
@@ -543,7 +504,6 @@ function NewAgentDialogBody({
         ...(manager ? { reports_to: manager.id } : {}),
         adapter: chosenAdapter,
         ...(onOpenRouter ? { adapter_config: configForOpenRouter(chosenAdapter, model) } : {}),
-        ...(own ? { adapter_config: { [own.key]: ownLine } } : {}),
         trust: "trusted",
         ...(independent ? { independent: true } : {}),
         ...(introduces ? { introduce: true } : {}),
@@ -674,7 +634,7 @@ function NewAgentDialogBody({
                       </Dialog.Title>
                       <Dialog.Description className="onboard-subtitle">
                         {introduces
-                          ? firstWords(independent, waits, own !== null)
+                          ? firstWords(independent, waits)
                           : "Give it a task when you are ready."}
                       </Dialog.Description>
                     </div>
@@ -804,177 +764,140 @@ function NewAgentDialogBody({
                               </Link>
                             </div>
                           ) : null}
-                          <div className="onboard-tool-section">
-                            <div
-                              ref={toolGridRef}
-                              role="radiogroup"
-                              aria-labelledby="onboard-step-title"
-                              className="onboard-tool-grid"
-                            >
-                              {options.map((option, index) => {
-                                const selected = chosen === option.value;
-                                const key = `tool:${option.value}`;
-                                return (
-                                  <button
-                                    key={option.value}
-                                    type="button"
-                                    role="radio"
-                                    aria-checked={selected}
-                                    // One stop for the group: the chosen card, or the first
-                                    // while none is chosen (nothing connected, or not known).
-                                    tabIndex={selected || (!anyChosen && index === 0) ? 0 : -1}
-                                    className="onboard-tool-card"
-                                    data-selected={selected ? "true" : undefined}
-                                    data-picked={pickedKey === key ? "true" : undefined}
-                                    onClick={() => selectTool(option.value)}
-                                    onKeyDown={(e) => handleToolCardKeyDown(e, index)}
-                                    disabled={submitting}
-                                  >
-                                    <span className="onboard-tool-check" aria-hidden="true">
-                                      <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
-                                    </span>
-                                    {option.harness ? (
-                                      <ToolIcon
-                                        harness={option.harness}
-                                        className="onboard-tool-icon"
-                                      />
-                                    ) : option.own ? (
-                                      <option.own.icon className="onboard-tool-icon" aria-hidden="true" />
-                                    ) : (
-                                      <Route className="onboard-tool-icon" aria-hidden="true" />
-                                    )}
-                                    <span className="onboard-tool-name">{option.label}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            {selectedToolInfo ? (
-                              <p
-                                className="onboard-tool-status"
-                                data-testid="onboard-tool-status"
+                          {/* No card, no group: the lines above say what to do. */}
+                          {optionCount === 0 ? null : (
+                            <div className="onboard-tool-section">
+                              <div
+                                ref={toolGridRef}
+                                role="radiogroup"
+                                aria-labelledby="onboard-step-title"
+                                className="onboard-tool-grid"
                               >
-                                {toolLine(selectedToolInfo)}
-                              </p>
-                            ) : null}
-                            {onOpenRouter && router ? (
-                              <div className="onboard-field onboard-openrouter">
-                                <label htmlFor="onboard-agent-model" className="onboard-label">
-                                  Model
-                                </label>
-                                <input
-                                  id="onboard-agent-model"
-                                  className="onboard-input"
-                                  type="text"
-                                  placeholder="anthropic/claude-sonnet-4-5"
-                                  autoComplete="off"
-                                  spellCheck={false}
-                                  value={model}
-                                  onChange={(e) => {
-                                    setModel(e.target.value);
-                                    setError(null);
-                                  }}
-                                  aria-invalid={typedModel && modelProblem !== null}
-                                  aria-describedby={
-                                    typedModel && modelProblem ? "onboard-model-problem" : undefined
-                                  }
-                                  disabled={submitting}
-                                />
-                                {typedModel && modelProblem ? (
-                                  <p className="onboard-note" id="onboard-model-problem">
-                                    {modelProblem}
-                                  </p>
-                                ) : null}
-                                {routers.length > 1 ? (
-                                  <DropdownMenu.Root>
-                                    <DropdownMenu.Trigger asChild disabled={submitting}>
-                                      <button type="button" className="onboard-through">
-                                        Through <strong>{router.label}</strong>
-                                        <ChevronDown aria-hidden="true" />
-                                      </button>
-                                    </DropdownMenu.Trigger>
-                                    <DropdownMenu.Portal>
-                                      <DropdownMenu.Content
-                                        className="menu onboard-menu"
-                                        align="start"
-                                        sideOffset={4}
-                                      >
-                                        <DropdownMenu.RadioGroup
-                                          value={router.harness}
-                                          onValueChange={(v) => setThrough(v as AdapterKind)}
+                                {options.map((option, index) => {
+                                  const selected = chosen === option.value;
+                                  const key = `tool:${option.value}`;
+                                  return (
+                                    <button
+                                      key={option.value}
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={selected}
+                                      // One stop for the group: the chosen card.
+                                      tabIndex={selected ? 0 : -1}
+                                      className="onboard-tool-card"
+                                      data-selected={selected ? "true" : undefined}
+                                      data-picked={pickedKey === key ? "true" : undefined}
+                                      onClick={() => selectTool(option.value)}
+                                      onKeyDown={(e) => handleToolCardKeyDown(e, index)}
+                                      disabled={submitting}
+                                    >
+                                      <span className="onboard-tool-check" aria-hidden="true">
+                                        <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
+                                      </span>
+                                      {option.harness ? (
+                                        <ToolIcon
+                                          harness={option.harness}
+                                          className="onboard-tool-icon"
+                                        />
+                                      ) : (
+                                        <Route className="onboard-tool-icon" aria-hidden="true" />
+                                      )}
+                                      <span className="onboard-tool-name">{option.label}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              {selectedToolInfo ? (
+                                <p
+                                  className="onboard-tool-status"
+                                  data-testid="onboard-tool-status"
+                                >
+                                  {toolLine(selectedToolInfo)}
+                                </p>
+                              ) : null}
+                              {onOpenRouter && router ? (
+                                <div className="onboard-field onboard-openrouter">
+                                  <label htmlFor="onboard-agent-model" className="onboard-label">
+                                    Model
+                                  </label>
+                                  <input
+                                    id="onboard-agent-model"
+                                    className="onboard-input"
+                                    type="text"
+                                    placeholder="anthropic/claude-sonnet-4-5"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    value={model}
+                                    onChange={(e) => {
+                                      setModel(e.target.value);
+                                      setError(null);
+                                    }}
+                                    aria-invalid={typedModel && modelProblem !== null}
+                                    aria-describedby={
+                                      typedModel && modelProblem ? "onboard-model-problem" : undefined
+                                    }
+                                    disabled={submitting}
+                                  />
+                                  {typedModel && modelProblem ? (
+                                    <p className="onboard-note" id="onboard-model-problem">
+                                      {modelProblem}
+                                    </p>
+                                  ) : null}
+                                  {routers.length > 1 ? (
+                                    <DropdownMenu.Root>
+                                      <DropdownMenu.Trigger asChild disabled={submitting}>
+                                        <button type="button" className="onboard-through">
+                                          Through <strong>{router.label}</strong>
+                                          <ChevronDown aria-hidden="true" />
+                                        </button>
+                                      </DropdownMenu.Trigger>
+                                      <DropdownMenu.Portal>
+                                        <DropdownMenu.Content
+                                          className="menu onboard-menu"
+                                          align="start"
+                                          sideOffset={4}
                                         >
-                                          {routers.map((tool) => (
-                                            <DropdownMenu.RadioItem
-                                              key={tool.harness}
-                                              className="menu-item"
-                                              value={tool.harness}
-                                            >
-                                              {tool.label}
-                                              <DropdownMenu.ItemIndicator className="menu-check">
-                                                <Check aria-hidden="true" />
-                                              </DropdownMenu.ItemIndicator>
-                                            </DropdownMenu.RadioItem>
-                                          ))}
-                                        </DropdownMenu.RadioGroup>
-                                      </DropdownMenu.Content>
-                                    </DropdownMenu.Portal>
-                                  </DropdownMenu.Root>
-                                ) : (
-                                  <p className="onboard-tool-status">Through {router.label}</p>
-                                )}
-                                {openRouter?.keySet === false ? (
-                                  <Link
-                                    to={OPENROUTER_SETTINGS_PATH}
-                                    className="onboard-more"
-                                    onClick={handleLeaveByLink}
-                                  >
-                                    Add your OpenRouter key in Settings
-                                  </Link>
-                                ) : null}
-                              </div>
-                            ) : null}
-                            {own && ownField ? (
-                              <div className="onboard-field onboard-openrouter">
-                                <label htmlFor="onboard-agent-own" className="onboard-label">
-                                  {ownField.label}
-                                </label>
-                                <input
-                                  id="onboard-agent-own"
-                                  className="onboard-input onboard-mono"
-                                  type="text"
-                                  placeholder={"placeholder" in ownField ? ownField.placeholder : undefined}
-                                  autoComplete="off"
-                                  autoCapitalize="off"
-                                  spellCheck={false}
-                                  value={ownLines[own.value] ?? ""}
-                                  onChange={(e) => {
-                                    setOwnLines((lines) => ({ ...lines, [own.value]: e.target.value }));
-                                    setError(null);
-                                  }}
-                                  aria-invalid={ownLine !== "" && ownProblem !== null}
-                                  aria-describedby="onboard-own-hint"
-                                  disabled={submitting}
-                                />
-                                <p className="onboard-note" id="onboard-own-hint">
-                                  {ownLine !== "" && ownProblem ? (
-                                    ownProblem
+                                          <DropdownMenu.RadioGroup
+                                            value={router.harness}
+                                            onValueChange={(v) => setThrough(v as AdapterKind)}
+                                          >
+                                            {routers.map((tool) => (
+                                              <DropdownMenu.RadioItem
+                                                key={tool.harness}
+                                                className="menu-item"
+                                                value={tool.harness}
+                                              >
+                                                {tool.label}
+                                                <DropdownMenu.ItemIndicator className="menu-check">
+                                                  <Check aria-hidden="true" />
+                                                </DropdownMenu.ItemIndicator>
+                                              </DropdownMenu.RadioItem>
+                                            ))}
+                                          </DropdownMenu.RadioGroup>
+                                        </DropdownMenu.Content>
+                                      </DropdownMenu.Portal>
+                                    </DropdownMenu.Root>
                                   ) : (
-                                    <>
-                                      <Ticked text={ownField.hint.replace(/^Required\. /, "")} />
-                                      {own.value === "process" ? ` ${NOT_SANDBOXED}` : null}
-                                    </>
+                                    <p className="onboard-tool-status">Through {router.label}</p>
                                   )}
+                                  {openRouter?.keySet === false ? (
+                                    <Link
+                                      to={OPENROUTER_SETTINGS_PATH}
+                                      className="onboard-more"
+                                      onClick={handleLeaveByLink}
+                                    >
+                                      Add your OpenRouter key in Settings
+                                    </Link>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                              {note ? (
+                                <p className="onboard-note" data-testid="limit-note">
+                                  {note}
                                 </p>
-                                <p className="onboard-note">
-                                  The rest of its settings are on its page once it is made.
-                                </p>
-                              </div>
-                            ) : null}
-                            {note ? (
-                              <p className="onboard-note" data-testid="limit-note">
-                                {note}
-                              </p>
-                            ) : null}
-                          </div>
+                              ) : null}
+                            </div>
+                          )}
                         </>
                       ) : null}
 
@@ -1077,7 +1000,7 @@ function NewAgentDialogBody({
 
                       {isLastStep && !noToolAvailable && introduces && !paused ? (
                         <p className="onboard-note">
-                          {firstWords(independent, waits, own !== null)}
+                          {firstWords(independent, waits)}
                         </p>
                       ) : null}
                     </div>

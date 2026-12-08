@@ -17,7 +17,7 @@ The New agent flow, redrawn as one small sheet instead of a full-screen, three-s
 > - **Only what is true.** The line about the first run ("It starts by reading your company's memory and writing its own instructions.") says "its own memory" for an agent on its own, and "It waits for your OpenRouter key. Then it reads…" or "It waits if Claude Code is not connected. Then it reads…" when the first run cannot start at once; "Meet <name>" then shows no working ring.
 >
 > Not kept, and why:
-> - **Create with no tool connected.** The steps say "No agent tool is connected yet. Connect one first so this agent can run." with a link to Agent tools, and Create waits, as before this plan. *Since `plan/16`:* **A program** and **A web service** are on that step whatever is connected, and still create.
+> - **Create with no tool connected.** The steps say "No agent tool is connected yet. Connect one first so this agent can run." with a link to Agent tools, and Create waits, as before this plan. *Since `plan/16` §7 (2026-12-08):* the step offers only connected tools and OpenRouter; **A program** and **A web service**, which `plan/16` first put there, were removed the same day.
 > - **"Discard Bo?"** The steps ask the app's own "Discard unsaved changes?", as before.
 > - **Reports to You by default.** The manager step starts on the first agent at the top of the org, as before.
 >

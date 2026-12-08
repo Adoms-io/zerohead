@@ -2,6 +2,7 @@ import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, HarnessInfo } from "../api/types";
+import { KIND_SPECS, settingProblem } from "../lib/agentSettings";
 import { ADA, NEVER_ANSWERED, RpcFailure, renderInShell } from "../test/harness";
 import { withoutAdapter } from "../test/noAdapter";
 import { AgentDetailPage } from "./AgentDetailPage";
@@ -125,7 +126,7 @@ describe("the agent's page at rest", () => {
       "Command",
       "Model",
       "Permission mode",
-      "Allowed tools",
+      "Tools allowed without asking",
       "Maximum turns",
       "Load my personal Claude Code settings",
       "Load my own MCP servers",
@@ -398,9 +399,8 @@ describe("each kind of line", () => {
   it("a tool's setting sends the tool's whole settings, every kept secret as the marker", async () => {
     const { user, sent } = await page({ agent: CODER });
     await user.click(await findLine("Model"));
-    const field = screen.getByLabelText("Model");
-    await user.clear(field);
-    await user.type(field, "opus{Enter}");
+    await user.selectOptions(screen.getByLabelText("Model"), "opus");
+    await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(1));
     // No `adapter`, no status: the settings, with the saved variable kept by its marker.
     expect(sent[0]).toEqual({
@@ -412,17 +412,18 @@ describe("each kind of line", () => {
   it("an emptied setting is left out, a number is sent as a number, a choice as its value", async () => {
     const { user, sent } = await page({ agent: CODER });
     await user.click(await findLine("Model"));
-    await user.clear(screen.getByLabelText("Model"));
+    await user.selectOptions(screen.getByLabelText("Model"), "");
     await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({ ...IDS, adapter_config: { env: { API_KEY: { set: true } } } });
 
     await user.click(await findLine("Maximum turns"));
-    await user.type(screen.getByLabelText("Maximum turns"), "1.5");
+    await user.selectOptions(screen.getByLabelText("Maximum turns"), "__other__");
+    await user.type(screen.getByLabelText("Other number of turns"), "1.5");
     await user.click(save());
-    expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a positive whole number.");
-    await user.clear(screen.getByLabelText("Maximum turns"));
-    await user.type(screen.getByLabelText("Maximum turns"), "40{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a whole number above 0.");
+    await user.clear(screen.getByLabelText("Other number of turns"));
+    await user.type(screen.getByLabelText("Other number of turns"), "40{Enter}");
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]).toEqual({ ...IDS, adapter_config: { max_turns: 40, env: { API_KEY: { set: true } } } });
 
@@ -461,6 +462,675 @@ describe("each kind of line", () => {
     await user.click(save());
     expect(await screen.findByRole("alert")).toHaveTextContent("Address is required.");
     expect(sent).toHaveLength(0);
+  });
+});
+
+describe("pickers for the tool's settings", () => {
+  const OTHER = "__other__";
+  const options = (label: string) =>
+    within(screen.getByLabelText(label))
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+  const on = (adapter: Agent["adapter"], adapter_config: Agent["adapter_config"] = {}): Agent => ({
+    ...ADA,
+    adapter,
+    adapter_config,
+  });
+  /** The tick menu's button, named by its line and what is ticked. */
+  const ticks = (label: string) => screen.getByRole("button", { name: new RegExp(`^${label}: `) });
+  const TOOLS = "Tools allowed without asking";
+
+  describe("Model", () => {
+    it("is a menu: the tool's own default first, then its models, then Other model…", async () => {
+      const { user, sent } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      const menu = screen.getByLabelText("Model");
+      expect(menu.tagName).toBe("SELECT");
+      expect(menu).toHaveValue("sonnet");
+      expect(options("Model")).toEqual([
+        "Default",
+        "sonnet",
+        "opus",
+        "haiku",
+        "fable",
+        "opusplan",
+        "sonnet[1m]",
+        "opus[1m]",
+        "Other model…",
+      ]);
+      await user.selectOptions(menu, "haiku");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { model: "haiku", env: { API_KEY: { set: true } } } });
+      expect(await findLine("Model")).toHaveTextContent("haiku");
+    });
+
+    it("Default is today's blank: the model is left out", async () => {
+      const { user, sent } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), "");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { env: { API_KEY: { set: true } } } });
+      expect(await findLine("Model")).toHaveTextContent("Default");
+    });
+
+    it("a saved model that is not in the list shows as itself, chosen, and stays until changed", async () => {
+      const dated = "claude-sonnet-5-5-custom";
+      const { user, sent } = await page({ agent: on("claude_code", { model: dated }) });
+      expect(await findLine("Model")).toHaveTextContent(dated);
+      await user.click(line("Model"));
+      expect(screen.getByLabelText("Model")).toHaveValue(dated);
+      expect(options("Model")).toContain(dated);
+      // No box for it: it is one of the choices, not something being typed.
+      expect(screen.queryByLabelText("Other model")).toBeNull();
+      await user.click(save());
+      expect(await findLine("Model")).toHaveTextContent(dated);
+      expect(sent).toHaveLength(0);
+    });
+
+    it("Other model… opens a field for any id; Esc puts the line back", async () => {
+      const { user, sent } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      expect(screen.queryByLabelText("Other model")).toBeNull();
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      const box = screen.getByLabelText("Other model");
+      await waitFor(() => expect(box).toHaveFocus());
+      // Nothing typed is not a model.
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent("Type the model, or choose one from the list.");
+      expect(sent).toHaveLength(0);
+      await user.type(box, " claude-opus-5-5 {Enter}");
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        ...IDS,
+        adapter_config: { model: "claude-opus-5-5", env: { API_KEY: { set: true } } },
+      });
+
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      // The field starts from the id that is saved, to change a part of it.
+      expect(screen.getByLabelText("Other model")).toHaveValue("claude-opus-5-5");
+      await user.type(screen.getByLabelText("Other model"), "x{Escape}");
+      expect(await findLine("Model")).toHaveTextContent("claude-opus-5-5");
+      expect(sent).toHaveLength(1);
+    });
+
+    it("choosing from the list again closes the field, and what was typed there is not sent", async () => {
+      const { user, sent } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      await user.type(screen.getByLabelText("Other model"), "typed-and-left");
+      await user.selectOptions(screen.getByLabelText("Model"), "opus");
+      expect(screen.queryByLabelText("Other model")).toBeNull();
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toMatchObject({ adapter_config: { model: "opus" } });
+    });
+
+    it("each tool has its own models", async () => {
+      await page({ agent: on("codex") });
+      await userEvent.click(await findLine("Model"));
+      expect(options("Model")).toEqual([
+        "Default",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "Other model…",
+      ]);
+      cleanup();
+
+      await page({ agent: on("cursor") });
+      await userEvent.click(await findLine("Model"));
+      expect(options("Model")).toEqual(["Default", "auto", "gpt-5", "sonnet-4-thinking", "Other model…"]);
+      cleanup();
+
+      await page({ agent: on("opencode") });
+      await userEvent.click(await findLine("Model"));
+      expect(options("Model")).toEqual([
+        "Default",
+        "anthropic/claude-sonnet-5-5",
+        "openai/gpt-6.1-sol",
+        "openrouter/anthropic/claude-sonnet-5.5",
+        "Other model…",
+      ]);
+      cleanup();
+
+      await page({ agent: on("pi") });
+      await userEvent.click(await findLine("Model"));
+      expect(options("Model")).toEqual([
+        "Default",
+        "sonnet",
+        "haiku",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "openai/gpt-4o",
+        "Other model…",
+      ]);
+    });
+
+    it("says when the saved model changed on another device", async () => {
+      const { user, changedElsewhere } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), "opus");
+      await changedElsewhere({ ...CODER, adapter_config: { model: "haiku", env: { API_KEY: { set: true } } } });
+      expect(await screen.findByText(/changed on another device/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Load the saved value" }));
+      expect(screen.getByLabelText("Model")).toHaveValue("haiku");
+    });
+
+    it("a choice not saved asks before another line opens", async () => {
+      const { user } = await page({ agent: CODER });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), "opus");
+      await user.click(line("Name"));
+      expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+    });
+  });
+
+  describe("Maximum turns", () => {
+    it("offers No limit, a short ladder and Other…, and sends a number", async () => {
+      const { user, sent } = await page({ agent: CODER });
+      expect(await findLine("Maximum turns")).toHaveTextContent("No limit");
+      await user.click(line("Maximum turns"));
+      expect(options("Maximum turns")).toEqual(["No limit", "5", "10", "25", "50", "100", "200", "Other…"]);
+      await user.selectOptions(screen.getByLabelText("Maximum turns"), "25");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        ...IDS,
+        adapter_config: { model: "sonnet", max_turns: 25, env: { API_KEY: { set: true } } },
+      });
+    });
+
+    it("No limit sends nothing for it", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { max_turns: 10 }) });
+      await user.click(await findLine("Maximum turns"));
+      expect(screen.getByLabelText("Maximum turns")).toHaveValue("10");
+      await user.selectOptions(screen.getByLabelText("Maximum turns"), "");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: {} });
+      expect(await findLine("Maximum turns")).toHaveTextContent("No limit");
+    });
+
+    it("a saved number that is not on the ladder shows as itself", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { max_turns: 40 }) });
+      expect(await findLine("Maximum turns")).toHaveTextContent("40");
+      await user.click(line("Maximum turns"));
+      expect(screen.getByLabelText("Maximum turns")).toHaveValue("40");
+      expect(options("Maximum turns")).toEqual(["No limit", "5", "10", "25", "50", "100", "200", "40", "Other…"]);
+      await user.click(save());
+      expect(await findLine("Maximum turns")).toHaveTextContent("40");
+      expect(sent).toHaveLength(0);
+    });
+
+    it("Other… takes any whole number above 0 and nothing else", async () => {
+      const { user, sent } = await page({ agent: on("claude_code") });
+      await user.click(await findLine("Maximum turns"));
+      await user.selectOptions(screen.getByLabelText("Maximum turns"), OTHER);
+      const box = screen.getByLabelText("Other number of turns");
+      // Only plain digits: nothing a number can be written as that the computer would refuse.
+      for (const wrong of ["1.5", "0", "-3", "many", "0x10", "1e2", "40.0", "+40"]) {
+        await user.clear(box);
+        await user.type(box, wrong);
+        await user.click(save());
+        expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a whole number above 0.");
+      }
+      await user.clear(box);
+      await user.type(box, "123456789012345678901");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns is too large.");
+      expect(sent).toHaveLength(0);
+      await user.clear(box);
+      await user.type(box, "75{Enter}");
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { max_turns: 75 } });
+    });
+  });
+
+  describe("Tools allowed without asking", () => {
+    it("is a menu to tick Claude Code's tools in, each with a few plain words", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Read" }) });
+      expect(await findLine(TOOLS)).toHaveTextContent("Read");
+      await user.click(line(TOOLS));
+      const button = ticks(TOOLS);
+      await waitFor(() => expect(button).toHaveFocus());
+      expect(button).toHaveTextContent("Read");
+      await user.click(button);
+      const menu = await screen.findByRole("menu");
+      const names = within(menu)
+        .getAllByRole("menuitemcheckbox")
+        .map((item) => item.querySelector(".tick-name")?.textContent);
+      expect(names).toEqual([
+        "Bash",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "WebFetch",
+        "WebSearch",
+        "Read",
+        "Glob",
+        "Grep",
+        "Agent",
+        "Skill",
+        "TodoWrite",
+        "mcp__zerohead",
+      ]);
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Bash/ })).toHaveTextContent("Runs shell commands");
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^mcp__zerohead/ })).toHaveTextContent(
+        "zerohead's own tools",
+      );
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Read/ })).toBeChecked();
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Bash/ })).not.toBeChecked();
+      // A tick keeps the menu open for the next one.
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Bash/ }));
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Edit/ }));
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      expect(sent).toHaveLength(0);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      // Esc closed the menu, not the line.
+      expect(ticks(TOOLS)).toHaveTextContent("Read, Bash, Edit");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      // The space-separated list it always stored.
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { allowed_tools: "Read Bash Edit" } });
+    });
+
+    it("says what it does and what it does not: it never limits which tools exist", async () => {
+      const { user } = await page({ agent: on("claude_code") });
+      expect(screen.queryByRole("button", { name: /^Allowed tools/ })).toBeNull();
+      expect(await findLine(TOOLS)).toHaveTextContent("None");
+      await user.click(line(TOOLS));
+      expect(screen.getByText(/may use without asking for permission/)).toBeInTheDocument();
+      expect(screen.getByText(/does not limit which tools it has/)).toBeInTheDocument();
+      expect(screen.getByText(/In the default permission mode/)).toBeInTheDocument();
+      // None ticked, in words.
+      expect(
+        screen.getByText("None ticked: nothing is allowed ahead of time, and the permission mode alone decides."),
+      ).toBeInTheDocument();
+      await user.click(ticks(TOOLS));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: /^Bash/ }));
+      expect(screen.queryByText(/^None ticked/)).toBeNull();
+    });
+
+    it("none ticked is blank: nothing is sent for it", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Bash Read" }) });
+      await user.click(await findLine(TOOLS));
+      await user.click(ticks(TOOLS));
+      const menu = await screen.findByRole("menu");
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Bash/ }));
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Read/ }));
+      await user.keyboard("{Escape}");
+      expect(ticks(TOOLS)).toHaveTextContent("None");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: {} });
+    });
+
+    it("keeps a saved pattern as its own ticked item, spaces and all, through a round trip", async () => {
+      const saved = "Bash(git:*) Read Bash(git log *)";
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: saved }) });
+      expect(await findLine(TOOLS)).toHaveTextContent(saved);
+      await user.click(line(TOOLS));
+      expect(ticks(TOOLS)).toHaveTextContent("Bash(git:*), Read, Bash(git log *)");
+      await user.click(ticks(TOOLS));
+      const menu = await screen.findByRole("menu");
+      // A pattern is not the plain tool: Bash itself is not ticked.
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Bash\b(?!\()/ })).not.toBeChecked();
+      expect(within(menu).getByRole("menuitemcheckbox", { name: "Bash(git:*)" })).toBeChecked();
+      expect(within(menu).getByRole("menuitemcheckbox", { name: "Bash(git log *)" })).toBeChecked();
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Edit/ }));
+      await user.keyboard("{Escape}");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        ...IDS,
+        adapter_config: { allowed_tools: "Bash(git:*) Read Bash(git log *) Edit" },
+      });
+    });
+
+    it("opened and saved untouched sends nothing, whatever way the saved list was written", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Bash,Edit" }) });
+      await user.click(await findLine(TOOLS));
+      expect(ticks(TOOLS)).toHaveTextContent("Bash, Edit");
+      await user.click(save());
+      expect(await findLine(TOOLS)).toBeInTheDocument();
+      expect(sent).toHaveLength(0);
+    });
+
+    it("Add a rule… takes a pattern: Enter adds it without saving, and Save stores it", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Read" }) });
+      await user.click(await findLine(TOOLS));
+      expect(screen.queryByLabelText("Rule")).toBeNull();
+      await user.click(ticks(TOOLS));
+      await user.click(await screen.findByRole("menuitem", { name: "Add a rule…" }));
+      const rule = await screen.findByLabelText("Rule");
+      await waitFor(() => expect(rule).toHaveFocus());
+      await user.type(rule, "Bash(npm test *){Enter}");
+      // Added, not saved: the field is empty again for the next one.
+      expect(sent).toHaveLength(0);
+      expect(rule).toHaveValue("");
+      expect(ticks(TOOLS)).toHaveTextContent("Read, Bash(npm test *)");
+      // A rule typed and not added is not lost: Save takes it too.
+      await user.type(rule, "WebFetch(domain:example.com)");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({
+        ...IDS,
+        adapter_config: { allowed_tools: "Read Bash(npm test *) WebFetch(domain:example.com)" },
+      });
+    });
+
+    it("the keyboard reaches every item, and Enter on one ticks it without saving", async () => {
+      const { user, sent } = await page({ agent: on("claude_code") });
+      await user.click(await findLine(TOOLS));
+      await waitFor(() => expect(ticks(TOOLS)).toHaveFocus());
+      await user.keyboard("{Enter}");
+      // Opened from the keyboard, the menu starts on its first item.
+      const menu = await screen.findByRole("menu");
+      await waitFor(() => expect(within(menu).getByRole("menuitemcheckbox", { name: /^Bash/ })).toHaveFocus());
+      await user.keyboard("{ArrowDown}");
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Edit/ })).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Edit/ })).toBeChecked();
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      expect(sent).toHaveLength(0);
+      await user.keyboard("{End}");
+      expect(within(menu).getByRole("menuitem", { name: "Add a rule…" })).toHaveFocus();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(ticks(TOOLS)).toHaveFocus());
+      // The line is still open with the tick; a second Esc puts it back.
+      expect(ticks(TOOLS)).toHaveTextContent("Edit");
+      await user.keyboard("{Escape}");
+      expect(await findLine(TOOLS)).toHaveTextContent("None");
+      expect(sent).toHaveLength(0);
+    });
+
+    it("a rule whose bracket does not close is refused when it is typed, on Add and on Save", async () => {
+      const refusal = "The brackets in this do not match. Every ( needs its ).";
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Read" }) });
+      await user.click(await findLine(TOOLS));
+      await user.click(ticks(TOOLS));
+      await user.click(await screen.findByRole("menuitem", { name: "Add a rule…" }));
+      const rule = await screen.findByLabelText("Rule");
+      await user.type(rule, "Bash(git log{Enter}");
+      expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
+      // Not added, and still there to finish.
+      expect(rule).toHaveValue("Bash(git log");
+      expect(ticks(TOOLS)).toHaveTextContent(/^Read$/);
+      await user.type(rule, " ");
+      expect(screen.queryByRole("alert")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Add" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
+      await user.type(rule, "x");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
+      expect(sent).toHaveLength(0);
+      // Closed, it is a rule like any other.
+      await user.type(rule, " *)");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { allowed_tools: "Read Bash(git log x *)" } });
+    });
+
+    it("a saved rule whose bracket never closes swallows nothing ticked after it", async () => {
+      // Saved from the terminal or the protocol, which take this as text.
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Bash(git log Read" }) });
+      await user.click(await findLine(TOOLS));
+      await user.click(ticks(TOOLS));
+      const menu = await screen.findByRole("menu");
+      for (const name of [/^Edit/, /^Glob/]) {
+        await user.click(within(menu).getByRole("menuitemcheckbox", { name }));
+        expect(within(menu).getByRole("menuitemcheckbox", { name })).toBeChecked();
+      }
+      // A second press unticks it: it was never swallowed into the rule before it.
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^Glob/ }));
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^Glob/ })).not.toBeChecked();
+      await user.keyboard("{Escape}");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { allowed_tools: "Bash(git log Read Edit" } });
+    });
+
+    it("unticking a saved rule keeps it in the menu, under the focus, to tick again", async () => {
+      const saved = "Bash(git:*) Read";
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: saved }) });
+      await user.click(await findLine(TOOLS));
+      await waitFor(() => expect(ticks(TOOLS)).toHaveFocus());
+      await user.keyboard("{Enter}");
+      const menu = await screen.findByRole("menu");
+      const rule = () => within(menu).getByRole("menuitemcheckbox", { name: "Bash(git:*)" });
+      await waitFor(() => expect(within(menu).getByRole("menuitemcheckbox", { name: /^Edit/ })).toBeInTheDocument());
+      // The last item is Add a rule…; the one before it is the saved rule.
+      await user.keyboard("{End}{ArrowUp}");
+      expect(rule()).toHaveFocus();
+      expect(rule()).toBeChecked();
+      await user.keyboard("{Enter}");
+      expect(rule()).not.toBeChecked();
+      expect(rule()).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(rule()).toBeChecked();
+      expect(rule()).toHaveFocus();
+      await user.keyboard("{Escape}");
+      // Ticked again it is back where it was, so there is nothing to save.
+      expect(ticks(TOOLS)).toHaveTextContent("Bash(git:*), Read");
+      await user.click(save());
+      expect(await findLine(TOOLS)).toHaveTextContent(saved);
+      expect(sent).toHaveLength(0);
+    });
+
+    it("a rule left unticked stays in the menu while the line is open, and is not saved", async () => {
+      const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Bash(git:*) Read" }) });
+      await user.click(await findLine(TOOLS));
+      await user.click(ticks(TOOLS));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: "Bash(git:*)" }));
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(ticks(TOOLS)).toHaveTextContent(/^Read$/);
+      await user.click(ticks(TOOLS));
+      expect(await screen.findByRole("menuitemcheckbox", { name: "Bash(git:*)" })).not.toBeChecked();
+      await user.keyboard("{Escape}");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { allowed_tools: "Read" } });
+    });
+
+    it("an archived agent's tools are plain text", async () => {
+      await page({ agent: { ...on("claude_code", { allowed_tools: "Bash" }), archived_at: 5, status: "paused" } });
+      const settings = await screen.findByTestId("agent-settings");
+      expect(within(settings).getByText(TOOLS)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: new RegExp(`^${TOOLS}`) })).toBeNull();
+    });
+  });
+
+  describe("what the computer would refuse", () => {
+    it("a Cursor model that starts with - is refused in words before it is sent", async () => {
+      const { user, sent } = await page({ agent: on("cursor") });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      await user.type(screen.getByLabelText("Other model"), "--force");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "A model name cannot start with - and is on one line.",
+      );
+      expect(sent).toHaveLength(0);
+    });
+
+    it("an OpenRouter model that is not vendor/model is refused in words before it is sent", async () => {
+      const { user, sent } = await page({ agent: on("opencode"), level: 12 });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      await user.type(screen.getByLabelText("Other model"), "openrouter/sonnet");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "On OpenRouter, a model name looks like vendor/model, such as anthropic/claude-sonnet-4-5.",
+      );
+      expect(sent).toHaveLength(0);
+    });
+
+    it("a Pi agent on OpenRouter is offered no model the computer refuses", async () => {
+      const settings = { provider: "openrouter", model: "anthropic/claude-sonnet-5.5" };
+      const { user, sent } = await page({ agent: on("pi", settings), level: 12 });
+      await user.click(await findLine("Model"));
+      // No Default (a provider needs a model) and no name without a vendor.
+      expect(options("Model")).toEqual(["openai/gpt-4o", "anthropic/claude-sonnet-5.5", "Other model…"]);
+      expect(screen.getByLabelText("Model")).toHaveValue("anthropic/claude-sonnet-5.5");
+      const field = KIND_SPECS.pi.fields.find((candidate) => candidate.key === "model");
+      if (!field) throw new Error("Pi has a model");
+      for (const offered of options("Model").slice(0, -1)) {
+        expect(settingProblem("pi", field, offered ?? "", settings)).toBeNull();
+      }
+      // Why the rest is not there.
+      expect(
+        screen.getByText("On OpenRouter, a model name looks like vendor/model, such as anthropic/claude-sonnet-4-5."),
+      ).toBeInTheDocument();
+      // Typed, such a name is refused here and not by the computer.
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      const box = screen.getByLabelText("Other model");
+      await user.clear(box);
+      await user.type(box, "sonnet");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent("On OpenRouter, a model name looks like vendor/model");
+      expect(sent).toHaveLength(0);
+      await user.clear(box);
+      await user.type(box, "openai/gpt-6.1-sol{Enter}");
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { provider: "openrouter", model: "openai/gpt-6.1-sol" } });
+    });
+
+    it("on Pi, Default is not offered while a provider is set, nor a provider while no model is", async () => {
+      await page({ agent: on("pi", { provider: "openai", model: "gpt-4o" }), level: 12 });
+      await userEvent.click(await findLine("Model"));
+      expect(options("Model")).toEqual(["sonnet", "haiku", "gpt-4o", "gpt-4o-mini", "openai/gpt-4o", "Other model…"]);
+      expect(
+        screen.getByText(
+          "A provider is set, and a provider needs a model. To use Pi's default model, set Provider to Not set first.",
+        ),
+      ).toBeInTheDocument();
+      cleanup();
+
+      const { user, sent } = await page({ agent: on("pi"), level: 12 });
+      await user.click(await findLine("Provider"));
+      expect(options("Provider")).toEqual(["Not set", "Other provider…"]);
+      expect(screen.getByText("A provider needs a model as well. Choose the Model first.")).toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText("Provider"), OTHER);
+      await user.type(screen.getByLabelText("Other provider"), "openai");
+      await user.click(save());
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "A provider needs a model as well. Choose the Model first.",
+      );
+      expect(sent).toHaveLength(0);
+    });
+
+    it("what only the computer can refuse is said in the line's words, never as `adapter_config`", async () => {
+      const { user } = await page({
+        agent: CODER,
+        update: () => {
+          throw new RpcFailure("invalid", "adapter_config.model: is too long");
+        },
+      });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), "opus");
+      await user.click(save());
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Model is too long.");
+      expect(alert).not.toHaveTextContent("adapter_config");
+      // The line stays open with the choice.
+      expect(screen.getByLabelText("Model")).toHaveValue("opus");
+    });
+  });
+
+  describe("a box opened and left empty", () => {
+    it("is not a change: another line opens without a question", async () => {
+      const { user } = await page({ agent: on("claude_code", { model: "sonnet", allowed_tools: "Read" }) });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      expect(screen.getByLabelText("Other model")).toHaveValue("");
+      await user.click(line("Name"));
+      expect(await screen.findByLabelText("Name")).toHaveValue("Ada");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await user.keyboard("{Escape}");
+
+      await user.click(await findLine(TOOLS));
+      await user.click(ticks(TOOLS));
+      await user.click(await screen.findByRole("menuitem", { name: "Add a rule…" }));
+      expect(await screen.findByLabelText("Rule")).toHaveValue("");
+      await user.click(line("Name"));
+      expect(await screen.findByLabelText("Name")).toHaveValue("Ada");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("with something typed in it, it is a change", async () => {
+      const { user } = await page({ agent: on("claude_code", { model: "sonnet" }) });
+      await user.click(await findLine("Model"));
+      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      await user.type(screen.getByLabelText("Other model"), "claude-opus-5-5");
+      await user.click(line("Name"));
+      expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+    });
+  });
+
+  describe("the other settings with a known short list", () => {
+    it("Pi's tool lists are ticked too, and stored with commas", async () => {
+      const { user, sent } = await page({ agent: on("pi", { model: "sonnet", tools: "read,my_tool" }) });
+      await user.click(await findLine("Tools allowed"));
+      expect(ticks("Tools allowed")).toHaveTextContent("read, my_tool");
+      await user.click(ticks("Tools allowed"));
+      const menu = await screen.findByRole("menu");
+      expect(
+        within(menu)
+          .getAllByRole("menuitemcheckbox")
+          .map((item) => item.querySelector(".tick-name")?.textContent),
+      ).toEqual(["read", "bash", "edit", "write", "grep", "find", "ls", "my_tool"]);
+      expect(within(menu).getByRole("menuitemcheckbox", { name: /^grep/ })).toHaveTextContent("off by default");
+      expect(within(menu).getByRole("menuitem", { name: "Add a tool or pattern…" })).toBeInTheDocument();
+      await user.click(within(menu).getByRole("menuitemcheckbox", { name: /^bash/ }));
+      await user.keyboard("{Escape}");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(1));
+      expect(sent[0]).toEqual({ ...IDS, adapter_config: { model: "sonnet", tools: "read,my_tool,bash" } });
+
+      await user.click(await findLine("Tools blocked"));
+      await user.click(ticks("Tools blocked"));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: /^write/ }));
+      await user.keyboard("{Escape}");
+      await user.click(save());
+      await waitFor(() => expect(sent).toHaveLength(2));
+      expect(sent[1]).toMatchObject({ adapter_config: { exclude_tools: "write" } });
+    });
+
+    it("Pi's provider and OpenCode's agent are menus with Other…", async () => {
+      const pi = await page({ agent: on("pi", { model: "gpt-4o" }) });
+      await pi.user.click(await findLine("Provider"));
+      expect(options("Provider")).toEqual(["Not set", "anthropic", "openai", "github-copilot", "azure", "Other provider…"]);
+      await pi.user.selectOptions(screen.getByLabelText("Provider"), "openai");
+      await pi.user.click(save());
+      await waitFor(() => expect(pi.sent).toHaveLength(1));
+      expect(pi.sent[0]).toEqual({ ...IDS, adapter_config: { provider: "openai", model: "gpt-4o" } });
+      cleanup();
+
+      const oc = await page({ agent: on("opencode", { agent: "reviewer" }) });
+      await oc.user.click(await findLine("OpenCode agent"));
+      expect(options("OpenCode agent")).toEqual(["Default (build)", "build", "plan", "reviewer", "Other agent…"]);
+      await oc.user.selectOptions(screen.getByLabelText("OpenCode agent"), "plan");
+      await oc.user.click(save());
+      await waitFor(() => expect(oc.sent).toHaveLength(1));
+      expect(oc.sent[0]).toEqual({ ...IDS, adapter_config: { agent: "plan" } });
+    });
+
+    it("a command, a folder and an address stay text", async () => {
+      const { user } = await page({ agent: on("pi", { model: "sonnet" }) });
+      for (const label of ["Command", "Session folder"]) {
+        await user.click(await findLine(label));
+        expect(screen.getByLabelText(label).tagName).toBe("INPUT");
+        await user.keyboard("{Escape}");
+      }
+    });
   });
 });
 
@@ -548,8 +1218,7 @@ describe("when the agent changes underneath an open line", () => {
   it("a setting is saved over the settings as they are saved now, not as they were when the line opened", async () => {
     const { user, sent, changedElsewhere } = await page({ agent: CODER });
     await user.click(await findLine("Model"));
-    await user.clear(screen.getByLabelText("Model"));
-    await user.type(screen.getByLabelText("Model"), "opus");
+    await user.selectOptions(screen.getByLabelText("Model"), "opus");
     // Another device adds a variable and a turn limit while Model is open.
     await changedElsewhere({
       ...CODER,

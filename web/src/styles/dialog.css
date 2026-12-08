@@ -438,7 +438,7 @@
   line-height: 1.25;
   color: var(--text);
   max-width: 100%;
-  /* A name too long for one line ("A web service" on a phone) takes two; it is never cut short. */
+  /* A name too long for one line ("Claude Code" in a narrow card) takes two; it is never cut short. */
   overflow-wrap: anywhere;
 }
 
