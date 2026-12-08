@@ -539,7 +539,8 @@ textarea.line-long {
 }
 .tick-menu {
   width: min(360px, calc(100vw - 32px));
-  max-height: min(420px, var(--radix-dropdown-menu-content-available-height));
+  /* As tall as the window leaves room for, so the whole list shows where it can. */
+  max-height: var(--radix-dropdown-menu-content-available-height);
   overflow-y: auto;
 }
 .tick-item {

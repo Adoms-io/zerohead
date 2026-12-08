@@ -239,7 +239,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         // a limit on which tools exist (that is `--tools`, which zerohead does not pass).
         key: "allowed_tools",
         label: "Tools allowed without asking",
-        hint: "Tools Claude Code may use without asking for permission. This does not limit which tools it has. In the default permission mode (`bypassPermissions`) nothing asks, so it changes nothing. In a stricter mode a run has nobody to ask, and a tool that would ask is refused unless it is ticked here.",
+        hint: "Tools Claude Code may use without asking for permission. This does not limit which tools it has. In the default permission mode (`bypassPermissions`) nothing asks, so it allows nothing more. In a stricter mode a run has nobody to ask, and a tool that would ask is refused unless it is ticked here.",
         input: "ticks",
         options: CLAUDE_TOOLS,
         separator: " ",
