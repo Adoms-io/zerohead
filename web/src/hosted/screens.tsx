@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { getDefaultDeviceName } from "../api/storage";
 import { CopyCommand } from "../components/CopyCommand";
+import { NewsByEmailBox } from "../components/NewsByEmailBox";
 import { Button, Card, ErrorState, Field, InlineAlert, Input, LoadingState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
@@ -218,6 +219,7 @@ export function SignInScreen({
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [news, setNews] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -230,7 +232,7 @@ export function SignInScreen({
     }
     setBusy(true);
     try {
-      if (mode === "up") await signUp(name.trim(), email.trim(), password);
+      if (mode === "up") await signUp(name.trim(), email.trim(), password, news);
       else await signIn(email.trim(), password);
       onDone();
     } catch (err) {
@@ -318,6 +320,7 @@ export function SignInScreen({
               required
             />
           </Field>
+          {mode === "up" ? <NewsByEmailBox checked={news} onChange={setNews} disabled={busy} /> : null}
           {error ? <InlineAlert>{error}</InlineAlert> : null}
           <Button type="submit" variant="primary" className="w-full" disabled={busy}>
             {busy ? (
@@ -338,8 +341,8 @@ export function SignInScreen({
             only carries it.
           </li>
           <li>
-            No email is sent: an address is not checked, and there is no password reset yet, so
-            keep your password safe.
+            An address is not checked when you sign up, and there is no password reset yet, so
+            keep your password safe. We email only those who ask for news.
           </li>
         </ul>
       </Card>

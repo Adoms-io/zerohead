@@ -116,7 +116,30 @@ describe("Sign in and create account", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/already exists/);
     await user.click(screen.getByRole("button", { name: "Create account" }));
     await waitFor(() => expect(onDone).toHaveBeenCalled());
-    expect(service.signUp).toHaveBeenLastCalledWith("Owner", "owner@example.com", "correct horse battery");
+    expect(service.signUp).toHaveBeenLastCalledWith("Owner", "owner@example.com", "correct horse battery", false);
+  });
+
+  it("offers news by email only on Create account, unticked, and sends the tick with the sign-up", async () => {
+    service.signUp.mockResolvedValue(undefined);
+    const onDone = vi.fn();
+    render(<SignInScreen onDone={onDone} />);
+    const user = userEvent.setup();
+    // Signing in changes nobody's choice.
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    await user.click(screen.getByRole("tab", { name: "Create account" }));
+    const box = screen.getByRole("checkbox", { name: "Email me news about zerohead" });
+    expect(box).not.toBeChecked();
+    expect(box).not.toBeRequired();
+    expect(screen.getByText(/We ask you to confirm by email first/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Your name"), "Owner");
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct horse battery");
+    await user.click(box);
+    await user.click(screen.getByRole("button", { name: "Create account" }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(service.signUp).toHaveBeenLastCalledWith("Owner", "owner@example.com", "correct horse battery", true);
+    // Email is sent now, to those who ask: the screen no longer says none is.
+    expect(screen.queryByText(/No email is sent/)).toBeNull();
   });
 
   it("says when the service cannot be reached", async () => {

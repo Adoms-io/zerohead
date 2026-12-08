@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { Link } from "react-router";
 import {
   ArrowLeft,
@@ -37,6 +37,13 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { AGENT_TOOLS_PATH } from "../lib/harness";
+
+// The hosted app's own card. In the build the computer serves this is `null`, and the code is not
+// part of the bundle (tests of the hosted session load it too).
+const NewsByEmailCard =
+  __ZEROHEAD_HOSTED__ || import.meta.env.MODE === "test"
+    ? lazy(() => import("../hosted/marketing").then((m) => ({ default: m.NewsByEmailCard })))
+    : null;
 
 export function SettingsPage() {
   const {
@@ -270,6 +277,13 @@ export function SettingsPage() {
       <UpdatesCard />
 
       <NotificationsCard />
+
+      {/* The account's own choice, at the service: a device paired with a code has no account. */}
+      {NewsByEmailCard && hosted?.account ? (
+        <Suspense fallback={null}>
+          <NewsByEmailCard />
+        </Suspense>
+      ) : null}
 
       {hosted || isRemote ? null : <PairDeviceCard />}
 

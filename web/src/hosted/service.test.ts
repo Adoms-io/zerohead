@@ -9,7 +9,17 @@ vi.mock("./device", async (original) => ({
   },
 }));
 
-import { forgetDevice, getAccount, signIn, signOut, signUp } from "./service";
+import {
+  confirmMarketing,
+  forgetDevice,
+  getAccount,
+  getMarketing,
+  resendMarketingConfirmation,
+  setMarketing,
+  signIn,
+  signOut,
+  signUp,
+} from "./service";
 
 function respond(status: number, body: unknown) {
   return vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -41,6 +51,35 @@ describe("the account calls", () => {
     // The session lives in the service's cookie: this code never has it, so it cannot keep it.
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it("a sign-up says it wants email only when the box was ticked", async () => {
+    const spy = respond(200, { token: "t" });
+    await signUp("Ann", "a@b.co", "pw-12345678", false);
+    await signUp("Ann", "a@b.co", "pw-12345678", true);
+    expect(JSON.parse(spy.mock.calls[0]![1]!.body as string)).not.toHaveProperty("marketing_opt_in");
+    expect(JSON.parse(spy.mock.calls[1]![1]!.body as string)).toMatchObject({ marketing_opt_in: true });
+  });
+
+  it("the choice about email is read and changed on the account's own routes", async () => {
+    const marketing = { status: "pending", changed_at: 5, can_send: true };
+    // One answer for each call: a body can be read once.
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({ marketing, confirmation: "sent", result: "confirmed" }));
+    expect(await getMarketing()).toEqual(marketing);
+    expect(await setMarketing(true)).toEqual({ marketing, confirmation: "sent" });
+    expect(await resendMarketingConfirmation()).toEqual({ marketing, confirmation: "sent" });
+    // The link's token is its own proof: the call needs no session, and says only the token.
+    expect(await confirmMarketing("tok")).toBe("confirmed");
+    expect(spy.mock.calls.map(([url, init]) => `${init?.method} ${String(url)}`)).toEqual([
+      "GET /v1/me/marketing",
+      "PUT /v1/me/marketing",
+      "POST /v1/me/marketing/resend",
+      "POST /v1/marketing/confirm",
+    ]);
+    expect(JSON.parse(spy.mock.calls[1]![1]!.body as string)).toEqual({ opt_in: true });
+    expect(JSON.parse(spy.mock.calls[3]![1]!.body as string)).toEqual({ token: "tok" });
   });
 
   it("reads the service's two error shapes", async () => {

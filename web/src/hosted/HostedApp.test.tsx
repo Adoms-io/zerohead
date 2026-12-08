@@ -146,6 +146,20 @@ afterEach(() => {
 });
 
 describe("the hosted app", () => {
+  it("opens a confirmation link on its own screen, takes the token out of the address, and asks for no session", async () => {
+    const token = ["made", "up", "link", "token"].join("-");
+    window.history.replaceState(null, "", `/confirm-email#t=${token}`);
+    world.failAccount = true;
+    mountApp();
+    expect(screen.getByRole("heading", { name: "Email me news about zerohead?" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Yes, email me news" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("");
+    expect(window.location.pathname).toBe("/confirm-email");
+    // Nothing was confirmed by opening it, and the account was never asked for.
+    expect(screen.queryByText("Cannot reach the service")).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Sign in" })).toBeNull();
+  });
+
   it("starts at sign in when there is no account session", async () => {
     mountApp();
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();

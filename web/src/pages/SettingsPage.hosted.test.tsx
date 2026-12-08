@@ -10,7 +10,9 @@ afterEach(() => {
 
 describe("Settings through Connect", () => {
   it("shows the hosted session, the Remote access screen, and no local pairing or HTTP health call", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({ marketing: { status: "off", changed_at: null, can_send: true } }));
     const view = mountHosted(<SettingsPage />);
     await view.open();
     expect(await screen.findByText("Studio Mac through https://connect.test")).toBeInTheDocument();
@@ -19,7 +21,32 @@ describe("Settings through Connect", () => {
     expect(await screen.findByTestId("relay-state")).toHaveTextContent("Online");
     expect(screen.queryByText(/zerohead pair/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Sign out locally/ })).toBeNull();
-    // `/api/health` is plain HTTP: nothing about the computer may be asked that way.
+    // `/api/health` is plain HTTP: nothing about the computer may be asked that way. The one
+    // request is to the service, about the account's own choice.
+    await screen.findByTestId("news-by-email");
+    expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual(["/v1/me/marketing"]);
+  });
+
+  it("shows News by email to a signed-in account, with the choice the service holds", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ marketing: { status: "pending", changed_at: 5, can_send: true } }),
+    );
+    const view = mountHosted(<SettingsPage />);
+    await view.open();
+    const card = await screen.findByTestId("news-by-email");
+    expect(await within(card).findByRole("checkbox", { name: "Email me news about zerohead" })).toBeChecked();
+    expect(within(card).getByText("Check your email to confirm.")).toBeInTheDocument();
+  });
+
+  it("shows no News by email to a device paired with a code, and asks the service nothing", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const view = mountHosted(<SettingsPage />, { session: { account: null } });
+    await view.open();
+    expect(await screen.findByText(/Paired with a code/)).toBeInTheDocument();
+    // Long enough for a card that is loaded apart to have come.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.queryByTestId("news-by-email")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Email me news about zerohead" })).toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
