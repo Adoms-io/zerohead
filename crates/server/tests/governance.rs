@@ -514,8 +514,11 @@ async fn spend_and_ask_approval_scenarios_drive_the_real_agent() {
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, client.event()).await {
-            Ok(event) => assert_ne!(
-                event["event"], "run.started",
+            // The run that asked publishes `run.started` from its own thread once the agent's
+            // process is up, so on a slow machine it can arrive after `approval.requested`.
+            // Only a different run would be a new wakeup.
+            Ok(event) => assert!(
+                event["event"] != "run.started" || event["data"]["run"]["id"] == approval["run_id"],
                 "a paused agent is not woken into another run: {event}"
             ),
             Err(_) => break,
