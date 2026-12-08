@@ -195,6 +195,17 @@ impl Service {
         imp::stop_helper(self)
     }
 
+    /// Removes the update helper's registration once it is done; the helper calls it last. On
+    /// Windows that deletes its scheduled task `\zerohead\<name>-update` (the process that runs it
+    /// goes on). Nothing elsewhere: a transient unit is collected when it ends, and a launchd job
+    /// that ended is unloaded by the next update and by `service uninstall`.
+    pub fn forget_helper(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        return task::forget_helper(self);
+        #[cfg(not(windows))]
+        Ok(())
+    }
+
     /// Whether this user's services keep running after their last session ends (systemd's
     /// "linger"). `None` when it cannot be told, and on macOS and Windows, where a user's
     /// services run while they are logged in. Only read, never changed.

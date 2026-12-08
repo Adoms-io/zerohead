@@ -188,7 +188,10 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
             println!("zerohead cannot run as a background service here: {reason}.");
             println!("Start it yourself whenever you want to use it, and keep that terminal open:");
             println!();
-            println!("  {} serve", program.display());
+            println!(
+                "  {} serve",
+                zerohead_runner::platform::plain_path(program.clone()).display()
+            );
             println!();
             println!("It prints its address and a link to pair your browser.");
             if System::THIS != System::Windows {
@@ -287,7 +290,7 @@ impl System {
     pub fn log_words(self, service: &Service, home: &Path) -> String {
         match self {
             System::Linux => format!("`journalctl --user -u {}`", service.name),
-            System::MacOs | System::Windows => service.log_file(home).display().to_string(),
+            System::MacOs | System::Windows => self.shown(&service.log_file(home)),
         }
     }
 
@@ -295,7 +298,29 @@ impl System {
     pub fn helper_log_words(self, service: &Service, home: &Path) -> String {
         match self {
             System::Linux => format!("`journalctl --user -u {}-update`", service.name),
-            System::MacOs | System::Windows => service.helper_log_file(home).display().to_string(),
+            System::MacOs | System::Windows => self.shown(&service.helper_log_file(home)),
+        }
+    }
+
+    /// A path as the owner reads it: on Windows a verbatim drive path (`\\?\C:\...`) in its
+    /// plain form.
+    fn shown(self, path: &Path) -> String {
+        let text = path.display().to_string();
+        match self {
+            System::Windows => zerohead_runner::platform::strip_verbatim(&text)
+                .unwrap_or(&text)
+                .to_owned(),
+            System::Linux | System::MacOs => text,
+        }
+    }
+
+    /// A path as one word of a command typed in this system's shell: in single quotes, a quote
+    /// inside written as `'\''` for a POSIX shell and `''` for PowerShell.
+    fn quoted(self, path: &Path) -> String {
+        let text = self.shown(path);
+        match self {
+            System::Windows => format!("'{}'", text.replace('\'', "''")),
+            System::Linux | System::MacOs => format!("'{}'", text.replace('\'', r"'\''")),
         }
     }
 }
@@ -333,14 +358,17 @@ fn commands(
                 service.launchd_label()
             ),
             format!("launchctl kickstart -k {label}"),
-            format!("tail -f {}", log.display()),
+            format!("tail -f {}", system.quoted(&log)),
             format!("launchctl disable {label}"),
         ),
         System::Windows => (
             format!("schtasks /End /TN {task}"),
             format!("schtasks /Run /TN {task}"),
             format!("schtasks /End /TN {task}; schtasks /Run /TN {task}"),
-            format!("Get-Content -Wait -Tail 50 {}", log.display()),
+            format!(
+                "Get-Content -Wait -Tail 50 -LiteralPath {}",
+                system.quoted(&log)
+            ),
             format!("schtasks /Change /TN {task} /Disable"),
         ),
     };
@@ -677,6 +705,45 @@ mod tests {
         let test = commands_on(System::Windows, "zerohead-test", true, None, None);
         assert!(test.contains(r"schtasks /End /TN \zerohead\zerohead-test"));
         assert!(!test.contains("/Disable"));
+    }
+
+    /// A log path holds spaces on every Mac (`Application Support`) and often on Windows, and may
+    /// hold a quote: the printed command quotes it for its shell. A verbatim Windows path is
+    /// printed in its plain form.
+    #[test]
+    fn the_log_command_quotes_its_path_for_the_shell_it_is_typed_in() {
+        let service = Service::new("zerohead", false).unwrap();
+        let mac = commands(
+            System::MacOs,
+            &service,
+            Path::new("/Users/o'neil/Library/Application Support/zerohead"),
+            None,
+            None,
+        );
+        assert!(
+            mac.contains(
+                r"tail -f '/Users/o'\''neil/Library/Application Support/zerohead/logs/zerohead.log'"
+            ),
+            "{mac}"
+        );
+        let windows = commands(
+            System::Windows,
+            &service,
+            Path::new(r"\\?\C:\Users\O'Brien & Co\AppData\Local\zerohead"),
+            None,
+            None,
+        );
+        assert!(
+            windows.contains(
+                r"Get-Content -Wait -Tail 50 -LiteralPath 'C:\Users\O''Brien & Co\AppData\Local\zerohead/logs/zerohead.log'"
+            ) || windows.contains(
+                r"Get-Content -Wait -Tail 50 -LiteralPath 'C:\Users\O''Brien & Co\AppData\Local\zerohead\logs\zerohead.log'"
+            ),
+            "{windows}"
+        );
+        assert!(!windows.contains(r"\\?\"), "{windows}");
+        let words = System::Windows.log_words(&service, Path::new(r"\\?\C:\Users\A B\zerohead"));
+        assert!(words.starts_with(r"C:\Users\A B\zerohead"), "{words}");
     }
 
     #[test]

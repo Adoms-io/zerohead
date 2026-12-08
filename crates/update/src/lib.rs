@@ -656,28 +656,33 @@ fn unpack(archive: &Path, kind: Kind, inside: &str, to: &Path, max: u64) -> Resu
     }
 }
 
-/// Writes one entry's bytes to `to`, at most `max` of them.
+/// Writes one entry's bytes to `to`, at most `max` of them. On any failure nothing is left at
+/// `to`.
 fn copy_out(mut entry: impl Read, to: &Path, max: u64) -> Result<(), Unpack> {
     let mut out = File::create(to).map_err(Unpack::Disk)?;
     // A read error comes from the signed content (`Bad`); a write error is the disk's
     // (`Disk`, tried again), so a full disk never skips a good release.
     let mut chunk = vec![0u8; 64 * 1024];
     let mut copied = 0u64;
-    loop {
-        let n = entry.read(&mut chunk).map_err(|_| Unpack::Bad)?;
-        if n == 0 {
-            break;
-        }
+    let written = loop {
+        let n = match entry.read(&mut chunk) {
+            Ok(0) => break out.sync_all().map_err(Unpack::Disk),
+            Ok(n) => n,
+            Err(_) => break Err(Unpack::Bad),
+        };
         copied += n as u64;
         if copied > max {
-            drop(out);
-            let _ = fs::remove_file(to);
-            return Err(Unpack::Bad);
+            break Err(Unpack::Bad);
         }
-        out.write_all(&chunk[..n]).map_err(Unpack::Disk)?;
-    }
-    out.sync_all().map_err(Unpack::Disk)?;
+        if let Err(error) = out.write_all(&chunk[..n]) {
+            break Err(Unpack::Disk(error));
+        }
+    };
     drop(out);
+    if let Err(error) = written {
+        let _ = fs::remove_file(to);
+        return Err(error);
+    }
     make_executable(to).map_err(Unpack::Disk)
 }
 
@@ -837,6 +842,29 @@ mod zip_tests {
     fn a_program_over_the_limit_is_refused() {
         let (result, _) = unpacked(&[Entry::File(INSIDE, &[7u8; 4096])], 1024);
         assert!(matches!(result, Err(Unpack::Bad)));
+    }
+
+    /// A zip whose headers say the program is small, while its data unpacks to more than the
+    /// limit, is stopped by the count of bytes written, and nothing of it is left.
+    #[test]
+    fn a_program_whose_header_says_less_than_it_holds_is_stopped_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        zip_of(&archive, &[Entry::File(INSIDE, &[7u8; 4096])]);
+        let mut bytes = fs::read(&archive).unwrap();
+        // The uncompressed size: offset 22 of the local header, 24 of the central one.
+        for (signature, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let start = bytes
+                .windows(4)
+                .position(|window| window == signature)
+                .unwrap();
+            bytes[start + at..start + at + 4].copy_from_slice(&16u32.to_le_bytes());
+        }
+        fs::write(&archive, &bytes).unwrap();
+        let to = dir.path().join("out");
+        let result = unpack(&archive, Kind::Zip, INSIDE, &to, 1024);
+        assert!(matches!(result, Err(Unpack::Bad)), "{:?}", result.ok());
+        assert!(!to.exists(), "a partial program is removed");
     }
 
     #[test]

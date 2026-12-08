@@ -117,18 +117,21 @@ pub(crate) fn save(home: &Path, remotes: &[StoredRemote]) -> std::io::Result<()>
         path: temporary.clone(),
         finished: false,
     };
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
-    // Windows: this user alone, before the secrets are written (`TemporaryFile` removes it on
-    // failure).
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?
+    };
+    // Windows: created with an access list for this user alone, before the secrets are written
+    // (`TemporaryFile` removes it on failure).
     #[cfg(windows)]
-    zerohead_runner::platform::private::make_private(&temporary)?;
+    let mut file = zerohead_runner::platform::private::create_private(&temporary)?;
     let json = Zeroizing::new(
         serde_json::to_vec_pretty(&File {
             remotes: remotes.to_vec(),

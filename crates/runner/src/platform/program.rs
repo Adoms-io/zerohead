@@ -5,8 +5,10 @@
 //! program: the rename is atomic, and a running program keeps running from its old file.
 //!
 //! Windows cannot replace or delete a file that a process runs, and a hard link is that same
-//! file. It can rename one. So there the running program is renamed to the previous file, and the
-//! new one (or a copy, for the update helper) takes its name.
+//! file. It can rename one. So there `zerohead update` renames the program (the command itself)
+//! to the previous file and the new one takes its name; for the update helper the server copies
+//! the program to the previous file and keeps running from the program, which the helper replaces
+//! once it has stopped the server.
 
 use std::io;
 use std::path::Path;
@@ -44,9 +46,9 @@ pub fn swap(program: &Path, new: &Path, previous: &Path) -> Result<(), SwapError
 }
 
 /// Keeps `program` as `previous` (replacing an older one) and leaves `program` in place, for the
-/// update helper to run `previous` while `program` is replaced. On Windows the running file is
-/// renamed to `previous` and a copy takes its name, so the file the helper runs is never the one
-/// the swap replaces.
+/// update helper to run `previous` while `program` is replaced. On Windows `previous` is a copy,
+/// so the file the server runs stays `program` and the file the helper runs is never the one the
+/// swap replaces.
 pub fn keep_previous(program: &Path, previous: &Path) -> io::Result<()> {
     remove_previous(previous)?;
     #[cfg(windows)]
@@ -88,27 +90,19 @@ fn swap_by_rename(program: &Path, new: &Path, previous: &Path) -> io::Result<()>
     Ok(())
 }
 
-/// Windows' keeping: a copy is made beside the program first, then the program (which the
-/// server runs) is renamed to `previous` and the copy takes its name. When anything fails the
-/// program is left as it was.
+/// Windows' keeping: the program is copied to a temporary name beside it, which is then renamed
+/// to `previous`. The running program is never moved, so a helper that never starts (or that the
+/// server gives up on) leaves `previous` free to be removed by the next update. When anything
+/// fails nothing but the temporary copy was made, and it is removed.
 #[cfg(any(windows, test))]
 fn keep_by_copy(program: &Path, previous: &Path) -> io::Result<()> {
     let copy = program.with_file_name(".zerohead.copy");
     let _ = std::fs::remove_file(&copy);
-    if let Err(error) = std::fs::copy(program, &copy) {
+    let kept = std::fs::copy(program, &copy).and_then(|_| std::fs::rename(&copy, previous));
+    if kept.is_err() {
         let _ = std::fs::remove_file(&copy);
-        return Err(error);
     }
-    if let Err(error) = std::fs::rename(program, previous) {
-        let _ = std::fs::remove_file(&copy);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&copy, program) {
-        let _ = std::fs::rename(previous, program);
-        let _ = std::fs::remove_file(&copy);
-        return Err(error);
-    }
-    Ok(())
+    kept
 }
 
 #[cfg(test)]
@@ -161,8 +155,12 @@ mod tests {
         assert_eq!(names(dir.path()), ["zerohead.exe"]);
     }
 
+    /// The server runs the program while it is kept: on Windows a running file cannot be deleted,
+    /// so the running file must stay the program and the copy become the previous one. Otherwise
+    /// a helper that never started would leave the previous file locked to the server, and every
+    /// later update would fail to remove it.
     #[test]
-    fn the_windows_keeping_leaves_the_running_file_as_previous_and_a_copy_in_place() {
+    fn the_windows_keeping_leaves_the_running_file_in_place_and_a_copy_as_previous() {
         let dir = tempfile::tempdir().unwrap();
         let (program, previous) = (
             dir.path().join("zerohead.exe"),
@@ -183,11 +181,16 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            // The file that ran is the previous one now; the program's name is a new file.
+            // The file that runs keeps the program's name; the previous one is a new file.
             use std::os::unix::fs::MetadataExt;
-            assert_eq!(std::fs::metadata(&previous).unwrap().ino(), inode);
-            assert_ne!(std::fs::metadata(&program).unwrap().ino(), inode);
+            assert_eq!(std::fs::metadata(&program).unwrap().ino(), inode);
+            assert_ne!(std::fs::metadata(&previous).unwrap().ino(), inode);
         }
+        // An older previous file is replaced the same way.
+        std::fs::write(&previous, "older").unwrap();
+        std::fs::remove_file(&previous).unwrap();
+        keep_by_copy(&program, &previous).unwrap();
+        assert_eq!(read(&previous), "old");
     }
 
     #[test]

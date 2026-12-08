@@ -28,7 +28,13 @@ which = "8"
 # (`platform::service`), and the user-only access list of files that hold keys
 # (`platform::private`). Already in the tree through tokio; these add only bindings.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [features]
 # Switched on only when tests are built (the dev-dependencies below, resolver 3): the Cursor

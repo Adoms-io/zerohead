@@ -767,7 +767,7 @@ impl Updates {
 }
 
 /// Keeps the program as the previous file (replacing an older one; a hard link on macOS and
-/// Linux, the running file renamed and a copy in its place on Windows) and starts the helper.
+/// Linux, a copy on Windows, where the running file keeps its name) and starts the helper.
 fn start_the_helper(
     unit: &dyn Unit,
     program: &Path,

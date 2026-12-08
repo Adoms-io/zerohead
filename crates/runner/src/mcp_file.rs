@@ -5,8 +5,9 @@
 //! current user before the secret is written, and removed when this value is dropped.
 //!
 //! On Unix, `tempfile` creates the directory at mode `0700` and the file at mode `0600`.
-//! On Windows, both live in the per-user temporary directory. Nothing is written and then
-//! locked afterwards, and `icacls` is not used.
+//! On Windows, both live in the per-user temporary directory, and the directory is given an access
+//! list for this user alone while it is still empty (`platform::private::make_private`), which
+//! the file made in it inherits. Nothing is written and then locked afterwards.
 
 use std::io::{self, Write};
 use std::path::Path;

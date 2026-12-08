@@ -86,9 +86,13 @@ impl SecretKey {
             Err(error) => return Err(error.into()),
         }
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let mut file = tempfile::NamedTempFile::new_in(folder.unwrap_or(Path::new(".")))?;
+        let folder = folder.unwrap_or(Path::new("."));
+        #[cfg(not(windows))]
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        // Windows: created with an access list for this user alone, before the key is written.
         #[cfg(windows)]
-        zerohead_runner::platform::private::make_private(file.path())?;
+        let mut file = tempfile::Builder::new()
+            .make_in(folder, zerohead_runner::platform::private::create_private)?;
         let key = Self::generate();
         file.write_all(key.encode().as_bytes())?;
         file.as_file().sync_all()?;

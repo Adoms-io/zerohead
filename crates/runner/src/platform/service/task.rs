@@ -129,10 +129,15 @@ pub(super) fn split_args(line: &str) -> Vec<String> {
     }
 }
 
+/// A word of the task as text, a verbatim drive path (`\\?\C:\...`, what `canonicalize` gives on
+/// Windows) in its plain form.
 fn text(word: &std::ffi::OsStr) -> io::Result<String> {
-    word.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("a path or argument of the service is not Unicode"))
+    let word = word
+        .to_str()
+        .ok_or_else(|| invalid("a path or argument of the service is not Unicode"))?;
+    Ok(crate::platform::strip_verbatim(word)
+        .unwrap_or(word)
+        .to_owned())
 }
 
 fn escape(word: &str) -> String {
@@ -213,6 +218,13 @@ fn xml(
         .iter()
         .map(|arg| quote_arg(arg))
         .collect::<io::Result<Vec<_>>>()?;
+    let arguments = words.join(" ");
+    // Two arguments with one `%` each are a `%...%` span once they are joined.
+    if arguments.matches('%').count() > 1 {
+        return Err(invalid(
+            "the service's arguments hold more than one '%', which the Task Scheduler would read as a variable",
+        ));
+    }
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -254,7 +266,7 @@ fn xml(
 "#,
         user = escape(user),
         program = escape(program),
-        arguments = escape(&words.join(" ")),
+        arguments = escape(&arguments),
     ))
 }
 
@@ -348,13 +360,29 @@ pub(super) fn listening_pids(netstat: &str, port: u16) -> Vec<u32> {
         .collect()
 }
 
-/// Whether a process's command line is this service's server: `serve` with this service's
-/// hidden name.
+/// Whether a process's command line is this service's server: the program `zerohead`, with
+/// `serve` and this service's hidden name.
 pub(super) fn is_service_process(service: &Service, cmd: &[String]) -> bool {
-    cmd.iter().any(|word| word == "serve")
+    let program = cmd
+        .first()
+        .and_then(|first| first.rsplit(['\\', '/']).next())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (program == "zerohead.exe" || program == "zerohead")
+        && cmd.iter().any(|word| word == "serve")
         && cmd
             .windows(2)
             .any(|pair| pair[0] == "--service-name" && pair[1] == service.name)
+}
+
+/// Whether `sc.exe query Schedule` says the Task Scheduler service runs: its `STATE` line holds
+/// the number 4 (`SERVICE_RUNNING`), whatever word follows it in the owner's language.
+pub(super) fn scheduler_runs(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.trim() == "STATE" && value.split_whitespace().next() == Some("4")
+        })
+    })
 }
 
 /// This user's SID from `whoami /user /fo csv /nh` (`"domain\user","S-1-5-…"`): the one field
@@ -383,7 +411,7 @@ mod system {
     use super::super::{HelperCommand, Installed, Service, ServiceCommand, ServiceState};
     use super::{
         decode_output, helper_xml, installed_words, is_service_process, listening_pids, parse_task,
-        task_name, task_xml, utf16_with_bom,
+        scheduler_runs, task_name, task_xml, utf16_with_bom,
     };
 
     /// No console window for the commands this code runs.
@@ -427,6 +455,15 @@ mod system {
         let sid = super::sid_from_whoami(&decode_output(&output.stdout))
             .ok_or_else(|| io::Error::other("could not tell which user this is (whoami /user)"))?;
         Ok(SID.get_or_init(|| sid).clone())
+    }
+
+    /// `Err` with a sentence when the Task Scheduler service does not run (or cannot be asked).
+    fn manager() -> Result<(), String> {
+        match run("sc.exe", &["query", "Schedule"]) {
+            Ok(output) if scheduler_runs(&decode_output(&output.stdout)) => Ok(()),
+            Ok(_) => Err("the Task Scheduler service is not running".to_owned()),
+            Err(error) => Err(format!("the Task Scheduler could not be asked ({error})")),
+        }
     }
 
     /// Whether the task exists. `Err` only when `schtasks` cannot be started.
@@ -501,10 +538,8 @@ mod system {
         service: &Service,
         command: &ServiceCommand,
     ) -> io::Result<Installed> {
-        if let Err(error) = schtasks(&["/?"]) {
-            return Ok(Installed::NoManager {
-                reason: format!("the Task Scheduler could not be asked ({error})"),
-            });
+        if let Err(reason) = manager() {
+            return Ok(Installed::NoManager { reason });
         }
         let name = task_name(service);
         let xml = task_xml(service, command, &user_sid()?)?;
@@ -565,7 +600,14 @@ mod system {
             }
         };
         if !output.status.success() {
-            return Ok(ServiceState::NotInstalled);
+            // Not there, unless the Task Scheduler itself did not answer.
+            return Ok(match manager() {
+                Ok(()) => ServiceState::NotInstalled,
+                Err(reason) => ServiceState::NoManager {
+                    unit: PathBuf::from(name),
+                    reason,
+                },
+            });
         }
         // Only `<Enabled>` is read from this answer: it is ASCII in any code page.
         let enabled = parse_task(&decode_output(&output.stdout)).is_ok_and(|def| def.enabled);
@@ -631,11 +673,14 @@ mod system {
     }
 
     pub(in super::super) fn stop(service: &Service) -> io::Result<()> {
-        if main_pid(service)? == 0 {
+        let name = task_name(service);
+        if !exists(&name)? {
             return Ok(());
         }
-        // Ends the task's processes (agents' included), then waits until they are gone.
-        let _ = schtasks(&["/End", "/TN", &task_name(service)]);
+        // Ends the task's processes (agents' included), then waits until they are gone. Asked
+        // even when no process runs (it then succeeds, tried on Windows 11), and its answer is
+        // checked rather than waited out.
+        schtasks_ok(&["/End", "/TN", &name])?;
         wait_until_stopped(service)
     }
 
@@ -663,9 +708,14 @@ mod system {
             let _ = schtasks(&["/End", "/TN", &name]);
         }
         create(&name, &xml)?;
-        schtasks_ok(&["/Run", "/TN", &name])
+        let started = schtasks_ok(&["/Run", "/TN", &name]);
+        if started.is_err() {
+            let _ = schtasks(&["/Delete", "/TN", &name, "/F"]);
+        }
+        started
     }
 
+    /// Ends the helper's task and deletes it: the server gave up on it.
     pub(in super::super) fn stop_helper(service: &Service) -> io::Result<()> {
         let name = helper_task(service);
         if !exists(&name)? {
@@ -673,7 +723,18 @@ mod system {
         }
         // `/End` ends the task's processes, and succeeds on a task that is not running (tried on
         // Windows 11).
-        schtasks_ok(&["/End", "/TN", &name])
+        schtasks_ok(&["/End", "/TN", &name])?;
+        schtasks_ok(&["/Delete", "/TN", &name, "/F"])
+    }
+
+    /// Deletes the helper's task without ending it: the helper itself calls this last, and a
+    /// task's process outlives the deletion of its task (tried on Windows 11).
+    pub(crate) fn forget_helper(service: &Service) -> io::Result<()> {
+        let name = helper_task(service);
+        if !exists(&name)? {
+            return Ok(());
+        }
+        schtasks_ok(&["/Delete", "/TN", &name, "/F"])
     }
 
     pub(in super::super) fn lingers() -> Option<bool> {
@@ -905,6 +966,75 @@ mod tests {
         );
     }
 
+    /// `std::fs::canonicalize` gives a verbatim path on Windows; the task gets the plain form in
+    /// its command and its arguments, and a network path is kept as it is.
+    #[test]
+    fn a_verbatim_path_reaches_the_task_in_its_plain_form() {
+        let service = Service::new("zerohead", false).unwrap();
+        let mut verbatim = command(&["--home", r"\\?\C:\Users\A B\data", "serve"]);
+        verbatim.program = PathBuf::from(r"\\?\C:\Users\A B\zerohead.exe");
+        let xml = task_xml(&service, &verbatim, USER).unwrap();
+        assert!(
+            xml.contains(r"<Command>C:\Users\A B\zerohead.exe</Command>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<Arguments>--home "C:\Users\A B\data" serve"#),
+            "{xml}"
+        );
+        let helper = helper_xml(
+            &HelperCommand {
+                program: PathBuf::from(r"\\?\C:\P\.zerohead.previous.exe"),
+                args: ["--home", r"\\?\UNC\server\share\d"]
+                    .map(OsString::from)
+                    .to_vec(),
+                env: vec![],
+                log: None,
+            },
+            USER,
+        )
+        .unwrap();
+        assert!(
+            helper.contains(r"<Command>C:\P\.zerohead.previous.exe</Command>"),
+            "{helper}"
+        );
+        assert!(
+            helper.contains(r"<Arguments>--home \\?\UNC\server\share\d</Arguments>"),
+            "{helper}"
+        );
+    }
+
+    /// Two arguments with one `%` each would make a `%...%` span once joined in `<Arguments>`,
+    /// which the Task Scheduler expands; and the program's path may hold no `%`, quote or control
+    /// character at all.
+    #[test]
+    fn a_percent_span_across_arguments_and_an_odd_program_path_are_refused() {
+        let service = Service::new("zerohead", false).unwrap();
+        let error = task_xml(&service, &command(&["--home", "a%", "PATH%"]), USER).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(task_xml(&service, &command(&["--home", "100%"]), USER).is_ok());
+        for bad in [
+            r"C:\100%\zerohead.exe",
+            r#"C:\a"b\zerohead.exe"#,
+            "C:\\a\nb.exe",
+        ] {
+            let mut odd = command(&["serve"]);
+            odd.program = PathBuf::from(bad);
+            let error = task_xml(&service, &odd, USER).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn whether_the_task_scheduler_runs_is_read_from_its_state_number() {
+        let running = "\r\nSERVICE_NAME: Schedule \r\n        TYPE               : 20  WIN32_SHARE_PROCESS  \r\n        STATE              : 4  RUNNING \r\n        WIN32_EXIT_CODE    : 0  (0x0)\r\n";
+        assert!(scheduler_runs(running));
+        let stopped = "        TYPE               : 20  WIN32_SHARE_PROCESS\r\n        STATE              : 1  STOPPED\r\n        WIN32_EXIT_CODE    : 4  (0x4)\r\n";
+        assert!(!scheduler_runs(stopped));
+        assert!(!scheduler_runs("[SC] OpenService FAILED 5:\r\n"));
+        assert!(!scheduler_runs("        STATE              : 40  ODD\r\n"));
+    }
+
     #[test]
     fn a_disabled_task_is_read_as_disabled() {
         let service = Service::new("zerohead", false).unwrap();
@@ -990,5 +1120,20 @@ Active Connections
             &service,
             &words(&["zerohead.exe", "serve"])
         ));
+        // The program itself is zerohead, wherever it is and however Windows spells it.
+        assert!(is_service_process(
+            &service,
+            &words(&[
+                r"C:\Users\A B\Programs\zerohead\ZEROHEAD.EXE",
+                "serve",
+                "--service-name",
+                "zerohead"
+            ])
+        ));
+        assert!(!is_service_process(
+            &service,
+            &words(&["other.exe", "serve", "--service-name", "zerohead"])
+        ));
+        assert!(!is_service_process(&service, &[]));
     }
 }

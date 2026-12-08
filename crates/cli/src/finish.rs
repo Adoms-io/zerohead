@@ -383,7 +383,8 @@ impl Machine for SystemMachine {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// Unix: the stand-in programs are shell scripts (`#!/bin/sh`).
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;

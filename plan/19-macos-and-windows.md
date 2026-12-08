@@ -9,9 +9,11 @@ service, and the same signed updates.
 > the owner installs on the Mac after the release, and the Windows PC is tried from WSL (§7); agents
 > on a Windows install run natively without a sandbox, and a WSL install is the Linux one (§6).
 > Milestones 1–3 have not run on a real Mac or a real Windows install: they are linted for both
-> from Linux (`scripts/cross-lint.sh`), and on the owner's PC only the task's XML and `schtasks`
-> commands were tried, under `zerohead-test-` names that were deleted after. §10 has what was
-> decided while building.
+> from Linux (`scripts/cross-lint.sh`), and on the owner's PC only the task's XML, `schtasks`
+> commands and the key files' Win32 calls (from PowerShell) were tried, under `zerohead-test-`
+> names that were deleted after. A fix round after review (2026-12-09) keeps the running program in
+> place on Windows, sets key files' access lists without ever widening them, gives tasks plain
+> paths, deletes the helper's task, and more. §10 has what was decided while building.
 
 ## 1. What there is today
 
@@ -153,46 +155,67 @@ and `crates/cli/src/`. Decisions made while building it:
   from a shell without administrator rights; the `\zerohead\` folder is made by the first task
   and removed at uninstall when it is empty.
 - **The task names the service by arguments.** A task has no environment of its own, so the task
-  runs `serve … --service-name <name>` (and `--service-runtime` for a test task), hidden arguments
-  that `serve` also reads from `ZEROHEAD_SERVICE_NAME` and `ZEROHEAD_SERVICE_RUNTIME` on the other
-  systems. `service install` reads the task back without them, so its settings are kept as on Linux.
+  runs `serve … --service-name <name>` (and `--service-runtime` for a test task), hidden arguments.
+  On Linux and macOS `serve` reads `ZEROHEAD_SERVICE_NAME` and `ZEROHEAD_SERVICE_RUNTIME` instead,
+  as before. Only a name on the command line makes `serve` write its own log and let go of the
+  console, so a terminal that kept the variable from a test is left alone (fix round). `service
+  install` reads the task back without them, so its settings are kept as on Linux.
 - **The task is read back with PowerShell's `Export-ScheduledTask`**, as UTF-8 written in hex:
   `schtasks /Query /XML` writes the console's code page and loses a name like `Zoë` in a path.
-- **A second `%` in an argument is refused:** the Task Scheduler expands `%NAME%` in a task's
-  arguments (tried on the owner's PC). A program path with `%`, `"` or a control character is
+- **A second `%` in the arguments is refused,** in one argument or across them once joined: the
+  Task Scheduler expands `%NAME%` in a task's arguments (tried on the owner's PC). A program path with `%`, `"` or a control character is
   refused too. Arguments are quoted the way `CommandLineToArgvW` reads them.
 - **Windows' update helper is a task of its own** (`\zerohead\<name>-update`), not a detached
   process: a task's processes are in a job that forbids breakaway, and `/End` ends every process in
   it (both tried). `/End` on a task that is not running succeeds, so stopping the helper needs no
-  other check.
+  other check. The helper deletes its own task last, whatever happened (a task's process outlives
+  the deletion of its task, tried); a server that gives up on it ends and deletes it; a task that
+  would not start is deleted. `service uninstall` on macOS also unloads the helper's ended job.
 - **The task's settings:** at log-on (none for a test task), `InteractiveToken`, `LeastPrivilege`,
   a second start ignored while one runs, batteries allowed, no time limit, priority 5 (normal; the
   default 7 is below normal), restarted on failure every minute up to five times. Windows uses the
   user's own `PATH`, so no `PATH` is written into the task.
 - **No console window on Windows:** `serve` and the helper, when started by a task, send their
-  output to the log (moved to `.log.old` past 10 MB) and let go of the console (`FreeConsole`), the
-  one `unsafe` function outside tests, kept to those two calls. On macOS launchd writes the log.
+  output to the log (moved to `.log.old` past 10 MB) and let go of the console (`FreeConsole`), one
+  `unsafe` function kept to those two calls. On macOS launchd writes the log.
   Log lines carry no colour codes when the output is not a terminal.
 - **macOS:** `stop` is `launchctl bootout` (waiting up to 90 seconds until `print` no longer knows
   the job), because a `KeepAlive` job that is only killed comes back; install writes the plist
   atomically, boots out the old job and bootstraps the new one. A test LaunchAgent's plist carries the
-  `HOME` it was installed under. `main_pid` and the running state come from `launchctl print`,
+  `HOME` it was installed under, and so does its update helper's. Install and status ask `launchctl
+  print gui/<uid>` first: without a desktop session (signed in over SSH only) nothing is written and
+  the owner is told to start `zerohead serve` themselves. `main_pid` and the running state come from `launchctl print`,
   reading only the job's own lines; `listens_on` asks `lsof` for that one process.
-- **Windows' process checks** use `sysinfo` (the process whose command line is this service's
-  `serve`, the earliest if there are two) and `netstat -ano`, matched only on numbers and addresses,
-  never on words a language could change.
+- **Windows' process checks** use `sysinfo` (the process whose program is `zerohead.exe` and whose
+  command line is this service's `serve`, the earliest if there are two) and `netstat -ano`, matched
+  only on numbers and addresses, never on words a language could change. Whether the Task Scheduler
+  runs is `sc.exe query Schedule`'s state number 4: install says there is no service manager, and
+  status says it did not answer, instead of "not installed". Stopping the task always asks `/End`
+  and checks its answer.
 - **Systemd's words for the state on every system:** `active` while the server's process runs,
   `inactive` when not, so the update command and `ours()` read one vocabulary.
-- **Keys on Windows:** `icacls` (`/reset`, then `/inheritance:r /grant:r *<SID>:F`, with `(OI)(CI)`
-  for a folder) rather than the security API through `windows-sys`: one command, no `unsafe`. Made
-  before a secret is written into a new file, and again each time an existing one is read; a
-  failure refuses the file, as a failed `chmod` does on Unix.
-- **The swap on Windows** is two renames for `zerohead update`, and for the helper a copy beside the
-  program that takes its name while the running file becomes `.zerohead.previous.exe` (`plan/10`
-  §7). The names beside the program carry `.exe` on Windows.
+- **Keys on Windows** (fix round; `icacls /reset` first widened a file back to its folder's list):
+  the security API through `windows-sys` (`platform::private`). The wanted list is the SDDL
+  `D:P(A;;FA;;;<SID>)` (`OICI` for a folder): protected, this user alone, full control. A new key
+  file is created with it (`CreateFileW` with that descriptor, `create_private`), so it is never
+  open to others, not even empty, and keeps it when renamed into place. A file that is read again
+  (`connector.key`, `connect-remotes.json`, `tui-device.json`, and `connect-link.json` on each of
+  the server's half-second reads: two system calls, no process) is compared with the wanted list as
+  Windows writes it back, and only when it differs replaced in one `SetNamedSecurityInfoW` call,
+  which never widens it first, then checked again. The agents' MCP folder is made private while
+  empty. A failure refuses the file, as a failed `chmod` does on Unix. Tried on the owner's PC with
+  the same calls from PowerShell (no Rust there): a file that inherited eight entries came out with
+  this user alone.
+- **The swap on Windows** is two renames for `zerohead update`, and for the helper a copy of the
+  program renamed to `.zerohead.previous.exe`, while the running server keeps its file (fix round:
+  renaming the running file aside locked `.zerohead.previous.exe` to it when the helper did not
+  start; `plan/10` §7). The names beside the program carry `.exe` on Windows. A path that goes into
+  a task or a printed command is in its plain form, never `\\?\C:\...`, which `canonicalize` gives
+  (a task with the plain form of such a path ran on the owner's PC).
 - **`zip` with `deflate-flate2` only**, not `deflate`, which would also bring zopfli for writing.
 - **The words zerohead prints** name each system's own commands (`launchctl`, `schtasks`,
-  `Get-Content -Wait`, the log file instead of `journalctl`). On Windows "Remove" says
+  `Get-Content -Wait -LiteralPath`, the log file instead of `journalctl`), with the log's path quoted
+  for the shell it is typed in. On Windows "Remove" says
   `zerohead service uninstall` and deleting the program's folder, since `install.ps1` is milestone 5's
   and its options are not fixed yet.
 - **`scripts/test-install-macos.sh <program>`** checks the service commands with a test LaunchAgent

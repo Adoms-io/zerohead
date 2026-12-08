@@ -59,14 +59,28 @@ pub(super) fn plist_text(
 }
 
 /// The plist of the update helper: run once when loaded, never kept alive (a job launchd starts
-/// again would run `--finish` again).
-pub(super) fn helper_plist_text(label: &str, command: &HelperCommand) -> io::Result<String> {
-    let env = command
+/// again would run `--finish` again). A test service's helper also gets `home`, the HOME its
+/// plist lives under, as the service itself does.
+pub(super) fn helper_plist_text(
+    service: &Service,
+    command: &HelperCommand,
+    home: Option<&str>,
+) -> io::Result<String> {
+    let mut env = command
         .env
         .iter()
         .map(|(name, value)| Ok((name.clone(), text(value)?)))
         .collect::<io::Result<Vec<_>>>()?;
-    let mut out = head(label, command.program.as_os_str(), &command.args)?;
+    if service.runtime
+        && let Some(home) = home
+    {
+        env.push(("HOME".into(), home.to_owned()));
+    }
+    let mut out = head(
+        &helper_label(service),
+        command.program.as_os_str(),
+        &command.args,
+    )?;
     environment(&mut out, &env)?;
     out.push_str("\t<key>RunAtLoad</key>\n\t<true/>\n");
     if let Some(log) = &command.log {
@@ -280,10 +294,16 @@ mod system {
         launchctl(&["bootstrap", &domain()?, &path]).map(drop)
     }
 
-    /// `Err` with a sentence when launchd cannot be asked.
+    /// `Err` with a sentence when launchd cannot be asked, or when this user has no GUI domain
+    /// to load a LaunchAgent into (signed in only over SSH, say).
     fn manager() -> Result<(), String> {
-        match Command::new("launchctl").arg("version").output() {
-            Ok(_) => Ok(()),
+        let domain =
+            domain().map_err(|error| format!("could not tell which user this is ({error})"))?;
+        match Command::new("launchctl").args(["print", &domain]).output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(_) => Err(format!(
+                "this user has no desktop session ({domain}) for a LaunchAgent to run in; sign in on the Mac itself"
+            )),
             Err(error) => Err(format!("launchctl could not be started: {error}")),
         }
     }
@@ -330,6 +350,8 @@ mod system {
         if manager().is_ok() {
             // Stop it even when the file is gone already.
             bootout(&label(service))?;
+            // The helper of an earlier update stays loaded once it has ended.
+            let _ = bootout(&helper_label(service));
         }
         if !plist.exists() {
             return Ok(None);
@@ -428,7 +450,8 @@ mod system {
         command: &HelperCommand,
     ) -> io::Result<()> {
         let label = helper_label(service);
-        let text = helper_plist_text(&label, command)?;
+        let home = std::env::var("HOME").ok();
+        let text = helper_plist_text(service, command, home.as_deref())?;
         if let Some(log) = &command.log
             && let Some(dir) = log.parent()
         {
@@ -572,13 +595,14 @@ mod tests {
     #[test]
     fn the_helper_runs_once_with_its_settings() {
         let text = helper_plist_text(
-            "app.zerohead.zerohead.update",
+            &Service::new("zerohead", false).unwrap(),
             &HelperCommand {
                 program: PathBuf::from("/Users/a/.local/bin/.zerohead.previous"),
                 args: vec![OsString::from("update"), OsString::from("--finish")],
                 env: vec![("PATH".into(), OsString::from("/usr/bin"))],
                 log: Some(PathBuf::from("/d/logs/zerohead-update.log")),
             },
+            None,
         )
         .unwrap();
         assert!(
@@ -599,6 +623,32 @@ mod tests {
             text.contains("<string>/d/logs/zerohead-update.log</string>"),
             "{text}"
         );
+    }
+
+    /// launchd gives a job the user's real HOME, so a test service's helper is told the HOME the
+    /// test plist lives under, or its `service install` would look for the plist elsewhere.
+    #[test]
+    fn a_test_services_helper_is_given_the_home_its_plist_lives_under() {
+        let helper = HelperCommand {
+            program: PathBuf::from("/t/.zerohead.previous"),
+            args: vec![OsString::from("update")],
+            env: vec![("PATH".into(), OsString::from("/usr/bin"))],
+            log: None,
+        };
+        let test = Service::new("zerohead-t_1", true).unwrap();
+        let text = helper_plist_text(&test, &helper, Some("/tmp/home")).unwrap();
+        assert!(
+            text.contains("<string>app.zerohead.zerohead-t_1.update</string>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<key>HOME</key>\n\t\t<string>/tmp/home</string>"),
+            "{text}"
+        );
+        assert!(text.contains("<key>PATH</key>"), "{text}");
+        let real = Service::new("zerohead", false).unwrap();
+        let text = helper_plist_text(&real, &helper, Some("/Users/a")).unwrap();
+        assert!(!text.contains("<key>HOME</key>"), "{text}");
     }
 
     #[test]

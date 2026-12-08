@@ -78,20 +78,20 @@ pub fn save_device(home: &Path, device: &StoredDevice) -> Result<(), TuiError> {
     std::fs::create_dir_all(home)?;
     let temporary = home.join(TEMPORARY_FILE);
     let _ = std::fs::remove_file(&temporary);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?
+    };
+    // Windows: created with an access list for this user alone, before anything is written.
     #[cfg(windows)]
-    if let Err(error) = zerohead_runner::platform::private::make_private(&temporary) {
-        drop(file);
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.into());
-    }
+    let mut file = zerohead_runner::platform::private::create_private(&temporary)?;
     let json = serde_json::to_vec_pretty(device)
         .map_err(|error| TuiError::Protocol(format!("could not encode credentials: {error}")))?;
     file.write_all(&json)?;
