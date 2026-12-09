@@ -94,8 +94,8 @@ function Said({ passage, base }: { passage: Passage; base: string }) {
 
 /**
  * "What happened" in passages (plan/17 §5.1): each thing that was said with its time, and under
- * it what the agent did until it spoke again. Folds are `details` elements and start closed. An
- * earlier run is one line that opens to its own passages. Nothing here acts: a fold only opens.
+ * it what the agent did until it spoke again. Folds are `details` elements and start closed.
+ * Nothing here acts: a fold only opens.
  */
 export function Story({ passages, now, base }: { passages: readonly Passage[]; now: number; base: string }) {
   const today = new Date(now).toDateString();
@@ -107,20 +107,7 @@ export function Story({ passages, now, base }: { passages: readonly Passage[]; n
         <li className="pass" key={passage.key}>
           <span className="when">{clockTime(passage.at, now)}</span>
           <div className="pass-body">
-            {passage.inside ? (
-              <details className="earlier">
-                <summary>
-                  <ChevronRight className="fold-icon" aria-hidden="true" />
-                  <span>
-                    {passage.tone === "failed" ? <AlertTriangle className="alert-icon" aria-hidden="true" /> : null}
-                    <Parts parts={passage.parts} base={base} plain />
-                  </span>
-                </summary>
-                <Story passages={passage.inside} now={now} base={base} />
-              </details>
-            ) : (
-              <Said passage={passage} base={base} />
-            )}
+            <Said passage={passage} base={base} />
             {passage.did.map((did) => (
               <DidLine key={did.key} did={did} base={base} />
             ))}

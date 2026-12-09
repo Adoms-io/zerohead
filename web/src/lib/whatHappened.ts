@@ -940,8 +940,6 @@ export interface Passage {
   /** The whole text when `parts` show a shortened one. */
   full?: string;
   did: Did[];
-  /** An earlier run, said in one line: its own passages, to open. */
-  inside?: Passage[];
 }
 
 export interface RunSteps {
@@ -1101,7 +1099,8 @@ export interface RunInput {
 }
 
 export interface WhatHappenedInput {
-  task: Pick<Task, "title" | "description" | "created_at">;
+  /** The status says whether the newest round waits for the owner (in review). */
+  task: Pick<Task, "title" | "description" | "created_at"> & { status?: Task["status"] };
   comments: readonly TaskComment[];
   runs: readonly RunInput[];
   /** Every approval of this task, whatever its status. */
@@ -1113,8 +1112,8 @@ export interface WhatHappenedInput {
 }
 
 export interface WhatHappened {
-  /** The history in passages, oldest first: the newest run's story, earlier runs one line each. */
-  passages: Passage[];
+  /** The history in rounds, oldest first (plan/24 §4). */
+  rounds: Round[];
   /** The one thing that matters now, from the newest run. `null` when there is nothing to lead with. */
   lead: Lead | null;
   changedFiles: string[];
@@ -1235,31 +1234,6 @@ function endPassage(input: RunInput, run: RunSteps): Passage | null {
   }
 }
 
-/** An earlier run of the task, in one line: "Ada worked for 6 min and finished. Cost $0.21." */
-function earlierRun(input: RunInput, run: RunSteps, inside: Passage[] | undefined): Passage | null {
-  const { run: r } = input;
-  const outcome = runOutcome(r, run.end);
-  if (!outcome) return null;
-  const error = run.end?.error ?? r.error ?? null;
-  const cost = r.cost_e7 != null ? ` Cost ${formatMoneyE7(r.cost_e7)}.` : "";
-  const how =
-    outcome === "succeeded"
-      ? `finished.${cost}`
-      : outcome === "failed"
-        ? `failed. ${errorWords(error).sentence}`.trim()
-        : outcome === "cancelled"
-          ? `was stopped.${cost}`
-          : "timed out.";
-  return {
-    key: `${r.id}:run`,
-    at: r.started_at ?? r.created_at,
-    tone: outcome === "failed" || outcome === "timed_out" ? "failed" : "soft",
-    parts: [strong(input.agentName), t(` worked for ${runSpan(input, run)} and ${shorten(how, 200)}`)],
-    did: [],
-    ...(inside ? { inside } : {}),
-  };
-}
-
 // ---- The lead: the one thing that matters now (plan/17 §5.1, §5.5) -----------------
 
 export type Lead =
@@ -1362,124 +1336,329 @@ export function runStory(
   return story;
 }
 
+// ---- Rounds: the owner asks, the agent works, it answers (plan/24 §4) ---------------
+
 /**
- * The task's history in passages, oldest first, across all its runs: what the owner asked and
- * wrote, what each run said and did and how it ended, and the approvals it asked for. With it,
- * the lead: the one thing that matters now, from the newest run.
+ * `running`: its newest run goes (or waits to start). `waiting`: a request of its runs waits for
+ * the owner, or it is the newest round of a task in review. `quiet`: nothing ran in it.
  */
-export function whatHappened(input: WhatHappenedInput): WhatHappened {
-  const told: { passage: Passage; order: number }[] = [];
-  const tell = (passage: Passage) => told.push({ passage, order: told.length });
-  /** Somebody's words at a time, as a passage with nothing under it. */
-  const words = (key: string, at: number, text: string): Passage | null => {
-    const message = messageStep({ type: "text", seq: -1, at, text, open: false }, key);
-    return message
-      ? { key, at, tone: "said", parts: message.parts, ...(message.full ? { full: message.full } : {}), did: [] }
-      : null;
+export type RoundState = "running" | "waiting" | "finished" | "failed" | "quiet";
+
+/** One run of a round, with what its log says. */
+export interface RoundRun {
+  input: RunInput;
+  steps: RunSteps;
+}
+
+export interface Round {
+  key: string;
+  /** 1 is the oldest. */
+  number: number;
+  /** When it opened. */
+  at: number;
+  /** "You" when the owner's words opened it; `null` when something else did (an approval's answer). */
+  asker: string | null;
+  /** What opened it, whole: the owner's words, the description, or what was decided. */
+  request: string;
+  /** Its runs, oldest first. */
+  runs: RoundRun[];
+  /** Its newest answer: its newest agent comment, else its last run's final message. */
+  output: { text: string; by: string; at: number } | null;
+  /** zerohead's own notes in it ("Moved to review."). */
+  notes: { key: string; at: number; text: string }[];
+  /** What its runs did and said, for its fold, oldest first. The answer is not in it. */
+  story: Passage[];
+  /** The priced spend of its runs that ended; `null` when none had a price. */
+  cost_e7: number | null;
+  /** A run of it ended without a price: the cost is never said as $0. */
+  unpriced: boolean;
+  /** How long its runs took, added up, in milliseconds (a run going counts until `now`). */
+  duration: number;
+  state: RoundState;
+}
+
+/** The agents of a round's runs, by name, each once. */
+export function roundAgents(round: Pick<Round, "runs">): string {
+  return [...new Set(round.runs.map((r) => r.input.agentName))].join(", ");
+}
+
+/** A round's cost in words: "$1.96", "$1.96+" (some usage has no price), "cost unknown", or nothing. */
+export function roundCost(round: Pick<Round, "cost_e7" | "unpriced">): string | null {
+  if (round.cost_e7 === null) return round.unpriced ? "cost unknown" : null;
+  return `${formatMoneyE7(round.cost_e7)}${round.unpriced ? "+" : ""}`;
+}
+
+/** The line under a round in the map: "CEO · 2 min · $1.96", "CEO · working", "No run". */
+export function roundWords(round: Round): string {
+  if (round.runs.length === 0) return "No run";
+  const who = roundAgents(round);
+  if (round.state === "running") return `${who} · working`;
+  return [who, round.duration > 0 ? spanWords(0, round.duration) : null, roundCost(round)].filter(Boolean).join(" · ");
+}
+
+/** Each run with what its log says, oldest first. The comments and requests are said from their own records. */
+function describeAll(input: WhatHappenedInput): RoundRun[] {
+  return [...input.runs]
+    .sort((a, b) => a.run.created_at - b.run.created_at)
+    .map((run) => ({
+      input: run,
+      steps: describeRun(
+        run.entries,
+        { ...input.context, adapter: run.adapter },
+        {
+          live: run.run.status === "running" || run.run.status === "queued",
+          keyPrefix: `${run.run.id}:`,
+          leaveOut: ["task_comment", "approval_request"],
+        },
+      ),
+    }));
+}
+
+const going = (run: Run) => run.status === "running" || run.status === "queued";
+
+/** A run's final message: its answer, else the last thing it said when it did nothing after. */
+function finalMessage(run: RoundRun): string | null {
+  return (run.steps.end?.result_text ?? run.input.run.result_text)?.trim() || run.steps.lastWords || null;
+}
+
+function group(input: WhatHappenedInput, described: RoundRun[]): Round[] {
+  type Opener = { at: number; asker: string | null; request: string };
+  const openers: Opener[] = [
+    { at: input.task.created_at, asker: "You", request: input.task.description.trim() || input.task.title.trim() },
+  ];
+  const comments = [...input.comments].sort((a, b) => a.created_at - b.created_at);
+  for (const c of comments) {
+    if (c.author === "user" && c.body.trim()) openers.push({ at: c.created_at, asker: "You", request: c.body.trim() });
+  }
+  for (const a of input.approvals) {
+    if (a.status === "pending" || a.decided_at === null) continue;
+    const how = a.status === "approved" ? "approved" : a.status === "rejected" ? "declined" : "decided";
+    openers.push({ at: a.decided_at, asker: null, request: `You ${how}: ${approvalTitle(a)}` });
+  }
+  // What opened a round comes before the runs it caused, at the same moment too.
+  const timeline: ({ at: number; opener: Opener } | { at: number; run: RoundRun })[] = [
+    ...openers.map((opener) => ({ at: opener.at, opener })),
+    ...described.map((run) => ({ at: run.input.run.created_at, run })),
+  ];
+  timeline.sort((a, b) => a.at - b.at || ("opener" in a ? 0 : 1) - ("opener" in b ? 0 : 1));
+
+  type Building = Omit<Round, "output" | "story" | "cost_e7" | "unpriced" | "duration" | "state"> & {
+    comments: TaskComment[];
   };
-
-  const request = words("request", input.task.created_at, input.task.description.trim() || input.task.title.trim());
-  if (request) tell({ ...request, parts: [strong("You"), t(" wrote: "), ...request.parts] });
-
-  // The agents' own comments are said here; the call that wrote one is left out.
-  for (const comment of input.comments) {
-    if (comment.author === "system" && RUN_ENDED_NOTE.test(comment.body)) continue;
-    const said = words(`comment:${comment.id}`, comment.created_at, comment.body);
-    if (!said) continue;
-    const own = comment.author === "user";
-    const who = own ? "You" : comment.author === "system" ? null : input.nameOf(comment.author);
-    tell(
-      who
-        ? { ...said, parts: [strong(who), t(own ? " wrote: " : " commented: "), ...said.parts] }
-        : { ...said, tone: "soft" },
-    );
+  const built: Building[] = [];
+  const roundOfRun = new Map<string, Building>();
+  for (const item of timeline) {
+    const current = built[built.length - 1];
+    if ("opener" in item) {
+      // The owner's words written in a row before any run are one round.
+      if (current && current.runs.length === 0) {
+        current.request = `${current.request}\n\n${item.opener.request}`;
+        continue;
+      }
+      built.push({
+        key: `round-${built.length + 1}`,
+        number: built.length + 1,
+        at: item.opener.at,
+        asker: item.opener.asker,
+        request: item.opener.request,
+        runs: [],
+        notes: [],
+        comments: [],
+      });
+    } else {
+      current!.runs.push(item.run);
+      roundOfRun.set(item.run.input.run.id, current!);
+    }
+  }
+  /** The round open at a time: the newest that opened at or before it. */
+  const roundAt = (at: number) => [...built].reverse().find((r) => r.at <= at) ?? built[0]!;
+  for (const c of comments) {
+    if (c.author === "user") continue;
+    if (c.author === "system") {
+      if (RUN_ENDED_NOTE.test(c.body) || !c.body.trim()) continue;
+      roundAt(c.created_at).notes.push({ key: `note:${c.id}`, at: c.created_at, text: c.body.trim() });
+      continue;
+    }
+    // An agent's comment is with the run that was going when it wrote it, else with the round of its time.
+    const writer = [...described]
+      .reverse()
+      .find((r) => {
+        const from = r.input.run.started_at ?? r.input.run.created_at;
+        return from <= c.created_at && c.created_at <= (r.input.run.finished_at ?? Infinity);
+      });
+    (writer ? roundOfRun.get(writer.input.run.id)! : roundAt(c.created_at)).comments.push(c);
   }
 
-  for (const approval of input.approvals) {
-    // A request that still waits is told after its run, below.
-    if (approval.status === "pending") continue;
-    tell({
-      key: `approval:${approval.id}`,
-      at: approval.created_at,
-      tone: "soft",
-      parts: [t(`Asked you to approve: ${approvalTitle(approval)}.`)],
-      did: [],
-    });
-    if (approval.decided_at !== null) {
+  return built.map(({ comments: own, ...round }, index) => {
+    const ids = new Set(round.runs.map((r) => r.input.run.id));
+    const asking = input.approvals.filter((a) => a.status === "pending" && ids.has(a.run_id));
+    const lastComment = own[own.length - 1];
+    let output: Round["output"] = null;
+    let answeredBy: RoundRun | null = null;
+    if (lastComment) {
+      output = { text: lastComment.body.trim(), by: input.nameOf(lastComment.author), at: lastComment.created_at };
+    } else {
+      for (const run of [...round.runs].reverse()) {
+        if (going(run.input.run)) continue;
+        const text = finalMessage(run);
+        if (!text) continue;
+        output = { text, by: run.input.agentName, at: run.input.run.finished_at ?? run.steps.endAt ?? run.input.run.updated_at };
+        answeredBy = run;
+        break;
+      }
+    }
+
+    const story: { passage: Passage; order: number }[] = [];
+    const tell = (passage: Passage) => story.push({ passage, order: story.length });
+    const lastWord = new Map<string, number>();
+    for (const run of round.runs) {
+      if (run.input.run.status === "queued") continue;
+      const told = runStory(run.input, run.steps, {
+        answerIsLead: run === answeredBy,
+        asking: asking.some((a) => a.run_id === run.input.run.id),
+      });
+      lastWord.set(run.input.run.id, Math.max(...told.map((p) => p.at)));
+      for (const passage of told) tell(passage);
+    }
+    for (const c of own) {
+      if (c === lastComment) continue;
+      const message = messageStep({ type: "text", seq: -1, at: c.created_at, text: c.body, open: false }, `comment:${c.id}`);
+      if (!message) continue;
       tell({
-        key: `approval:${approval.id}:decided`,
-        at: approval.decided_at,
+        key: message.key,
+        at: c.created_at,
         tone: "said",
-        parts: [t(approval.status === "approved" ? "You approved it." : `You ${approval.status === "rejected" ? "declined" : "decided"} it.`)],
+        parts: [strong(input.nameOf(c.author)), t(" commented: "), ...message.parts],
+        ...(message.full ? { full: message.full } : {}),
         did: [],
       });
     }
+    for (const a of input.approvals) {
+      if (!ids.has(a.run_id)) continue;
+      const waits = a.status === "pending";
+      tell({
+        key: `approval:${a.id}`,
+        // The request that waits is the last word of the run that asked it.
+        at: waits ? Math.max(a.created_at, lastWord.get(a.run_id) ?? 0) : a.created_at,
+        tone: waits ? "you" : "soft",
+        parts: [t(`Asked you to approve: ${approvalTitle(a)}.${waits ? " Waiting for you." : ""}`)],
+        did: [],
+      });
+    }
+    story.sort((a, b) => a.passage.at - b.passage.at || a.order - b.order);
+
+    let cost: number | null = null;
+    let unpriced = false;
+    let duration = 0;
+    for (const { input: r } of round.runs) {
+      const { run } = r;
+      if (run.status !== "queued") {
+        const from = run.started_at ?? run.created_at;
+        duration += Math.max(0, (run.finished_at ?? (going(run) ? input.now : run.updated_at)) - from);
+      }
+      if (going(run)) continue;
+      if (run.cost_e7 === null) unpriced = true;
+      else cost = (cost ?? 0) + run.cost_e7;
+    }
+
+    const last = round.runs[round.runs.length - 1]?.input.run;
+    const state: RoundState = !last
+      ? "quiet"
+      : going(last)
+        ? "running"
+        : asking.length > 0
+          ? "waiting"
+          : last.status === "failed" || last.status === "timed_out"
+            ? "failed"
+            : index === built.length - 1 && input.task.status === "in_review"
+              ? "waiting"
+              : "finished";
+
+    return { ...round, output, story: story.map((s) => s.passage), cost_e7: cost, unpriced, duration, state };
+  });
+}
+
+/** A task's history as rounds, oldest first (plan/24 §4). Pure. */
+export function rounds(input: WhatHappenedInput): Round[] {
+  return group(input, describeAll(input));
+}
+
+/**
+ * A task's history: its rounds, and with them the lead (the one thing that matters now, from the
+ * newest run) and what its runs changed, read and wrote.
+ */
+export function whatHappened(input: WhatHappenedInput): WhatHappened {
+  const described = describeAll(input);
+  const changed: string[] = [];
+  const pages = new Map<string, PageRef>();
+  const written = new Map<string, PageRef>();
+  for (const { steps } of described) {
+    for (const file of steps.changed) if (!changed.includes(file)) changed.push(file);
+    for (const page of steps.pages) if (!pages.has(page.path)) pages.set(page.path, page);
+    for (const page of steps.written) if (!written.has(page.path)) written.set(page.path, page);
   }
   /** The request that still waits for the owner: the newest one. */
   const waiting = input.approvals
     .filter((a) => a.status === "pending")
     .reduce<Approval | null>((newest, a) => (!newest || a.created_at > newest.created_at ? a : newest), null);
-
-  const changed: string[] = [];
-  const pages = new Map<string, PageRef>();
-  const written = new Map<string, PageRef>();
-  const runs = [...input.runs].sort((a, b) => a.run.created_at - b.run.created_at);
-  const newest = runs[runs.length - 1];
-  let lead: Lead | null = null;
-  /** When each run last said something: a request that waits comes after all of it. */
-  const lastWord = new Map<string, number>();
-  for (const input_ of runs) {
-    const { run } = input_;
-    const live = run.status === "running" || run.status === "queued";
-    const described = describeRun(
-      input_.entries,
-      { ...input.context, adapter: input_.adapter },
-      // The comment an agent wrote, and the approval it asked for, are said from their own
-      // records (with their times and their answers), not twice.
-      { live, keyPrefix: `${run.id}:`, leaveOut: ["task_comment", "approval_request"] },
-    );
-    for (const file of described.changed) if (!changed.includes(file)) changed.push(file);
-    for (const page of described.pages) if (!pages.has(page.path)) pages.set(page.path, page);
-    for (const page of described.written) if (!written.has(page.path)) written.set(page.path, page);
-
-    const isNewest = input_ === newest;
-    if (isNewest) lead = runLead(input_, described, { asked: waiting, page: "task" });
-    // A run that waits to start has nothing to tell yet: the lead says it waits.
-    if (run.status === "queued") continue;
-    const story = runStory(input_, described, {
-      // The answer is the lead of the task: the list does not say it a second time.
-      answerIsLead: isNewest && lead?.kind === "answer",
-      // While the request a run ended on waits for the owner, the request is its last word.
-      asking: input.approvals.some((a) => a.status === "pending" && a.run_id === run.id),
-    });
-    lastWord.set(run.id, Math.max(...story.map((passage) => passage.at)));
-    // The newest run, and any run still going, is told in passages; an earlier one is one line that opens.
-    const line = isNewest || live ? null : earlierRun(input_, described, input_.entries ? story : undefined);
-    if (line) tell(line);
-    else for (const passage of story) tell(passage);
-  }
-
-  // The request that waits is the last word of the run that asked it, whatever the agent said
-  // after asking: nothing of that run follows it.
-  for (const approval of input.approvals) {
-    if (approval.status !== "pending") continue;
-    tell({
-      key: `approval:${approval.id}`,
-      at: Math.max(approval.created_at, (approval.run_id && lastWord.get(approval.run_id)) || 0),
-      tone: "you",
-      parts: [t(`Asked you to approve: ${approvalTitle(approval)}. Waiting for you.`)],
-      did: [],
-    });
-  }
-
-  told.sort((a, b) => a.passage.at - b.passage.at || a.order - b.order);
+  const newest = described[described.length - 1];
   return {
-    passages: told.map((r) => r.passage),
-    lead,
+    rounds: group(input, described),
+    lead: newest ? runLead(newest.input, newest.steps, { asked: waiting, page: "task" }) : null,
     changedFiles: changed,
     pagesRead: [...pages.values()],
     pagesWritten: [...written.values()],
   };
+}
+
+// ---- What the agent needs from you (plan/24 §3) --------------------------------------
+
+/** A heading that names the asks: "What I need from you", "Your asks", "To do". */
+const ASKS_HEADING = /\b(needs? from you|asks?|to do)\b/i;
+const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,3}[.)])\s+(.*)$/;
+
+/** A line's words when it is a heading: a markdown heading, or a line that is all bold. */
+function headingText(line: string): string | null {
+  const hash = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+  if (hash) return hash[1]!;
+  const bold = /^\s{0,3}(\*\*|__)(.+?)\1\s*:?\s*$/.exec(line);
+  return bold ? bold[2]! : null;
+}
+
+/**
+ * The asks of an answer: the list right under a heading that names them. `rest` is the answer
+ * without that heading and list. `null` when there is no such heading or no list under it.
+ */
+export function needsFromYou(text: string): { asks: string[]; rest: string } | null {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const heading = headingText(lines[i]!);
+    if (heading === null || !ASKS_HEADING.test(heading)) continue;
+    let j = i + 1;
+    while (j < lines.length && !lines[j]!.trim()) j += 1;
+    const asks: string[] = [];
+    while (j < lines.length) {
+      const line = lines[j]!;
+      const item = LIST_ITEM.exec(line);
+      if (item) {
+        asks.push(item[1]!.trim());
+        j += 1;
+      } else if (asks.length > 0 && /^\s{2,}\S/.test(line)) {
+        asks[asks.length - 1] += `\n${line.trim()}`;
+        j += 1;
+      } else if (asks.length > 0 && !line.trim()) {
+        // A blank line between two items keeps the list going.
+        let k = j;
+        while (k < lines.length && !lines[k]!.trim()) k += 1;
+        if (k < lines.length && LIST_ITEM.test(lines[k]!)) j = k;
+        else break;
+      } else break;
+    }
+    if (asks.length === 0) return null;
+    const rest = [...lines.slice(0, i), ...lines.slice(j)].join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    return { asks, rest };
+  }
+  return null;
 }
 
 // ---- The raw view (plan/17 §5.5) -------------------------------------------------

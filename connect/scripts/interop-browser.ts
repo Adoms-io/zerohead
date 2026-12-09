@@ -605,8 +605,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const body = `${marker} ${"y".repeat(1_300_000)} END-${marker}`;
       await page.getByLabel("Write a comment on this task").fill(body);
       await page.getByRole("button", { name: "Send the comment" }).click();
-      // "What happened" shows one line of a long message; the whole of it is one click away.
-      await page.getByRole("button", { name: "Show all" }).first().click();
+      // The task has no run, so the comment joins what the owner asked, shown whole in the middle.
       await until("the large comment to be shown", 60_000, () =>
         page.evaluate((end: string) => document.body.innerText.includes(end), `END-${marker}`),
       );
