@@ -888,6 +888,8 @@ for (const vp of VIEWPORTS) {
 
       // Confirm agent detail screen shows trust level
       await page.getByRole("main").getByRole("link", { name: /Junior/ }).first().click();
+      // Its settings are under one toggle, closed until opened.
+      await page.locator("main summary", { hasText: "Instructions and settings" }).click();
       await expect(page.getByText("Pages wait for your review")).toBeVisible();
 
       // Assign a task to Junior to trigger a proposal

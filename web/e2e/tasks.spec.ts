@@ -198,7 +198,8 @@ for (const size of SIZES) {
         "More filters",
         expect.stringContaining("Migrate the database"),
         expect.stringContaining("Answer the refund question"),
-        "Ada",
+        // The face's letter comes first in the text; the link's name is the agent's.
+        expect.stringMatching(/Ada$/),
         expect.stringContaining("Fix the login redirect"),
         expect.stringContaining("Write the December changelog"),
       ]);
