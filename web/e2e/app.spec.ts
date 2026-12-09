@@ -782,7 +782,7 @@ for (const vp of VIEWPORTS) {
       await expect(changesFeed.getByText("Add backup schedule")).toBeVisible();
       await expect(changesFeed.getByText("Document SQLite decision")).toBeVisible();
 
-      // 2. Trusted agent run with write_memory adds a page and a handoff, both appearing live
+      // 2. Trusted agent run with write_memory adds a page, appearing live; zerohead adds no handoff page
       await openSection(page, vp.isPhone, "Agents");
       await createAgent(page, {
         name: "Ada",
@@ -808,9 +808,6 @@ for (const vp of VIEWPORTS) {
       // Immediately open Memory Pages to verify live updates without reload
       await openSection(page, vp.isPhone, "Memory");
       await expect(page.getByText("Fake Agent Note")).toBeVisible({ timeout: 30_000 });
-      await expect(
-        page.getByText(/Handoff: Task #1 — Document runtime notes/),
-      ).toBeVisible({ timeout: 30_000 });
 
       // Light + dark screenshots of Pages list
       await assertScreenLayout(page, `${vp.name}-memory-pages-light`, vp);
@@ -828,20 +825,16 @@ for (const vp of VIEWPORTS) {
         LIGHT_PAGES,
       );
 
-      // Verify Handoff link on Task #1 detail opens the handoff page
+      // Task #1 has finished and zerohead wrote no handoff page, so its page has no Handoff link
       await openSection(page, vp.isPhone, "Tasks");
       // The task is finished by now, so it is under All.
       await page.getByRole("main").getByRole("link", { name: "All", exact: true }).click();
       await page.getByRole("main").getByRole("link", { name: /Document runtime notes/ }).click();
-      await expect(page.getByRole("link", { name: "Handoff" })).toBeVisible();
-      await page.getByRole("link", { name: "Handoff" }).click();
-      await expect(page.getByText("handoffs / task-1.md")).toBeVisible();
-      await expect(
-        page.getByText(/written automatically by zerohead and is replaced after each run/i),
-      ).toBeVisible();
+      await expect(page.getByRole("main").getByText("Document runtime notes").first()).toBeVisible();
+      await expect(page.getByRole("link", { name: "Handoff" })).toHaveCount(0);
 
       // 3. Owner opens the agent's change, sees the diff, undoes it, and the page is gone
-      await page.getByRole("main").getByRole("link", { name: "Memory", exact: true }).click();
+      await openSection(page, vp.isPhone, "Memory");
       await page
         .getByRole("navigation", { name: "Memory", exact: true })
         .getByRole("link", { name: "Changes" })

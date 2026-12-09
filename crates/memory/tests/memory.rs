@@ -794,6 +794,20 @@ fn summary_for_leaves_out_old_handoff_pages() {
     assert!(summary.contains("knowledge/billing.md"), "{summary}");
     assert!(!summary.contains("handoffs/"), "{summary}");
     assert_eq!(repo.search("billing ledger", 10).unwrap().len(), 2);
+
+    // Many old handoff pages that match better must not crowd the one lasting fact out.
+    for n in 2..=30 {
+        repo.write(
+            &format!("handoffs/task-{n}.md"),
+            &format!("# Handoff: Task #{n} — Build billing ledger\n\nBuild billing ledger, build billing ledger."),
+            &ada(),
+            "old handoff",
+        )
+        .unwrap();
+    }
+    let summary = repo.summary_for("Build billing ledger", 4000).unwrap();
+    assert!(summary.contains("knowledge/billing.md"), "{summary}");
+    assert!(!summary.contains("handoffs/"), "{summary}");
 }
 
 #[test]

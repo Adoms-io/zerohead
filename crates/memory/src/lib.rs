@@ -489,16 +489,18 @@ impl MemoryRepo {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_join(query, limit, " AND ")
+        self.search_with_join(query, limit, " AND ", "")
     }
 
+    /// `skip`: a path prefix whose pages are left out before the limit applies ("" for none).
     fn search_with_join(
         &self,
         query: &str,
         limit: usize,
         joiner: &str,
+        skip: &str,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_markers(query, limit, joiner, &mut random_nonce)
+        self.search_with_markers(query, limit, joiner, skip, &mut random_nonce)
     }
 
     /// Test hook: `search` with the source of marker values replaced.
@@ -509,7 +511,7 @@ impl MemoryRepo {
         limit: usize,
         marker_source: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_markers(query, limit, " AND ", marker_source)
+        self.search_with_markers(query, limit, " AND ", "", marker_source)
     }
 
     fn search_with_markers(
@@ -517,6 +519,7 @@ impl MemoryRepo {
         query: &str,
         limit: usize,
         joiner: &str,
+        skip: &str,
         marker_nonce: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
@@ -550,13 +553,13 @@ impl MemoryRepo {
             let nonce = marker_nonce();
             let open = format!("\u{001e}ZH_M_S_{nonce}\u{001f}");
             let close = format!("\u{001e}ZH_M_E_{nonce}\u{001f}");
-            if let Some(hits) = run_search(&conn, &tokens, limit, &open, &close)? {
+            if let Some(hits) = run_search(&conn, &tokens, limit, skip, &open, &close)? {
                 return Ok(hits);
             }
         }
         // Every attempt met a page holding the markers. Give up on highlighting rather than
         // retry for as long as a page likes: the text comes back as one unmarked piece.
-        Ok(run_search(&conn, &tokens, limit, "", "")?.unwrap_or_default())
+        Ok(run_search(&conn, &tokens, limit, skip, "", "")?.unwrap_or_default())
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
@@ -565,15 +568,15 @@ impl MemoryRepo {
         }
         // Task titles and descriptions contain many words that will not all appear in any one
         // page; OR with bm25 ranks pages matching more of the terms first.
-        let hits = self.search_with_join(text, 20, " OR ")?;
+        // Handoff pages are progress notes an older zerohead wrote after each run; they stay in
+        // memory and in search, but a run's summary is for lasting facts, so they are left out
+        // before the 20 best are taken.
+        let hits = self.search_with_join(text, 20, " OR ", "handoffs/")?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();
-        // Handoff pages are progress notes an older zerohead wrote after each run; they stay in
-        // memory and in search, but a run's summary is for lasting facts.
         for page in hits
             .into_iter()
-            .filter(|h| !h.path.starts_with("handoffs/"))
             .map(|h| {
                 let plain: String = h.snippet.into_iter().map(|p| p.text).collect();
                 (h.path, h.title, plain)
@@ -1523,15 +1526,17 @@ fn run_search(
     conn: &Connection,
     tokens: &str,
     limit: usize,
+    skip: &str,
     open: &str,
     close: &str,
 ) -> Result<Option<Vec<SearchHit>>, MemoryError> {
     let mut stmt = conn.prepare(
         "SELECT path, title, snippet(pages, 2, ?3, ?4, '…', 12), bm25(pages), \
          instr(body, ?3) + instr(body, ?4) \
-         FROM pages WHERE pages MATCH ?1 ORDER BY bm25(pages), path LIMIT ?2",
+         FROM pages WHERE pages MATCH ?1 AND (?5 = '' OR substr(path, 1, length(?5)) <> ?5) \
+         ORDER BY bm25(pages), path LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![tokens, limit as i64, open, close], |r| {
+    let rows = stmt.query_map(params![tokens, limit as i64, open, close, skip], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
