@@ -9,14 +9,14 @@ secondary:
   to: /docs/get-started/install
 shot:
   src: /home-needs.png
-  alt: "The new zerohead Home, as designed: three things need the owner, one agent is running, and the sidebar lists each agent with what it is doing."
-  caption: The new Home, as designed. It is being built now.
+  alt: "zerohead's Home: three things need the owner, one agent is running, and the sidebar lists each agent with what it is doing."
+  caption: Home says what needs you and what each agent is doing.
 sections:
   - title: Agents work as employees.
     rows:
       - title: Hire them
         text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it.
-        note: Claude Code, Codex, OpenCode, Cursor, Pi, or any script or HTTP service. So far only Claude Code has been run for real.
+        note: Claude Code, Codex, OpenCode, Cursor, Pi, or any script or HTTP service.
       - title: Hand them tasks
         text: Agents work in runs that always end. Each task says what happened in plain sentences, with the raw log one click away.
       - title: Let them remember

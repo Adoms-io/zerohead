@@ -15,7 +15,7 @@
 #
 # It needs no administrator rights, and sends nothing anywhere except the download requests. Run
 # it again to update to the latest release; the service restarts with it and keeps its data folder
-# and port. zerohead.exe is not signed with a code-signing certificate yet.
+# and port.
 #
 # To remove the program, the service and the PATH entry (your data is kept):
 #

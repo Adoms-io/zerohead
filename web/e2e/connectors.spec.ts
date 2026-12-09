@@ -177,13 +177,11 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-connectors-empty`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-empty-light.png`);
 
-      // 2. Presets offer GitHub ("Works now"); retired Slack and Google Workspace presets are gone.
+      // 2. No MCP preset is left (GitHub, Slack and Google Workspace come through Composio).
       await page.getByRole("button", { name: "Add connector" }).first().click();
       const sheet = page.getByRole("dialog");
-      const presets = sheet.getByRole("list", { name: "Presets" });
-      await expect(presets).toContainText("Works now");
-      await expect(presets).toContainText("GitHub");
-      await expect(presets.getByRole("button", { name: /^Add Slack/ })).toHaveCount(0);
+      await expect(sheet.getByRole("button", { name: "Add a custom server" })).toBeVisible();
+      await expect(sheet.getByRole("list", { name: "Presets" })).toHaveCount(0);
       await assertScreenLayout(page, `${vp.name}-connectors-presets`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-presets-light.png`);
 

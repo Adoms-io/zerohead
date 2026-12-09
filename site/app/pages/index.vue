@@ -12,6 +12,10 @@ const status = computed(() => words.value!.status)
 const { data: install } = await useAsyncData('install', () => queryCollection('install').first())
 if (!install.value) throw createError({ statusCode: 500, statusMessage: 'content/install/ is missing', fatal: true })
 const start = computed(() => install.value!.start)
+// With a command to give (the installer is out), the commands are the hero's call to action and
+// the install section at the end is not drawn; without one, the buttons and that section stay.
+const commands = computed(() => start.value.commands ?? (start.value.code ? [{ label: '', code: start.value.code }] : []))
+const hasCommand = computed(() => commands.value.length > 0)
 
 useSeoMeta({
   title: () => home.value!.title,
@@ -28,11 +32,17 @@ useSeoMeta({
       <section class="hero">
         <h1>{{ home.headline }}</h1>
         <p class="lede">{{ home.lede }}</p>
-        <div class="acts">
+        <div v-if="hasCommand" class="hero-install">
+          <template v-for="command in commands" :key="command.label">
+            <p v-if="command.label" class="code-label">{{ command.label }}</p>
+            <pre class="code">{{ command.code }}</pre>
+          </template>
+        </div>
+        <div v-else class="acts">
           <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>
           <NuxtLink class="btn" :to="home.secondary.to">{{ home.secondary.label }}</NuxtLink>
         </div>
-        <p class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
+        <p v-if="!hasCommand" class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
       </section>
 
       <figure class="shot">
@@ -54,15 +64,8 @@ useSeoMeta({
         </dl>
       </section>
 
-      <section class="band">
+      <section v-if="!hasCommand" class="band">
         <h2>{{ start.title }}</h2>
-        <template v-if="start.commands">
-          <template v-for="command in start.commands" :key="command.label">
-            <p class="code-label">{{ command.label }}</p>
-            <pre class="code">{{ command.code }}</pre>
-          </template>
-        </template>
-        <pre v-else-if="start.code" class="code">{{ start.code }}</pre>
         <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
         <p v-if="start.note" class="more">{{ start.note }}</p>
       </section>

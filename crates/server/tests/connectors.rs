@@ -381,23 +381,14 @@ const WAITING: &str = "needs the owner's approval, so it has not been made";
 // The owner's methods
 
 #[tokio::test]
-async fn presets_say_honestly_what_works_and_a_waiting_one_cannot_be_added() {
+async fn no_preset_is_left_and_none_can_be_added() {
     let mut rig = Rig::new().await;
     let presets = rig.client.ok("connectors.presets", json!({})).await["presets"].clone();
-    let by_id = |id: &str| {
-        presets
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|preset| preset["id"] == id)
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(by_id("github")["status"], "ready");
-    assert_eq!(presets.as_array().unwrap().len(), 1);
+    assert_eq!(presets, json!([]));
 
-    // Retired presets (Slack and Google Workspace moved to Composio toolkits) cannot be added as MCP presets.
-    for id in ["slack", "google_workspace"] {
+    // Every retired preset (Slack and Google Workspace, then GitHub: all through Composio now)
+    // is refused, as is one that never was.
+    for id in ["slack", "google_workspace", "github", "nonsense"] {
         let params = json!({"company_id": rig.company_id, "preset_id": id, "credential": SECRET});
         assert_eq!(
             rig.client.fails("connectors.create", params).await,
@@ -411,48 +402,6 @@ async fn presets_say_honestly_what_works_and_a_waiting_one_cannot_be_added() {
             .as_array()
             .unwrap()
             .is_empty()
-    );
-
-    // GitHub is added with a token, and keeps the preset's rules.
-    let github = rig
-        .client
-        .ok(
-            "connectors.create",
-            json!({"company_id": rig.company_id, "preset_id": "github", "credential": SECRET}),
-        )
-        .await["connector"]
-        .clone();
-    assert_eq!(github["preset"], "github");
-    assert_eq!(github["url"], "https://api.githubcopilot.com/mcp/");
-    assert_eq!(github["auth"], json!({"type": "bearer"}));
-    assert_eq!(github["credential_set"], true);
-    assert_eq!(github["approval"]["type"], "all_except");
-    assert!(
-        github["approval"]["tools"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("get_me"))
-    );
-    // A preset's address and authentication are fixed, and it cannot be given another one.
-    for params in [
-        json!({"company_id": rig.company_id, "connector_id": github["id"], "url": "https://elsewhere.example/mcp"}),
-        json!({"company_id": rig.company_id, "connector_id": github["id"], "auth": {"type": "none"}}),
-    ] {
-        assert_eq!(
-            rig.client.fails("connectors.update", params).await,
-            "invalid"
-        );
-    }
-    let params = json!({"company_id": rig.company_id, "preset_id": "github", "url": "https://x.example/mcp", "credential": SECRET});
-    assert_eq!(
-        rig.client.fails("connectors.create", params).await,
-        "invalid"
-    );
-    let params =
-        json!({"company_id": rig.company_id, "preset_id": "nonsense", "credential": SECRET});
-    assert_eq!(
-        rig.client.fails("connectors.create", params).await,
-        "invalid"
     );
     rig.stop().await;
 }
