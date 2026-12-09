@@ -32,7 +32,7 @@ import {
 import { listRouteForDetailPath } from "../lib/routes";
 import { agentsByTeam, teamPath } from "../lib/teams";
 import { useAgentRows } from "../lib/useAgentRows";
-import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
+import { useAgentsState, useAgentsStateAttribute, useAgentsStateTab } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
 import { AddComputerSheet } from "./AddComputerSheet";
 import { AgentFace } from "./AgentFace";
@@ -114,6 +114,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const state = useAgentsState(activeCompanyId);
   const { result } = state;
   useAgentsStateAttribute(activeCompanyId ? (result?.state ?? null) : null);
+  useAgentsStateTab(activeCompanyId ? result : null);
 
   const tasksQuery = useTasks(activeCompanyId);
   const pagesQuery = useMemoryPages(activeCompanyId);

@@ -325,6 +325,16 @@ export function homeSentence(
   }
 }
 
+/**
+ * The tab's title while the owner is in another tab: Home's sentence ("Two things need you"),
+ * or just the name when all is quiet or nothing is known yet.
+ */
+export function tabTitle(result: AgentsStateResult | null): string {
+  if (!result || result.state === "quiet") return "zerohead";
+  const s = homeSentence(result, () => "", { now: 0, formatMoney: () => "" });
+  return `${`${s.before}${s.underlined}${s.after}`.replace(/\.$/, "")} · zerohead`;
+}
+
 /** Home shows at most three things, then "Show all N". */
 export const NEEDS_SHOWN = 3;
 
