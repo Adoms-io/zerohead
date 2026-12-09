@@ -59,6 +59,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0014_routines.sql"),
     include_str!("../../migrations/company/0015_hiring_own_instructions.sql"),
     include_str!("../../migrations/company/0016_teams.sql"),
+    include_str!("../../migrations/company/0017_team_budgets.sql"),
+    include_str!("../../migrations/company/0018_team_tasks.sql"),
 ];
 
 pub struct CompanyDb {
@@ -713,6 +715,39 @@ pub(crate) mod tests {
         assert_eq!(seen("no_finish_time"), Some(700), "else its last update");
         assert_eq!(seen("running"), None);
         assert_eq!(seen("queued"), None);
+    }
+
+    #[test]
+    fn upgrading_to_team_budgets_keeps_every_budget_and_incident() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        let conn = db::open(&path, &MIGRATIONS[..16]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO agents (id, name, title, adapter, created_at, updated_at)
+                 VALUES ('a', 'A', 'Engineer', 'claude_code', 1, 1);
+             INSERT INTO budgets (id, scope, agent_id, limit_e7, reservation_e7, created_at,
+                     updated_at)
+                 VALUES ('b1', 'company', NULL, 10, 1, 1, 1), ('b2', 'agent', 'a', 20, 1, 1, 1);
+             INSERT INTO budget_incidents (id, budget_id, budget_scope, budget_agent_id, agent_id,
+                     kind, month, spend_e7, limit_e7, reservation_e7, created_at)
+                 VALUES ('i1', 'b2', 'agent', 'a', 'a', 'stop', '2026-12', 30, 20, 1, 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        let budgets = db.list_budgets().unwrap();
+        assert_eq!(budgets.len(), 2);
+        assert_eq!(budgets[1].agent_id, Some(AgentId::from("a")));
+        assert_eq!(budgets[1].team_id, None);
+        let incidents = db.list_incidents().unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].spend_e7, 30);
+        db.delete_budget(&budgets[1].id).unwrap();
+        assert!(
+            db.list_incidents().unwrap().is_empty(),
+            "an incident still goes with its budget"
+        );
     }
 
     #[test]

@@ -217,6 +217,7 @@ impl Harness {
                     priority: TaskPriority::Medium,
                     project_id: None,
                     assignee_agent_id: Some(assignee.id.clone()),
+                    assignee_team_id: None,
                     parent_task_id: None,
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
@@ -237,6 +238,7 @@ impl Harness {
                 priority: TaskPriority::Medium,
                 project_id: None,
                 assignee_agent_id: None,
+                assignee_team_id: None,
                 parent_task_id: Some(task.id.clone()),
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
@@ -259,6 +261,7 @@ impl Harness {
                     company_id: self.company.id.clone(),
                     scope,
                     agent_id: agent_id.cloned(),
+                    team_id: None,
                     limit_e7,
                     warn_percent: Some(80),
                     hard_stop: Some(hard_stop),
@@ -1573,6 +1576,7 @@ async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
                 priority: TaskPriority::Medium,
                 project_id: None,
                 assignee_agent_id: Some(zed.id.clone()),
+                assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
@@ -2708,4 +2712,175 @@ async fn a_second_failure_while_spend_fault_is_unwritable_does_not_announce_twic
         0,
         "a second failure while spend_fault is already stored must not emit a second event"
     );
+}
+
+impl Harness {
+    fn team_budget(&self, team: &zerohead_core::TeamId, limit_e7: i64) -> zerohead_core::Budget {
+        self.engine
+            .set_budget(
+                &self.company.id,
+                BudgetsSetParams {
+                    company_id: self.company.id.clone(),
+                    scope: BudgetScope::Team,
+                    agent_id: None,
+                    team_id: Some(team.clone()),
+                    limit_e7,
+                    warn_percent: Some(80),
+                    hard_stop: Some(true),
+                    reservation_e7: Some(0),
+                },
+            )
+            .unwrap()
+    }
+
+    fn put_in(&self, agent: &Agent, team: Option<&zerohead_core::TeamId>) {
+        let agent = self.db.get_agent(&agent.id).unwrap();
+        self.db.save_agent_and_team(&agent, Some(team)).unwrap();
+    }
+
+    fn blocked(&self, agent: &Agent) -> bool {
+        self.db.get_agent(&agent.id).unwrap().budget_blocked
+    }
+}
+
+/// Cora at the top, Developers under Cora, Frontend inside Developers.
+fn developers(h: &Harness) -> (Agent, zerohead_core::TeamId, zerohead_core::TeamId) {
+    let cora = h.agent("Cora");
+    let dev =
+        h.db.create_team(
+            "Developers",
+            &zerohead_core::TeamPlace {
+                agent_id: Some(cora.id.clone()),
+                team_id: None,
+            },
+        )
+        .unwrap();
+    let front =
+        h.db.create_team(
+            "Frontend",
+            &zerohead_core::TeamPlace {
+                agent_id: None,
+                team_id: Some(dev.id.clone()),
+            },
+        )
+        .unwrap();
+    (cora, dev.id, front.id)
+}
+
+#[tokio::test]
+async fn a_team_budget_counts_its_people_and_its_teams_people_as_they_are_now() {
+    let h = harness();
+    let (cora, dev, front) = developers(&h);
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    let cal = h.agent("Cal");
+    h.put_in(&ada, Some(&front));
+    h.put_in(&bea, Some(&dev));
+    let budget = h.team_budget(&dev, 10_000_000);
+    assert_eq!(budget.scope, BudgetScope::Team);
+    assert_eq!(budget.team_id.as_ref(), Some(&dev));
+    assert_eq!(budget.agent_id, None);
+
+    // Ada, two teams down, spends past the limit: the whole team stops, nobody else does.
+    h.enqueue(priced(12_000_000));
+    h.task("Spend", &ada);
+    h.run_once().await;
+    assert!(h.blocked(&ada));
+    assert!(
+        h.blocked(&bea),
+        "Bea is in Developers, so Ada's spend holds her"
+    );
+    assert!(!h.blocked(&cal), "Cal is in no team");
+    assert!(!h.blocked(&cora), "the agent above is not in the team");
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+    let incident = &h.db.list_incidents().unwrap()[0];
+    assert_eq!(incident.budget_scope, BudgetScope::Team);
+    assert_eq!(incident.budget_team_id.as_ref(), Some(&dev));
+    let hold = &h.db.get_agent(&bea.id).unwrap().holds[0];
+    assert!(matches!(
+        hold,
+        AgentHold::BudgetReached {
+            scope: BudgetScope::Team,
+            ..
+        }
+    ));
+
+    h.enqueue(succeeded(vec![]));
+    h.wake(&bea, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "the hard stop holds Bea");
+
+    // Ada leaves the team: her spend goes with her, and Bea runs again.
+    h.put_in(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert!(!h.blocked(&bea));
+    assert!(
+        !h.blocked(&ada),
+        "Ada's spend no longer counts in Developers"
+    );
+
+    // Ada joins again: her spend counts again.
+    h.put_in(&ada, Some(&front));
+    h.enqueue(succeeded(vec![]));
+    h.wake(&bea, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert!(h.blocked(&bea));
+}
+
+#[tokio::test]
+async fn a_team_budget_goes_with_its_team() {
+    let h = harness();
+    let (_, dev, _) = developers(&h);
+    h.team_budget(&dev, 10_000_000);
+    h.db.delete_team(&dev).unwrap();
+    assert!(h.engine.list_budgets(&h.company.id).unwrap().is_empty());
+    let refused = h.engine.set_budget(
+        &h.company.id,
+        BudgetsSetParams {
+            company_id: h.company.id.clone(),
+            scope: BudgetScope::Team,
+            agent_id: None,
+            team_id: Some(dev.clone()),
+            limit_e7: 1,
+            warn_percent: None,
+            hard_stop: None,
+            reservation_e7: None,
+        },
+    );
+    assert!(refused.is_err(), "no budget for a team that is gone");
+    let refused = h.engine.set_budget(
+        &h.company.id,
+        BudgetsSetParams {
+            company_id: h.company.id.clone(),
+            scope: BudgetScope::Team,
+            agent_id: None,
+            team_id: None,
+            limit_e7: 1,
+            warn_percent: None,
+            hard_stop: None,
+            reservation_e7: None,
+        },
+    );
+    assert!(matches!(refused, Err(EngineError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn when_a_teams_people_cannot_be_read_no_run_starts() {
+    let h = harness();
+    let (_, dev, _) = developers(&h);
+    let ada = h.agent("Ada");
+    h.put_in(&ada, Some(&dev));
+    h.team_budget(&dev, 100_000_000);
+    h.task("Held back", &ada);
+    company_sql(&h, "ALTER TABLE teams RENAME TO teams_gone");
+
+    h.run_once().await;
+    assert!(h.runs().is_empty(), "membership cannot be read, so no run");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+
+    company_sql(&h, "ALTER TABLE teams_gone RENAME TO teams");
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
 }

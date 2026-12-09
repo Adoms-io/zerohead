@@ -5,12 +5,18 @@ import type { ProjectId } from "./ProjectId";
 import type { TaskId } from "./TaskId";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
+import type { TeamId } from "./TeamId";
 
 export type TasksUpdateParams = { company_id: CompanyId, task_id: TaskId, title?: string, description?: string, status?: TaskStatus, priority?: TaskPriority, project_id?: ProjectId | null, 
 /**
  * `null` unassigns the task.
  */
-assignee_agent_id?: AgentId | null, parent_task_id?: TaskId | null, 
+assignee_agent_id?: AgentId | null, 
+/**
+ * Gives the task to a team (API level 21); `null` takes it from its team. An agent
+ * assignee and a team are never both set: setting one clears the other.
+ */
+assignee_team_id?: TeamId | null, parent_task_id?: TaskId | null, 
 /**
  * Replaces the whole list of blockers.
  */

@@ -25,7 +25,9 @@ const MAX_SNIPPET_PIECE_CHARS: usize = 2_000;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
-const INDEX_VERSION: &str = "2";
+const INDEX_VERSION: &str = "3";
+/// The top folders of a memory. `teams/<team id>/` holds each team's pages (`plan/22` §6).
+pub const TOP_FOLDERS: [&str; 5] = ["decisions", "skills", "knowledge", "handoffs", "teams"];
 /// Base revision value meaning "this page must not exist yet".
 pub const REVISION_ABSENT: &str = "absent";
 
@@ -188,7 +190,7 @@ impl MemoryRepo {
                 "memory .git directory is not a real directory".into(),
             ));
         }
-        for folder in ["decisions", "skills", "knowledge", "handoffs"] {
+        for folder in TOP_FOLDERS {
             fs::create_dir_all(repo.join(folder))?;
         }
         if !repo.join(".git").exists() {
@@ -267,15 +269,12 @@ impl MemoryRepo {
         let folders: Vec<PathBuf> = match folder {
             Some(f) => {
                 let f = f.trim_end_matches('/');
-                if !["decisions", "skills", "knowledge", "handoffs"].contains(&f) {
+                if !TOP_FOLDERS.contains(&f) {
                     return Err(MemoryError::InvalidPath(f.into()));
                 }
                 vec![self.repo.join(f)]
             }
-            None => ["decisions", "skills", "knowledge", "handoffs"]
-                .iter()
-                .map(|f| self.repo.join(f))
-                .collect(),
+            None => TOP_FOLDERS.iter().map(|f| self.repo.join(f)).collect(),
         };
         for root in folders {
             collect_pages(&self.repo, &root, &mut pages)?;
@@ -560,12 +559,23 @@ impl MemoryRepo {
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
+        self.summary_for_paths(text, max_chars, &|_| true)
+    }
+
+    /// `summary_for` with only the pages whose path `shown` lets through, left out before the
+    /// characters are counted (a team's pages for agents outside it, `plan/22` §6).
+    pub fn summary_for_paths(
+        &self,
+        text: &str,
+        max_chars: usize,
+        shown: &dyn Fn(&str) -> bool,
+    ) -> Result<String, MemoryError> {
         if max_chars == 0 {
             return Ok(String::new());
         }
         // Task titles and descriptions contain many words that will not all appear in any one
         // page; OR with bm25 ranks pages matching more of the terms first.
-        let hits = self.search_with_join(text, 20, " OR ")?;
+        let hits = self.search_with_join(text, 40, " OR ")?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();
@@ -577,7 +587,7 @@ impl MemoryRepo {
             })
             .chain(recent)
         {
-            if !seen.insert(page.0.clone()) {
+            if !shown(&page.0) || !seen.insert(page.0.clone()) {
                 continue;
             }
             let entry = format!("{} ({})\n{}\n\n", page.1, page.0, page.2);
@@ -848,7 +858,7 @@ impl MemoryRepo {
         let mut conn = Connection::open(&self.index)?;
         init_index_conn(&conn)?;
         let mut pages = Vec::new();
-        for folder in ["decisions", "skills", "knowledge", "handoffs"] {
+        for folder in TOP_FOLDERS {
             collect_pages(&self.repo, &self.repo.join(folder), &mut pages)?;
         }
         let live_paths: HashSet<String> = pages.iter().map(|p| p.path.clone()).collect();
@@ -1275,7 +1285,11 @@ pub fn validate_path(path: &str) -> Result<String, MemoryError> {
         return Err(fail());
     }
     let parts: Vec<_> = path.split('/').collect();
-    if parts.len() < 2 || !["decisions", "skills", "knowledge", "handoffs"].contains(&parts[0]) {
+    if parts.len() < 2 || !TOP_FOLDERS.contains(&parts[0]) {
+        return Err(fail());
+    }
+    // A team's page is always inside its team's folder: `teams/<team id>/<page>.md`.
+    if parts[0] == "teams" && parts.len() < 3 {
         return Err(fail());
     }
     for p in &parts {

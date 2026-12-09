@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { ArrowLeft, Eye, Pencil, Save } from "lucide-react";
-import { useWriteMemoryPage } from "../api/hooks";
+import { useTeams, useWriteMemoryPage } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasTeamMemory } from "../api/serverInfo";
 import { isApiError } from "../api/types";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
@@ -24,11 +25,18 @@ import {
   normalizeNewMemoryPath,
 } from "../lib/memory";
 import { scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { teamPath } from "../lib/teams";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 export function MemoryNewPage() {
   const navigate = useNavigate();
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection } = useApi();
   const scope = useMemoryScope();
+  // A team's folder (plan/22, level 22), in company memory only: the owner writes there under the
+  // same rules as any other page. An agent's own memory has no teams.
+  const teams =
+    useTeams(hasTeamMemory(connection.server) && !scope.agentId ? activeCompanyId : null).data ?? [];
+  const pathWords = useMemoryPathWords();
   const { setUnsavedGuard } = useUnsavedGuard();
   const writePage = useWriteMemoryPage();
 
@@ -82,7 +90,7 @@ export function MemoryNewPage() {
       if (isApiError(err) && err.code === "conflict") {
         setConflictPath(check.path);
         setError(
-          `A page already exists at ${check.path}. Choose a different file name, or open the existing page to edit it.`,
+          `A page already exists at ${pathWords(check.path)}. Choose a different file name, or open the existing page to edit it.`,
         );
       } else {
         setError(formatErrorMessage(err, "Could not create page."));
@@ -128,6 +136,13 @@ export function MemoryNewPage() {
                     {item.label} — {item.title}
                   </option>
                 ))}
+                {[...teams]
+                  .sort((a, b) => teamPath(a, teams).localeCompare(teamPath(b, teams)))
+                  .map((team) => (
+                  <option key={team.id} value={`teams/${team.id}`}>
+                    teams/{team.name}/ — {teamPath(team, teams)}&rsquo;s memory
+                  </option>
+                ))}
               </Select>
             </Field>
 
@@ -136,7 +151,7 @@ export function MemoryNewPage() {
               htmlFor="memory-new-filename"
               hint={
                 normalized?.path
-                  ? `Will be saved as ${normalized.path}`
+                  ? `Will be saved as ${pathWords(normalized.path)}`
                   : "Ends with .md (added automatically if omitted)."
               }
             >
@@ -241,7 +256,7 @@ export function MemoryNewPage() {
                     to={memoryPageHref(conflictPath, scope.base)}
                     className="inline-block font-medium underline underline-offset-2"
                   >
-                    Open {conflictPath}
+                    Open {pathWords(conflictPath)}
                   </Link>
                 ) : null}
               </div>

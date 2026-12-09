@@ -18,6 +18,7 @@ import {
   hasIndependentAgents,
   hasOpenRouter,
   hasPausedCreate,
+  hasTeamBudgets,
   hasTeams,
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
@@ -36,9 +37,10 @@ import {
   teamCounts,
   teamSentence,
 } from "../lib/team";
-import { teamOutline, teamRowWords } from "../lib/teams";
+import { teamOutline, teamPeople, teamRowWords } from "../lib/teams";
+import { formatMoneyE7, sumE7 } from "../lib/money";
 import type { AgentLine } from "../lib/agentsState";
-import type { Agent, Team } from "../api/types";
+import type { Agent, Budget, Team } from "../api/types";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 
@@ -236,6 +238,9 @@ export function AgentsPage() {
             updateTeam.mutateAsync({ company_id: companyId, team_id: team.id, name, place })
           }
           onDelete={(team) => deleteTeam.mutateAsync({ company_id: companyId, team_id: team.id })}
+          {...(hasTeamBudgets(connection.server) && teamSheet && teamSheet !== "new"
+            ? { budget: teamBudgetWords(teamSheet, agents, teams, spent, state.budgets.budgets) }
+            : {})}
         />
       ) : null}
 
@@ -298,4 +303,19 @@ function AgentRow({
       </span>
     </Link>
   );
+}
+
+/** "Budget: $0.50 of $2.00 this month", or "No budget. $0.50 this month." for a team's sheet. */
+function teamBudgetWords(
+  team: Team,
+  agents: readonly Agent[],
+  teams: readonly Team[],
+  spent: ReadonlyMap<string, number>,
+  budgets: readonly Budget[],
+): string {
+  const counted = sumE7(teamPeople(team.id, agents, teams).map((a) => spent.get(a.id) ?? 0));
+  const budget = budgets.find((b) => b.scope === "team" && b.team_id === team.id);
+  return budget
+    ? `Budget: ${formatMoneyE7(counted)} of ${formatMoneyE7(budget.limit_e7)} this month`
+    : `No budget. ${formatMoneyE7(counted)} this month.`;
 }

@@ -28,6 +28,15 @@ use crate::theme::Palette;
 
 /// Text from the server or from a page, made safe to draw: control characters are dropped (a tab
 /// becomes four spaces), and so are the invisible marks that can reorder or hide text.
+/// A page's path as the screens say it: a team's folder by its team's name, at level 22.
+fn path_words(app: &AppState, path: &str) -> String {
+    if app.api_level >= crate::teams::TEAM_MEMORY_API_LEVEL {
+        crate::teams::team_memory_path(path, &app.company_data.teams)
+    } else {
+        path.to_owned()
+    }
+}
+
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -296,9 +305,11 @@ fn render_pages_list(
             });
             let when = page.changed_at.map(|ts| ago_words(ts, now_ms));
             let meta = match (author, when) {
-                (Some(a), Some(w)) => format!("{}  ·  {a} · {w}", clean(&page.path)),
-                (None, Some(w)) => format!("{}  ·  {w}", clean(&page.path)),
-                _ => clean(&page.path),
+                (Some(a), Some(w)) => {
+                    format!("{}  ·  {a} · {w}", clean(&path_words(app, &page.path)))
+                }
+                (None, Some(w)) => format!("{}  ·  {w}", clean(&path_words(app, &page.path))),
+                _ => clean(&path_words(app, &page.path)),
             };
             let title_style = if selected {
                 text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -352,7 +363,7 @@ fn render_page_view(
 
     if let Some(page) = mem.pages_cache.get(path) {
         lines.push(bold(&clean(&page.title), palette));
-        let mut meta = vec![clean(&page.path)];
+        let mut meta = vec![clean(&path_words(app, &page.path))];
         if let (Some(author), Some(ts)) = (page.changed_by.as_ref(), page.changed_at) {
             let who =
                 format_memory_author(&author.id, &author.name, &app.company_data.known_agents());
@@ -476,7 +487,7 @@ fn render_search(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palett
             title_style,
         )));
         lines.push(muted_line(
-            fit(&format!("  {}", clean(&hit.path)), width),
+            fit(&format!("  {}", clean(&path_words(app, &hit.path))), width),
             palette,
         ));
         if !hit.snippet.is_empty() {
@@ -665,7 +676,7 @@ fn render_change_detail(
             ),
             palette,
         ));
-        push_change_paths(&mut lines, change, palette);
+        push_change_paths(&mut lines, app, change, palette);
     }
     lines.push(Line::raw(""));
 
@@ -685,14 +696,19 @@ fn render_change_detail(
     paint(frame, area, lines, offset, palette);
 }
 
-fn push_change_paths(lines: &mut Vec<Line<'static>>, change: &MemoryChange, palette: &Palette) {
+fn push_change_paths(
+    lines: &mut Vec<Line<'static>>,
+    app: &AppState,
+    change: &MemoryChange,
+    palette: &Palette,
+) {
     for item in &change.paths {
         lines.push(Line::from(vec![
             Span::styled(
                 format!("  [{}] ", change_tag(item.action)),
                 secondary_style(palette),
             ),
-            Span::styled(clean(&item.path), muted_style(palette)),
+            Span::styled(clean(&path_words(app, &item.path)), muted_style(palette)),
         ]));
     }
 }
@@ -746,7 +762,7 @@ fn render_proposals_list(
         lines.push(fit_spans(
             vec![
                 Span::styled("● ", amber_style(palette)),
-                Span::styled(clean(&proposal.path), head_style),
+                Span::styled(clean(&path_words(app, &proposal.path)), head_style),
                 Span::raw("  "),
                 Span::styled(
                     format!("[{}]", proposal_kind(app, proposal)),
@@ -810,13 +826,16 @@ fn render_proposal_detail(
     };
     let mut lines = vec![
         muted_line(
-            format!("Memory / Proposals / {}", clean(&proposal.path)),
+            format!(
+                "Memory / Proposals / {}",
+                clean(&path_words(app, &proposal.path))
+            ),
             palette,
         ),
         Line::from(vec![
             Span::styled("● ", amber_style(palette)),
             Span::styled(
-                clean(&proposal.path),
+                clean(&path_words(app, &proposal.path)),
                 text_style(palette).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
@@ -998,7 +1017,7 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
             palette,
         ));
         head.push(picker_value(
-            ed.folder_label(),
+            &ed.folder_label(),
             ed.focus == EditorFocus::Folder,
             palette,
         ));
@@ -1010,7 +1029,7 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
         let saved_as = if ed.file_name.trim().is_empty() {
             None
         } else {
-            normalize_new_memory_path(ed.folder_id(), &ed.file_name).ok()
+            normalize_new_memory_path(&ed.folder_id(), &ed.file_name).ok()
         };
         head.push(input_value(
             &fit(&clean(&ed.file_name), width.saturating_sub(3)),
@@ -1020,7 +1039,10 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
         ));
         if let Some(path) = saved_as {
             head.push(muted_line(
-                fit(&format!("  Will be saved as {}", clean(&path)), width),
+                fit(
+                    &format!("  Will be saved as {}", clean(&ed.path_words(&path))),
+                    width,
+                ),
                 palette,
             ));
         }

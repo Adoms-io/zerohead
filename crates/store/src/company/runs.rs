@@ -383,6 +383,16 @@ impl CompanyDb {
             let ids = statement.query_map([], |row| row.get(0))?;
             ids.collect::<rusqlite::Result<_>>()?
         };
+        // A team's task whose asked agent's run is cut short: the ask is spent, as when the run
+        // ends (`plan/22` milestone 3), so the owner is asked and nobody is woken again.
+        tx.execute(
+            "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?1
+             WHERE assignee_team_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM runs WHERE runs.task_id = tasks.id
+                     AND runs.agent_id = tasks.asked_agent_id
+                     AND runs.status IN ('queued', 'running'))",
+            [now],
+        )?;
         tx.execute(
             "UPDATE runs SET status = 'failed',
                  error = CASE

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { CornerDownLeft } from "lucide-react";
-import { useCreateTask, useTeams } from "../api/hooks";
+import { useCreateTask, useTaskTeams, useTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
@@ -90,6 +90,7 @@ export function TasksPage() {
   // All together: one list with no heading, what waits still first, each row naming its agent.
   // With teams (plan/22): agents in no team first, then each team's agents under its name.
   const teams = useTeams(companyId).data;
+  const taskTeams = useTaskTeams(companyId);
   const groups = useMemo<TaskGroup[] | null>(() => {
     if (grouping === "flat") return null;
     const sections = agentsByTeam(state.agents, teams ?? []);
@@ -366,6 +367,7 @@ export function TasksPage() {
           <TaskCreateForm
             companyId={companyId}
             agents={state.agents}
+            teams={taskTeams}
             projects={projects}
             tasks={allTasks ?? []}
             defaultTitle={createTitle}

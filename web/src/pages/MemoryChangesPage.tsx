@@ -40,6 +40,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatMemoryAuthor, memoryPageHref } from "../lib/memory";
 import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 const ACTION_BADGE: Record<
   MemoryPathAction,
@@ -119,6 +120,7 @@ function ChangeRow({
   onToggle: () => void;
   onRequestUndo: (change: MemoryChange) => void;
 }) {
+  const pathWords = useMemoryPathWords();
   const authorLabel = formatMemoryAuthor(
     change.author_id,
     change.author_name,
@@ -173,14 +175,14 @@ function ChangeRow({
                       </span>
                       {item.action === "deleted" ? (
                         <span className="truncate font-mono text-[var(--text-muted)] line-through">
-                          {item.path}
+                          {pathWords(item.path)}
                         </span>
                       ) : (
                         <Link
                           to={memoryPageHref(item.path, base)}
                           className="truncate font-mono text-[var(--accent-text)] hover:underline"
                         >
-                          {item.path}
+                          {pathWords(item.path)}
                         </Link>
                       )}
                     </li>

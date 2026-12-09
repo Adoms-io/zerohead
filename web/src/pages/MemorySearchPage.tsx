@@ -15,10 +15,12 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { memoryPageHref } from "../lib/memory";
 import { memoryName, useMemoryScope } from "../lib/memoryScope";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 const DEBOUNCE_MS = 250;
 
 export function MemorySearchPage() {
+  const pathWords = useMemoryPathWords();
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const [input, setInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -127,7 +129,7 @@ export function MemorySearchPage() {
                       </span>
                     </div>
                     <p className="truncate pl-6 font-mono text-xs text-[var(--text-muted)]">
-                      {hit.path}
+                      {pathWords(hit.path)}
                     </p>
                     {hit.snippet.length > 0 ? (
                       <div className="pl-6 pt-0.5">

@@ -707,11 +707,8 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     let (agent, others) = db.save_agent_and_team(&agent, p.team_id.as_ref().map(Option::as_ref))?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;
-    for other in others {
-        state
-            .engine
-            .publish(&p.company_id, Event::AgentUpdated { agent: other });
-    }
+    // Its other agents and tasks that changed with it, and who a team budget holds now.
+    state.engine.announce_teams(&p.company_id, others);
     Ok(AgentResult {
         agent: agent_config::mask_agent(agent),
     })
@@ -759,7 +756,20 @@ fn teams_update(state: &AppState, p: TeamsUpdateParams) -> Outcome<TeamResult> {
 
 fn teams_delete(state: &AppState, p: TeamParams) -> Outcome<Empty> {
     let db = state.store.company(&p.company_id)?;
+    // Its budget goes with it: said to every device too (API level 23).
+    let budget = db
+        .list_budgets()?
+        .into_iter()
+        .find(|b| b.team_id.as_ref() == Some(&p.team_id));
     let changed = db.delete_team(&p.team_id)?;
+    if let Some(budget) = budget {
+        state.engine.publish(
+            &p.company_id,
+            Event::BudgetDeleted {
+                budget_id: budget.id,
+            },
+        );
+    }
     state.engine.publish(
         &p.company_id,
         Event::TeamDeleted {
@@ -908,6 +918,7 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         priority: p.priority.unwrap_or(TaskPriority::Medium),
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         created_by: Actor::User,
         blocked_by: p.blocked_by.unwrap_or_default(),
@@ -925,6 +936,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         priority: p.priority,
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
     };

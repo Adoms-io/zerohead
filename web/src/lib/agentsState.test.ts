@@ -97,6 +97,7 @@ const companyBudget: Budget = {
 
 const COMPANY_HOLD: AgentHold = { type: "budget_reached", budget_id: "b-company", scope: "company" };
 const OWN_HOLD: AgentHold = { type: "budget_reached", budget_id: "b-own", scope: "agent" };
+const TEAM_HOLD: AgentHold = { type: "budget_reached", budget_id: "b-team", scope: "team" };
 const RESERVED: AgentHold = { type: "budget_reserved", budget_id: "b-company", scope: "company" };
 const FAULT: AgentHold = { type: "spend_fault" };
 const USAGE: AgentHold = {
@@ -183,6 +184,22 @@ describe("the agents' state", () => {
     const result = computeAgentsState(input({ agents: [agent("a", [OWN_HOLD]), agent("b")] }));
     expect(result.state).toBe("needs");
     expect(result.needs.map((n) => n.kind)).toEqual(["held_agent"]);
+  });
+
+  it("needs the owner once for a team held by its team budget, naming the team", () => {
+    const teamBudget: Budget = { ...companyBudget, id: "b-team", scope: "team", team_id: "t-design" };
+    const design = { id: "t-design", name: "Design", created_at: 1, updated_at: 1 };
+    const result = computeAgentsState(
+      input({
+        agents: [agent("a", [TEAM_HOLD]), agent("b", [TEAM_HOLD]), agent("c")],
+        budgets: { budgets: [teamBudget] },
+        teams: [design],
+      }),
+    );
+    expect(result.state).toBe("needs");
+    expect(result.needs).toEqual([
+      { kind: "held_team", key: "held_team:b-team", team: design, budget: teamBudget },
+    ]);
   });
 
   it("does not need the owner for a full usage window", () => {
@@ -303,6 +320,11 @@ describe("an agent's line", () => {
     });
     expect(agentLine(agent("a", [OWN_HOLD]), ctx).text).toBe("Held, budget used up");
     expect(agentLine(agent("a", [COMPANY_HOLD]), ctx).text).toBe("Held, company budget used up");
+    expect(agentLine(agent("a", [TEAM_HOLD]), ctx)).toEqual({
+      text: "Held, team budget used up",
+      needsYou: true,
+      ring: "you",
+    });
     expect(agentLine(agent("a", [FAULT]), ctx)).toMatchObject({
       text: "Held until you acknowledge",
       ring: "you",

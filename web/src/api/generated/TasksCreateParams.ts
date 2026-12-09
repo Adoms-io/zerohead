@@ -6,6 +6,7 @@ import type { TaskId } from "./TaskId";
 import type { TaskKind } from "./TaskKind";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
+import type { TeamId } from "./TeamId";
 
 export type TasksCreateParams = { company_id: CompanyId, title: string, description?: string, 
 /**
@@ -19,4 +20,8 @@ kind?: TaskKind,
 /**
  * Defaults to `medium`.
  */
-priority?: TaskPriority, project_id?: ProjectId, assignee_agent_id?: AgentId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>, };
+priority?: TaskPriority, project_id?: ProjectId, assignee_agent_id?: AgentId, 
+/**
+ * Gives the task to a team instead of an agent (API level 21).
+ */
+assignee_team_id?: TeamId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>, };

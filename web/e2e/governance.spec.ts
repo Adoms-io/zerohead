@@ -73,6 +73,8 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Governance end-to-end check.");
   await dialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Staff Engineer" });
+  // Project is under More options (864f83e).
+  await dialog.getByText("More options").click();
   await dialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
   await dialog.getByRole("button", { name: "Create task" }).click();
   await expect(dialog).toBeHidden();

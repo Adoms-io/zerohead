@@ -16,6 +16,7 @@ import {
 import { useNow } from "../lib/useNow";
 import { memoryName, memoryReaders, readOnlyNote, useMemoryScope } from "../lib/memoryScope";
 import { SearchSnippet } from "../components/memory/SearchSnippet";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 const DEBOUNCE_MS = 250;
 const SLIPS_SHOWN = 3;
@@ -27,6 +28,7 @@ const SLIPS_SHOWN = 3;
  */
 export function MemoryPagesPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
+  const pathWords = useMemoryPathWords();
   const scope = useMemoryScope();
   const pagesQuery = useMemoryPages(companyId, undefined, scope.agentId);
   const proposalsQuery = useMemoryProposals(companyId, scope.agentId);
@@ -211,7 +213,7 @@ export function MemoryPagesPage() {
                     <Link to={memoryPageHref(hit.path, scope.base)} className="task-row">
                       <span className="task-main">
                         <span className="task-title">{hit.title}</span>
-                        <span className="path">{hit.path}</span>
+                        <span className="path">{pathWords(hit.path)}</span>
                         {hit.snippet.length > 0 ? <SearchSnippet parts={hit.snippet} /> : null}
                       </span>
                     </Link>
@@ -232,7 +234,7 @@ export function MemoryPagesPage() {
                       <Link to={memoryPageHref(page.path, scope.base)} className="task-row">
                         <span className="task-main">
                           <span className="task-title">{page.title}</span>
-                          <span className="path">{page.path}</span>
+                          <span className="path">{pathWords(page.path)}</span>
                         </span>
                         <span className="task-state" data-tone={waiting ? "you" : undefined}>
                           {waiting ? (

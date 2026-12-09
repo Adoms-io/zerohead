@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent, Team } from "../api/types";
+import type { Agent, Task, Team } from "../api/types";
 import {
   agentsByTeam,
   reportsThroughWords,
@@ -10,6 +10,9 @@ import {
   teamRowWords,
   teamsInOrder,
   teamsToJoin,
+  teamTasksWaiting,
+  assigneeFields,
+  assigneeValue,
 } from "./teams";
 
 let clock = 0;
@@ -162,5 +165,72 @@ describe("teamsToJoin", () => {
       "Developers › Frontend",
       "Developers › Backend",
     ]);
+  });
+});
+
+describe("teamTasksWaiting (plan/22 milestone 3)", () => {
+  function task(id: string, extra: Partial<Task> = {}): Task {
+    return {
+      id,
+      number: 1,
+      title: id,
+      description: "",
+      kind: "work",
+      status: "todo",
+      priority: "medium",
+      assignee_agent_id: null,
+      project_id: null,
+      parent_task_id: null,
+      checkout_run_id: null,
+      created_by: "user",
+      status_version: 0,
+      blocked_by: [],
+      created_at: 1,
+      updated_at: 1,
+      ...extra,
+    } as Task;
+  }
+
+  it("is a team task whose agent above is gone, paused, changed or let it go, and nothing else", () => {
+    const { agents, teams } = org();
+    const top = [...teams, team("Ops")];
+    const paused = agents.map((a) => (a.id === "Cora" ? { ...a, status: "paused" as const } : a));
+    const asked = { assignee_team_id: "Design", asked_agent_id: "Cora" };
+    const tasks = [
+      task("asked", asked),
+      task("inside", { assignee_team_id: "Frontend", asked_agent_id: "Cora" }),
+      task("let go", { assignee_team_id: "Design" }),
+      task("someone else asked", { assignee_team_id: "Design", asked_agent_id: "Max" }),
+      task("at the top", { assignee_team_id: "Ops" }),
+      task("done", { assignee_team_id: "Design", status: "done" }),
+      task("an agent's", { assignee_agent_id: "Dee" }),
+    ];
+    const ids = (list: { task: Task }[]) => list.map((w) => w.task.id);
+    expect(ids(teamTasksWaiting(tasks, agents, top))).toEqual(["let go", "someone else asked", "at the top"]);
+    // Cora paused: every open team task under her waits on the owner too.
+    expect(ids(teamTasksWaiting(tasks, paused, top))).toEqual([
+      "asked",
+      "inside",
+      "let go",
+      "someone else asked",
+      "at the top",
+    ]);
+    // Cora archived or deleted: not in the live list.
+    const gone = agents.filter((a) => a.id !== "Cora");
+    expect(ids(teamTasksWaiting(tasks, gone, top))).toContain("asked");
+    expect(teamTasksWaiting([tasks[2]!], agents, top)[0]!.team.name).toBe("Design");
+  });
+});
+
+describe("the assignee menu (plan/22 milestone 3)", () => {
+  it("names an agent by id and a team by team:<id>, and sends one of them", () => {
+    expect(assigneeValue({ assignee_agent_id: "Dee" })).toBe("Dee");
+    expect(assigneeValue({ assignee_agent_id: null, assignee_team_id: "Design" })).toBe("team:Design");
+    expect(assigneeValue({ assignee_agent_id: null })).toBe("");
+    expect(assigneeFields("team:Design", true)).toEqual({ assignee_team_id: "Design" });
+    expect(assigneeFields("Dee", true)).toEqual({ assignee_agent_id: "Dee" });
+    expect(assigneeFields("", true)).toEqual({ assignee_agent_id: null, assignee_team_id: null });
+    // A computer below level 21 is never sent a team field.
+    expect(assigneeFields("", false)).toEqual({ assignee_agent_id: null });
   });
 });

@@ -616,6 +616,8 @@ export function applyEventToQueryCache(
         removeIfLoaded(prev, frame.data.team_id),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      // A team's budget goes with it (plan/22 milestone 2).
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
       return;
     }
 
@@ -649,6 +651,28 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "budget.updated": {
+      // A budget set or changed on another device (API level 23): in place, or added.
+      const { budget } = frame.data;
+      queryClient.setQueryData<BudgetsListResult>(queryKeys.budgets(companyId), (prev) => {
+        if (!prev) return prev;
+        const known = prev.budgets.some((b) => b.id === budget.id);
+        return {
+          ...prev,
+          budgets: known ? prev.budgets.map((b) => (b.id === budget.id ? budget : b)) : [...prev.budgets, budget],
+        };
+      });
+      return;
+    }
+
+    case "budget.deleted": {
+      const { budget_id } = frame.data;
+      queryClient.setQueryData<BudgetsListResult>(queryKeys.budgets(companyId), (prev) =>
+        prev ? { ...prev, budgets: prev.budgets.filter((b) => b.id !== budget_id) } : prev,
+      );
       return;
     }
 

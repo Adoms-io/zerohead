@@ -107,8 +107,18 @@ pub enum NeedItem {
         trigger: zerohead_core::triggers::Trigger,
         app_name: String,
     },
+    /// A team budget is used up: its people are held (plan/22). One line per budget.
+    HeldTeam {
+        team: zerohead_core::Team,
+        budget: Budget,
+    },
     HeldAgent {
         agent: Agent,
+    },
+    /// A task given to a team with nobody above it to pick an agent (plan/22 milestone 3).
+    TeamTask {
+        task: Task,
+        team: zerohead_core::Team,
     },
     Proposal {
         proposal: MemoryProposal,
@@ -132,6 +142,9 @@ pub struct AgentsStateInput<'a> {
     pub openrouter_waiting: Option<&'a [OpenRouterWaiting]>,
     pub connectors: &'a [zerohead_core::connectors::Connector],
     pub triggers: &'a [zerohead_core::triggers::Trigger],
+    /// The tasks and teams, for the team tasks that wait on the owner (empty below level 21).
+    pub tasks: &'a [Task],
+    pub teams: &'a [zerohead_core::Team],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -657,6 +670,18 @@ pub fn held_by_own_budget(agent: &Agent) -> bool {
     })
 }
 
+pub fn held_by_team_budget(agent: &Agent) -> bool {
+    agent.holds.iter().any(|h| {
+        matches!(
+            h,
+            AgentHold::BudgetReached {
+                scope: BudgetScope::Team,
+                ..
+            }
+        )
+    })
+}
+
 pub fn held_by_spend_fault(agent: &Agent) -> bool {
     agent
         .holds
@@ -815,6 +840,34 @@ pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
             needs.push(NeedItem::TriggerHeld {
                 trigger: trigger.clone(),
                 app_name,
+            });
+        }
+    }
+
+    for (task, team) in crate::teams::team_tasks_waiting(input.tasks, input.agents, input.teams) {
+        needs.push(NeedItem::TeamTask {
+            task: task.clone(),
+            team: team.clone(),
+        });
+    }
+
+    for budget in &input.budgets.budgets {
+        if budget.scope != BudgetScope::Team {
+            continue;
+        }
+        let holds = agents.iter().any(|agent| {
+            agent.holds.iter().any(|h| {
+                matches!(h, AgentHold::BudgetReached { budget_id, .. } if budget_id == &budget.id)
+            })
+        });
+        let team = input
+            .teams
+            .iter()
+            .find(|t| Some(&t.id) == budget.team_id.as_ref());
+        if holds && let Some(team) = team {
+            needs.push(NeedItem::HeldTeam {
+                team: team.clone(),
+                budget: budget.clone(),
             });
         }
     }
@@ -1055,6 +1108,9 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
     }
     if held_by_company_budget(agent) {
         return you("Held, company budget used up".into());
+    }
+    if held_by_team_budget(agent) {
+        return you("Held, team budget used up".into());
     }
     if held_by_own_budget(agent) {
         return you("Held, budget used up".into());
@@ -2206,7 +2262,10 @@ impl AppState {
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
-                let rows = self.spending.row_count(self.company_data.agents.len());
+                let rows = self.spending.row_count(
+                    self.company_data.agents.len(),
+                    crate::spending::budget_teams(self.api_level, &self.company_data.teams).len(),
+                );
                 self.spending.index = self.spending.index.min(rows.saturating_sub(1));
                 if applied.refresh || applied.agents_changed {
                     ActionPostEffect::RefreshCompanySummary
@@ -2373,6 +2432,7 @@ impl AppState {
             projects: &self.company_data.projects,
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
+            teams: task_teams(self.api_level, &self.company_data),
         }
     }
 
@@ -2394,6 +2454,7 @@ impl AppState {
             projects: &self.company_data.projects,
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
+            teams: task_teams(self.api_level, &self.company_data),
         };
         browse::reload_open(&mut self.browse, &view)
     }
@@ -2452,6 +2513,13 @@ impl AppState {
             openrouter_waiting: Some(&self.company_data.openrouter_waiting),
             connectors: &self.company_data.connectors,
             triggers: &self.company_data.triggers,
+            tasks: &self.company_data.tasks,
+            // Team budgets (level 20) name a held team; team tasks (21) need the teams too.
+            teams: if self.api_level >= crate::spending::TEAM_BUDGET_API_LEVEL {
+                &self.company_data.teams
+            } else {
+                &[]
+            },
         }))
     }
 
@@ -2899,6 +2967,18 @@ impl AppState {
         }
     }
 
+    /// Home's "Raise <team>'s budget": the same Raise budget form, for that team.
+    fn open_team_budget(&mut self, team: &zerohead_core::Team, budget: &Budget) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        self.dialog = Some(Dialog::Budget(BudgetDialog::for_team(
+            company_id,
+            team,
+            Some(budget),
+        )));
+    }
+
     fn open_budget_for(&mut self, scope: BudgetScope, agent: Option<&Agent>) {
         let Some(company_id) = self.active_company_id.clone() else {
             return;
@@ -2933,6 +3013,10 @@ impl AppState {
                 self.open_budget_for(BudgetScope::Agent, Some(&agent));
                 return;
             }
+            Some(NeedItem::HeldTeam { team, budget }) => {
+                self.open_team_budget(&team, &budget);
+                return;
+            }
             _ => {}
         }
         let Some(res) = self.agents_state() else {
@@ -2946,6 +3030,10 @@ impl AppState {
                 }
                 NeedItem::HeldAgent { agent } => {
                     self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                    return;
+                }
+                NeedItem::HeldTeam { team, budget } => {
+                    self.open_team_budget(&team, &budget);
                     return;
                 }
                 _ => {}
@@ -2998,6 +3086,7 @@ impl AppState {
                 projects: &self.company_data.projects,
                 projects_known: self.company_data.projects_known,
                 run_logs: &self.company_data.run_logs,
+                teams: task_teams(self.api_level, &self.company_data),
             };
             browse::on_key(&mut self.browse, key, &view)?
         };
@@ -3064,6 +3153,10 @@ impl AppState {
                 self.open_budget_for(BudgetScope::Agent, Some(&agent));
                 KeyAction::None
             }
+            NeedItem::HeldTeam { team, budget } => {
+                self.open_team_budget(&team, &budget);
+                KeyAction::None
+            }
             NeedItem::Approval { approval } => {
                 self.open_approve_for(approval);
                 KeyAction::None
@@ -3084,6 +3177,32 @@ impl AppState {
             }
             NeedItem::ComposioExpired { connector } => self.open_connector_page(connector.id),
             NeedItem::TriggerHeld { trigger, .. } => self.open_connector_page(trigger.connector_id),
+            NeedItem::TeamTask { task, .. } => {
+                self.screen = Screen::Tasks;
+                self.scroll = 0;
+                self.status_notice = None;
+                let Some(company_id) = self.active_company_id.clone() else {
+                    return KeyAction::None;
+                };
+                let calls = {
+                    let view = browse::View {
+                        company_id: &company_id,
+                        api_level: self.api_level,
+                        connected: matches!(self.connection, ConnectionStatus::Connected),
+                        tasks: &self.company_data.tasks,
+                        runs: &self.company_data.runs,
+                        unseen_failed: &self.company_data.unseen_failed,
+                        approvals: &self.company_data.approvals,
+                        agents: &self.company_data.agents,
+                        projects: &self.company_data.projects,
+                        projects_known: self.company_data.projects_known,
+                        run_logs: &self.company_data.run_logs,
+                        teams: task_teams(self.api_level, &self.company_data),
+                    };
+                    browse::open_task(&mut self.browse, &view, &task.id)
+                };
+                calls_action(calls)
+            }
             NeedItem::Proposal { proposal } => {
                 self.memory.open_proposals_tab(Some(&proposal.id));
                 self.screen = Screen::Memory;
@@ -3445,6 +3564,11 @@ impl AppState {
                 pages: &self.company_data.memory_pages,
                 proposals: &self.company_data.proposals,
                 agents: &self.company_data.agents,
+                teams: if self.api_level >= crate::teams::TEAM_MEMORY_API_LEVEL {
+                    &self.company_data.teams
+                } else {
+                    &[]
+                },
             };
             crate::memory::on_key(&mut self.memory, key, &view)?
         };
@@ -3479,6 +3603,7 @@ impl AppState {
             let view = crate::spending::SpendView {
                 company_id: &company_id,
                 agents: &self.company_data.agents,
+                teams: crate::spending::budget_teams(self.api_level, &self.company_data.teams),
                 budgets: &self.company_data.budgets.budgets,
                 fault: self.company_data.budgets.fault.as_ref(),
                 now_ms: zerohead_core::now_ms(),
@@ -3505,6 +3630,23 @@ impl AppState {
             crate::spending::SpendEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
             crate::spending::SpendEffect::OpenBudget(None) => {
                 self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::OpenTeamBudget(team_id) => {
+                let team = self
+                    .company_data
+                    .teams
+                    .iter()
+                    .find(|t| t.id == team_id)
+                    .cloned();
+                if let (Some(team), Some(company_id)) = (team, self.active_company_id.clone()) {
+                    let existing = self.company_data.budgets.budgets.iter().find(|b| {
+                        b.scope == BudgetScope::Team && b.team_id.as_ref() == Some(&team.id)
+                    });
+                    self.dialog = Some(Dialog::Budget(BudgetDialog::for_team(
+                        company_id, &team, existing,
+                    )));
+                }
                 KeyAction::None
             }
             crate::spending::SpendEffect::OpenBudget(Some(agent_id)) => {
@@ -3933,6 +4075,22 @@ impl AppState {
                 self.company_data.budgets.fault = Some(fault.clone());
                 EventSideEffect::RefreshCompanySummary
             }
+            // A budget set, changed or removed on another device (API level 23).
+            Event::BudgetUpdated { budget } => {
+                let budgets = &mut self.company_data.budgets.budgets;
+                match budgets.iter_mut().find(|b| b.id == budget.id) {
+                    Some(slot) => *slot = budget.clone(),
+                    None => budgets.push(budget.clone()),
+                }
+                EventSideEffect::None
+            }
+            Event::BudgetDeleted { budget_id } => {
+                self.company_data
+                    .budgets
+                    .budgets
+                    .retain(|b| &b.id != budget_id);
+                EventSideEffect::None
+            }
             Event::BudgetFaultCleared {} => {
                 self.company_data.budgets.fault = None;
                 EventSideEffect::RefreshCompanySummary
@@ -4133,6 +4291,15 @@ fn update_unseen_failed(unseen: &mut Vec<Run>, run: &Run) {
     }
 }
 
+/// The teams a task can be given to: none below `TEAM_TASKS_API_LEVEL` (plan/22 milestone 3).
+fn task_teams(api_level: u32, data: &CompanyData) -> &[zerohead_core::Team] {
+    if api_level >= crate::teams::TEAM_TASKS_API_LEVEL {
+        &data.teams
+    } else {
+        &[]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4276,6 +4443,54 @@ mod tests {
     }
 
     #[test]
+    fn a_team_task_nobody_can_pick_for_needs_the_owner() {
+        let ada = make_agent("a1", "Ada", vec![]);
+        let budgets = BudgetsListResult {
+            budgets: vec![],
+            fault: None,
+        };
+        let ops: zerohead_core::Team = serde_json::from_value(serde_json::json!({
+            "id": "ops", "name": "Ops", "created_at": 1, "updated_at": 1
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "number": 4, "title": "Rotate the keys", "description": "",
+            "kind": "work", "status": "todo", "priority": "medium",
+            "assignee_agent_id": null, "assignee_team_id": "ops", "project_id": null,
+            "parent_task_id": null, "checkout_run_id": null, "created_by": "user",
+            "status_version": 0, "blocked_by": [], "created_at": 1, "updated_at": 1
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let tasks = [task];
+        let teams = [ops];
+        let input = |teams| AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: &[],
+            proposals: &[],
+            budgets: &budgets,
+            unseen_failed: &[],
+            runs: &[],
+            harnesses: None,
+            harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
+            tasks: &tasks,
+            teams,
+        };
+        let state = compute_agents_state(&input(&teams));
+        assert_eq!(state.state, AgentsState::Needs);
+        assert!(
+            matches!(&state.needs[..], [NeedItem::TeamTask { team, .. }] if team.name == "Ops"),
+            "{:?}",
+            state.needs
+        );
+        // Below level 21 the teams are left out, and nothing is said.
+        assert!(compute_agents_state(&input(&[])).needs.is_empty());
+    }
+
+    #[test]
     fn agents_state_precedence_is_stopped_needs_working_quiet() {
         let ada = make_agent("a1", "Ada", vec![]);
         let budgets = BudgetsListResult {
@@ -4297,6 +4512,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(quiet.state, AgentsState::Quiet);
 
@@ -4315,6 +4532,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(working.state, AgentsState::Working);
         assert_eq!(working.running.len(), 1);
@@ -4334,6 +4553,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(needs.state, AgentsState::Needs);
         assert_eq!(needs.needs.len(), 1);
@@ -4360,6 +4581,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(stopped.state, AgentsState::Stopped);
         assert_eq!(stopped.stopped_by, Some(StoppedBy::SpendFault));
@@ -4427,6 +4650,7 @@ mod tests {
                     id: BudgetId::from("b1"),
                     scope: BudgetScope::Company,
                     agent_id: None,
+                    team_id: None,
                     limit_e7: 500_000_000, // $50.00
                     warn_percent: 80,
                     hard_stop: true,
@@ -4801,6 +5025,67 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_set_or_removed_on_another_device_is_followed() {
+        let budget = |id: &str, limit: i64| Budget {
+            id: BudgetId::from(id),
+            scope: BudgetScope::Company,
+            agent_id: None,
+            team_id: None,
+            limit_e7: limit,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut app = AppState {
+            company_data: CompanyData {
+                loaded: true,
+                budgets: BudgetsListResult {
+                    budgets: vec![budget("b1", 10)],
+                    fault: None,
+                },
+                ..CompanyData::default()
+            },
+            active_company_id: Some(CompanyId::from("c1")),
+            ..AppState::default()
+        };
+        let frame = |seq, event| EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq,
+            event,
+        };
+        app.apply_event(&frame(
+            1,
+            Event::BudgetUpdated {
+                budget: budget("b1", 20),
+            },
+        ));
+        app.apply_event(&frame(
+            2,
+            Event::BudgetUpdated {
+                budget: budget("b2", 30),
+            },
+        ));
+        let limits: Vec<(String, i64)> = app
+            .company_data
+            .budgets
+            .budgets
+            .iter()
+            .map(|b| (b.id.to_string(), b.limit_e7))
+            .collect();
+        assert_eq!(limits, [("b1".to_owned(), 20), ("b2".to_owned(), 30)]);
+        app.apply_event(&frame(
+            3,
+            Event::BudgetDeleted {
+                budget_id: BudgetId::from("b1"),
+            },
+        ));
+        assert_eq!(app.company_data.budgets.budgets.len(), 1);
+        assert_eq!(app.company_data.budgets.budgets[0].id, BudgetId::from("b2"));
+    }
+
+    #[test]
     fn deciding_the_open_approval_leaves_that_page_and_keeps_the_decision() {
         let approval = make_approval("ap1", "a1", "Deploy");
         let mut app = AppState {
@@ -4937,6 +5222,92 @@ mod tests {
     }
 
     #[test]
+    fn a_team_held_by_its_budget_is_one_line_on_home_that_raises_that_budget() {
+        let company_id = CompanyId::from("c1");
+        let hold = || AgentHold::BudgetReached {
+            budget_id: BudgetId::from("bt"),
+            scope: BudgetScope::Team,
+        };
+        let mut ada = make_agent("a1", "Ada", vec![hold()]);
+        ada.team_id = Some(zerohead_core::TeamId::from("t1"));
+        let mut bo = make_agent("a2", "Bo", vec![hold()]);
+        bo.team_id = Some(zerohead_core::TeamId::from("t1"));
+        let line = agent_line(
+            &ada,
+            &AgentLineContext {
+                running_run: None,
+                task_title: None,
+                pending_approvals: 0,
+                now_ms: 100_000,
+                waiting_for: None,
+                zone: &TimeZone::UTC,
+            },
+        );
+        assert_eq!(line.text, "Held, team budget used up");
+        assert!(line.needs_you);
+        let design = zerohead_core::Team {
+            id: zerohead_core::TeamId::from("t1"),
+            name: "Design".into(),
+            parent_agent_id: None,
+            parent_team_id: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(company_id.clone()),
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![ada, bo],
+                teams: vec![design.clone()],
+                budgets: BudgetsListResult {
+                    budgets: vec![Budget {
+                        id: BudgetId::from("bt"),
+                        scope: BudgetScope::Team,
+                        agent_id: None,
+                        team_id: Some(design.id.clone()),
+                        limit_e7: 100_000_000,
+                        warn_percent: 80,
+                        hard_stop: true,
+                        reservation_e7: 5_000_000,
+                        created_at: 0,
+                        updated_at: 0,
+                    }],
+                    fault: None,
+                },
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        app.api_level = crate::spending::TEAM_BUDGET_API_LEVEL;
+        let needs = app.agents_state().unwrap().needs;
+        assert_eq!(needs.len(), 1, "{needs:?}");
+        assert!(
+            matches!(&needs[0], NeedItem::HeldTeam { team, .. } if team.name == "Design"),
+            "{needs:?}"
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Budget(b)) => {
+                assert_eq!(b.scope, BudgetScope::Team);
+                assert_eq!(b.team_id, Some(design.id.clone()));
+                assert_eq!(b.title(), "Raise Design's budget");
+                assert_eq!(b.existing_limit_e7, Some(100_000_000));
+            }
+            other => panic!("expected Budget dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn home_action_keys_open_dialogs_without_deciding_and_confirm_once() {
         let company_id = CompanyId::from("c1");
         let ada = make_agent(
@@ -4966,6 +5337,7 @@ mod tests {
                         id: BudgetId::from("b1"),
                         scope: BudgetScope::Agent,
                         agent_id: Some(AgentId::from("a1")),
+                        team_id: None,
                         limit_e7: 100_000_000,
                         warn_percent: 80,
                         hard_stop: true,
@@ -6770,6 +7142,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             checkout_run_id: None,
@@ -7080,6 +7454,7 @@ mod tests {
             id: BudgetId::from("b1"),
             scope: BudgetScope::Company,
             agent_id: None,
+            team_id: None,
             limit_e7: 250_000_000,
             warn_percent: 80,
             hard_stop: true,

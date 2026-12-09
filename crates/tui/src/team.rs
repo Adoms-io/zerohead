@@ -4157,6 +4157,8 @@ mod tests {
             priority: zerohead_core::TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from(assignee)),
+            assignee_team_id: None,
+            asked_agent_id: None,
             parent_task_id: None,
             created_by: zerohead_core::Actor::User,
             checkout_run_id: None,

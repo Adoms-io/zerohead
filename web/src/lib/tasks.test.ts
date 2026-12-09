@@ -186,6 +186,10 @@ describe("a task's state in words", () => {
       tone: "you",
     });
     expect(held({ type: "budget_reached", scope: "company" } as AgentHold).text).toBe("Held, company budget used up");
+    expect(held({ type: "budget_reached", scope: "team" } as AgentHold)).toMatchObject({
+      text: "Held, team budget used up",
+      tone: "you",
+    });
     expect(held({ type: "spend_fault" } as AgentHold).text).toBe("Held until you acknowledge");
   });
 

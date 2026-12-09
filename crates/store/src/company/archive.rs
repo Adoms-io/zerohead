@@ -295,7 +295,8 @@ impl CompanyDb {
         }
         // Its teams: now in its place, and their people's managers worked out again.
         let teams = move_teams_up_from(&tx, &agent, now)?;
-        for changed in settle(&tx, now, &[])? {
+        let settled = settle(&tx, now, &[])?;
+        for changed in settled.agents {
             match moved.iter_mut().find(|m| m.id == changed.id) {
                 Some(slot) => *slot = changed,
                 None => moved.push(changed),
@@ -318,6 +319,12 @@ impl CompanyDb {
             }),
             now,
         )?;
+        // A team's task asked of it: the ask is spent, so the owner is asked (`plan/22`).
+        for task in settled.tasks {
+            if !tasks.iter().any(|t| t.id == task.id) {
+                tasks.push(task);
+            }
+        }
         let agent = read_agent(&tx, id)?;
         tx.commit()?;
         Ok(Archived {
@@ -690,7 +697,7 @@ mod tests {
         agent.instructions = "Write the site.".into();
         agent.heartbeat_interval_s = Some(600);
         let bo = db.create_agent(agent).unwrap();
-        db.upsert_budget(BudgetScope::Agent, Some(&bo.id), 10, 80, true, 1)
+        db.upsert_budget(BudgetScope::Agent, Some(&bo.id), None, 10, 80, true, 1)
             .unwrap();
         let connector = db
             .create_connector(crate::NewConnector {

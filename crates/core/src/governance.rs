@@ -43,6 +43,8 @@ pub struct HireRequest {
 pub enum BudgetScope {
     Company,
     Agent,
+    /// The agents in a team and in the teams inside it, as they are now (`plan/22` §6).
+    Team,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -51,6 +53,10 @@ pub struct Budget {
     pub id: BudgetId,
     pub scope: BudgetScope,
     pub agent_id: Option<AgentId>,
+    /// The team of a `team` budget. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub team_id: Option<TeamId>,
     /// Monthly limit in units of $0.0000001.
     pub limit_e7: i64,
     /// Warn once the month's priced spend reaches this percent of the limit.
@@ -79,6 +85,10 @@ pub struct BudgetIncident {
     pub budget_id: BudgetId,
     pub budget_scope: BudgetScope,
     pub budget_agent_id: Option<AgentId>,
+    /// The team of a `team` budget. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub budget_team_id: Option<TeamId>,
     pub agent_id: Option<AgentId>,
     pub kind: BudgetIncidentKind,
     /// UTC calendar month, `YYYY-MM`.
@@ -356,6 +366,9 @@ pub struct BudgetsSetParams {
     pub scope: BudgetScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<AgentId>,
+    /// The team of a `team` budget (API level 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
     pub limit_e7: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warn_percent: Option<i64>,

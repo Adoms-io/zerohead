@@ -512,6 +512,11 @@ fn render_agent_detail(
             "Held: the company's monthly budget is spent.",
             amber_style(palette),
         )));
+    } else if crate::state::held_by_team_budget(agent) {
+        lines.push(Line::from(Span::styled(
+            "Held: its team's monthly budget is spent.",
+            amber_style(palette),
+        )));
     } else if held_by_own_budget(agent) {
         lines.push(Line::from(Span::styled(
             "Held: this agent's monthly budget is spent.",

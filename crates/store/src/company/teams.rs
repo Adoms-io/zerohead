@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::json;
-use zerohead_core::{Actor, Agent, AgentId, TEAM_NAME_CHARS, Team, TeamId, TeamPlace, now_ms};
+use zerohead_core::{
+    Actor, Agent, AgentId, TEAM_NAME_CHARS, Task, TaskId, Team, TeamId, TeamPlace, now_ms,
+};
 
 use super::tasks::insert_activity;
 use super::{CompanyDb, agent_from_row, write_agent};
@@ -23,6 +25,15 @@ pub struct TeamsChanged {
     pub teams: Vec<Team>,
     /// Every agent whose team or manager changed.
     pub agents: Vec<Agent>,
+    /// Every task that changed with it: a deleted team's tasks, and a team's task whose asked
+    /// agent can no longer pick (`plan/22` milestone 3).
+    pub tasks: Vec<Task>,
+}
+
+/// What [`settle`] changed besides the change itself.
+pub(super) struct Settled {
+    pub agents: Vec<Agent>,
+    pub tasks: Vec<Task>,
 }
 
 pub(super) fn team_from_row(row: &Row<'_>) -> rusqlite::Result<Team> {
@@ -195,7 +206,7 @@ fn check_sibling(
 /// Works out the manager of every agent in a team, checks that teams and managers still form a
 /// tree, and reads every agent in `touched` or whose manager changed. Called at the end of
 /// every transaction that changes a team or a member.
-pub(super) fn settle(tx: &Transaction<'_>, now: i64, touched: &[AgentId]) -> Result<Vec<Agent>> {
+pub(super) fn settle(tx: &Transaction<'_>, now: i64, touched: &[AgentId]) -> Result<Settled> {
     let teams = load_teams(tx)?;
     let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
     for team in &teams {
@@ -285,7 +296,58 @@ pub(super) fn settle(tx: &Transaction<'_>, now: i64, touched: &[AgentId]) -> Res
             ids.push(id);
         }
     }
-    ids.into_iter().map(|id| read_agent(tx, id)).collect()
+    let agents = ids
+        .into_iter()
+        .map(|id| read_agent(tx, id))
+        .collect::<Result<_>>()?;
+    let tasks = settle_asks(tx, now)?
+        .iter()
+        .map(|id| super::tasks::get_task(tx, id))
+        .collect::<Result<_>>()?;
+    Ok(Settled { agents, tasks })
+}
+
+/// A team's task is asked of one agent, the agent above its team when it was given
+/// (`plan/22` milestone 3). Once that agent is no longer the agent above (the team moved, the
+/// agent was archived), the ask is spent: it is cleared, so the owner is asked, and nobody else
+/// is asked in its place. Moving the team back does not ask again. Returns the tasks it cleared.
+fn settle_asks(tx: &Transaction<'_>, now: i64) -> Result<Vec<TaskId>> {
+    let teams = load_teams(tx)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    let asked: Vec<(TaskId, Option<TeamId>, AgentId)> = {
+        let mut statement = tx.prepare(
+            "SELECT id, assignee_team_id, asked_agent_id FROM tasks
+             WHERE asked_agent_id IS NOT NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                get_id(row, "id")?,
+                get_opt_id(row, "assignee_team_id")?,
+                get_id(row, "asked_agent_id")?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut cleared = Vec::new();
+    for (task, team, agent) in asked {
+        let keeps = match &team {
+            Some(team) => {
+                agent_above(&by_id, team).unwrap_or(None).as_ref() == Some(&agent) && {
+                    let agent = read_agent(tx, &agent)?;
+                    agent.archived_at.is_none() && agent.deleted_at.is_none()
+                }
+            }
+            None => false,
+        };
+        if !keeps {
+            tx.execute(
+                "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?2 WHERE id = ?1",
+                params![task.as_str(), now],
+            )?;
+            cleared.push(task);
+        }
+    }
+    Ok(cleared)
 }
 
 /// Moves the teams under `agent` to its own place, for archiving it: inside its team, else under
@@ -327,6 +389,30 @@ pub(super) fn move_teams_up_from(
     Ok(moved)
 }
 
+/// The agent to ask about a task given to `team` (`plan/22` milestone 3): the agent above it,
+/// when it is active. `None` (a team at the top, or an agent above that is paused) means the
+/// task waits for the owner.
+pub(super) fn agent_to_ask(conn: &Connection, team: &TeamId) -> Result<Option<AgentId>> {
+    read_team(conn, team)?;
+    let teams = load_teams(conn)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    let Some(above) = agent_above(&by_id, team).unwrap_or(None) else {
+        return Ok(None);
+    };
+    let agent = read_agent(conn, &above)?;
+    let active = agent.status == zerohead_core::AgentStatus::Active
+        && agent.archived_at.is_none()
+        && agent.deleted_at.is_none();
+    Ok(active.then_some(agent.id))
+}
+
+/// The agent above `team` as the teams are now (`None`: the owner).
+pub(super) fn agent_above_now(conn: &Connection, team: &TeamId) -> Result<Option<AgentId>> {
+    let teams = load_teams(conn)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    Ok(agent_above(&by_id, team).unwrap_or(None))
+}
+
 /// The teams whose agent above is `agent`: the ones an agent may move its people between.
 fn teams_led_by(teams: &[Team], agent: &AgentId) -> Vec<Team> {
     let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
@@ -344,6 +430,43 @@ impl CompanyDb {
 
     pub fn get_team(&self, id: &TeamId) -> Result<Team> {
         read_team(&self.conn(), id)
+    }
+
+    /// The live agents in `team` and in the teams inside it, as they are now: whose spend a team
+    /// budget counts and whom it holds.
+    pub fn team_people(&self, team: &TeamId) -> Result<Vec<AgentId>> {
+        let conn = self.conn();
+        let inside = team_and_inside(&load_teams(&conn)?, team);
+        Ok(live_agents(&conn)?
+            .into_iter()
+            .filter(|a| a.team_id.as_ref().is_some_and(|t| inside.contains(t)))
+            .map(|a| a.id)
+            .collect())
+    }
+
+    /// The teams an agent is in: its own team, then each team that team sits inside, going up.
+    pub fn teams_of(&self, agent: &Agent) -> Result<Vec<TeamId>> {
+        let Some(first) = &agent.team_id else {
+            return Ok(Vec::new());
+        };
+        let teams = load_teams(&self.conn())?;
+        let mut chain = vec![first.clone()];
+        while let Some(parent) = teams
+            .iter()
+            .find(|t| Some(&t.id) == chain.last())
+            .and_then(|t| t.parent_team_id.clone())
+        {
+            if chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+        }
+        Ok(chain)
+    }
+
+    /// The agent above `team` now (`None`: the owner).
+    pub fn agent_above_team(&self, team: &TeamId) -> Result<Option<AgentId>> {
+        agent_above_now(&self.conn(), team)
     }
 
     /// The teams `agent` is the agent above of, oldest first (`plan/22` §3).
@@ -462,13 +585,14 @@ impl CompanyDb {
             json!({"name": name, "parent_agent_id": agent, "parent_team_id": team}),
             now,
         )?;
-        let agents = settle(&tx, now, &[])?;
+        let Settled { agents, tasks } = settle(&tx, now, &[])?;
         let team = read_team(&tx, id)?;
         tx.commit()?;
         Ok(TeamsChanged {
             team: Some(team),
             teams: Vec::new(),
             agents,
+            tasks,
         })
     }
 
@@ -507,6 +631,24 @@ impl CompanyDb {
                 now
             ],
         )?;
+        // Its tasks are left with nobody (`plan/22` milestone 3); a wakeup of the agent that was
+        // asked about one is dropped by the scheduler, since the task is no longer the team's.
+        let left: Vec<TaskId> = {
+            let mut statement =
+                tx.prepare("SELECT id FROM tasks WHERE assignee_team_id = ?1 ORDER BY id")?;
+            let rows = statement.query_map([id.as_str()], |row| get_id(row, "id"))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute(
+            "UPDATE tasks SET assignee_team_id = NULL, asked_agent_id = NULL, updated_at = ?2
+             WHERE assignee_team_id = ?1",
+            params![id.as_str(), now],
+        )?;
+        // Its budget goes with it (`plan/22` §6), and the budget's incidents with that.
+        tx.execute(
+            "DELETE FROM budgets WHERE scope = 'team' AND team_id = ?1",
+            [id.as_str()],
+        )?;
         tx.execute("DELETE FROM teams WHERE id = ?1", [id.as_str()])?;
         insert_activity(
             &tx,
@@ -517,7 +659,10 @@ impl CompanyDb {
             json!({"name": team.name, "members": members, "teams": inner}),
             now,
         )?;
-        let agents = settle(&tx, now, &members)?;
+        let Settled { agents, mut tasks } = settle(&tx, now, &members)?;
+        for task in &left {
+            tasks.push(super::tasks::get_task(&tx, task)?);
+        }
         let teams = inner
             .into_iter()
             .map(|t| read_team(&tx, &TeamId::from(t)))
@@ -527,17 +672,19 @@ impl CompanyDb {
             team: None,
             teams,
             agents,
+            tasks,
         })
     }
 
     /// Saves the agent's fields as [`CompanyDb::save_agent`] does and, when `team` is given,
     /// puts it in that team or takes it out, in one transaction. Returns the saved agent and
-    /// every other agent whose manager changed.
+    /// what else changed: every other agent whose manager changed, and every task whose ask was
+    /// spent.
     pub fn save_agent_and_team(
         &self,
         agent: &Agent,
         team: Option<Option<&TeamId>>,
-    ) -> Result<(Agent, Vec<Agent>)> {
+    ) -> Result<(Agent, TeamsChanged)> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -545,21 +692,28 @@ impl CompanyDb {
             set_team(&tx, &Actor::User, &agent.id, team, now)?;
         }
         write_agent(&tx, agent)?;
-        let mut agents = settle(&tx, now, std::slice::from_ref(&agent.id))?;
+        let Settled { mut agents, tasks } = settle(&tx, now, std::slice::from_ref(&agent.id))?;
         tx.commit()?;
         let saved = agents.remove(0);
-        Ok((saved, agents))
+        Ok((
+            saved,
+            TeamsChanged {
+                agents,
+                tasks,
+                ..TeamsChanged::default()
+            },
+        ))
     }
 
     /// `move_to_team` (`plan/22` §3): `caller` moves `agent_id` between the teams it is the
-    /// agent above of, or out of them (`None`). Returns every agent that changed, the moved one
-    /// first. Wakes nobody.
+    /// agent above of, or out of them (`None`). Returns every agent that changed (the moved one
+    /// first) and every task whose ask was spent. Wakes nobody.
     pub fn move_agent_by(
         &self,
         caller: &AgentId,
         agent_id: &AgentId,
         team: Option<&TeamId>,
-    ) -> Result<Vec<Agent>> {
+    ) -> Result<TeamsChanged> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -602,9 +756,13 @@ impl CompanyDb {
             )));
         }
         set_team(&tx, &Actor::Agent(caller.clone()), agent_id, team, now)?;
-        let agents = settle(&tx, now, std::slice::from_ref(agent_id))?;
+        let Settled { agents, tasks } = settle(&tx, now, std::slice::from_ref(agent_id))?;
         tx.commit()?;
-        Ok(agents)
+        Ok(TeamsChanged {
+            agents,
+            tasks,
+            ..TeamsChanged::default()
+        })
     }
 }
 
@@ -665,7 +823,11 @@ mod tests {
         }
     }
 
-    fn join(db: &CompanyDb, agent: &AgentId, team: Option<&TeamId>) -> Result<(Agent, Vec<Agent>)> {
+    fn join(
+        db: &CompanyDb,
+        agent: &AgentId,
+        team: Option<&TeamId>,
+    ) -> Result<(Agent, TeamsChanged)> {
         let current = db.get_agent(agent).unwrap();
         db.save_agent_and_team(&current, Some(team))
     }
@@ -724,7 +886,7 @@ mod tests {
         join(&db, &dee, Some(&o.design)).unwrap();
         let (saved, others) = join(&db, &fay, Some(&o.frontend)).unwrap();
         assert_eq!(saved.team_id.as_ref(), Some(&o.frontend));
-        assert!(others.is_empty());
+        assert!(others.agents.is_empty());
         assert_eq!(boss_of(&db, &dee).as_ref(), Some(&o.cora));
         assert_eq!(
             boss_of(&db, &fay).as_ref(),
@@ -994,7 +1156,7 @@ mod tests {
         assert_eq!(led, ["Design", "Developers", "Frontend", "Backend"]);
 
         let moved = db.move_agent_by(&o.cora, &fay, Some(&o.backend)).unwrap();
-        assert_eq!(moved[0].team_id.as_ref(), Some(&o.backend));
+        assert_eq!(moved.agents[0].team_id.as_ref(), Some(&o.backend));
         db.move_agent_by(&o.cora, &dee, None).unwrap();
         let dee_now = db.get_agent(&dee).unwrap();
         assert_eq!(

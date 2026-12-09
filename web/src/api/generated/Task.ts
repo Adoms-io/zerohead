@@ -7,12 +7,23 @@ import type { TaskId } from "./TaskId";
 import type { TaskKind } from "./TaskKind";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
+import type { TeamId } from "./TeamId";
 
 export type Task = { id: TaskId, 
 /**
  * 1, 2, 3 … per company.
  */
-number: number, title: string, description: string, status: TaskStatus, kind: TaskKind, priority: TaskPriority, project_id: ProjectId | null, assignee_agent_id: AgentId | null, parent_task_id: TaskId | null, created_by: Actor, 
+number: number, title: string, description: string, status: TaskStatus, kind: TaskKind, priority: TaskPriority, project_id: ProjectId | null, assignee_agent_id: AgentId | null, 
+/**
+ * The team the task is given to (`plan/22` milestone 3), never beside an agent assignee.
+ */
+assignee_team_id?: TeamId, 
+/**
+ * The agent above the team, woken once to pick a member. Cleared when its run on the task
+ * ends, or when the task leaves the team. A task with a team and no asked agent waits for
+ * the owner.
+ */
+asked_agent_id?: AgentId, parent_task_id: TaskId | null, created_by: Actor, 
 /**
  * The run working on the task right now, if any.
  */
