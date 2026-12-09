@@ -15,6 +15,7 @@ const TASK = {
   title: "Formal teams",
   description: "Set up a team per product.",
   status: "in_progress" as Task["status"],
+  created_by: "user" as Task["created_by"],
   created_at: BASE,
 };
 
@@ -126,6 +127,12 @@ describe("rounds: the owner asks, the agent works, it answers", () => {
 
   it("says the title when there is no description", () => {
     expect(of({ task: { description: "  " } })[0]!.request).toBe("Formal teams");
+  });
+
+  it("names who made the task as the first round's asker: the owner, an agent, or nobody for zerohead", () => {
+    expect(of({ task: { created_by: "user" } })[0]!.asker).toBe("You");
+    expect(of({ task: { created_by: "agent:agent-1" } })[0]!.asker).toBe("CEO");
+    expect(of({ task: { created_by: "system" } })[0]!.asker).toBeNull();
   });
 
   it("puts every run a comment caused in that comment's round, and its newest agent comment is the answer", () => {
@@ -249,7 +256,9 @@ describe("rounds: the owner asks, the agent works, it answers", () => {
   it("tells nothing of a run still waiting to start but keeps it in its round", () => {
     const queued = run("run-1", BASE + 1 * MIN, null, { status: "queued", started_at: null });
     const [round] = of({ runs: [input(queued)] });
-    expect(round!.state).toBe("running");
+    // Water is only for what runs: a run waiting to start is said plainly.
+    expect(round!.state).toBe("starting");
+    expect(roundWords(round!)).toBe("CEO · starting");
     expect(round!.story).toEqual([]);
   });
 });

@@ -389,7 +389,10 @@ for (const size of SIZES) {
       // Keyboard: from the crumb, Tab reaches the map, the card's buttons and its reply box, then
       // the fold, the raw log and Details, in that order, each with a focus ring.
       await main(page).getByRole("link", { name: "Tasks", exact: true }).focus();
-      const order = (await tabThrough(page, size.isPhone ? 9 : 8)).map((o) => o.name);
+      const tabbed = await tabThrough(page, size.isPhone ? 9 : 8);
+      // Every element the keyboard reaches shows its focus ring.
+      expect(tabbed.filter((o) => !o.ring).map((o) => o.name)).toEqual([]);
+      const order = tabbed.map((o) => o.name);
       const at = (name: string) => order.findIndex((n) => n === name || n.startsWith(name));
       expect(order, order.join(" | ")).toEqual(
         expect.arrayContaining(["Approve", "Look first", "Reply to Bo", "Send to Bo", "Show the raw log", "Details"]),
@@ -435,6 +438,18 @@ for (const size of SIZES) {
       await page.getByLabel("Write to Dee about this task").fill("Please try once more.");
       await page.getByRole("button", { name: "Send to Dee" }).click();
       await expect(rounds(page).last()).toContainText("You: Please try once more.");
+      // Pressing the older round shows it in the middle, with the way back; the address keeps it.
+      await openHistory(page, size);
+      await expect(rounds(page)).toHaveCount(2);
+      await rounds(page).first().click();
+      await expect(main(page).getByText("Round 1 of 2")).toBeVisible();
+      await expect(page).toHaveURL(/\?round=1$/);
+      await expect(rounds(page).first()).toHaveAttribute("aria-current", "true");
+      await expect(answer(page)).toContainText("You asked at");
+      await shoot(page, size, "task-older-round");
+      await main(page).getByRole("link", { name: "Back to the newest" }).click();
+      await expect(main(page).getByText("Round 1 of 2")).toHaveCount(0);
+      await expect(page).not.toHaveURL(/round=/);
 
       // ---- The running task ends: its page says how, in a sentence ----
       await openTask(page, size, "Fix the login redirect");

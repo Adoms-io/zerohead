@@ -529,7 +529,7 @@ export function TaskDetailPage() {
             </p>
             <h1 className="say">{task.title}</h1>
             <div className="meta-row state-line">
-              <span className={pageState.tone === "you" ? "you-text state-words" : "state-words"}>
+              <span className="state-words">
                 {pageState.alert ? (
                   <AlertTriangle className="alert-icon" aria-hidden="true" />
                 ) : (
@@ -665,7 +665,7 @@ export function TaskDetailPage() {
                     })}
                   </ul>
                 ) : null}
-                {asks && pending.length === 0 ? (
+                {asks ? (
                   <ol className="needs-list">
                     {asks.asks.map((item, i) => (
                       <li key={i}>
@@ -703,7 +703,7 @@ export function TaskDetailPage() {
               </section>
             ) : null}
 
-            {shown && (showRequest || output) ? (
+            {shown && (showRequest || (output && outputText) || shown.notes.length > 0) ? (
               <section className="answer" aria-label="Answer">
                 {showRequest ? (
                   <>

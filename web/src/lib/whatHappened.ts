@@ -1099,8 +1099,11 @@ export interface RunInput {
 }
 
 export interface WhatHappenedInput {
-  /** The status says whether the newest round waits for the owner (in review). */
-  task: Pick<Task, "title" | "description" | "created_at"> & { status?: Task["status"] };
+  /** The status says whether the newest round waits for the owner (in review); `created_by` who asked first. */
+  task: Pick<Task, "title" | "description" | "created_at"> & {
+    status?: Task["status"];
+    created_by?: Task["created_by"];
+  };
   comments: readonly TaskComment[];
   runs: readonly RunInput[];
   /** Every approval of this task, whatever its status. */
@@ -1339,10 +1342,10 @@ export function runStory(
 // ---- Rounds: the owner asks, the agent works, it answers (plan/24 §4) ---------------
 
 /**
- * `running`: its newest run goes (or waits to start). `waiting`: a request of its runs waits for
+ * `running`: its newest run goes. `starting`: its newest run waits to start. `waiting`: a request of its runs waits for
  * the owner, or it is the newest round of a task in review. `quiet`: nothing ran in it.
  */
-export type RoundState = "running" | "waiting" | "finished" | "failed" | "quiet";
+export type RoundState = "running" | "starting" | "waiting" | "finished" | "failed" | "quiet";
 
 /** One run of a round, with what its log says. */
 export interface RoundRun {
@@ -1356,7 +1359,7 @@ export interface Round {
   number: number;
   /** When it opened. */
   at: number;
-  /** "You" when the owner's words opened it; `null` when something else did (an approval's answer). */
+  /** "You" when the owner's words opened it, an agent's name for a task an agent made; `null` when zerohead or an approval's answer did. */
   asker: string | null;
   /** What opened it, whole: the owner's words, the description, or what was decided. */
   request: string;
@@ -1393,6 +1396,7 @@ export function roundWords(round: Round): string {
   if (round.runs.length === 0) return "No run";
   const who = roundAgents(round);
   if (round.state === "running") return `${who} · working`;
+  if (round.state === "starting") return `${who} · starting`;
   return [who, round.duration > 0 ? spanWords(0, round.duration) : null, roundCost(round)].filter(Boolean).join(" · ");
 }
 
@@ -1423,8 +1427,14 @@ function finalMessage(run: RoundRun): string | null {
 
 function group(input: WhatHappenedInput, described: RoundRun[]): Round[] {
   type Opener = { at: number; asker: string | null; request: string };
+  // The first round is asked by whoever made the task: the owner, an agent, or zerohead (a routine, a trigger).
+  const by = input.task.created_by ?? "user";
   const openers: Opener[] = [
-    { at: input.task.created_at, asker: "You", request: input.task.description.trim() || input.task.title.trim() },
+    {
+      at: input.task.created_at,
+      asker: by === "user" ? "You" : by === "system" ? null : input.nameOf(by),
+      request: input.task.description.trim() || input.task.title.trim(),
+    },
   ];
   const comments = [...input.comments].sort((a, b) => a.created_at - b.created_at);
   for (const c of comments) {
@@ -1562,17 +1572,13 @@ function group(input: WhatHappenedInput, described: RoundRun[]): Round[] {
     }
 
     const last = round.runs[round.runs.length - 1]?.input.run;
-    const state: RoundState = !last
-      ? "quiet"
-      : going(last)
-        ? "running"
-        : asking.length > 0
-          ? "waiting"
-          : last.status === "failed" || last.status === "timed_out"
-            ? "failed"
-            : index === built.length - 1 && input.task.status === "in_review"
-              ? "waiting"
-              : "finished";
+    let state: RoundState = "finished";
+    if (!last) state = "quiet";
+    else if (last.status === "queued") state = "starting";
+    else if (last.status === "running") state = "running";
+    else if (asking.length > 0) state = "waiting";
+    else if (last.status === "failed" || last.status === "timed_out") state = "failed";
+    else if (index === built.length - 1 && input.task.status === "in_review") state = "waiting";
 
     return { ...round, output, story: story.map((s) => s.passage), cost_e7: cost, unpriced, duration, state };
   });

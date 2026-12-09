@@ -603,9 +603,6 @@ details[open] > summary > .fold-icon {
   align-items: center;
   color: var(--text);
 }
-.state-words.you-text {
-  color: var(--light);
-}
 /* A round that finished, and a task that is done: the plain ring. */
 .dot[data-tone="done"] {
   background: transparent;
@@ -803,11 +800,14 @@ details[open] > summary > .fold-icon {
   .task-main {
     grid-column: 1;
   }
+  /* Sticky, and never taller than the screen: a long history scrolls inside it. */
   .task-side {
     grid-column: 2;
     grid-row: 1 / span 2;
     position: sticky;
     top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
   }
   .hist-row {
     display: none;

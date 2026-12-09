@@ -600,6 +600,9 @@ describe("One task", () => {
       ]);
       expect(card.querySelector('.dot[data-tone="you"]')).not.toBeNull();
       expect(meta()).toHaveTextContent("In review, waiting on you");
+      // The words are plain; the dot is the amber.
+      expect(meta().querySelector(".you-text")).toBeNull();
+      expect(meta().querySelector('.dot[data-tone="you"]')).not.toBeNull();
       expect(answer()).toHaveTextContent("No team exists yet.");
       expect(answer()).toHaveTextContent("That is all.");
       expect(answer()).not.toHaveTextContent("Create a team.");
@@ -610,6 +613,16 @@ describe("One task", () => {
       await user.click(within(card).getByRole("button", { name: "Send to Ada" }));
       await waitFor(() => expect(sent).toEqual(["Done, both."]));
       expect(calls.some((c) => c.method === "agents.run_now")).toBe(false);
+    });
+
+    it("keeps the asks in the card beside a request that waits, and an answer that is only the asks leaves no empty answer", async () => {
+      await review("**What I need from you**\n\n1. Create a team.", {
+        "approvals.list": () => ({ approvals: [approval()] }),
+      });
+      const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+      expect(card).toHaveTextContent("Ada asks: Run the database migration.");
+      await waitFor(() => expect(card).toHaveTextContent("Create a team."));
+      expect(screen.queryByRole("region", { name: "Answer" })).toBeNull();
     });
 
     it("has no card without such a heading: the answer is whole, and the state line still waits on you", async () => {
