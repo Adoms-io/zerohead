@@ -842,6 +842,20 @@ impl RpcClient {
             data.triggers = res.triggers;
         }
 
+        // Whether agents may change their own instructions, for the agent's page (API level 18).
+        if api_level >= crate::team::OWN_INSTRUCTIONS_API_LEVEL
+            && let Ok(res) = self
+                .call::<_, zerohead_core::rpc::CompanySettingsResult>(
+                    "companies.settings",
+                    &zerohead_core::rpc::CompanySettingsParams {
+                        company_id: company_id.clone(),
+                    },
+                )
+                .await
+        {
+            data.own_instructions_company = Some(res.settings.agents_edit_own_instructions);
+        }
+
         // Load logs for currently running runs so Home can show each run's latest step.
         let running_ids: Vec<RunId> = data
             .runs

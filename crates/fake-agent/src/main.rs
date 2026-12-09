@@ -22,6 +22,11 @@
 //! - `ask_approval`: call `approval_request` for the task named in the prompt (`Task ID: <id>`),
 //!   kind `plan`, title from `ZEROHEAD_FAKE_APPROVAL_TITLE` (default `Approve this task`), details
 //!   from `ZEROHEAD_FAKE_APPROVAL_DETAILS` (default: a sentence naming the task), then end.
+//! - `hire`: call `hire_agent` once, for an agent named by `ZEROHEAD_FAKE_HIRE_NAME` (default
+//!   `Bo`), titled `ZEROHEAD_FAKE_HIRE_TITLE` (default `Tester`), on the tool
+//!   `ZEROHEAD_FAKE_HIRE_ADAPTER` (default `claude_code`), with fixed instructions and reason,
+//!   then end with the tool's answer as its result. When the prompt carries the owner's
+//!   decision on a request (`a request you made`) it asks for nothing and ends.
 //! - `use_connector`: through the run's MCP server, list the tools, call one connector tool (the
 //!   first whose name starts with `x_`, or the one named by `ZEROHEAD_FAKE_CONNECTOR_TOOL`) with
 //!   fixed arguments (`{"text": "hello from the fake agent"}`, or the JSON in
@@ -157,6 +162,7 @@ fn main() -> ExitCode {
         "write_memory" => write_memory(format, &args, &prompt),
         "spend" => spend(format),
         "ask_approval" => ask_approval(format, &args, &prompt),
+        "hire" => hire(format, &args, &prompt),
         "use_connector" => use_connector(format, &args, &prompt),
         "use_cli" => use_cli(&prompt),
         "busy_log" => busy_log(),
@@ -694,6 +700,76 @@ fn try_ask_approval(format: Format, args: &[String], prompt: &str) -> Result<(),
         }),
     )?;
     Ok(())
+}
+
+fn hire(format: Format, args: &[String], prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+        Format::Cursor => cursor_init(),
+        Format::Opencode | Format::Pi | Format::Plain => {}
+    }
+    let outcome = if prompt.contains("a request you made") {
+        Ok("The owner decided; nothing more to ask.".to_owned())
+    } else {
+        try_hire(format, args)
+    };
+    let (failed, text) = match &outcome {
+        Ok(text) => (false, text.as_str()),
+        Err(text) => (true, text.as_str()),
+    };
+    match format {
+        Format::Claude => result(failed, text),
+        Format::Codex if failed => emit(json!({"type": "error", "message": text})),
+        Format::Codex => {
+            agent_message(text);
+            turn_completed();
+        }
+        Format::Cursor => cursor_result(failed, text),
+        Format::Opencode | Format::Pi | Format::Plain => {}
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn try_hire(format: Format, args: &[String]) -> Result<String, String> {
+    let env = |name: &str, default: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let mcp = mcp_from(format, args)?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    speak(format, "I will ask the owner to hire a tester.");
+    mcp.tool_text(
+        format,
+        "hire_agent",
+        json!({
+            "name": env("ZEROHEAD_FAKE_HIRE_NAME", "Bo"),
+            "title": env("ZEROHEAD_FAKE_HIRE_TITLE", "Tester"),
+            "adapter": env("ZEROHEAD_FAKE_HIRE_ADAPTER", "claude_code"),
+            "instructions": "Test every change before it ships, and say what failed.",
+            "reason": "Nobody tests our changes before they ship.",
+        }),
+    )
 }
 
 /// What a connector call says when it waits for the owner. Matches zerohead's own wording.

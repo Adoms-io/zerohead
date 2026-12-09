@@ -48,6 +48,12 @@ instructions_updated_at?: number,
  */
 independent?: boolean, 
 /**
+ * Whether this agent may change its own instructions with `set_my_instructions` in any
+ * run: `true` or `false` for this agent, left out to follow the company's setting
+ * ([`CompanySettings::agents_edit_own_instructions`]).
+ */
+can_edit_own_instructions?: boolean, 
+/**
  * When the owner archived the agent (Unix ms). An archived agent starts nothing and is
  * deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
  */

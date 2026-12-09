@@ -622,6 +622,13 @@ fn render_agent_detail(
     // Instructions
     lines.push(Line::raw(""));
     lines.push(bold("Instructions", palette));
+    if let Some(company) = app.company_data.own_instructions_company {
+        lines.push(meta_pair(
+            "Can change its own instructions",
+            &own_instructions_words(agent.can_edit_own_instructions, company),
+            palette,
+        ));
+    }
     if agent.instructions.trim().is_empty() {
         lines.push(muted_line("No instructions yet.", palette));
     } else {
@@ -684,6 +691,15 @@ fn render_agent_detail(
 
     let offset = crate::state::log_offset(app, wrapped_rows(&lines, area.width), area.height);
     paint(frame, area, lines, offset, palette);
+}
+
+/// The effective value, and where it comes from: "Company setting (Off)", "On" or "Off".
+fn own_instructions_words(own: Option<bool>, company: bool) -> String {
+    match own {
+        None => format!("Company setting ({})", if company { "On" } else { "Off" }),
+        Some(true) => "On".into(),
+        Some(false) => "Off".into(),
+    }
 }
 
 fn instructions_byline(agent: &Agent, agents: &[Agent], zone: &TimeZone) -> Option<String> {

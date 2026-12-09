@@ -497,6 +497,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1,
             updated_at: 1,
         };

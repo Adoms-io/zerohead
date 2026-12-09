@@ -1,0 +1,165 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import type { Agent, Approval } from "../api/types";
+import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
+import { ADA, renderInShell } from "../test/harness";
+import { AgentDetailPage } from "./AgentDetailPage";
+import { ApprovalDetailPage } from "./ApprovalDetailPage";
+import { ApprovalsPage } from "./ApprovalsPage";
+
+/** Hiring and own instructions (`plan/21`): the hire in Approvals, the switch, the agent's line. */
+
+const LEVEL = 18;
+
+function hire(partial: Partial<Approval> = {}): Approval {
+  return {
+    id: "ap-hire",
+    kind: "hire_agent",
+    title: "Hire Bo",
+    details: "Name: Bo",
+    agent_id: ADA.id,
+    run_id: "run-1",
+    task_id: null,
+    blocked_task: false,
+    status: "pending",
+    decided_by: null,
+    decided_at: null,
+    reason: null,
+    hire: {
+      name: "Bo",
+      title: "Tester",
+      adapter: "claude_code",
+      instructions: "Test every change before it ships.",
+      reason: "Nobody tests our work.",
+    },
+    created_at: Date.now() - 60_000,
+    updated_at: Date.now() - 60_000,
+    ...partial,
+  };
+}
+
+const ROUTES = [
+  { path: "approvals", element: <ApprovalsPage /> },
+  { path: "approvals/:approvalId", element: <ApprovalDetailPage /> },
+  { path: "agents/:agentId", element: <AgentDetailPage /> },
+  { path: "settings", element: <OwnInstructionsCard /> },
+];
+
+async function approvals(decide: (p: Record<string, unknown>) => Approval, entry = "/approvals/ap-hire") {
+  const store = { approvals: [hire()] };
+  const rendered = await renderInShell({
+    entry,
+    routes: ROUTES,
+    serverApiLevel: LEVEL,
+    handlers: {
+      "agents.list": () => ({ agents: [ADA] }),
+      "agents.get": () => ({ agent: ADA }),
+      "approvals.list": () => ({ approvals: store.approvals }),
+      "approvals.get": () => ({ approval: store.approvals[0] }),
+      "approvals.decide": (params) => {
+        store.approvals = [decide(params)];
+        return { approval: store.approvals[0] };
+      },
+    },
+  });
+  return { user: userEvent.setup(), ...rendered };
+}
+
+describe("a hire in Approvals", () => {
+  it("the list says who is wanted, in plain words", async () => {
+    await approvals(() => hire(), "/approvals");
+    expect(await screen.findByTestId("hire-line")).toHaveTextContent(
+      "Wants to hire Bo, Tester, on Claude Code.",
+    );
+  });
+
+  it("shows its fields, and approving sends one decision and says Bo is in the team, paused", async () => {
+    const { user, calls } = await approvals((p) =>
+      hire({ status: "approved", decided_by: "user", reason: (p.reason as string) ?? null, hire: { ...hire().hire!, agent_id: "agent-bo" } }),
+    );
+    const card = await screen.findByTestId("hire-request");
+    expect(card).toHaveTextContent("Bo");
+    expect(card).toHaveTextContent("Tester");
+    expect(card).toHaveTextContent("Claude Code");
+    expect(card).toHaveTextContent("Nobody tests our work.");
+    expect(card).toHaveTextContent("Test every change before it ships.");
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: "Confirm approval" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "approvals.decide")).toHaveLength(1));
+    expect(await screen.findByText(/Bo is in the team, paused: resume it to start its introduction\./)).toBeInTheDocument();
+    expect(within(await screen.findByTestId("hire-request")).getByRole("link", { name: "Open Bo" })).toBeInTheDocument();
+  });
+
+  it("a hire the computer refused on approval says why, and that nothing was made", async () => {
+    const { user } = await approvals(() =>
+      hire({ status: "rejected", decided_by: "user", reason: "Not hired: Claude Code is not a connected agent tool." }),
+    );
+    await screen.findByTestId("hire-request");
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: "Confirm approval" }));
+    expect(await screen.findByText(/Not hired: Claude Code is not a connected agent tool\. Nothing was made\./)).toBeInTheDocument();
+  });
+});
+
+describe("own instructions", () => {
+  it("the Settings switch sends the company setting once", async () => {
+    let on = false;
+    const { calls } = await renderInShell({
+      entry: "/settings",
+      routes: ROUTES,
+      serverApiLevel: LEVEL,
+      handlers: {
+        "companies.settings": () => ({ settings: { agents_edit_own_instructions: on } }),
+        "companies.update_settings": (p) => {
+          on = p.agents_edit_own_instructions as boolean;
+          return { settings: { agents_edit_own_instructions: on } };
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole("switch", { name: "Agents can change their own instructions" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(calls.filter((c) => c.method === "companies.update_settings").map((c) => c.params)).toEqual([
+      { company_id: "comp-1", agents_edit_own_instructions: true },
+    ]);
+  });
+
+  it("the switch is not drawn on an older computer", async () => {
+    await renderInShell({ entry: "/settings", routes: ROUTES, serverApiLevel: 15, handlers: {} });
+    expect(screen.queryByRole("switch", { name: "Agents can change their own instructions" })).toBeNull();
+  });
+
+  it("the agent's line follows the company and saves only its own choice", async () => {
+    let agent: Agent = { ...ADA };
+    const { calls } = await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      serverApiLevel: LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [agent] }),
+        "agents.get": () => ({ agent }),
+        "companies.settings": () => ({ settings: { agents_edit_own_instructions: true } }),
+        "agents.update": (p) => {
+          agent = { ...agent, can_edit_own_instructions: (p.can_edit_own_instructions as boolean | null) ?? undefined };
+          return { agent };
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const button = await screen.findByRole("button", { name: /^Can change its own instructions\b/ });
+    expect(button).toHaveTextContent("Company setting (On)");
+    await user.click(button);
+    await user.selectOptions(screen.getByLabelText("Can change its own instructions"), "off");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.method === "agents.update").map((c) => c.params)).toEqual([
+        { company_id: "comp-1", agent_id: ADA.id, can_edit_own_instructions: false },
+      ]),
+    );
+    expect(await screen.findByRole("button", { name: /^Can change its own instructions\b/ })).toHaveTextContent("Off");
+  });
+});

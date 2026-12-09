@@ -33,6 +33,9 @@ pub const BLOCK_TOOLS_API_LEVEL: u32 = 16;
 /// The Claude Code settings an older computer still has.
 const RETIRED_CLAUDE_SETTINGS: &[&str] =
     &["max_turns", "inherit_user_mcp", "inherit_user_settings"];
+/// Hiring and own instructions (`plan/21`): `companies.settings` and an agent's
+/// `can_edit_own_instructions`, read from this level.
+pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -2464,6 +2467,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             independent: form
                 .can_independent
                 .then_some(form.independent && form.reports_to.is_none()),
+            can_edit_own_instructions: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2577,6 +2581,7 @@ fn pause_key(
                 heartbeat_interval_s: None,
                 instructions: None,
                 independent: None,
+                can_edit_own_instructions: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -2821,6 +2826,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1,

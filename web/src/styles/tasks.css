@@ -757,6 +757,8 @@ details[open] > summary > .fold-icon {
   .task-links ul {
     flex-direction: column;
     gap: 2px;
+  }
+}
 
 /* The Tasks list in sections (waiting on you, each agent, nobody's). An agent's heading is its
    face and name, a link to its page, tall enough to press on a phone. */

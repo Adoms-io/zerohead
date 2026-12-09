@@ -177,6 +177,15 @@ pub struct Company {
     pub updated_at: i64,
 }
 
+/// A company's own settings, kept in its database (`companies.settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompanySettings {
+    /// Agents may change their own instructions in any run, not only during their
+    /// introduction. Off by default; an agent's own `can_edit_own_instructions` wins.
+    pub agents_edit_own_instructions: bool,
+}
+
 /// A paired device (a browser or phone holding a device token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -251,6 +260,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional = nullable, type = "boolean")]
     pub independent: bool,
+    /// Whether this agent may change its own instructions with `set_my_instructions` in any
+    /// run: `true` or `false` for this agent, left out to follow the company's setting
+    /// ([`CompanySettings::agents_edit_own_instructions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_edit_own_instructions: Option<bool>,
     /// When the owner archived the agent (Unix ms). An archived agent starts nothing and is
     /// deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]

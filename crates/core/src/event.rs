@@ -18,6 +18,9 @@ pub enum Event {
     CompanyCreated { company: Company },
     #[serde(rename = "company.updated")]
     CompanyUpdated { company: Company },
+    /// The company's own settings changed (`companies.update_settings`).
+    #[serde(rename = "company.settings_updated")]
+    CompanySettingsUpdated { settings: CompanySettings },
     #[serde(rename = "project.created")]
     ProjectCreated { project: Project },
     #[serde(rename = "project.updated")]
@@ -117,7 +120,7 @@ pub enum Event {
     #[serde(rename = "trigger.deleted")]
     TriggerDeleted { trigger_id: TriggerId },
     /// A routine was made or changed: its lines, paused or resumed, what it did when it was due
-    /// (API level 16).
+    /// (API level 17).
     #[serde(rename = "routine.updated")]
     RoutineUpdated {
         routine: Box<crate::routines::Routine>,

@@ -409,17 +409,36 @@ impl ApproveDialog {
         }
     }
 
-    pub fn decided_message(&self) -> String {
-        let word = match self.decision {
-            ApprovalDecision::Approved => "Approved",
-            ApprovalDecision::Rejected => "Rejected",
-        };
+    /// What the owner is told once the decision is saved. Approving a hire can come back
+    /// rejected with the computer's words why (`plan/21`): said as it is, with nothing made.
+    pub fn decided_message(&self, saved: &Approval) -> String {
         let suffix = if self.reason.trim().is_empty() {
             ""
         } else {
             ", and is shown your reason"
         };
-        format!("{word}. {} will run again once{suffix}.", self.agent_name)
+        let again = format!("{} will run again once{suffix}.", self.agent_name);
+        if let (Some(hire), ApprovalDecision::Approved) = (&saved.hire, self.decision) {
+            return if saved.status == ApprovalStatus::Approved {
+                format!(
+                    "Approved. {} is in the team, paused: resume it to start its introduction. {again}",
+                    hire.name
+                )
+            } else {
+                let why = saved
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|why| !why.is_empty())
+                    .unwrap_or("Not hired.");
+                format!("{why} Nothing was made. {again}")
+            };
+        }
+        let word = match self.decision {
+            ApprovalDecision::Approved => "Approved",
+            ApprovalDecision::Rejected => "Rejected",
+        };
+        format!("{word}. {again}")
     }
 
     /// Stores the decision that arrived on `approval.decided` for this open dialog.
@@ -1248,6 +1267,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1273,6 +1293,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -1362,8 +1383,34 @@ mod tests {
         );
         assert!(dialog.submitting);
         assert_eq!(
-            dialog.decided_message(),
+            dialog.decided_message(&sample_approval()),
             "Approved. Ada will run again once, and is shown your reason."
+        );
+
+        // A hire approved says who joined; one the computer refused on approval says why.
+        let mut hire = sample_approval();
+        hire.kind = "hire_agent".into();
+        hire.hire = Some(zerohead_core::governance::HireRequest {
+            name: "Bo".into(),
+            title: "Tester".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            instructions: "Test things.".into(),
+            reason: "We need tests.".into(),
+            agent_id: None,
+        });
+        hire.status = ApprovalStatus::Approved;
+        assert_eq!(
+            dialog.decided_message(&hire),
+            "Approved. Bo is in the team, paused: resume it to start its introduction. \
+             Ada will run again once, and is shown your reason."
+        );
+        hire.status = ApprovalStatus::Rejected;
+        hire.reason = Some("Not hired: Codex is not a connected agent tool.".into());
+        assert_eq!(
+            dialog.decided_message(&hire),
+            "Not hired: Codex is not a connected agent tool. Nothing was made. \
+             Ada will run again once, and is shown your reason."
         );
 
         // Held/repeated Enter or Esc while in flight does nothing.

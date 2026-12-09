@@ -4,6 +4,7 @@ import type { Approval, CompanyId, Task } from "../api/types";
 import { agoWords } from "../lib/agentsState";
 import { ApprovalDecision } from "./ApprovalDecision";
 import { ExternalActionCard } from "./connectors/ExternalActionCard";
+import { HireCard } from "./HireCard";
 import { SafeMarkdown } from "./memory/SafeMarkdown";
 import { Sheet } from "./Sheet";
 import { InlineAlert } from "./ui";
@@ -54,6 +55,8 @@ export function ApproveSheet({
           ) : null}
           {approval.external ? (
             <ExternalActionCard approval={approval} />
+          ) : approval.hire ? (
+            <HireCard hire={approval.hire} askedBy={agentName} />
           ) : approval.details.trim() ? (
             <SafeMarkdown content={approval.details} />
           ) : (

@@ -16,6 +16,7 @@ import {
   hasComposio,
   hasHarnesses,
   hasOpenRouter,
+  hasOwnInstructions,
   hasRoutines,
   hasSeenMark,
   hasTaskCosts,
@@ -62,6 +63,8 @@ import type {
   CompaniesUpdateParams,
   Company,
   CompanyId,
+  CompanySettings,
+  CompanySettingsUpdateParams,
   ComposioAccountsResult,
   ComposioConnectParams,
   ComposioConnectResult,
@@ -348,6 +351,30 @@ export function useCreateCompany() {
         return prev.some((c) => c.id === company.id) ? prev : [...prev, company];
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
+    },
+  });
+}
+
+/** The company's own settings (`plan/21`), only on a computer that has them. */
+export function useCompanySettings(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<CompanySettings>({
+    queryKey: companyId ? queryKeys.companySettings(companyId) : ["company-settings", "none"],
+    queryFn: async () =>
+      (await client.rpc("companies.settings", { company_id: companyId! })).settings,
+    enabled: Boolean(companyId) && connected && hasOwnInstructions(connection.server),
+  });
+}
+
+export function useUpdateCompanySettings() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: CompanySettingsUpdateParams) =>
+      (await client.rpc("companies.update_settings", params)).settings,
+    onSuccess: (settings, params) => {
+      queryClient.setQueryData(queryKeys.companySettings(params.company_id), settings);
     },
   });
 }

@@ -2834,7 +2834,7 @@ async fn an_introduction_is_done_once_the_agent_wrote_its_instructions() {
     let after = run_with(&h, &intro, move |_, spec| {
         db.set_agent_instructions_from_tool(
             &agent_id,
-            &intro_id,
+            Some(&intro_id),
             &RunId::from(spec.run_id.clone()),
             "I write the release notes.",
             None,

@@ -42,7 +42,11 @@ use crate::ids::{DeviceId, RemoteId};
 /// `inherit_user_settings` are gone (a run always loads the owner's settings and MCP servers).
 /// 17: routines (`routines.list`, `create`, `update`, `pause`, `resume`, `delete`, `run_now`,
 /// the `routine.updated` and `routine.deleted` events, and `routine_id` on `tasks.list`).
-pub const API_LEVEL: u32 = 17;
+/// 18: hiring and own instructions (`plan/21`): the agents' tool `hire_agent` and approvals of
+/// kind `hire_agent` with `hire`, `companies.settings`, `companies.update_settings` and the
+/// `company.settings_updated` event, and `can_edit_own_instructions` on `Agent` and
+/// `agents.update`.
+pub const API_LEVEL: u32 = 18;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

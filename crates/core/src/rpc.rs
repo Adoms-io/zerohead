@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 109] = [
+pub const METHODS: [&str; 111] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -138,6 +138,8 @@ pub const METHODS: [&str; 109] = [
     "companies.create",
     "companies.get",
     "companies.update",
+    "companies.settings",
+    "companies.update_settings",
     "projects.list",
     "projects.create",
     "projects.update",
@@ -514,6 +516,34 @@ pub struct AgentsUpdateParams {
     /// Turns working on its own on or off. On only with no manager (`plan/14`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<bool>,
+    /// `true` or `false` for this agent; `null` follows the company's setting.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "boolean | null")]
+    pub can_edit_own_instructions: Option<Option<bool>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompanySettingsParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct CompanySettingsUpdateParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_edit_own_instructions: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompanySettingsResult {
+    pub settings: CompanySettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1167,6 +1197,10 @@ pub struct Methods {
     pub companies_get: MethodDef<CompaniesGetParams, CompanyResult>,
     #[ts(rename = "companies.update")]
     pub companies_update: MethodDef<CompaniesUpdateParams, CompanyResult>,
+    #[ts(rename = "companies.settings")]
+    pub companies_settings: MethodDef<CompanySettingsParams, CompanySettingsResult>,
+    #[ts(rename = "companies.update_settings")]
+    pub companies_update_settings: MethodDef<CompanySettingsUpdateParams, CompanySettingsResult>,
     #[ts(rename = "projects.list")]
     pub projects_list: MethodDef<ProjectsListParams, ProjectsListResult>,
     #[ts(rename = "projects.create")]

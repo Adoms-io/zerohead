@@ -8,6 +8,7 @@ import {
   archivedDeletedOn,
   deleteQuestion,
   introductionUnderway,
+  introductionWaits,
   knownAgents,
   leadsWords,
   onTheirOwn,
@@ -402,6 +403,14 @@ describe("introductionUnderway", () => {
 
   it("is false when the tool is not connected or a hold stops it, even with a run listed", () => {
     expect(introductionUnderway(BO, [intro], [run("queued")], true)).toBe(false);
+  });
+
+  it("waits for Resume for a hired agent whose first draft another agent wrote (`plan/21`)", () => {
+    const hired = { ...BO, status: "paused" as const, instructions: "Test things.", instructions_author: "agent:ada" as const };
+    expect(introductionWaits(hired, [intro], [])).toBe(true);
+    // Written by itself or by the owner, the introduction is over.
+    expect(introductionWaits({ ...hired, instructions_author: "agent:bo" }, [intro], [])).toBe(false);
+    expect(introductionWaits({ ...hired, instructions_author: "user" }, [intro], [])).toBe(false);
   });
 
   it("is false for a paused, archived or deleted agent", () => {

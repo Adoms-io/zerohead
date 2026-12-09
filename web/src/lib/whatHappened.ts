@@ -137,6 +137,7 @@ export type Kind =
   | "approval_request"
   | "approval_run"
   | "set_my_instructions"
+  | "hire_agent"
   | "connector"
   | "mcp";
 
@@ -162,6 +163,7 @@ const ZEROHEAD_TOOLS: Record<string, Kind> = {
   approval_request: "approval_request",
   approval_run: "approval_run",
   set_my_instructions: "set_my_instructions",
+  hire_agent: "hire_agent",
 };
 
 /**
@@ -522,6 +524,8 @@ function say(action: Action, tense: Tense, context: SayContext): Part[] {
       return [t(`${verb("Ran", "Running")} the action you approved`)];
     case "set_my_instructions":
       return [t(`${verb("Wrote", "Writing")} its instructions`)];
+    case "hire_agent":
+      return [t(`${verb("Asked", "Asking")} you to hire an agent`)];
     case "connector":
       return [
         t(

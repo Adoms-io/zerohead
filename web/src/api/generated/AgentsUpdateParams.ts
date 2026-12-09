@@ -18,4 +18,8 @@ heartbeat_interval_s?: number | null, instructions?: string,
 /**
  * Turns working on its own on or off. On only with no manager (`plan/14`).
  */
-independent?: boolean, };
+independent?: boolean, 
+/**
+ * `true` or `false` for this agent; `null` follows the company's setting.
+ */
+can_edit_own_instructions?: boolean | null, };

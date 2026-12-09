@@ -757,7 +757,8 @@ mod tests {
     }
 
     fn decide(db: &CompanyDb, id: &zerohead_core::ApprovalId, decision: ApprovalDecision) {
-        db.decide_approval(id, decision, None, "user").unwrap();
+        db.decide_approval(id, decision, None, "user", None)
+            .unwrap();
     }
 
     #[test]

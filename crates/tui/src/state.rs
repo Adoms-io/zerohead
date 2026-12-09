@@ -278,6 +278,9 @@ pub struct CompanyData {
     pub connectors: Vec<zerohead_core::connectors::Connector>,
     /// One `triggers.list` at API level 12, for Home's held triggers. A failure leaves it empty.
     pub triggers: Vec<zerohead_core::triggers::Trigger>,
+    /// The company's "Agents can change their own instructions" (`companies.settings`, API level
+    /// 18). `None` below that level or when the call failed.
+    pub own_instructions_company: Option<bool>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -337,6 +340,7 @@ impl Default for CompanyData {
             run_logs: HashMap::new(),
             connectors: Vec::new(),
             triggers: Vec::new(),
+            own_instructions_company: None,
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -1771,7 +1775,7 @@ impl AppState {
             }
             ActionResult::DecideApproval(Ok(approval)) => {
                 let notice = match &self.dialog {
-                    Some(Dialog::Approve(d)) => Some(d.decided_message()),
+                    Some(Dialog::Approve(d)) => Some(d.decided_message(&approval)),
                     _ => None,
                 };
                 self.dialog = None;
@@ -3817,6 +3821,11 @@ impl AppState {
                 forget_agent(&mut self.company_data, agent_id);
                 EventSideEffect::None
             }
+            Event::CompanySettingsUpdated { settings } => {
+                self.company_data.own_instructions_company =
+                    Some(settings.agents_edit_own_instructions);
+                EventSideEffect::None
+            }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
                 EventSideEffect::None
@@ -4203,6 +4212,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -4248,6 +4258,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 2_000,
             updated_at: 2_000,
         }
@@ -5221,6 +5232,33 @@ mod tests {
         // Keys now act on the list rather than being trapped in approval detail.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.follow.open_approval.as_deref(), Some("ap2"));
+    }
+
+    #[test]
+    fn company_settings_event_updates_the_company_setting() {
+        let mut app = failed_home(2);
+        app.company_data.own_instructions_company = Some(false);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_edit_own_instructions: true,
+                },
+            },
+        });
+        assert_eq!(app.company_data.own_instructions_company, Some(true));
+        // Another company's settings leave this one alone.
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c2"),
+            seq: 10,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_edit_own_instructions: false,
+                },
+            },
+        });
+        assert_eq!(app.company_data.own_instructions_company, Some(true));
     }
 
     #[test]

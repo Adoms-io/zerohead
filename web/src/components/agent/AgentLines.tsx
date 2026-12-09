@@ -38,6 +38,12 @@ import {
   modelSlug,
   slugProblem,
 } from "../../lib/openrouter";
+import {
+  ownInstructionsChoice,
+  ownInstructionsCurrent,
+  ownInstructionsWords,
+  type OwnInstructionsChoice,
+} from "../../lib/hiring";
 import { trustWords } from "../../lib/team";
 import { ConfirmDialog } from "../memory/ConfirmDialog";
 import { ToolNotice } from "../ToolNotice";
@@ -686,6 +692,9 @@ export interface AgentLinesProps {
   writtenBy: { name: string; date: string } | null;
   /** The Budget line's words: set on the budgets screen, so it is not a line to edit. */
   budget: ReactNode;
+  /** The computer is at `OWN_INSTRUCTIONS_API_LEVEL`: the company's setting (undefined while
+   * not known). Left out, the line "Can change its own instructions" is not drawn. */
+  ownInstructions?: { company: boolean | undefined } | undefined;
 }
 
 export function AgentLines({
@@ -701,6 +710,7 @@ export function AgentLines({
   noInstructions,
   writtenBy,
   budget,
+  ownInstructions,
 }: AgentLinesProps) {
   const editor = useLineEditor(readOnly);
 
@@ -1109,6 +1119,35 @@ export function AgentLines({
             }
             save={(value) => onUpdate({ trust: value })}
           />
+          {ownInstructions && ownInstructions.company !== undefined ? (
+            <Line<OwnInstructionsChoice>
+              {...line}
+              id="own-instructions"
+              label="Can change its own instructions"
+              shown={ownInstructionsWords(agent.can_edit_own_instructions, ownInstructions.company)}
+              saved={ownInstructionsCurrent(agent.can_edit_own_instructions)}
+              field={({ draft, set, id, busy }) => (
+                <Pick
+                  id={id}
+                  value={draft}
+                  onChange={(e) => set(e.target.value as OwnInstructionsChoice)}
+                  disabled={busy}
+                >
+                  <option value="company">
+                    {ownInstructionsWords(null, ownInstructions.company ?? false)}
+                  </option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </Pick>
+              )}
+              hint={(draft) =>
+                (ownInstructionsChoice(draft) ?? ownInstructions.company)
+                  ? `On: ${agent.name} may rewrite its instructions in any run. Each change says it wrote them.`
+                  : `Off: ${agent.name} writes its instructions only during its introduction, and never over yours.`
+              }
+              save={(value) => onUpdate({ can_edit_own_instructions: ownInstructionsChoice(value) })}
+            />
+          ) : null}
           <li className="line">
             <div className="line-row">
               <span className="line-name">Budget</span>

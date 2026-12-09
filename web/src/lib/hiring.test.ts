@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import type { Approval, HireRequest } from "../api/types";
+import { decidedWords, hireFacts, hireSummary, ownInstructionsChoice, ownInstructionsWords } from "./hiring";
+
+const hire: HireRequest = {
+  name: "Bo",
+  title: "Tester",
+  adapter: "claude_code",
+  model: "sonnet",
+  instructions: "Test every change.",
+  reason: "Nobody tests.",
+};
+
+function approval(over: Partial<Approval>): Approval {
+  return {
+    id: "ap1",
+    kind: "hire_agent",
+    title: "Hire Bo",
+    details: "",
+    agent_id: "ada",
+    run_id: "r1",
+    task_id: null,
+    blocked_task: false,
+    status: "pending",
+    decided_by: null,
+    decided_at: null,
+    reason: null,
+    hire,
+    created_at: 1,
+    updated_at: 1,
+    ...over,
+  };
+}
+
+describe("a hire in words", () => {
+  it("says who, what, which tool and why", () => {
+    expect(hireFacts(hire)).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+    expect(hireFacts({ ...hire, model: undefined })[2]).toEqual({ label: "Tool", value: "Claude Code" });
+    expect(hireSummary(hire)).toBe("Wants to hire Bo, Tester, on Claude Code.");
+  });
+
+  it("says what the decision did", () => {
+    const hired = approval({ status: "approved", hire: { ...hire, agent_id: "bo" } });
+    expect(decidedWords("approved", hired, "Ada", false)).toBe(
+      "Approved. Bo is in the team, paused: resume it to start its introduction. Ada will run again once.",
+    );
+    const refused = approval({
+      status: "rejected",
+      reason: "Not hired: Codex is not a connected agent tool, so no agent can run on it.",
+    });
+    expect(decidedWords("approved", refused, "Ada", false)).toBe(
+      "Not hired: Codex is not a connected agent tool, so no agent can run on it. Nothing was made. Ada will run again once.",
+    );
+    expect(decidedWords("rejected", approval({ status: "rejected" }), "Ada", true)).toBe(
+      "Rejected. Ada will run again once, and is shown your reason.",
+    );
+    expect(decidedWords("approved", approval({ status: "approved", hire: undefined }), "Ada", false)).toBe(
+      "Approved. Ada will run again once.",
+    );
+  });
+});
+
+describe("own instructions", () => {
+  it("names the effective value and where it comes from", () => {
+    expect(ownInstructionsWords(undefined, false)).toBe("Company setting (Off)");
+    expect(ownInstructionsWords(null, true)).toBe("Company setting (On)");
+    expect(ownInstructionsWords(true, false)).toBe("On");
+    expect(ownInstructionsWords(false, true)).toBe("Off");
+  });
+
+  it("turns a choice into what agents.update sends", () => {
+    expect(ownInstructionsChoice("company")).toBeNull();
+    expect(ownInstructionsChoice("on")).toBe(true);
+    expect(ownInstructionsChoice("off")).toBe(false);
+  });
+});

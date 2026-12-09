@@ -3,9 +3,9 @@
 
 use zerohead_core::{
     Actor, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus, CompanyId,
-    EXTERNAL_ACTION_KIND, Event, RunId, TaskId, enum_str,
+    EXTERNAL_ACTION_KIND, Event, HIRE_AGENT_KIND, RunId, TaskId, enum_str,
 };
-use zerohead_store::{ApprovalRequest, CompanyDb, ExternalRequest};
+use zerohead_store::{ApprovalRequest, CompanyDb, ExternalRequest, HireDecision};
 
 use crate::budgets::format_utc;
 use crate::memory::{author_for_user, to_core_change};
@@ -18,7 +18,7 @@ const MAX_REASON_CHARS: usize = 2_000;
 const MAX_DECISION_PAGE_NAMES: u32 = 50;
 
 /// The request with its text collapsed to one line where it must be one, and its sizes checked.
-fn checked_request(ask: ApprovalAsk) -> Result<ApprovalRequest> {
+pub(crate) fn checked_request(ask: ApprovalAsk) -> Result<ApprovalRequest> {
     // One line each, so a title or kind cannot pose as structure in a prompt or a page.
     let title = ask.title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
@@ -92,6 +92,12 @@ impl Engine {
                  choose another kind"
             )));
         }
+        if request.kind.eq_ignore_ascii_case(HIRE_AGENT_KIND) {
+            return Err(EngineError::Invalid(format!(
+                "the kind `{HIRE_AGENT_KIND}` is reserved for the tool hire_agent; use that tool \
+                 to ask for a hire"
+            )));
+        }
         let db = self.inner.store.company(company_id)?;
         let approval = db.request_approval(&request)?;
         self.announce_requested(company_id, &db, &approval);
@@ -118,7 +124,12 @@ impl Engine {
         Ok((approval, created))
     }
 
-    fn announce_requested(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {
+    pub(crate) fn announce_requested(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        approval: &Approval,
+    ) {
         self.publish(
             company_id,
             Event::ApprovalRequested {
@@ -178,7 +189,8 @@ impl Engine {
         format!("{WAIT}\nApproval ID: {}", approval.id)
     }
 
-    /// The owner decides. The agent is woken once. A memory failure is logged and ignored.
+    /// The owner decides. The agent is woken once. A memory failure is logged and ignored. A hire
+    /// approved is checked again and, when it passes, makes the agent paused (`plan/21`).
     pub fn decide_approval(
         &self,
         company_id: &CompanyId,
@@ -193,7 +205,34 @@ impl Engine {
             )));
         }
         let db = self.inner.store.company(company_id)?;
-        let approval = db.decide_approval(id, decision, reason, &Actor::User.to_string())?;
+        // The stored hire never changes, so its tool can be checked before the decision's
+        // transaction, which checks the rest again.
+        let pending = db.get_approval(id)?;
+        let intro_description = pending
+            .hire
+            .as_ref()
+            .map(|hire| crate::hiring::intro_task_description(&hire.title))
+            .unwrap_or_default();
+        let rules = match &pending.hire {
+            Some(hire) if decision == ApprovalDecision::Approved => Some(HireDecision {
+                harness_block: self.hire_tool_block(hire.adapter)?,
+                max_live_agents: crate::hiring::MAX_LIVE_AGENTS,
+                intro_title: crate::hiring::INTRO_TASK_TITLE,
+                intro_description: &intro_description,
+            }),
+            _ => None,
+        };
+        let (approval, hired) = db.decide_approval(
+            id,
+            decision,
+            reason,
+            &Actor::User.to_string(),
+            rules.as_ref(),
+        )?;
+        if let Some((agent, task)) = hired {
+            self.publish(company_id, Event::AgentCreated { agent });
+            self.publish(company_id, Event::TaskCreated { task });
+        }
         self.publish(
             company_id,
             Event::ApprovalDecided {
@@ -350,6 +389,7 @@ mod tests {
             decided_at: Some(0),
             reason: Some("Too expensive.".into()),
             external: None,
+            hire: None,
             created_at: 0,
             updated_at: 0,
         };

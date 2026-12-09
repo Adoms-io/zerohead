@@ -57,7 +57,7 @@ pub(crate) enum AgentAction {
         #[command(subcommand)]
         action: ApprovalAction,
     },
-    /// Write your own instructions (only during your introduction task).
+    /// Write your own instructions (during your introduction task, or any time the owner lets you).
     Instructions {
         #[command(subcommand)]
         action: InstructionsAction,
