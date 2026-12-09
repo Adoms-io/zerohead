@@ -3821,6 +3821,11 @@ impl AppState {
                 forget_agent(&mut self.company_data, agent_id);
                 EventSideEffect::None
             }
+            Event::CompanySettingsUpdated { settings } => {
+                self.company_data.own_instructions_company =
+                    Some(settings.agents_edit_own_instructions);
+                EventSideEffect::None
+            }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
                 EventSideEffect::None
@@ -5227,6 +5232,33 @@ mod tests {
         // Keys now act on the list rather than being trapped in approval detail.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.follow.open_approval.as_deref(), Some("ap2"));
+    }
+
+    #[test]
+    fn company_settings_event_updates_the_company_setting() {
+        let mut app = failed_home(2);
+        app.company_data.own_instructions_company = Some(false);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_edit_own_instructions: true,
+                },
+            },
+        });
+        assert_eq!(app.company_data.own_instructions_company, Some(true));
+        // Another company's settings leave this one alone.
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c2"),
+            seq: 10,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_edit_own_instructions: false,
+                },
+            },
+        });
+        assert_eq!(app.company_data.own_instructions_company, Some(true));
     }
 
     #[test]

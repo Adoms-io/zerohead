@@ -28,7 +28,7 @@ Each is refused in plain words when the agent asks, and no approval is recorded:
 | The agent has 3 hires waiting | "You already have 3 hires waiting for the owner. …" | `an_agent_may_leave_three_hires_waiting_and_ask_for_five_a_day` |
 | The agent asked for 5 hires today (UTC day) | "You have asked to hire 5 agents today, the most in one day. …" | `an_agent_may_leave_three_hires_waiting_and_ask_for_five_a_day` |
 
-On **Approve** the computer checks again that the agent that asked is still live and not on its own, that the tool is still connected, and that the company is below 25 live agents. When a check fails, the approval is answered as rejected with the reason "Not hired: <words>", nothing is made, and the agent that asked is still woken once (`approving_checks_again_that_the_tool_is_connected`, `approving_checks_again_that_the_company_has_room`, `approving_checks_again_that_the_asker_still_has_a_team`). Approving twice makes one agent: the second decision is a conflict (`approving_twice_at_once_makes_one_agent`).
+On **Approve** the computer checks again that the agent that asked is still live and not on its own, that the tool is still connected, and that the company is below 25 live agents. When a check fails, the approval is answered as rejected with the reason "Not hired: <words>" (followed by "The owner's reason: …" when the owner gave one, so the agent sees both), nothing is made, and the agent that asked is still woken once (`approving_checks_again_that_the_tool_is_connected`, `approving_checks_again_that_the_company_has_room`, `approving_checks_again_that_the_asker_still_has_a_team`). Approving twice makes one agent: the second decision is a conflict (`approving_twice_at_once_makes_one_agent`).
 
 ## 3. Own instructions
 
@@ -45,7 +45,7 @@ When the effective value is on, `set_my_instructions` works in any run, also aft
 - **An agent's page:** a line, "Can change its own instructions", with three choices: Company setting (On or Off), On, Off.
 - **Terminal UI:** Home and Approvals say the hire in the same words; its details are the approval's readable text; deciding uses the existing dialog and says the same result. The agent's page shows the effective value (not editable there).
 
-The app uses them only at `HIRING_API_LEVEL` and `OWN_INSTRUCTIONS_API_LEVEL` (both 16).
+The app shows a hire whenever an approval carries `hire`, which only a level-16 computer sends, so that needs no level check. The switch and the agent's line are shown only at `OWN_INSTRUCTIONS_API_LEVEL` (16).
 
 ## 5. Spending safety
 
@@ -60,7 +60,7 @@ Hiring adds no run of its own: the request waits for the owner; the decision wak
 5. Only the asker, the tool and the cap are checked again on Approve. The 3-waiting and 5-a-day limits are about asking, so they are checked when the agent asks.
 6. "Today" is the UTC day, counted from the approvals table.
 7. The hired agent's first instructions are written by the agent that asked (`agent:<id>`), so the page says "Written by Ada". The introduction rule now refuses only instructions the owner wrote, so the new agent may replace that draft during its introduction.
-8. A check that fails on Approve is answered as rejected ("Not hired: …"); `decided_by` stays the owner, and the asker is woken once with the words.
+8. A check that fails on Approve is answered as rejected ("Not hired: …", then the owner's own reason when one was given); `decided_by` stays the owner, and the asker is woken once with the words.
 9. Archiving the agent that asked retires its waiting approvals, hires included (as before); a later Approve is a conflict.
 10. The hired agent has the memory trust of the agent that asked, so a low-trust agent cannot make a trusted one; it has no heartbeat, and its introduction task is titled from its role.
 11. The model is checked with the tool's settings rules (`engine::agent_config`) when the agent asks; the tool is checked before the model, so an unknown tool says so first.

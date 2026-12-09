@@ -446,7 +446,14 @@ impl CompanyDb {
             match refusal {
                 Some(words) => {
                     status = ApprovalStatus::Rejected;
-                    reason = Some(format!("Not hired: {words}"));
+                    // The owner's own reason is kept after the refusal, so the asker, woken
+                    // by this decision, is shown both.
+                    reason = Some(match reason.as_deref().map(str::trim) {
+                        Some(own) if !own.is_empty() => {
+                            format!("Not hired: {words} The owner's reason: {own}")
+                        }
+                        _ => format!("Not hired: {words}"),
+                    });
                 }
                 None => {
                     let adapter_config = match &request.model {

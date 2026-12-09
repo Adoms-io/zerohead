@@ -504,6 +504,14 @@ impl Caller<'_> {
                 );
             }
         }
+        // The model is one line: no newline or tab either.
+        if let Some(model) = &args.model
+            && model
+                .chars()
+                .any(|ch| ch.is_control() || is_format_char(ch))
+        {
+            return Err("the model must be one line with no control characters".into());
+        }
         let approval = self
             .state
             .engine
