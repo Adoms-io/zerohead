@@ -315,7 +315,11 @@ async fn settings_are_checked_against_their_adapter() {
             json!({"permission_mode": "yolo"}),
             "permission_mode",
         ),
-        ("claude_code", json!({"max_turns": "many"}), "max_turns"),
+        (
+            "claude_code",
+            json!({"disallowed_tools": ""}),
+            "disallowed_tools",
+        ),
         ("claude_code", json!({"secrets": ["abcdefghij"]}), "secrets"),
         ("codex", json!({"sandbox": "none"}), "sandbox"),
         (
@@ -358,7 +362,7 @@ async fn settings_are_checked_against_their_adapter() {
     for (adapter, config) in [
         (
             "claude_code",
-            json!({"inherit_user_settings": true, "permission_mode": "plan", "max_turns": 4}),
+            json!({"permission_mode": "plan", "disallowed_tools": "WebFetch"}),
         ),
         ("codex", json!({"sandbox": "read-only"})),
         ("opencode", json!({"agent": "build", "auto_approve": false})),

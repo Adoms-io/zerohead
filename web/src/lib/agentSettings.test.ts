@@ -4,9 +4,11 @@ import {
   KIND_SPECS,
   MODELS,
   OTHER_CHOICE,
+  RETIRED_SETTINGS,
   refusalWords,
   ruleProblem,
   settingProblem,
+  shownFields,
   splitTicks,
 } from "./agentSettings";
 
@@ -75,18 +77,6 @@ describe("settingProblem: what the computer would refuse, said before it is sent
   const problem = (kind: AdapterKind, key: string, value: string, saved: Record<string, unknown> = {}) =>
     settingProblem(kind, fieldOf(kind, key), value, saved);
 
-  it("a number of turns is plain digits above 0 that a number can hold", () => {
-    for (const fine of ["1", "75", "9007199254740991"]) expect(problem("claude_code", "max_turns", fine)).toBeNull();
-    for (const wrong of ["0", "-3", "1.5", "many", "0x10", "1e2", "40.0", "+40", "010"]) {
-      expect(problem("claude_code", "max_turns", wrong)).toBe(
-        "Maximum turns must be a whole number above 0.",
-      );
-    }
-    expect(problem("claude_code", "max_turns", "123456789012345678901")).toBe("Maximum turns is too large.");
-    // Blank is No limit.
-    expect(problem("claude_code", "max_turns", "")).toBeNull();
-  });
-
   it("text is at most 4096 bytes, as the computer counts it", () => {
     expect(problem("claude_code", "model", "m".repeat(4096))).toBeNull();
     expect(problem("claude_code", "model", "m".repeat(4097))).toBe("Model is too long.");
@@ -138,7 +128,7 @@ describe("settingProblem: what the computer would refuse, said before it is sent
 describe("refusalWords: the computer's refusal of a setting, in the page's words", () => {
   it("names the line, never `adapter_config`", () => {
     const cases: [string, string][] = [
-      ["adapter_config.max_turns: must be a whole number above 0", "Maximum turns must be a whole number above 0."],
+      ["adapter_config.disallowed_tools: must not be empty; leave it out to use the default", "Tools blocked must not be empty; leave it out to use the default."],
       ["adapter_config.model: is too long", "Model is too long."],
       [
         "adapter_config.model: must not be empty; leave it out to use the default",
@@ -195,15 +185,19 @@ describe("what the menus offer", () => {
       }
     }
   });
+});
 
-  it("a number's ladder is whole numbers above 0", () => {
-    for (const spec of Object.values(KIND_SPECS)) {
-      for (const field of spec.fields) {
-        if (field.input !== "choice" || !field.number) continue;
-        for (const value of field.options) {
-          expect(Number.isInteger(Number(value)) && Number(value) > 0).toBe(true);
-        }
-      }
-    }
+describe("shownFields: the Claude Code lines an agent's page draws", () => {
+  const keys = (config: Record<string, unknown>, canBlockTools = true) =>
+    shownFields("claude_code", config, canBlockTools).map((field) => field.key);
+
+  it("draws Tools blocked, and Tools allowed without asking only where it does something", () => {
+    expect(keys({})).toEqual(["command", "model", "permission_mode", "disallowed_tools"]);
+    expect(keys({ permission_mode: "bypassPermissions" })).not.toContain("allowed_tools");
+    expect(keys({ permission_mode: "dontAsk" })).toContain("allowed_tools");
+    expect(keys({ allowed_tools: "Read" })).toContain("allowed_tools");
+    // An older computer has no Tools blocked.
+    expect(keys({}, false)).not.toContain("disallowed_tools");
+    for (const key of RETIRED_SETTINGS) expect(keys({ [key]: true })).not.toContain(key);
   });
 });

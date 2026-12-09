@@ -61,7 +61,7 @@ async function page(options: {
   const rendered = await renderInShell({
     entry: `/agents/${agent.id}`,
     routes: ROUTES,
-    serverApiLevel: options.level ?? 14,
+    serverApiLevel: options.level ?? 16,
     handlers: {
       "agents.list": () => ({ agents: [agent, ...(options.others ?? [])] }),
       "agents.get": () => ({ agent }),
@@ -126,10 +126,7 @@ describe("the agent's page at rest", () => {
       "Command",
       "Model",
       "Permission mode",
-      "Tools allowed without asking",
-      "Maximum turns",
-      "Load my personal Claude Code settings",
-      "Load my own MCP servers",
+      "Tools blocked",
       "Environment",
       "Instructions",
     ]) {
@@ -137,7 +134,12 @@ describe("the agent's page at rest", () => {
     }
     expect(line("Model")).toHaveTextContent("sonnet");
     expect(line("Permission mode")).toHaveTextContent("Default (bypassPermissions)");
-    expect(line("Load my own MCP servers")).toHaveTextContent("Off");
+    expect(line("Tools blocked")).toHaveTextContent("None");
+    // Gone: nothing to load or limit, and nothing to allow in the default permission mode.
+    for (const gone of ["Tools allowed without asking", "Maximum turns", "Load my"]) {
+      expect(screen.queryByRole("button", { name: new RegExp(`^${gone}`) })).toBeNull();
+    }
+    expect(screen.getByText(/Each run loads your own Claude Code settings/)).toBeInTheDocument();
     expect(line("Runs on")).toHaveTextContent("Claude Code");
     expect(screen.getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
   });
@@ -409,7 +411,7 @@ describe("each kind of line", () => {
     });
   });
 
-  it("an emptied setting is left out, a number is sent as a number, a choice as its value", async () => {
+  it("an emptied setting is left out, a choice is sent as its value", async () => {
     const { user, sent } = await page({ agent: CODER });
     await user.click(await findLine("Model"));
     await user.selectOptions(screen.getByLabelText("Model"), "");
@@ -417,41 +419,43 @@ describe("each kind of line", () => {
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({ ...IDS, adapter_config: { env: { API_KEY: { set: true } } } });
 
-    await user.click(await findLine("Maximum turns"));
-    await user.selectOptions(screen.getByLabelText("Maximum turns"), "__other__");
-    await user.type(screen.getByLabelText("Other number of turns"), "1.5");
-    await user.click(save());
-    expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a whole number above 0.");
-    await user.clear(screen.getByLabelText("Other number of turns"));
-    await user.type(screen.getByLabelText("Other number of turns"), "40{Enter}");
-    await waitFor(() => expect(sent).toHaveLength(2));
-    expect(sent[1]).toEqual({ ...IDS, adapter_config: { max_turns: 40, env: { API_KEY: { set: true } } } });
-
     await user.click(await findLine("Permission mode"));
     await user.selectOptions(screen.getByLabelText("Permission mode"), "plan");
     await user.click(save());
-    await waitFor(() => expect(sent).toHaveLength(3));
-    expect(sent[2]).toEqual({
-      ...IDS,
-      adapter_config: { max_turns: 40, permission_mode: "plan", env: { API_KEY: { set: true } } },
-    });
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({ ...IDS, adapter_config: { permission_mode: "plan", env: { API_KEY: { set: true } } } });
+    // Outside the default mode, Tools allowed without asking does something, so it is a line.
+    expect(await findLine("Tools allowed without asking")).toHaveTextContent("None");
   });
 
   it("an on-or-off setting is a switch with its warning, sent only when it is not the default", async () => {
-    const { user, sent } = await page({});
-    await user.click(await findLine("Load my own MCP servers"));
-    const toggle = screen.getByRole("switch", { name: "Load my own MCP servers" });
-    expect(screen.getByText(/only zerohead's own tools are available/)).toBeInTheDocument();
-    await user.click(toggle);
+    const { user, sent } = await page({ agent: { ...ADA, adapter: "codex", adapter_config: {} } });
+    const NAME = "Skip all approvals and the sandbox";
+    await user.click(await findLine(NAME));
+    expect(screen.getByText(/Dangerous/)).toBeInTheDocument();
+    await user.click(screen.getByRole("switch", { name: NAME }));
     await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({ ...IDS, adapter_config: { inherit_user_mcp: true } });
+    expect(sent[0]).toEqual({ ...IDS, adapter_config: { bypass_approvals_and_sandbox: true } });
 
-    await user.click(await findLine("Load my own MCP servers"));
-    await user.click(screen.getByRole("switch", { name: "Load my own MCP servers" }));
+    await user.click(await findLine(NAME));
+    await user.click(screen.getByRole("switch", { name: NAME }));
     await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]).toEqual({ ...IDS, adapter_config: {} });
+  });
+
+  it("an older computer keeps the settings it still has, and has no Tools blocked", async () => {
+    const { user, sent } = await page({
+      level: 15,
+      agent: { ...ADA, adapter_config: { inherit_user_mcp: true, max_turns: 40 } },
+    });
+    await user.click(await findLine("Model"));
+    expect(screen.queryByRole("button", { name: /^Tools blocked/ })).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Model"), "opus");
+    await user.click(save());
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({ ...IDS, adapter_config: { model: "opus", inherit_user_mcp: true, max_turns: 40 } });
   });
 
   it("a setting the tool cannot run without cannot be emptied", async () => {
@@ -631,67 +635,6 @@ describe("pickers for the tool's settings", () => {
     });
   });
 
-  describe("Maximum turns", () => {
-    it("offers No limit, a short ladder and Other…, and sends a number", async () => {
-      const { user, sent } = await page({ agent: CODER });
-      expect(await findLine("Maximum turns")).toHaveTextContent("No limit");
-      await user.click(line("Maximum turns"));
-      expect(options("Maximum turns")).toEqual(["No limit", "5", "10", "25", "50", "100", "200", "Other…"]);
-      await user.selectOptions(screen.getByLabelText("Maximum turns"), "25");
-      await user.click(save());
-      await waitFor(() => expect(sent).toHaveLength(1));
-      expect(sent[0]).toEqual({
-        ...IDS,
-        adapter_config: { model: "sonnet", max_turns: 25, env: { API_KEY: { set: true } } },
-      });
-    });
-
-    it("No limit sends nothing for it", async () => {
-      const { user, sent } = await page({ agent: on("claude_code", { max_turns: 10 }) });
-      await user.click(await findLine("Maximum turns"));
-      expect(screen.getByLabelText("Maximum turns")).toHaveValue("10");
-      await user.selectOptions(screen.getByLabelText("Maximum turns"), "");
-      await user.click(save());
-      await waitFor(() => expect(sent).toHaveLength(1));
-      expect(sent[0]).toEqual({ ...IDS, adapter_config: {} });
-      expect(await findLine("Maximum turns")).toHaveTextContent("No limit");
-    });
-
-    it("a saved number that is not on the ladder shows as itself", async () => {
-      const { user, sent } = await page({ agent: on("claude_code", { max_turns: 40 }) });
-      expect(await findLine("Maximum turns")).toHaveTextContent("40");
-      await user.click(line("Maximum turns"));
-      expect(screen.getByLabelText("Maximum turns")).toHaveValue("40");
-      expect(options("Maximum turns")).toEqual(["No limit", "5", "10", "25", "50", "100", "200", "40", "Other…"]);
-      await user.click(save());
-      expect(await findLine("Maximum turns")).toHaveTextContent("40");
-      expect(sent).toHaveLength(0);
-    });
-
-    it("Other… takes any whole number above 0 and nothing else", async () => {
-      const { user, sent } = await page({ agent: on("claude_code") });
-      await user.click(await findLine("Maximum turns"));
-      await user.selectOptions(screen.getByLabelText("Maximum turns"), OTHER);
-      const box = screen.getByLabelText("Other number of turns");
-      // Only plain digits: nothing a number can be written as that the computer would refuse.
-      for (const wrong of ["1.5", "0", "-3", "many", "0x10", "1e2", "40.0", "+40"]) {
-        await user.clear(box);
-        await user.type(box, wrong);
-        await user.click(save());
-        expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns must be a whole number above 0.");
-      }
-      await user.clear(box);
-      await user.type(box, "123456789012345678901");
-      await user.click(save());
-      expect(await screen.findByRole("alert")).toHaveTextContent("Maximum turns is too large.");
-      expect(sent).toHaveLength(0);
-      await user.clear(box);
-      await user.type(box, "75{Enter}");
-      await waitFor(() => expect(sent).toHaveLength(1));
-      expect(sent[0]).toEqual({ ...IDS, adapter_config: { max_turns: 75 } });
-    });
-  });
-
   describe("Tools allowed without asking", () => {
     it("is a menu to tick Claude Code's tools in, each with a few plain words", async () => {
       const { user, sent } = await page({ agent: on("claude_code", { allowed_tools: "Read" }) });
@@ -742,13 +685,13 @@ describe("pickers for the tool's settings", () => {
     });
 
     it("says what it does and what it does not: it never limits which tools exist", async () => {
-      const { user } = await page({ agent: on("claude_code") });
+      const { user } = await page({ agent: on("claude_code", { permission_mode: "dontAsk" }) });
       expect(screen.queryByRole("button", { name: /^Allowed tools/ })).toBeNull();
       expect(await findLine(TOOLS)).toHaveTextContent("None");
       await user.click(line(TOOLS));
       expect(screen.getByText(/may use without asking for permission/)).toBeInTheDocument();
       expect(screen.getByText(/does not limit which tools it has/)).toBeInTheDocument();
-      expect(screen.getByText(/In the default permission mode/)).toBeInTheDocument();
+      expect(screen.getByText(/In this permission mode a run has nobody to ask/)).toBeInTheDocument();
       // None ticked, in words.
       expect(
         screen.getByText("None ticked: nothing is allowed ahead of time, and the permission mode alone decides."),
@@ -827,7 +770,7 @@ describe("pickers for the tool's settings", () => {
     });
 
     it("the keyboard reaches every item, and Enter on one ticks it without saving", async () => {
-      const { user, sent } = await page({ agent: on("claude_code") });
+      const { user, sent } = await page({ agent: on("claude_code", { permission_mode: "dontAsk" }) });
       await user.click(await findLine(TOOLS));
       await waitFor(() => expect(ticks(TOOLS)).toHaveFocus());
       await user.keyboard("{Enter}");

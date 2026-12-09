@@ -19,6 +19,8 @@ import {
   ruleProblem,
   settingProblem,
   specFor,
+  shownFields,
+  RETIRED_SETTINGS,
   splitTicks,
   type ChoiceField,
   type SecretRow,
@@ -392,9 +394,8 @@ function ChoicePick({
           </label>
           <input
             id={`${id}-other`}
-            className={field.number ? "line-input" : "line-input line-mono"}
+            className="line-input line-mono"
             type="text"
-            inputMode={field.number ? "numeric" : undefined}
             placeholder={field.placeholder}
             autoComplete="off"
             autoCapitalize="off"
@@ -579,10 +580,11 @@ export function savedSettings(agent: Agent): Record<string, JsonValue> {
   const out: Record<string, JsonValue> = {};
   if (!spec) return out;
   const config = getAdapterConfigRecord(agent.adapter_config);
-  for (const field of spec.fields) {
-    const value = config[field.key];
+  // An older computer still shows its retired settings: carried back so a save does not lose them.
+  for (const key of [...spec.fields.map((field) => field.key), ...(agent.adapter === "claude_code" ? RETIRED_SETTINGS : [])]) {
+    const value = config[key];
     if ((typeof value === "string" && value !== "") || typeof value === "number" || typeof value === "boolean") {
-      out[field.key] = value;
+      out[key] = value;
     }
   }
   const list = config[spec.list.key];
@@ -637,6 +639,8 @@ export interface AgentLinesProps {
   readOnly: boolean;
   /** The computer is at `INDEPENDENT_API_LEVEL`. */
   canWorkOnItsOwn: boolean;
+  /** The computer is at `BLOCK_TOOLS_API_LEVEL`: Claude Code's Tools blocked line. */
+  canBlockTools: boolean;
   /** The computer is at `OPENROUTER_API_LEVEL`: whether its key is set (undefined while not known). */
   openRouter?: { keySet: boolean | undefined } | undefined;
   /** One `agents.update` for this agent. */
@@ -656,6 +660,7 @@ export function AgentLines({
   manager,
   readOnly,
   canWorkOnItsOwn,
+  canBlockTools,
   openRouter,
   onUpdate,
   onReload,
@@ -805,7 +810,7 @@ export function AgentLines({
           group={ticks !== null}
           shown={
             saved !== "" ? (
-              <span className={field.input === "choice" && field.number ? undefined : "path"}>{saved}</span>
+              <span className="path">{saved}</span>
             ) : (
               quiet(field.input === "ticks" ? "None" : field.defaultLabel)
             )
@@ -838,7 +843,7 @@ export function AgentLines({
           save={({ value }) =>
             settingsWith((settings) => {
               if (value === "") delete settings[field.key];
-              else settings[field.key] = field.input === "choice" && field.number ? Number(value) : value;
+              else settings[field.key] = value;
             })
           }
         />
@@ -1263,7 +1268,7 @@ export function AgentLines({
               }}
             />
           ) : null}
-          {spec ? spec.fields.map(setting) : null}
+          {shownFields(agent.adapter, config, canBlockTools).map(setting)}
           {spec ? (
             <Line<SecretRow[]>
               {...line}

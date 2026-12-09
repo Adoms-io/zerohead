@@ -109,7 +109,6 @@ pub enum SettingInputKind {
     Text {
         required: bool,
     },
-    Number,
     Select {
         options: &'static [&'static str],
         default_label: &'static str,
@@ -199,26 +198,10 @@ const CLAUDE_FIELDS: &[SettingFieldSpec] = &[
         kind: SettingInputKind::Text { required: false },
     },
     SettingFieldSpec {
-        key: "max_turns",
-        label: "Maximum turns",
-        placeholder: "",
-        kind: SettingInputKind::Number,
-    },
-    SettingFieldSpec {
-        key: "inherit_user_settings",
-        label: "Load my personal Claude Code settings",
-        placeholder: "",
-        kind: SettingInputKind::Checkbox {
-            default_value: false,
-        },
-    },
-    SettingFieldSpec {
-        key: "inherit_user_mcp",
-        label: "Load my own MCP servers",
-        placeholder: "",
-        kind: SettingInputKind::Checkbox {
-            default_value: false,
-        },
+        key: "disallowed_tools",
+        label: "Tools blocked",
+        placeholder: "WebFetch Bash(rm *)",
+        kind: SettingInputKind::Text { required: false },
     },
 ];
 
@@ -1090,20 +1073,6 @@ impl AgentFormDialog {
                     if val != default_value {
                         config.insert(field.key.to_owned(), Value::Bool(val));
                     }
-                }
-                SettingInputKind::Number => {
-                    let text = self
-                        .text_values
-                        .get(field.key)
-                        .map(|s| s.trim())
-                        .unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let parsed = text.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| {
-                        format!("{} must be a positive whole number.", field.label)
-                    })?;
-                    config.insert(field.key.to_owned(), json!(parsed));
                 }
                 SettingInputKind::Text { required } => {
                     let text = self
@@ -2254,7 +2223,7 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
                             _ => {}
                         }
                     }
-                    SettingInputKind::Text { .. } | SettingInputKind::Number => {
+                    SettingInputKind::Text { .. } => {
                         if key.code == KeyCode::Enter {
                             form.focus_index = cycle(form.focus_index, fields.len(), true);
                         } else {

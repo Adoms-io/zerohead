@@ -1209,7 +1209,7 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
                     &mut focus_row,
                 );
             }
-            SettingInputKind::Text { .. } | SettingInputKind::Number => {
+            SettingInputKind::Text { .. } => {
                 let cur = form
                     .text_values
                     .get(field.key)
