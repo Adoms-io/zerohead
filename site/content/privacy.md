@@ -3,7 +3,7 @@ title: Privacy policy
 description: What zerohead, this website and zerohead Connect keep about you, and why.
 ---
 
-Effective 8 December 2026.
+Effective 9 December 2026.
 
 zerohead runs on your own computer. Your companies, agents, tasks, memory and keys stay there, and we cannot see them. This page says what reaches us and what you can do about it.
 
@@ -27,7 +27,7 @@ Connect is the optional service that lets you reach your computer from another d
 
 - **Your account:** your name, your email address and a hash of your password. We never see the password itself.
 - **Your sessions:** when you sign in, the IP address and browser you signed in from, so a session can be checked and ended.
-- **Your computers and devices:** the names you give them, their public keys, and when each was last connected.
+- **Your computers and devices:** their names, their public keys, and when each was last connected. A computer is first named by its system's host name when you link it; you can rename it in the list of your computers.
 - **Pairing codes:** only as a hash. A code works for 10 minutes and its record is deleted a day later. To stop someone guessing a code, Connect counts wrong codes by a hash of the address they came from. Its logs record that a code was made, used or refused, with the computer's and device's IDs.
 - **Notifications:** the address your browser gives for push notifications. The message itself is encrypted on your computer, and Connect cannot read it.
 - **News by email:** whether you asked for news about zerohead by email, and the date you last changed that. See "Email from us" below.

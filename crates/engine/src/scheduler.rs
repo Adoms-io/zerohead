@@ -642,6 +642,12 @@ impl Engine {
                     .or_insert_with(|| serde_json::Value::String(program));
             }
         }
+        if let Some(program) = &config.zerohead_bin {
+            env.push((
+                zerohead_runner::BIN_VAR.to_owned(),
+                program.to_string_lossy().into_owned(),
+            ));
+        }
         let run_config_for_errors = run_config.clone();
         let spec = RunSpec {
             run_id: run_id.to_string(),
@@ -803,7 +809,25 @@ impl Engine {
         }
         self.write_handoff(&context.company_id, db, &run);
         self.after_run(&context.company_id, db, &run)?;
+        if run.status == RunStatus::Succeeded {
+            self.auto_done(&context.company_id, db, &run);
+        }
         self.publish_task(context, db)
+    }
+
+    /// A succeeded run's task is done when nothing is left pending on it (`plan/05` §7). The
+    /// `task.updated` that follows says so; nothing is woken. A failure here is only logged: it
+    /// never fails the run's end.
+    fn auto_done(&self, company_id: &CompanyId, db: &CompanyDb, run: &Run) {
+        match db.auto_done_task(run) {
+            Ok(Some((_task, comment))) => {
+                self.publish(company_id, Event::CommentCreated { comment });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(run = %run.id, %error, "could not mark the run's task done");
+            }
+        }
     }
 
     /// What follows every ended run: an activity entry, the `run.finished` event and, when the

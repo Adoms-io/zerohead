@@ -160,6 +160,73 @@ describe("Tasks", () => {
     ]);
   });
 
+  it("groups the list: what waits on you, then each agent in the Team's order, then Unassigned", async () => {
+    await tasks({
+      ...FULL,
+      "tasks.list": () => ({
+        tasks: [WAITING, FAILED, RUNNING, NOBODY, DONE, task(19, "Draw the new logo", { assignee_agent_id: BO.id })],
+      }),
+    });
+    await waitFor(() => expect(rows()).toHaveLength(5));
+    const main = within(screen.getByRole("main"));
+    const headings = main.getAllByRole("heading", { level: 2 });
+    // The face's letter is hidden: the heading's name is the agent's.
+    expect(headings.map((h) => h.textContent?.replace(/^[A-Z](?=[A-Z])/, ""))).toEqual([
+      "Waiting on you",
+      "Ada",
+      "Bo",
+      "Unassigned",
+    ]);
+    const section = (name: string) => main.getByRole("heading", { level: 2, name }).closest("section")!;
+    expect(within(section("Waiting on you")).getAllByRole("link").map((l) => l.textContent)).toEqual([
+      expect.stringContaining("Fix the login redirect"),
+      expect.stringContaining("Answer the refund question"),
+    ]);
+    // An agent's heading links to its page; its rows do not name it again.
+    expect(within(section("Ada")).getByRole("link", { name: "Ada" })).toHaveAttribute("href", `/agents/${ADA.id}`);
+    expect(rowOf(/Compare competitor pricing/)).not.toHaveTextContent("Ada.");
+    expect(within(section("Bo")).getByRole("link", { name: /Draw the new logo/ })).toBeInTheDocument();
+    expect(within(section("Unassigned")).getByRole("link", { name: /Write the December changelog/ })).toBeInTheDocument();
+  });
+
+  it("draws All together as one list, each row naming its agent, and keeps the choice on this device", async () => {
+    const user = userEvent.setup();
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const switcher = within(screen.getByRole("group", { name: "Show the list" }));
+    // By agent is the default.
+    expect(switcher.getByRole("button", { name: "By agent" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(switcher.getByRole("button", { name: "All together" }));
+    expect(switcher.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(screen.getByRole("main")).queryAllByRole("heading", { level: 2 })).toHaveLength(0);
+    // What waits still comes first, and each row says who has it.
+    expect(rows().map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Fix the login redirect"),
+      expect.stringContaining("Answer the refund question"),
+      expect.stringContaining("Compare competitor pricing"),
+      expect.stringContaining("Write the December changelog"),
+    ]);
+    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Nobody yet.");
+    expect(window.localStorage.getItem("zerohead.tasks_grouping")).toBe("flat");
+  });
+
+  it("opens on the choice kept on this device", async () => {
+    window.localStorage.setItem("zerohead.tasks_grouping", "flat");
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(screen.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("draws one section when the agent filter is on", async () => {
+    await tasks(FULL, `/tasks?agent=${ADA.id}`);
+    await waitFor(() => expect(rows()).toHaveLength(3));
+    const headings = within(screen.getByRole("main")).getAllByRole("heading", { level: 2 });
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toHaveAccessibleName("Ada");
+    // What waits still comes first inside it.
+    expect(rows()[0]).toHaveTextContent("Fix the login redirect");
+  });
+
   it("says each state in words, with the agent, the project and the cost", async () => {
     await tasks();
     await waitFor(() => expect(rows()).toHaveLength(4));
@@ -177,7 +244,9 @@ describe("Tasks", () => {
     // A failed row stays as it was.
     expect(rowOf(/Answer the refund question/)).toHaveTextContent("Task 15. Ada.");
     expect(within(running).getByLabelText("$0.038 so far, and some usage has no price")).toHaveTextContent("$0.038+");
-    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Nobody yet.");
+    // Under Unassigned, a row does not say "Nobody yet" a second time.
+    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Task 17.");
+    expect(rowOf(/Write the December changelog/)).not.toHaveTextContent("Nobody yet.");
     expect(rowOf(/Write the December changelog/)).toHaveTextContent("Needs an agent");
     // No usage report at all: no cost, and never $0.
     expect(rowOf(/Write the December changelog/)).not.toHaveTextContent("$");

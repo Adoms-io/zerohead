@@ -4,6 +4,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { FAKE_AGENT_BIN, startZeroheadServer, type RunningServer } from "./server";
 import {
+  keepAgentSettingsOpen,
   DARK_PAGES,
   LIGHT_PAGES,
   VIEWPORTS,
@@ -95,6 +96,7 @@ for (const vp of VIEWPORTS) {
       colorScheme: "light",
       serviceWorkers: "allow",
     });
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     // Every message the server sends over the socket.
@@ -399,6 +401,7 @@ for (const vp of VIEWPORTS) {
         const taskDialog = page.getByRole("dialog");
         await taskDialog.getByLabel("Title").fill(title);
         await taskDialog.getByLabel("Assignee", { exact: true }).selectOption({ label: agent });
+        await taskDialog.getByText("More options").click();
         await taskDialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
         await taskDialog.getByRole("button", { name: "Create task" }).click();
         await expect(taskDialog).toBeHidden();

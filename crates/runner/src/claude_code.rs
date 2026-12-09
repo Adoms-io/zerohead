@@ -11,7 +11,8 @@ use crate::claude_stream::Parser;
 use crate::platform;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, process,
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session,
+    mcp_file, process,
 };
 
 const HINT: &str = "Install Claude Code so `claude` is on PATH, or set `command` in the adapter \
@@ -79,6 +80,7 @@ impl AgentAdapter for ClaudeCode {
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         // The prompt is not an argument: print mode reads it from stdin when none is given.
         process::start(
             command,
@@ -86,7 +88,7 @@ impl AgentAdapter for ClaudeCode {
             spec.timeout,
             Parser::default(),
             secrets,
-            mcp_file,
+            mcp_file.into_iter().chain(session).collect(),
         )
     }
 }

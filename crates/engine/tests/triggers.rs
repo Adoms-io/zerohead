@@ -810,3 +810,48 @@ async fn an_event_during_an_update_hold_makes_its_task_and_the_run_waits_for_the
     assert_eq!(rig.runs(), 1, "one run once the hold ends");
     assert_eq!(rig.pending(), 0);
 }
+
+/// Auto-done (`plan/05` §7): a note a later event added to the open task after its run was made
+/// is something the agent has not read, so the run's success leaves the task open. The note's
+/// time stands in for "during the run": the event is handled at a time after the run is made.
+#[tokio::test]
+async fn an_event_noted_on_the_task_after_its_run_was_made_keeps_it_open() {
+    let rig = rig();
+    rig.trigger(|_| {});
+    assert_eq!(
+        rig.event("w0", mail(0), T0),
+        Some(TriggerOutcome::CreatedTask)
+    );
+    let later = zerohead_core::now_ms() + DAY;
+    assert_eq!(
+        rig.event("w1", mail(1), later),
+        Some(TriggerOutcome::AddedToTask)
+    );
+
+    rig.run_once().await;
+    assert_eq!(rig.runs(), 1);
+    let task = rig.tasks().remove(0);
+    assert_eq!(task.status, TaskStatus::Todo, "the note is not read yet");
+}
+
+#[tokio::test]
+async fn a_task_from_a_trigger_is_done_after_its_run_and_the_next_event_makes_a_new_one() {
+    let rig = rig();
+    rig.trigger(|_| {});
+    let now = zerohead_core::now_ms();
+    assert_eq!(
+        rig.event("w0", mail(0), now - MINUTE),
+        Some(TriggerOutcome::CreatedTask)
+    );
+    rig.run_once().await;
+    assert_eq!(rig.tasks()[0].status, TaskStatus::Done);
+    assert_eq!(rig.pending(), 0, "marking it done woke nobody");
+
+    // The next event is a new task under the same caps, and its one run.
+    assert_eq!(
+        rig.event("w1", mail(1), now),
+        Some(TriggerOutcome::CreatedTask)
+    );
+    rig.run_once().await;
+    assert_eq!(rig.runs(), 2);
+}

@@ -1,5 +1,7 @@
-//! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `update`, `service`, `harness`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `update`, `service`, `harness`, `connect`,
+//! `disconnect`, and `agent` inside an agent's run.
 
+mod agent;
 mod connect;
 mod finish;
 mod harness;
@@ -116,6 +118,12 @@ enum Command {
     },
     /// Unlink this computer from Connect, whether or not the service can be reached.
     Disconnect,
+    /// Inside an agent's run: zerohead's tools from the command line, as that agent, with the
+    /// same powers as its tools and nothing more. Works only while the run lasts.
+    Agent {
+        #[command(subcommand)]
+        action: agent::AgentAction,
+    },
     /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode
     /// and Pi). Only a connected tool runs agents.
     Harness {
@@ -271,6 +279,10 @@ fn main() -> Result<()> {
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         )
     };
+    // Needs no data directory: it reads only the run's session file.
+    if let Command::Agent { action } = cli.command {
+        std::process::exit(agent::run(action));
+    }
     let home_given = cli.home.is_some();
     let home = match cli.home {
         Some(home) => home,
@@ -363,6 +375,7 @@ fn main() -> Result<()> {
             }
         },
         Command::Disconnect => connect::disconnect(&home),
+        Command::Agent { .. } => unreachable!("handled before the data directory"),
         Command::Harness { action } => match action {
             HarnessAction::Status { name } => harness::status(&home, name),
             HarnessAction::Install { name } => {

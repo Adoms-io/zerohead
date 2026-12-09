@@ -408,6 +408,30 @@ describe("One task", () => {
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
+  it("lists the links the agent wrote, a pull request first, and none of the owner's", async () => {
+    const comments: TaskComment[] = [
+      { id: "c1", task_id: TASK.id, author: "user", body: "Like https://example.com/mine", created_at: NOW - 15 * MIN },
+      { id: "c2", task_id: TASK.id, author: `agent:${ADA.id}`, body: "Notes: https://zerohead.app/docs.", created_at: NOW - 10 * MIN },
+    ];
+    await page({
+      "tasks.comments": () => ({ comments }),
+      "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Opened https://github.com/Adoms-io/zerohead/pull/93" })] }),
+      "runs.log": () => ({ entries: entries([{ type: "text", text: "Working on it." }]) }),
+    });
+    const side = await screen.findByRole("complementary", { name: "Links" });
+    const found = within(side).getAllByRole("link");
+    expect(found.map((a) => a.textContent)).toEqual(["Pull request Adoms-io/zerohead #93", "zerohead.app/docs"]);
+    expect(found[0]).toHaveAttribute("href", "https://github.com/Adoms-io/zerohead/pull/93");
+    expect(found[0]).toHaveAttribute("target", "_blank");
+    expect(found[0]).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("has no Links when the agent wrote none", async () => {
+    await page({ "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Done." })] }) });
+    await screen.findByText(/Finished/);
+    expect(screen.queryByRole("complementary", { name: "Links" })).toBeNull();
+  });
+
   it("is done: when it finished and after how long, what it cost, and under the answer what it left", async () => {
     const user = userEvent.setup();
     const done = run("run-1", "succeeded", { cost_e7: 3_800_000, result_text: "Fixed.\n\nAll 14 tests pass." });

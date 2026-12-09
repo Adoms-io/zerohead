@@ -151,6 +151,12 @@ export async function listDevices(): Promise<DeviceRecord[]> {
   return (await call<{ devices: DeviceRecord[] }>("GET", "/v1/devices")).devices;
 }
 
+/** Renames one of the account's computers on the service (`PATCH /v1/computers/:id`). */
+export async function renameComputer(computerId: string, name: string): Promise<ComputerRecord> {
+  return (await call<{ computer: ComputerRecord }>("PATCH", `/v1/computers/${encodeURIComponent(computerId)}`, { name }))
+    .computer;
+}
+
 export async function removeDevice(deviceId: string): Promise<void> {
   await call("DELETE", `/v1/devices/${encodeURIComponent(deviceId)}`);
 }

@@ -24,6 +24,22 @@ The parsers' output for the captured and documented fixtures is stored as JSON i
 
 Every child process an adapter starts (Claude Code, Codex, OpenCode, Cursor, Pi and `process`) inherits the server's environment, including `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the agent's own traffic to its model provider still uses the owner's proxy. Because the agent calls zerohead's `/mcp` on loopback with the per-run token, `platform::command` sets `NO_PROXY` and `no_proxy` to whatever the server's `NO_PROXY` and `no_proxy` list plus `127.0.0.1`, `localhost` and `::1` (each once), so that request is never proxied. The agent's `env` setting is applied after this, so an owner can replace `NO_PROXY` on purpose. Proven with the fake agent for all six adapters that start a program; whether each real CLI honours `NO_PROXY` is its own behaviour and is unverified.
 
+## The zerohead CLI's variables
+
+Every adapter here that starts a program and has a tool endpoint sets two more variables on the child, last, after its own (`src/agent_session.rs`; `plan/05` §5, "The zerohead CLI inside a run"):
+
+| Adapter | `ZEROHEAD_AGENT_SESSION` | `ZEROHEAD_BIN` | The token also in |
+|---|---|---|---|
+| `claude_code` | yes | yes | the `--mcp-config` file only |
+| `codex` | yes | yes | `ZEROHEAD_MCP_TOKEN` (as before) |
+| `opencode` | yes | yes | `ZEROHEAD_MCP_TOKEN` (as before) |
+| `pi` | yes | yes | `ZEROHEAD_MCP_TOKEN` (as before) |
+| `cursor` | yes | yes | `ZEROHEAD_MCP_TOKEN` (as before); nothing new in `~/.cursor` |
+| `process` | yes | yes | the `ZEROHEAD_MCP_TOKEN_FILE` file only |
+| `http` | no (no program) | no | the request body (as before) |
+
+The session file is `{"url", "token"}` in a private folder of the user's temporary folder, removed when the run ends. Codex's default `--sandbox workspace-write` restricts the network of its shell commands (the recorded rollout says "network restricted"), so `zerohead agent` may not reach the endpoint there; `danger-full-access` or `bypass_approvals_and_sandbox` lets it. Tests: `tests/agent_session.rs`.
+
 ## Claude Code 2.1.332
 
 Binary help: `tests/fixtures/claude/help/help.txt`. `claude -p --help` is the same option list with the subcommand section removed (`tests/fixtures/claude/help/print-help.txt`).
