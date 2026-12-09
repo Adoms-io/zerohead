@@ -37,15 +37,12 @@ useSeoMeta({
             <p v-if="command.label" class="code-label">{{ command.label }}</p>
             <pre class="code">{{ command.code }}</pre>
           </template>
-          <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
-          <p v-if="start.note" class="more">{{ start.note }}</p>
-          <p v-if="start.phone" class="more">{{ start.phone.text }} <a :href="start.phone.link.href">{{ start.phone.link.label }}</a></p>
         </div>
         <div v-else class="acts">
           <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>
           <NuxtLink class="btn" :to="home.secondary.to">{{ home.secondary.label }}</NuxtLink>
         </div>
-        <p class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
+        <p v-if="!hasCommand" class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
       </section>
 
       <figure class="shot">

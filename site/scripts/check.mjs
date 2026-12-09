@@ -140,7 +140,10 @@ const caseName = repoUrl ? 'public' : 'private'
     if (!repoUrl && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
     if (repoUrl && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
   }
-  if (!repoUrl && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
+  // With the installer out, the home page's hero is the commands alone and has no status line;
+  // the docs' notice above still says the source is not public.
+  const homeHasCommand = indexHtml.includes('https://zerohead.app/install.sh')
+  if (!repoUrl && !homeHasCommand && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
   if (repoUrl && !indexHtml.includes('Free and open source under MIT.')) fail('public: the home page has no "Free and open source" status')
   if (repoUrl) {
     for (const page of ['docs/contributing/build-from-source.html']) {
