@@ -2379,6 +2379,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -3504,6 +3505,7 @@ mod tests {
                 projects: &[],
                 harnesses: None,
                 archived: &app.company_data.archived_agents,
+                teams: &app.company_data.teams,
                 tasks: &app.company_data.tasks,
                 zone: None,
             };
@@ -3625,6 +3627,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 2,

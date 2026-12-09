@@ -266,6 +266,11 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub can_edit_own_instructions: Option<bool>,
+    /// The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
+    /// above that team, worked out by the computer. Left out when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub team_id: Option<crate::ids::TeamId>,
     /// When the owner archived the agent (Unix ms). An archived agent starts nothing and is
     /// deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]

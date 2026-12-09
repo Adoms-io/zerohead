@@ -18,6 +18,7 @@ import {
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
+  hasTeams,
   hasSeenMark,
   hasTaskCosts,
   hasTriggers,
@@ -33,6 +34,10 @@ import type {
   RoutinesCreateParams,
   RoutinesUpdateParams,
   RoutineId,
+  Team,
+  TeamParams,
+  TeamsCreateParams,
+  TeamsUpdateParams,
   Trigger,
   TriggerEvent,
   TriggerResult,
@@ -2155,6 +2160,65 @@ export function useDeleteRoutine() {
       queryClient.setQueryData<Routine[]>(queryKeys.routines(params.company_id), (prev) =>
         prev?.filter((r) => r.id !== params.routine_id),
       );
+    },
+  });
+}
+
+// Teams (`plan/22`)
+
+/** The company's teams, kept current by `team.updated` and `team.deleted`. Empty below level 19. */
+export function useTeams(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const enabled = connected && hasTeams(connection.server) && Boolean(companyId);
+  const query = useQuery<Team[]>({
+    queryKey: companyId ? queryKeys.teams(companyId) : ["teams", "none"],
+    queryFn: async () => (await client.rpc("teams.list", { company_id: companyId! })).teams,
+    enabled,
+  });
+  return { ...query, enabled };
+}
+
+function upsertTeam(queryClient: ReturnType<typeof useQueryClient>, companyId: CompanyId, team: Team) {
+  queryClient.setQueryData<Team[]>(queryKeys.teams(companyId), (prev) => {
+    if (!prev) return prev;
+    return prev.some((t) => t.id === team.id) ? prev.map((t) => (t.id === team.id ? team : t)) : [...prev, team];
+  });
+}
+
+export function useCreateTeam() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<Team, unknown, TeamsCreateParams>({
+    mutationFn: async (params) => (await client.rpc("teams.create", params)).team,
+    onSuccess: (team, params) => upsertTeam(queryClient, params.company_id, team),
+  });
+}
+
+export function useUpdateTeam() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<Team, unknown, TeamsUpdateParams>({
+    mutationFn: async (params) => (await client.rpc("teams.update", params)).team,
+    onSuccess: (team, params) => {
+      upsertTeam(queryClient, params.company_id, team);
+      // Its people's managers may have changed.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(params.company_id) });
+    },
+  });
+}
+
+export function useDeleteTeam() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<unknown, unknown, TeamParams>({
+    mutationFn: async (params) => await client.rpc("teams.delete", params),
+    onSuccess: (_res, params) => {
+      queryClient.setQueryData<Team[]>(queryKeys.teams(params.company_id), (prev) =>
+        prev?.filter((t) => t.id !== params.team_id),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.teams(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(params.company_id) });
     },
   });
 }

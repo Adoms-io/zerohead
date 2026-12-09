@@ -484,6 +484,9 @@ impl Engine {
         let connectors = db
             .list_connector_grants(None, Some(&agent.id))
             .is_ok_and(|grants| !grants.is_empty());
+        // The teams it is the agent above of (`plan/22`), so it knows whom it may move. Read
+        // once per run; a failure leaves the section out, never fails the run.
+        let teams = team_briefs(db, &agent.id).unwrap_or_default();
         Ok((
             prompt::build_with(
                 agent,
@@ -491,6 +494,7 @@ impl Engine {
                 approvals,
                 memory.as_ref(),
                 connectors,
+                &teams,
             ),
             cwd,
         ))
@@ -903,6 +907,34 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
 }
 
+/// The teams `agent` is the agent above of, with their members, for its prompt.
+fn team_briefs(
+    db: &zerohead_store::CompanyDb,
+    agent: &zerohead_core::AgentId,
+) -> zerohead_store::Result<Vec<prompt::TeamBrief>> {
+    let led = db.teams_led_by(agent)?;
+    if led.is_empty() {
+        return Ok(Vec::new());
+    }
+    let agents = db.list_agents()?;
+    Ok(led
+        .iter()
+        .map(|team| prompt::TeamBrief {
+            inside: team
+                .parent_team_id
+                .as_ref()
+                .and_then(|p| led.iter().find(|t| &t.id == p))
+                .map(|t| t.name.clone()),
+            members: agents
+                .iter()
+                .filter(|a| a.team_id.as_ref() == Some(&team.id))
+                .cloned()
+                .collect(),
+            team: team.clone(),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,6 +962,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000_000,

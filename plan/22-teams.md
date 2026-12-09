@@ -1,0 +1,106 @@
+# 22: Teams of agents
+
+Agents can be grouped in teams. A team sits under an agent, inside another team, or at the top (under the owner), and its members report to the agent above it.
+
+> **Status (2026-12-09): milestone 1 built** on branch `feature/114-teams` (build 114): teams, nesting, derived reporting, moving agents (by the owner and by the agent above), the screens in the app and the terminal UI. API level 19, company migration `0016_teams.sql`. Milestones 2–4 are planned here and not built. §8 lists what was decided while building.
+
+The owner's words (2026-12-09): "Add another capability to group agents, and each group can directly be placed [under] another agent, for example design team, and developer teams (which have 2 further teams called frontend, and backend) can be placed under CTO." Later: "But also add the capability for the parent agent to move the agent into different teams."
+
+The owner's answers: a team **organises** (Team page, sidebar, Tasks list), has a **team budget**, can be **given a task**, and has **team memory**. Reporting is **always the agent above**: no team leads. Hiring is unchanged. The agent above a team may move agents between the teams under it.
+
+## 1. The model
+
+- **`teams`** (company migration `0016_teams.sql`): `id`, `name`, `parent_agent_id`, `parent_team_id`, `created_at`, `updated_at`. A team sits under an agent (`parent_agent_id`), inside another team (`parent_team_id`), or at the top (neither). Never both (a `CHECK`).
+- **`agents.team_id`**, nullable. An agent is in at most one team.
+- **The agent above** a team is the `parent_agent_id` of the nearest team, going up from it (the team itself first), that has one. With none, it is the owner.
+- **Reporting is derived.** An agent in a team has `reports_to` = the agent above its team (`null` for the owner). It is kept in the `reports_to` column, so the org tree, the agents' task scope (`task_create` "for an agent who reports directly to you", `task_get` "below you") and the prompt work as before and know nothing of teams. Every change that moves a team or a member recomputes it for every agent in a team, in the same transaction (`recompute_reports` in `crates/store/src/company/teams.rs`). Agents in no team keep `reports_to` as today.
+
+Example: CTO Cora at the top; Design under Cora; Developers under Cora with Frontend and Backend inside it. Every member of Design, Developers, Frontend and Backend reports to Cora.
+
+## 2. The rules
+
+**Names.** One line, 1–80 characters, trimmed. Unique among the teams that sit in the same place, ignoring letter case, when the owner creates, renames or places a team: "There is already a team called Design there."
+
+**No cycles.** Every change is applied in one transaction, the reporting recomputed, and then checked; a check that fails rolls everything back (`invalid`):
+
+- a team cannot sit inside itself or inside a team within it: "Developers cannot sit inside itself or inside a team within it.";
+- a team cannot sit under an agent who is in it or in a team within it: "Developers cannot sit under Bo: Bo is in Developers." (this is the same as an agent reporting to itself);
+- the whole reporting tree must stay a tree, also through plain `reports_to`: "That would make Cora report, through its teams, to someone who reports to Cora."
+
+**Agents that work on their own** (`plan/14`). They join no team, and no team sits under one: "Sol works on its own, so it is in no team." and "Sol works on its own, so no team can sit under it." Turning it on is refused while the agent is in a team or a team sits under it.
+
+**Reports to.** `agents.update {reports_to}` is refused for an agent in a team: "Bo is in Design, so it reports to Cora. Take it out of Design to choose its manager." In one call, `team_id: null` with a `reports_to` takes it out and sets the manager. Taking an agent out of a team leaves its `reports_to` as it was (the agent above).
+
+**Archive and delete.**
+
+- An archived agent leaves its team (`team_id` cleared). Archived and deleted agents keep no team.
+- The teams under an archived agent move to that agent's own place: inside its team, else under its manager, else the top. The reports that already move up (`plan/12`) land where the recompute puts them, so both agree.
+- Deleting an agent needs it archived first, so its teams have already moved.
+- Restoring an agent never puts it back in a team.
+
+**Deleting a team.** Its members leave it and keep their `reports_to`. Its sub-teams move to its place. Its agents and sub-teams are announced.
+
+**Hiring** (`plan/21`) is unchanged: a hired agent reports to its hirer and is in no team until someone places it.
+
+## 3. Moving
+
+**The owner** creates, renames, places and deletes teams, and moves agents in and out, from the Team page and the agent's page (`teams.*`, `agents.update {team_id}`), and from the terminal UI (move an agent).
+
+**The agent above** moves agents with the zerohead tool `move_to_team {agent_id, team_id | null}`:
+
+- "The teams under it" are the teams whose agent above is the caller (§1): those that sit under it directly, and those nested inside them without another agent between. A team under one of its members' own teams belongs to that member.
+- Only agents in those teams, only into those teams, or `null` (out of the team, which leaves the agent reporting to the caller).
+- Never itself. No approval.
+- One transaction: the move, the recompute, and an activity row `agent.team_changed` by `agent:<id>`. It sends `agent.updated` for each agent that changed and wakes nobody.
+- The zerohead CLI reaches it through `/mcp` (`zerohead agent call move_to_team --json '…'`).
+- The prompt of an agent above a team lists those teams with their ids and members, so it knows what it may move.
+
+## 4. Protocol (API level 19)
+
+- `Team {id, name, parent_agent_id?, parent_team_id?, created_at, updated_at}`.
+- `teams.list {company_id}` → `{teams}`.
+- `teams.create {company_id, name, place?}` → `{team}`; `place` as for `teams.update` (left out: the top).
+- `teams.update {company_id, team_id, name?, place?}` → `{team}`; `place` is `{"agent_id": …}`, `{"team_id": …}` or `{}` (the top).
+- `teams.delete {company_id, team_id}` → `{}`.
+- `agents.update {team_id}`: a team, or `null` for none.
+- `Agent.team_id` (left out when none).
+- Events `team.updated {team}` and `team.deleted {team_id}`; `agent.updated` for every agent whose team or manager changed.
+- Activity: `team.created`, `team.updated`, `team.deleted`, `agent.team_changed`.
+
+The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (`TEAMS_API_LEVEL`).
+
+## 5. Screens (milestone 1)
+
+- **Team.** The outline shows each team as a group under the agent it sits under (or at the top, under You), its sub-teams inside it, its members inside it. A team's row says its name and its members ("Design. 2 agents, under Cora."). The page has **New team** beside **New agent**. A team's row opens its sheet: Name, Sits under (an agent, a team, or You), Delete (through `ConfirmSheet`: "Delete Design? Its 2 agents stay, reporting to Cora. Its teams move up.").
+- **One agent.** The **Reports to** line of an agent in a team is plain text and says why: "Reports to Cora, through Design". A **Team** line (a menu of the teams, and No team) moves it, one `agents.update {team_id}` per save.
+- **Sidebar.** Agents grouped by team, with the team's path above its agents ("Developers › Frontend"); agents in no team first.
+- **Tasks**, By agent: sections grouped by team (its name as a heading), then agent.
+- **Terminal UI.** Teams in the Team tree; on an agent, `m` moves it to a team (a list of the teams and No team, confirmed).
+
+## 6. Later milestones (planned, not built)
+
+**2. Team budget.** A `team` budget scope that counts this month's spend of every agent in the team and its sub-teams (as they are now, not as they were) and holds them at a hard stop, as an agent budget does. Spending safety: when membership cannot be read, no run starts. Spending → Budgets and the team on the Team page show it. API level 20.
+
+**3. Give a task to a team.** `tasks.assignee_team_id`, exclusive with `assignee_agent_id`. Assigning a task to a team wakes the agent above once, with an `assignment` wakeup carrying the task; it picks a member with the task tools, and may assign it only to a member of that team or its sub-teams. A team at the top has no agent above: the task waits on the owner ("Pick an agent in Design") and counts as needing you. No loop: one wakeup per assignment, never again while the task stays with the team. API level 21.
+
+**4. Team memory.** A folder per team in company memory (`teams/<team id>/`). A member's prompt lists its team's pages and those of the teams it sits in, next to company memory. Members write there with the memory tools under the same trust rules; agents outside the team do not see it in their prompt. The memory screens show the folder with the team's name. API level 22.
+
+## 7. Open decisions (with the recommendation)
+
+1. **Team budget when a member moves** (milestone 2): count the month's spend by the members as they are now (recommended, simple and what the brief says), or by where each run was charged. Moving an agent between teams then moves its spend.
+2. **A task given to a team whose agent above is paused or archived** (milestone 3): leave it waiting on the owner (recommended), or pass it up to the next agent above.
+3. **Team memory and agents above** (milestone 4): the agent above a team reads its memory too (recommended: it manages the team), or only members.
+4. **Can the agent above make or rename teams under it?** Not in milestone 1 (only the owner). Recommended: keep it so; ask again if agents need it.
+5. **Duplicate names after an automatic move** (§8.3): allowed today. Recommended: keep it; the owner renames.
+
+## 8. Decided while building
+
+1. Derived reporting is stored in `reports_to`, recomputed in the transaction of every change (§1), so nothing that reads the org tree had to learn about teams.
+2. The cycle check is made on the result, not on the request: apply, recompute, check the team tree and the reporting tree, roll back on a loop.
+3. Sibling names are checked only on the owner's create, rename and place. An automatic move (archive, team delete) may leave two teams of the same name in one place; nothing is renamed by itself.
+4. "The teams under" an agent are the teams whose agent above it is (§3), so a team under a member's own team is that member's to move.
+5. `save_agent` never writes `team_id`, and never changes `reports_to` of an agent in a team, so an older read cannot undo a derived manager.
+6. A team row in the app is drawn at its own depth in the outline; depth is still capped at 4 in CSS (`data-depth`).
+7. The sidebar and Tasks name a nested team by its path ("Developers › Frontend"), since a team with no people of its own has no heading there.
+8. The terminal UI shows teams and moves an agent (`m`, through `confirm.rs`); making, renaming and deleting teams is the app's. A team's line there says "One agent, under Cora."
+9. The agent's page in the app hides **Works on its own** while it is in a team, and its **Team** line is not drawn for an agent on its own.

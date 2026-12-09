@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
-    TaskStatus, enum_str, parse_enum,
+    TaskStatus, TeamId, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -256,6 +256,14 @@ const TOOLS: [Tool; 13] = [
         properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
     },
+    Tool {
+        name: "move_to_team",
+        description: "Move an agent between the teams that sit under you, or leave team_id out \
+                      to take it out of them (it then still reports to you). Only agents in \
+                      those teams, only into those teams, and never yourself. It wakes nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "team_id": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -309,6 +317,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
+        "move_to_team" => parse(arguments).and_then(|args| caller.move_to_team(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -333,6 +342,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "approval_request"
                 | "set_my_instructions"
                 | "hire_agent"
+                | "move_to_team"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -428,6 +438,12 @@ struct HireAgentArgs {
     model: Option<String>,
     instructions: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct MoveToTeamArgs {
+    agent_id: AgentId,
+    team_id: Option<TeamId>,
 }
 
 #[derive(Deserialize)]
@@ -530,6 +546,33 @@ impl Caller<'_> {
             )
             .map_err(|error| error.to_string())?;
         Ok(zerohead_engine::Engine::hire_wait_message(&approval))
+    }
+
+    /// Moves an agent between the teams the caller is the agent above of (`plan/22` §3). The
+    /// activity row is written with the move; nothing is woken.
+    fn move_to_team(&self, args: MoveToTeamArgs) -> ToolOutcome {
+        let changed = self
+            .db
+            .move_agent_by(
+                &self.context.agent_id,
+                &args.agent_id,
+                args.team_id.as_ref(),
+            )
+            .map_err(|error| error.to_string())?;
+        let moved = changed[0].name.clone();
+        let answer = match &args.team_id {
+            Some(team) => {
+                let team = self.db.get_team(team).map_err(|error| error.to_string())?;
+                format!("{moved} is now in {}, and reports to you.", team.name)
+            }
+            None => format!("{moved} is in no team now, and still reports to you."),
+        };
+        for agent in changed {
+            self.state
+                .engine
+                .publish(&self.context.company_id, Event::AgentUpdated { agent });
+        }
+        Ok(answer)
     }
 
     /// The caller and every agent below it in the tree.
@@ -961,6 +1004,7 @@ mod tests {
                 "approval_run",
                 "set_my_instructions",
                 "hire_agent",
+                "move_to_team",
             ]
         );
         for tool in &tools {

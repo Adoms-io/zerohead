@@ -46,7 +46,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// kind `hire_agent` with `hire`, `companies.settings`, `companies.update_settings` and the
 /// `company.settings_updated` event, and `can_edit_own_instructions` on `Agent` and
 /// `agents.update`.
-pub const API_LEVEL: u32 = 18;
+/// 19: teams (`plan/22`): `teams.list`, `create`, `update`, `delete`, the `team.updated` and
+/// `team.deleted` events, `team_id` on `Agent` and `agents.update`, and the agents' tool
+/// `move_to_team`.
+pub const API_LEVEL: u32 = 19;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

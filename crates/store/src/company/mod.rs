@@ -10,6 +10,7 @@ mod faults;
 mod routines;
 mod runs;
 mod tasks;
+mod teams;
 mod triggers;
 
 use std::path::Path;
@@ -35,6 +36,7 @@ pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
+pub use teams::TeamsChanged;
 pub use triggers::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
     TriggerRecord, TriggerWords,
@@ -56,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0013_triggers.sql"),
     include_str!("../../migrations/company/0014_routines.sql"),
     include_str!("../../migrations/company/0015_hiring_own_instructions.sql"),
+    include_str!("../../migrations/company/0016_teams.sql"),
 ];
 
 pub struct CompanyDb {
@@ -347,33 +350,10 @@ impl CompanyDb {
             .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
     }
 
-    /// Writes every editable field of the agent. Read it, change it, save it.
+    /// Writes every editable field of the agent. Read it, change it, save it. Its team is not
+    /// one of them, and the manager of an agent in a team is the computer's (`plan/22`).
     pub fn save_agent(&self, agent: &Agent) -> Result<Agent> {
-        self.conn().execute(
-            "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
-                 adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
-                 instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
-                 updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
-                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
-             WHERE id = ?1",
-            params![
-                agent.id.as_str(),
-                agent.name,
-                agent.title,
-                agent.reports_to.as_ref().map(AgentId::as_str),
-                enum_str(&agent.adapter),
-                agent.adapter_config.to_string(),
-                enum_str(&agent.status),
-                enum_str(&agent.trust),
-                agent.heartbeat_interval_s,
-                agent.instructions,
-                agent.instructions_author.as_ref().map(ToString::to_string),
-                agent.instructions_updated_at,
-                now_ms(),
-                agent.independent,
-                agent.can_edit_own_instructions,
-            ],
-        )?;
+        write_agent(&self.conn(), agent)?;
         self.get_agent(&agent.id)
     }
 
@@ -603,6 +583,37 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
     })
 }
 
+/// [`CompanyDb::save_agent`] on a connection or inside a transaction.
+pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
+    conn.execute(
+        "UPDATE agents SET name = ?2, title = ?3,
+             reports_to = CASE WHEN team_id IS NULL THEN ?4 ELSE reports_to END, adapter = ?5,
+             adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
+             instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
+             updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
+             heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
+         WHERE id = ?1",
+        params![
+            agent.id.as_str(),
+            agent.name,
+            agent.title,
+            agent.reports_to.as_ref().map(AgentId::as_str),
+            enum_str(&agent.adapter),
+            agent.adapter_config.to_string(),
+            enum_str(&agent.status),
+            enum_str(&agent.trust),
+            agent.heartbeat_interval_s,
+            agent.instructions,
+            agent.instructions_author.as_ref().map(ToString::to_string),
+            agent.instructions_updated_at,
+            now_ms(),
+            agent.independent,
+            agent.can_edit_own_instructions,
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
@@ -628,6 +639,7 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         can_edit_own_instructions: row
             .get::<_, Option<i64>>("can_edit_own_instructions")?
             .map(|value| value != 0),
+        team_id: get_opt_id(row, "team_id")?,
         archived_at: row.get("archived_at")?,
         deleted_at: row.get("deleted_at")?,
         created_at: row.get("created_at")?,

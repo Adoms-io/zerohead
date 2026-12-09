@@ -256,6 +256,9 @@ pub struct CompanyData {
     /// Deleted agents, named "Bo, deleted", only so past records keep their names. Empty below
     /// API level 9.
     pub deleted_agents: Vec<Agent>,
+    /// One `teams.list` at `TEAMS_API_LEVEL` (plan/22), kept by `team.updated` and
+    /// `team.deleted`. Empty below it or when that call failed.
+    pub teams: Vec<zerohead_core::Team>,
     pub approvals: Vec<Approval>,
     pub proposals: Vec<MemoryProposal>,
     pub budgets: BudgetsListResult,
@@ -321,6 +324,7 @@ impl Default for CompanyData {
             agents: Vec::new(),
             archived_agents: Vec::new(),
             deleted_agents: Vec::new(),
+            teams: Vec::new(),
             approvals: Vec::new(),
             proposals: Vec::new(),
             budgets: BudgetsListResult {
@@ -3399,6 +3403,7 @@ impl AppState {
                 projects: &self.company_data.projects,
                 harnesses: self.harnesses.as_deref(),
                 archived: &self.company_data.archived_agents,
+                teams: &self.company_data.teams,
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
             };
@@ -3422,6 +3427,7 @@ impl AppState {
                 projects: &self.company_data.projects,
                 harnesses: self.harnesses.as_deref(),
                 archived: &self.company_data.archived_agents,
+                teams: &self.company_data.teams,
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
             };
@@ -3817,6 +3823,14 @@ impl AppState {
                 forget_agent(&mut self.company_data, agent_id);
                 EventSideEffect::None
             }
+            Event::TeamUpdated { team } => {
+                upsert_by_id(&mut self.company_data.teams, team.clone(), |t| &t.id, false);
+                EventSideEffect::None
+            }
+            Event::TeamDeleted { team_id } => {
+                self.company_data.teams.retain(|t| &t.id != team_id);
+                EventSideEffect::None
+            }
             Event::CompanySettingsUpdated { settings } => {
                 self.company_data.own_instructions_company =
                     Some(settings.agents_edit_own_instructions);
@@ -4209,6 +4223,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,

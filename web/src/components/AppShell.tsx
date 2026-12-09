@@ -17,6 +17,7 @@ import {
   useMemoryPages,
   useProjects,
   useTasks,
+  useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasRemotes } from "../api/serverInfo";
@@ -29,6 +30,7 @@ import {
   subscribePwaUpdate,
 } from "../lib/pwa";
 import { listRouteForDetailPath } from "../lib/routes";
+import { agentsByTeam, teamPath } from "../lib/teams";
 import { useAgentRows } from "../lib/useAgentRows";
 import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
@@ -129,6 +131,16 @@ export function AppShell({ companies }: { companies: Company[] }) {
   }, [tasks]);
   const pending = useMemo(() => pendingByAgent(state.approvals), [state.approvals]);
   const rows = useAgentRows(state.agents, result, pending, taskTitle, now, state.harnesses);
+  // Agents grouped by team (plan/22): those in no team first, then each team with people.
+  const teams = useTeams(activeCompanyId).data;
+  const sections = useMemo(() => {
+    const lineOf = new Map(rows.map((r) => [r.agent.id, r]));
+    return agentsByTeam(
+      rows.map((r) => r.agent),
+      teams ?? [],
+    ).map(({ team, agents }) => ({ team, rows: agents.map((a) => lineOf.get(a.id)!) }));
+  }, [rows, teams]);
+  const orderedRows = useMemo(() => sections.flatMap((s) => s.rows), [sections]);
 
   const needsCount = result?.needs.length ?? 0;
   const anyRunning = (result?.running.length ?? 0) > 0;
@@ -283,25 +295,39 @@ export function AppShell({ companies }: { companies: Company[] }) {
             {rows.length === 0 ? (
               <p className="side-empty">{result ? "No agents yet." : "Loading…"}</p>
             ) : null}
-            <ul className="agents" aria-labelledby="side-agents-label">
-              {rows.map(({ agent, line }) => (
-                <li key={agent.id}>
-                  <Link to={`/agents/${agent.id}`} className="agent-row">
-                    <AgentFace name={agent.name} ring={line.ring} />
-                    <span className="agent-text">
-                      <span className="agent-name">{agent.name}</span>
-                      <span className="doing" data-you={line.needsYou ? "true" : undefined} title={line.text}>
-                        {line.text}
-                      </span>
-                    </span>
-                  </Link>
-                </li>
+            <div className="agents">
+              {sections.map(({ team, rows: teamRows }) => (
+                <div key={team?.id ?? "no-team"} className="side-team">
+                  {team ? (
+                    <p className="side-team-label" id={`side-team-${team.id}`}>
+                      {teamPath(team, teams ?? [])}
+                    </p>
+                  ) : null}
+                  <ul
+                    className="side-team-list"
+                    aria-labelledby={team ? `side-agents-label side-team-${team.id}` : "side-agents-label"}
+                  >
+                    {teamRows.map(({ agent, line }) => (
+                      <li key={agent.id}>
+                        <Link to={`/agents/${agent.id}`} className="agent-row">
+                          <AgentFace name={agent.name} ring={line.ring} />
+                          <span className="agent-text">
+                            <span className="agent-name">{agent.name}</span>
+                            <span className="doing" data-you={line.needsYou ? "true" : undefined} title={line.text}>
+                              {line.text}
+                            </span>
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ))}
-            </ul>
+            </div>
           </div>
 
           <ul className="strip-agents" aria-label="Agents">
-            {rows.map(({ agent, line }) => (
+            {orderedRows.map(({ agent, line }) => (
               <li key={agent.id}>
                 <Link to={`/agents/${agent.id}`} className="agent-row" aria-label={`${agent.name}: ${line.text}`}>
                   <AgentFace name={agent.name} ring={line.ring} />

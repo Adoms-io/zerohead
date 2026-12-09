@@ -1,0 +1,385 @@
+//! Teams over the protocol (`plan/22`): the owner's `teams.*` and `agents.update {team_id}`,
+//! the events each sends, and the agents' tool `move_to_team`, which moves only the caller's own
+//! people between its own teams and wakes nobody.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Client, HoldingAdapter, TestServer, next_run, post};
+use serde_json::{Value, json};
+
+async fn company(client: &mut Client) -> String {
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let company_id = company["company"]["id"].as_str().unwrap().to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+    company_id
+}
+
+async fn agent(client: &mut Client, company_id: &str, name: &str) -> Value {
+    client
+        .ok(
+            "agents.create",
+            json!({"company_id": company_id, "name": name, "title": "Engineer", "adapter": "claude_code"}),
+        )
+        .await["agent"]
+        .clone()
+}
+
+async fn team(client: &mut Client, company_id: &str, name: &str, place: Value) -> Value {
+    client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": name, "place": place}),
+        )
+        .await["team"]
+        .clone()
+}
+
+async fn join(client: &mut Client, company_id: &str, agent: &Value, team: &Value) -> Value {
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": agent["id"], "team_id": team}),
+        )
+        .await["agent"]
+        .clone()
+}
+
+async fn get(client: &mut Client, company_id: &str, agent: &Value) -> Value {
+    client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent["id"]}),
+        )
+        .await["agent"]
+        .clone()
+}
+
+async fn refusal(client: &mut Client, method: &str, params: Value) -> (String, String) {
+    let error = client.call(method, params).await.expect_err("refused");
+    (zerohead_core::enum_str(&error.code), error.message)
+}
+
+/// Every event that arrives within a moment.
+async fn drain(client: &mut Client) -> Vec<Value> {
+    let mut events = Vec::new();
+    while !client.no_event_within(Duration::from_millis(200)).await {
+        events.push(client.event().await);
+    }
+    events
+}
+
+#[tokio::test]
+async fn the_owner_builds_teams_and_reporting_follows_them() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let dee = agent(&mut client, &c, "Dee").await;
+    let fay = agent(&mut client, &c, "Fay").await;
+    let design = team(&mut client, &c, "Design", json!({"agent_id": cora["id"]})).await;
+    let developers = team(
+        &mut client,
+        &c,
+        "Developers",
+        json!({"agent_id": cora["id"]}),
+    )
+    .await;
+    let frontend = team(
+        &mut client,
+        &c,
+        "Frontend",
+        json!({"team_id": developers["id"]}),
+    )
+    .await;
+    assert_eq!(frontend["parent_team_id"], developers["id"]);
+    assert!(frontend.get("parent_agent_id").is_none(), "{frontend}");
+    let listed = client.ok("teams.list", json!({"company_id": c})).await["teams"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    drain(&mut client).await;
+
+    let joined = join(&mut client, &c, &dee, &design["id"]).await;
+    assert_eq!(joined["team_id"], design["id"]);
+    assert_eq!(joined["reports_to"], cora["id"]);
+    let joined = join(&mut client, &c, &fay, &frontend["id"]).await;
+    assert_eq!(joined["reports_to"], cora["id"], "through Developers");
+    let events = drain(&mut client).await;
+    assert!(
+        events.iter().all(|e| e["event"] == "agent.updated"),
+        "{events:?}"
+    );
+
+    // Moving Developers to the top: Fay reports to the owner now, and is announced.
+    let moved = client
+        .ok(
+            "teams.update",
+            json!({"company_id": c, "team_id": developers["id"], "place": {}}),
+        )
+        .await["team"]
+        .clone();
+    assert!(moved.get("parent_agent_id").is_none(), "{moved}");
+    let events = drain(&mut client).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "team.updated" && e["data"]["team"]["id"] == developers["id"])
+    );
+    assert!(events.iter().any(|e| {
+        e["event"] == "agent.updated"
+            && e["data"]["agent"]["id"] == fay["id"]
+            && e["data"]["agent"]
+                .get("reports_to")
+                .is_some_and(Value::is_null)
+    }));
+    assert!(get(&mut client, &c, &fay).await["reports_to"].is_null());
+
+    // Refusals, in words.
+    let (code, words) = refusal(
+        &mut client,
+        "teams.update",
+        json!({"company_id": c, "team_id": developers["id"], "place": {"team_id": frontend["id"]}}),
+    )
+    .await;
+    assert_eq!(
+        (code.as_str(), words.as_str()),
+        (
+            "invalid",
+            "Developers cannot sit inside itself or inside a team within it."
+        )
+    );
+    let (code, words) = refusal(
+        &mut client,
+        "agents.update",
+        json!({"company_id": c, "agent_id": dee["id"], "reports_to": fay["id"]}),
+    )
+    .await;
+    assert_eq!(
+        (code.as_str(), words.as_str()),
+        (
+            "invalid",
+            "Dee is in Design, so it reports to Cora. Take it out of Design to choose its manager."
+        )
+    );
+    // Out of the team and a new manager in one call.
+    let out = client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": dee["id"], "team_id": null, "reports_to": fay["id"]}),
+        )
+        .await["agent"]
+        .clone();
+    assert!(out.get("team_id").is_none(), "{out}");
+    assert_eq!(out["reports_to"], fay["id"]);
+    let (code, _) = refusal(
+        &mut client,
+        "agents.update",
+        json!({"company_id": c, "agent_id": cora["id"], "independent": true}),
+    )
+    .await;
+    assert_eq!(code, "invalid", "a team sits under Cora");
+
+    // Deleting a team: its people stay, its teams move up.
+    drain(&mut client).await;
+    client
+        .ok(
+            "teams.delete",
+            json!({"company_id": c, "team_id": developers["id"]}),
+        )
+        .await;
+    let events = drain(&mut client).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "team.deleted" && e["data"]["team_id"] == developers["id"])
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "team.updated" && e["data"]["team"]["id"] == frontend["id"])
+    );
+    let fay_now = get(&mut client, &c, &fay).await;
+    assert_eq!(fay_now["team_id"], frontend["id"]);
+
+    // Archiving the agent above: its team moves to its place (the top) and is announced.
+    drain(&mut client).await;
+    client
+        .ok(
+            "agents.archive",
+            json!({"company_id": c, "agent_id": cora["id"]}),
+        )
+        .await;
+    let events = drain(&mut client).await;
+    assert!(events.iter().any(|e| e["event"] == "team.updated"
+        && e["data"]["team"]["id"] == design["id"]
+        && e["data"]["team"].get("parent_agent_id").is_none()));
+    let (code, _) = refusal(
+        &mut client,
+        "teams.create",
+        json!({"company_id": c, "name": "Late", "place": {"agent_id": cora["id"]}}),
+    )
+    .await;
+    assert_eq!(code, "conflict", "no team sits under an archived agent");
+    server.stop().await;
+}
+
+async fn mcp_call(url: &str, token: &str, arguments: Value) -> Result<String, String> {
+    let (status, body) = post(
+        url,
+        Some(token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "move_to_team", "arguments": arguments},
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if body["result"]["isError"] == true {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+#[tokio::test]
+async fn the_agent_above_moves_its_people_with_move_to_team_and_wakes_nobody() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(HoldingAdapter::install(config));
+        config.engine.max_runs = 4;
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let fay = agent(&mut client, &c, "Fay").await;
+    let tim = agent(&mut client, &c, "Tim").await;
+    let developers = team(
+        &mut client,
+        &c,
+        "Developers",
+        json!({"agent_id": cora["id"]}),
+    )
+    .await;
+    let frontend = team(
+        &mut client,
+        &c,
+        "Frontend",
+        json!({"team_id": developers["id"]}),
+    )
+    .await;
+    let backend = team(
+        &mut client,
+        &c,
+        "Backend",
+        json!({"team_id": developers["id"]}),
+    )
+    .await;
+    let tools = team(&mut client, &c, "Tools", json!({"agent_id": fay["id"]})).await;
+    join(&mut client, &c, &fay, &frontend["id"]).await;
+    join(&mut client, &c, &tim, &tools["id"]).await;
+
+    client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": c, "agent_id": cora["id"]}),
+        )
+        .await;
+    let spec = next_run(&mut specs).await;
+    assert!(spec.prompt.contains("## Your teams"), "{}", spec.prompt);
+    assert!(
+        spec.prompt.contains(&format!(
+            "- Frontend, inside Developers (team {}): Fay ({})",
+            frontend["id"].as_str().unwrap(),
+            fay["id"].as_str().unwrap()
+        )),
+        "{}",
+        spec.prompt
+    );
+    let token = spec.mcp.unwrap().token;
+    let url = server.url("/mcp");
+    drain(&mut client).await;
+
+    let said = mcp_call(
+        &url,
+        &token,
+        json!({"agent_id": fay["id"], "team_id": backend["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(said, "Fay is now in Backend, and reports to you.");
+    let event = client.event_named("agent.updated").await;
+    assert_eq!(event["data"]["agent"]["team_id"], backend["id"]);
+
+    // Never itself, never someone in another agent's team, never into another's team.
+    let refused = mcp_call(&url, &token, json!({"agent_id": cora["id"]})).await;
+    assert_eq!(refused, Err("You cannot move yourself.".into()));
+    let refused = mcp_call(
+        &url,
+        &token,
+        json!({"agent_id": tim["id"], "team_id": backend["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.starts_with("Tim is not in a team under you."),
+        "{refused}"
+    );
+    let refused = mcp_call(
+        &url,
+        &token,
+        json!({"agent_id": fay["id"], "team_id": tools["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("is not a team under you."), "{refused}");
+
+    // Out of the team: still reports to Cora.
+    let said = mcp_call(&url, &token, json!({"agent_id": fay["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(said, "Fay is in no team now, and still reports to you.");
+    let fay_now = get(&mut client, &c, &fay).await;
+    assert!(fay_now.get("team_id").is_none(), "{fay_now}");
+    assert_eq!(fay_now["reports_to"], cora["id"]);
+
+    // Recorded as Cora's, and nobody was woken.
+    let activity = client.ok("activity.list", json!({"company_id": c})).await["activity"].clone();
+    let moves: Vec<_> = activity
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["action"] == "agent.team_changed")
+        .collect();
+    assert_eq!(
+        moves.len(),
+        2 + 2,
+        "two by the owner, two by Cora: {moves:?}"
+    );
+    assert!(
+        moves
+            .iter()
+            .filter(|a| a["actor"] == format!("agent:{}", cora["id"].as_str().unwrap()))
+            .count()
+            == 2
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for who in [&fay, &tim] {
+        let runs = client
+            .ok("runs.list", json!({"company_id": c, "agent_id": who["id"]}))
+            .await["runs"]
+            .clone();
+        assert!(runs.as_array().unwrap().is_empty(), "{runs}");
+    }
+    assert!(specs.try_recv().is_err(), "no other run started");
+    server.stop().await;
+}
