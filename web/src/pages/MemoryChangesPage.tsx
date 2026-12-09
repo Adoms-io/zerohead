@@ -337,7 +337,7 @@ export function MemoryChangesPage() {
           description={
             pathFilter
               ? "No changes touching this page were found in history."
-              : "Every page edit, agent note and automatic handoff will appear here."
+              : "Every page edit and agent note will appear here."
           }
           action={
             pathFilter ? (

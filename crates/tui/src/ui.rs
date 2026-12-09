@@ -4141,7 +4141,7 @@ mod tests {
                 "5 pages in company memory",
                 "decisions/ (2)",
                 "Stack choices",
-                "Written by zerohead",
+                "Written by an older zerohead",
                 "2 waiting",
                 "n New",
             ],

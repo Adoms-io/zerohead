@@ -569,8 +569,11 @@ impl MemoryRepo {
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();
+        // Handoff pages are progress notes an older zerohead wrote after each run; they stay in
+        // memory and in search, but a run's summary is for lasting facts.
         for page in hits
             .into_iter()
+            .filter(|h| !h.path.starts_with("handoffs/"))
             .map(|h| {
                 let plain: String = h.snippet.into_iter().map(|p| p.text).collect();
                 (h.path, h.title, plain)

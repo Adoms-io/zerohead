@@ -251,7 +251,7 @@ fn render_pages_list(
     if pages.is_empty() {
         lines.push(bold("Company memory is empty", palette));
         for row in wrap_plain(
-            "Memory holds decisions, skills, codebase knowledge and automatic task handoffs in git. Agents read it before each run and add to it as they work. Press n to write the first page.",
+            "Memory holds decisions, skills and lasting facts in git. Agents read it before each run and add to it only what stays true. Press n to write the first page.",
             width,
         ) {
             lines.push(muted_line(row, palette));
@@ -268,7 +268,7 @@ fn render_pages_list(
 
     for group in groups {
         let note = if group.folder == "handoffs" {
-            "  Written by zerohead; replaced after each run"
+            "  Written by an older zerohead"
         } else {
             ""
         };
@@ -366,7 +366,7 @@ fn render_page_view(
         if is_handoff_path(path) {
             lines.push(Line::raw(""));
             lines.push(muted_line(
-                "This handoff page is written automatically by zerohead and is replaced after each run on this task.",
+                "This handoff page was written by an older zerohead after a run on this task. zerohead no longer writes these pages.",
                 palette,
             ));
         }
@@ -554,7 +554,7 @@ fn render_changes_list(
             } else {
                 (
                     "No changes yet",
-                    "Every page edit, agent note and automatic handoff will appear here.",
+                    "Every page edit and agent note will appear here.",
                 )
             };
             lines.push(bold(title, palette));

@@ -30,7 +30,7 @@ export const MEMORY_FOLDERS = [
     id: "handoffs",
     label: "handoffs/",
     title: "Handoffs",
-    description: "Automatic run summaries written by zerohead after each task run.",
+    description: "Run summaries an older zerohead wrote after each task run.",
   },
 ] as const;
 

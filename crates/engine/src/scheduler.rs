@@ -15,7 +15,8 @@ use zerohead_store::{CompanyDb, RunFinish, new_token};
 
 use crate::agent_config;
 use crate::budgets::StartCheck;
-use crate::prompt::{self, TaskBrief};
+use crate::memory::truncate_chars;
+use crate::prompt::{self, LastRun, PROMPT_LAST_RUN_MAX_CHARS, TaskBrief};
 use crate::run_log::RunLog;
 use crate::{ActiveRun, Engine, EngineError, Result, RunContext, lock};
 
@@ -474,6 +475,7 @@ impl Engine {
             Some(task) => Some(TaskBrief {
                 comments: db.list_comments(&task.id)?,
                 blockers: db.blockers_of(&task.id)?,
+                last_run: last_run(db, &task),
                 task,
             }),
             None => None,
@@ -814,7 +816,6 @@ impl Engine {
         if let Err(error) = self.refresh_holds(&context.company_id, db, clock) {
             tracing::error!(run = %context.run_id, %error, "could not refresh budget holds after finishing run");
         }
-        self.write_handoff(&context.company_id, db, &run);
         self.after_run(&context.company_id, db, &run)?;
         if run.status == RunStatus::Succeeded {
             self.auto_done(&context.company_id, db, &run);
@@ -901,6 +902,29 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
         .unwrap_or(agent.created_at)
         .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+/// What the last finished run on the task ended with, for the next run's prompt. It replaces
+/// the handoff pages older versions wrote into memory. A read that fails is only logged.
+fn last_run(db: &CompanyDb, task: &Task) -> Option<LastRun> {
+    let run = match db.last_run_with_result(&task.id) {
+        Ok(run) => run?,
+        Err(error) => {
+            tracing::warn!(task = %task.id, %error, "could not read the task's last run for the prompt");
+            return None;
+        }
+    };
+    let agent = db
+        .get_agent(&run.agent_id)
+        .map_or_else(|_| "another agent".to_owned(), |agent| agent.name);
+    Some(LastRun {
+        agent,
+        status: run.status,
+        result: truncate_chars(
+            run.result_text.as_deref().unwrap_or_default().trim(),
+            PROMPT_LAST_RUN_MAX_CHARS,
+        ),
+    })
 }
 
 #[cfg(test)]

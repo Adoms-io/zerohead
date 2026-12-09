@@ -349,7 +349,7 @@ async fn a_paired_device_gets_a_task_done_by_a_codex_agent() {
 }
 
 #[tokio::test]
-async fn a_run_writes_memory_produces_a_handoff_and_can_be_undone() {
+async fn a_run_writes_memory_writes_no_handoff_and_can_be_undone() {
     let server = TestServer::start().await;
     let token = server.pair("Laptop").await;
     let mut client = server.connect().await;
@@ -404,8 +404,8 @@ async fn a_run_writes_memory_produces_a_handoff_and_can_be_undone() {
         .collect();
     assert_eq!(
         memory_events.len(),
-        2,
-        "expected one memory.changed from the agent and one from the handoff: {memory_events:?}"
+        1,
+        "expected one memory.changed, from the agent, and none for a handoff: {memory_events:?}"
     );
 
     // The task finished.
@@ -434,36 +434,25 @@ async fn a_run_writes_memory_produces_a_handoff_and_can_be_undone() {
             .contains("Recorded during the task run.")
     );
 
-    // The automatic handoff page exists and names the task, agent, outcome and result.
-    let handoff = client
-        .ok(
-            "memory.read",
-            json!({"company_id": company_id, "path": "handoffs/task-1.md"}),
-        )
-        .await["page"]
-        .clone();
-    let handoff_body = handoff["content"].as_str().unwrap();
-    for expected in [
-        "Document architecture notes",
-        "Ada",
-        "succeeded",
-        "Memory updated and task completed.",
-    ] {
-        assert!(
-            handoff_body.contains(expected),
-            "missing {expected:?} in handoff:\n{handoff_body}"
-        );
-    }
+    // zerohead writes no handoff page after the run.
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "handoffs/task-1.md"}),
+            )
+            .await,
+        "not_found"
+    );
 
-    // The change feed has both the handoff (system) and the agent's page write (agent:<id>).
+    // The change feed has only the agent's page write (agent:<id>).
     let changes = client
         .ok("memory.changes", json!({"company_id": company_id}))
         .await["changes"]
         .clone();
     let changes = changes.as_array().unwrap();
-    assert_eq!(changes.len(), 2);
-    assert_eq!(changes[0]["author_id"], "system");
-    let agent_change = &changes[1];
+    assert_eq!(changes.len(), 1);
+    let agent_change = &changes[0];
     assert_eq!(agent_change["author_id"], format!("agent:{agent_id}"));
     assert_eq!(agent_change["author_name"], "Ada");
     assert_eq!(agent_change["message"], "Record note from fake agent");
@@ -489,7 +478,7 @@ async fn a_run_writes_memory_produces_a_handoff_and_can_be_undone() {
         "not_found"
     );
 
-    // Runaway protection: neither the agent's memory write, nor the handoff, nor the undo woke the agent.
+    // Runaway protection: neither the agent's memory write nor the undo woke the agent.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let runs = client
         .ok("runs.list", json!({"company_id": company_id}))
