@@ -54,7 +54,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskLinks } from "../lib/taskLinks";
-import { taskCostWords, taskState } from "../lib/tasks";
+import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
@@ -324,14 +324,25 @@ export function TaskDetailPage() {
   /** The run going on now: Stop is offered only while there is one. */
   const going = runs.find((r) => r.status === "running") ?? null;
   const lead = history?.lead ?? null;
-  // The state in words and whose move it is (plan/24 §2). "In review, waiting on you" is this
-  // page's own: the lists and Home count only what `waitingTaskIds` counts.
+  // Blocked by its agent, not by another task: the agent waits for the owner's answer.
+  const blockedOnYou =
+    task.status === "blocked" &&
+    !task.blocked_by.some((id) => {
+      const blocker = tasksById.get(id);
+      return !blocker || isOpenTask(blocker);
+    }) &&
+    !runs.some((r) => r.status === "queued" || r.status === "running");
+  // The state in words and whose move it is (plan/24 §2). "In review, waiting on you" and
+  // "Blocked, waiting on you" are this page's own: the lists and Home count only what
+  // `waitingTaskIds` counts.
   const pageState: { text: string; tone: "plain" | "you" | "alive" | "done"; alert?: boolean } =
     stateOf.tone === "alive" && going
       ? { text: `${nameOf(going.agent_id)} is working`, tone: "alive" }
       : stateOf.tone !== "you" && !stateOf.alert && task.status === "in_review" && !runs.some((r) => r.status === "queued")
         ? { text: "In review, waiting on you", tone: "you" }
-        : task.status === "done"
+        : stateOf.tone !== "you" && !stateOf.alert && blockedOnYou
+          ? { text: "Blocked, waiting on you", tone: "you" }
+          : task.status === "done"
           ? { text: "Done", tone: "done" }
           : { text: stateOf.text, tone: stateOf.tone === "alive" ? "alive" : stateOf.tone, ...(stateOf.alert ? { alert: true } : {}) };
 
@@ -442,8 +453,9 @@ export function TaskDetailPage() {
   // What the agent needs from the owner (plan/24 §3): a request that waits, or the asks of the
   // newest answer of a task in review. Only on the newest round.
   const inReview = task.status === "in_review";
-  const asks = inReview && newestRound?.output ? needsFromYou(newestRound.output.text) : null;
-  const card = onNewest && (pending.length > 0 || asks !== null);
+  const asks = (inReview || blockedOnYou) && newestRound?.output ? needsFromYou(newestRound.output.text) : null;
+  // A task its agent blocked with an answer waits for the owner's reply, asks or not.
+  const card = onNewest && (pending.length > 0 || asks !== null || (blockedOnYou && !!newestRound?.output));
   const askerName = pending[0] ? nameOf(pending[0].agent_id) : (assignee?.name ?? newestRound?.output?.by ?? "the agent");
 
   // The answer in the middle: the shown round's, else (while the newest round runs, or when nothing
@@ -665,6 +677,7 @@ export function TaskDetailPage() {
                     })}
                   </ul>
                 ) : null}
+                {asks?.question ? <SafeMarkdown content={asks.question} className="needs-md" /> : null}
                 {asks ? (
                   <ol className="needs-list">
                     {asks.asks.map((item, i) => (
