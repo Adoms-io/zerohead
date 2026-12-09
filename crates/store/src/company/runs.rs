@@ -624,6 +624,20 @@ mod tests {
             first.id,
             "a low-trust agent's run is skipped"
         );
+        // Another task's run is never this task's last run.
+        let other = db.create_task(new_task("other", Some(&agent.id))).unwrap();
+        db.add_wakeup(&agent.id, Some(&other.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let elsewhere = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        let mut end = finish(RunStatus::Succeeded);
+        end.result_text = Some("elsewhere".into());
+        db.finish_run(&elsewhere.id, end).unwrap();
+        assert_eq!(
+            db.last_run_with_result(&task.id).unwrap().unwrap().id,
+            first.id,
+            "another task's run is skipped"
+        );
         run(None); // still queued
         assert_eq!(
             db.last_run_with_result(&task.id).unwrap().unwrap().id,
