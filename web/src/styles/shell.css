@@ -293,6 +293,13 @@
   min-height: 0;
   overflow-y: auto;
 }
+/* Agents grouped by team (plan/22): the team's name above its agents. */
+.side-team-label {
+  margin: 10px 8px 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
 .agent-row {
   display: flex;
   align-items: center;

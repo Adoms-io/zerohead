@@ -778,6 +778,22 @@ details[open] > summary > .fold-icon {
   text-underline-offset: 2px;
 }
 
+/* A team's agents under its name (plan/22): the name a little above the agents' headings, and
+   its sections drawn in from the left by a hairline. */
+.task-team {
+  margin-top: 22px;
+}
+.task-team > .team-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+.task-team > .task-group {
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
 /* By agent or All together: two of the filters' pills, the chosen one filled. */
 .grouping {
   margin-top: 6px;

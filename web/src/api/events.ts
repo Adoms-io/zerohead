@@ -21,6 +21,7 @@ import type {
   TaskId,
   TaskStatus,
   Routine,
+  Team,
   Trigger,
 } from "./types";
 
@@ -135,6 +136,7 @@ export const queryKeys = {
   /** Every trigger of a company (API level 12); each list is filtered in the app. */
   triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
   routines: (companyId: CompanyId) => ["routines", companyId] as const,
+  teams: (companyId: CompanyId) => ["teams", companyId] as const,
   triggerEventsAll: (companyId: CompanyId) => ["trigger-events", companyId] as const,
   triggerEvents: (companyId: CompanyId, triggerId: string | null) =>
     ["trigger-events", companyId, triggerId ?? "all"] as const,
@@ -599,6 +601,21 @@ export function applyEventToQueryCache(
       queryClient.setQueryData<Routine[]>(queryKeys.routines(companyId), (prev) =>
         removeIfLoaded(prev, frame.data.routine_id),
       );
+      return;
+    }
+
+    case "team.updated": {
+      const team = frame.data.team;
+      queryClient.setQueryData<Team[]>(queryKeys.teams(companyId), (prev) => upsertIfLoaded(prev, team));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "team.deleted": {
+      queryClient.setQueryData<Team[]>(queryKeys.teams(companyId), (prev) =>
+        removeIfLoaded(prev, frame.data.team_id),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }
 

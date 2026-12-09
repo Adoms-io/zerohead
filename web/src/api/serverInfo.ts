@@ -194,6 +194,17 @@ export function hasOwnInstructions(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= OWN_INSTRUCTIONS_API_LEVEL;
 }
 
+/**
+ * From this level the computer has teams (`teams.*`, `team.updated`, `team.deleted`, `team_id` on
+ * agents and `agents.update`; `plan/22`). Below it the app calls none of them and draws no team.
+ */
+export const TEAMS_API_LEVEL = 19;
+
+/** Whether the computer groups agents in teams. */
+export function hasTeams(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAMS_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

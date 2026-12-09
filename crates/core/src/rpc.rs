@@ -534,7 +534,7 @@ pub struct AgentsUpdateParams {
         deserialize_with = "patch",
         skip_serializing_if = "Option::is_none"
     )]
-    #[ts(optional, type = "TeamId | null")]
+    #[ts(optional = nullable, as = "Option<crate::ids::TeamId>")]
     pub team_id: Option<Option<crate::ids::TeamId>>,
 }
 

@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link } from "react-router";
-import type { AdapterKind, Agent, AgentTrust, AgentsUpdateParams, JsonValue } from "../../api/types";
+import type { AdapterKind, Agent, AgentTrust, AgentsUpdateParams, JsonValue, Team } from "../../api/types";
 import {
   AVAILABLE_KINDS,
   KIND_SPECS,
@@ -45,6 +45,7 @@ import {
   type OwnInstructionsChoice,
 } from "../../lib/hiring";
 import { trustWords } from "../../lib/team";
+import { reportsThroughWords, teamPath, teamsToJoin } from "../../lib/teams";
 import { ConfirmDialog } from "../memory/ConfirmDialog";
 import { ToolNotice } from "../ToolNotice";
 import { Ticked } from "../ui";
@@ -695,6 +696,9 @@ export interface AgentLinesProps {
   /** The computer is at `OWN_INSTRUCTIONS_API_LEVEL`: the company's setting (undefined while
    * not known). Left out, the line "Can change its own instructions" is not drawn. */
   ownInstructions?: { company: boolean | undefined } | undefined;
+  /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
+   * is drawn and Reports to is a line to change, as before. */
+  teams?: Team[] | undefined;
 }
 
 export function AgentLines({
@@ -711,6 +715,7 @@ export function AgentLines({
   writtenBy,
   budget,
   ownInstructions,
+  teams,
 }: AgentLinesProps) {
   const editor = useLineEditor(readOnly);
 
@@ -766,6 +771,14 @@ export function AgentLines({
   const savedModel =
     slug ?? (plainModel.startsWith("openrouter/") ? plainModel.slice(11) : plainModel);
   const ownKey = typeof config.env === "object" && config.env !== null && KEY_VAR in config.env;
+
+  // Teams (plan/22): the line that moves it, and why it reports where it does.
+  const currentTeam = teams?.find((t) => t.id === agent.team_id) ?? null;
+  const through = teams ? reportsThroughWords(agent, teams, [...agents, ...(manager ? [manager] : [])]) : null;
+  const joinable = teams ? teamsToJoin(agent, agents, teams) : [];
+  if (currentTeam && !joinable.some((j) => j.team.id === currentTeam.id)) {
+    joinable.push({ team: currentTeam, path: teamPath(currentTeam, teams ?? []) });
+  }
 
   const names = savedNames(agent);
 
@@ -880,167 +893,208 @@ export function AgentLines({
           saved !== "" ? (
             <span className={mono ? "path" : undefined}>{saved}</span>
           ) : (
-            quiet(field.input === "select" ? field.defaultLabel : "Not set")
-          )
-        }
-        saved={saved}
-        clean={(draft) => draft.trim()}
-        check={(draft) => {
-          const text = draft.trim();
-          return text === "" && required ? `${field.label} is required.` : refused(text);
-        }}
-        field={({ draft, set, id, busy }) =>
-          field.input === "select" ? (
-            <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
-              <option value="">{field.defaultLabel}</option>
-              {field.options.map((option) => (
-                <option key={option} value={option}>
-                  {option}
-                </option>
-              ))}
-            </Pick>
-          ) : (
-            <input
-              id={id}
-              className={mono ? "line-input line-mono" : "line-input"}
-              type="text"
-              placeholder={field.placeholder}
-              autoComplete="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              value={draft}
-              onChange={(e) => set(e.target.value)}
-              disabled={busy}
-            />
-          )
-        }
-        hint={hint}
-        save={(value) =>
-          settingsWith((settings) => {
-            if (value === "") delete settings[field.key];
-            else settings[field.key] = value;
-          })
-        }
-      />
-    );
-  }
-
-  return (
-    <>
-      <section data-testid="agent-instructions">
-        <h2 className="label">Instructions</h2>
-        <div className="prose-box">
-          <Line<string>
-            {...line}
-            id="instructions"
-            label="Instructions"
-            prose
-            long
-            shown={
-              agent.instructions ? <span className="line-text">{agent.instructions}</span> : noInstructions
-            }
-            saved={agent.instructions}
-            field={({ draft, set, id, busy }) => (
-              <textarea
-                id={id}
-                className="line-input line-long"
-                rows={8}
-                placeholder="Focus on clean, tested changes and leave short progress comments."
-                value={draft}
-                onChange={(e) => set(e.target.value)}
-                disabled={busy}
-              />
-            )}
-            hint={() => "Added to its prompt on every run."}
-            save={(value) => onUpdate({ instructions: value })}
-          />
-          {writtenBy ? (
-            <p className="prose-by">
-              Written by {writtenBy.name} on {writtenBy.date}
-            </p>
-          ) : null}
-        </div>
-      </section>
-
-      <section aria-labelledby="agent-settings-title">
-        <h2 className="label" id="agent-settings-title">
-          Settings
-        </h2>
-        {readOnly ? null : <p className="lines-how">Press a line to change it.</p>}
-        <ul className="lines" data-testid="agent-lines">
-          <Line<string>
-            {...line}
-            id="name"
-            label="Name"
-            shown={agent.name}
-            saved={agent.name}
-            clean={(draft) => draft.trim()}
-            check={(draft) => (draft.trim() ? null : "Name is required.")}
-            field={({ draft, set, id, busy }) => (
-              <input
-                id={id}
-                className="line-input"
-                type="text"
-                autoComplete="off"
-                value={draft}
-                onChange={(e) => set(e.target.value)}
-                disabled={busy}
-              />
-            )}
-            save={(value) => onUpdate({ name: value })}
-          />
-          <Line<string>
-            {...line}
-            id="title"
-            label="What it does"
-            shown={agent.title.trim() || quiet("Not said")}
-            saved={agent.title}
-            clean={(draft) => draft.trim()}
-            check={(draft) => (draft.trim() ? null : "Say what it does in a few words.")}
-            field={({ draft, set, id, busy }) => (
-              <input
-                id={id}
-                className="line-input"
-                type="text"
-                autoComplete="off"
-                maxLength={200}
-                value={draft}
-                onChange={(e) => set(e.target.value)}
-                disabled={busy}
-              />
-            )}
-            save={(value) => onUpdate({ title: value })}
-          />
-          <Line<string>
-            {...line}
-            id="reports-to"
-            label="Reports to"
-            shown={manager ? `${manager.name}, ${manager.title}` : "You"}
-            saved={agent.reports_to ?? ""}
-            field={({ draft, set, id, busy }) => (
+              quiet(field.input === "select" ? field.defaultLabel : "Not set")
+            )
+          }
+          saved={saved}
+          clean={(draft) => draft.trim()}
+          check={(draft) => {
+            const text = draft.trim();
+            return text === "" && required ? `${field.label} is required.` : refused(text);
+          }}
+          field={({ draft, set, id, busy }) =>
+            field.input === "select" ? (
               <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
-                <option value="">You</option>
-                {bosses.map((boss) => (
-                  <option key={boss.id} value={boss.id}>
-                    {boss.name}, {boss.title}
+                <option value="">{field.defaultLabel}</option>
+                {field.options.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
                   </option>
                 ))}
               </Pick>
-            )}
-            hint={(draft) =>
-              agent.independent && draft !== ""
-                ? `${agent.name} stops working on its own when it reports to someone.`
-                : "It can see tasks assigned to itself and anyone below it in the tree."
-            }
-            // An agent on its own takes no manager, so the two change together.
-            save={(value) =>
-              onUpdate({
-                reports_to: value || null,
-                ...(now.current.independent && value ? { independent: false } : {}),
-              })
-            }
-          />
-          {canWorkOnItsOwn && agent.reports_to == null ? (
+            ) : (
+              <input
+                id={id}
+                className={mono ? "line-input line-mono" : "line-input"}
+                type="text"
+                placeholder={field.placeholder}
+                autoComplete="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                value={draft}
+                onChange={(e) => set(e.target.value)}
+                disabled={busy}
+              />
+            )
+          }
+          hint={hint}
+          save={(value) =>
+            settingsWith((settings) => {
+              if (value === "") delete settings[field.key];
+              else settings[field.key] = value;
+            })
+          }
+        />
+      );
+    }
+
+    return (
+      <>
+        <section data-testid="agent-instructions">
+          <h2 className="label">Instructions</h2>
+          <div className="prose-box">
+            <Line<string>
+              {...line}
+              id="instructions"
+              label="Instructions"
+              prose
+              long
+              shown={
+                agent.instructions ? <span className="line-text">{agent.instructions}</span> : noInstructions
+              }
+              saved={agent.instructions}
+              field={({ draft, set, id, busy }) => (
+                <textarea
+                  id={id}
+                  className="line-input line-long"
+                  rows={8}
+                  placeholder="Focus on clean, tested changes and leave short progress comments."
+                  value={draft}
+                  onChange={(e) => set(e.target.value)}
+                  disabled={busy}
+                />
+              )}
+              hint={() => "Added to its prompt on every run."}
+              save={(value) => onUpdate({ instructions: value })}
+            />
+            {writtenBy ? (
+              <p className="prose-by">
+                Written by {writtenBy.name} on {writtenBy.date}
+              </p>
+            ) : null}
+          </div>
+        </section>
+
+        <section aria-labelledby="agent-settings-title">
+          <h2 className="label" id="agent-settings-title">
+            Settings
+          </h2>
+          {readOnly ? null : <p className="lines-how">Press a line to change it.</p>}
+          <ul className="lines" data-testid="agent-lines">
+            <Line<string>
+              {...line}
+              id="name"
+              label="Name"
+              shown={agent.name}
+              saved={agent.name}
+              clean={(draft) => draft.trim()}
+              check={(draft) => (draft.trim() ? null : "Name is required.")}
+              field={({ draft, set, id, busy }) => (
+                <input
+                  id={id}
+                  className="line-input"
+                  type="text"
+                  autoComplete="off"
+                  value={draft}
+                  onChange={(e) => set(e.target.value)}
+                  disabled={busy}
+                />
+              )}
+              save={(value) => onUpdate({ name: value })}
+            />
+            <Line<string>
+              {...line}
+              id="title"
+              label="What it does"
+              shown={agent.title.trim() || quiet("Not said")}
+              saved={agent.title}
+              clean={(draft) => draft.trim()}
+              check={(draft) => (draft.trim() ? null : "Say what it does in a few words.")}
+              field={({ draft, set, id, busy }) => (
+                <input
+                  id={id}
+                  className="line-input"
+                  type="text"
+                  autoComplete="off"
+                  maxLength={200}
+                  value={draft}
+                  onChange={(e) => set(e.target.value)}
+                  disabled={busy}
+                />
+              )}
+              save={(value) => onUpdate({ title: value })}
+            />
+            {through ? (
+              // In a team, its manager is the agent above the team (plan/22): said, not chosen.
+              <Line<string>
+                {...line}
+                readOnly
+                id="reports-to"
+                label="Reports to"
+                shown={through}
+                saved={agent.reports_to ?? ""}
+                field={() => null}
+                save={() => Promise.resolve()}
+              />
+            ) : (
+            <Line<string>
+              {...line}
+              id="reports-to"
+              label="Reports to"
+              shown={manager ? `${manager.name}, ${manager.title}` : "You"}
+              saved={agent.reports_to ?? ""}
+              field={({ draft, set, id, busy }) => (
+                <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
+                  <option value="">You</option>
+                  {bosses.map((boss) => (
+                    <option key={boss.id} value={boss.id}>
+                      {boss.name}, {boss.title}
+                    </option>
+                  ))}
+                </Pick>
+              )}
+              hint={(draft) =>
+                agent.independent && draft !== ""
+                  ? `${agent.name} stops working on its own when it reports to someone.`
+                  : "It can see tasks assigned to itself and anyone below it in the tree."
+              }
+              // An agent on its own takes no manager, so the two change together.
+              save={(value) =>
+                onUpdate({
+                  reports_to: value || null,
+                  ...(now.current.independent && value ? { independent: false } : {}),
+                })
+              }
+            />
+          )}
+          {teams !== undefined && !agent.independent ? (
+            <Line<string>
+              {...line}
+              id="team"
+              label="Team"
+              shown={currentTeam ? teamPath(currentTeam, teams) : quiet("No team")}
+              saved={agent.team_id ?? ""}
+              field={({ draft, set, id, busy }) => (
+                <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
+                  <option value="">No team</option>
+                  {joinable.map(({ team, path }) => (
+                    <option key={team.id} value={team.id}>
+                      {path}
+                    </option>
+                  ))}
+                </Pick>
+              )}
+              hint={(draft) =>
+                draft
+                  ? "Everyone in a team reports to the agent above it."
+                  : agent.team_id
+                    ? `Out of the team, ${agent.name} keeps its manager.`
+                    : "It reports to whom you choose under Reports to."
+              }
+              save={(value) => onUpdate({ team_id: value || null })}
+            />
+          ) : null}
+          {canWorkOnItsOwn && agent.reports_to == null && !agent.team_id ? (
             <Line<boolean>
               {...line}
               id="independent"

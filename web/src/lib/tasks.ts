@@ -1,4 +1,4 @@
-import type { Agent, Approval, Run, Task, TaskCostRow, TaskStatus } from "../api/types";
+import type { Agent, Approval, Run, Task, TaskCostRow, TaskStatus, Team } from "../api/types";
 import {
   agoWords,
   countWord,
@@ -311,7 +311,7 @@ export function finishedTodayCount(tasks: readonly Task[], now: number): number 
 /** One section of the Tasks list: the tasks that wait on the owner, one agent's, or nobody's. */
 export type TaskGroup =
   | { kind: "waiting"; tasks: Task[] }
-  | { kind: "agent"; agentId: string; tasks: Task[] }
+  | { kind: "agent"; agentId: string; tasks: Task[]; team?: Team | null }
   | { kind: "unassigned"; tasks: Task[] };
 
 /**
@@ -319,12 +319,15 @@ export type TaskGroup =
  * tasks in the Team order (`agentOrder`; an agent not in it, archived or deleted, after those);
  * then the tasks nobody has. `tasks` is already sorted; each section keeps that order. Empty
  * sections are left out. With `oneSection` (the agent filter is on) nothing is split off.
+ * `teamOf` (plan/22) names each agent's team on its section, so the list can head each team's
+ * agents with its name; `agentOrder` then lists agents in no team first, then team by team.
  */
 export function groupTasks(
   tasks: readonly Task[],
   waiting: ReadonlySet<string>,
   agentOrder: readonly string[],
   oneSection = false,
+  teamOf?: ReadonlyMap<string, Team>,
 ): TaskGroup[] {
   const waits = oneSection ? [] : tasks.filter((t) => waiting.has(t.id));
   const rest = oneSection ? tasks : tasks.filter((t) => !waiting.has(t.id));
@@ -340,7 +343,10 @@ export function groupTasks(
   ];
   const groups: TaskGroup[] = [];
   if (waits.length > 0) groups.push({ kind: "waiting", tasks: waits });
-  for (const agentId of order) groups.push({ kind: "agent", agentId, tasks: byAgent.get(agentId)! });
+  for (const agentId of order) {
+    const team = teamOf?.get(agentId) ?? null;
+    groups.push({ kind: "agent", agentId, tasks: byAgent.get(agentId)!, ...(teamOf ? { team } : {}) });
+  }
   if (nobody.length > 0) groups.push({ kind: "unassigned", tasks: nobody });
   return groups;
 }

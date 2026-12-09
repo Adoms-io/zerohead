@@ -16,6 +16,7 @@ import {
   useMemoryProposals,
   useOpenRouterStatus,
   useCompanySettings,
+  useTeams,
   useProjects,
   useReloadAgent,
   useRoutines,
@@ -131,6 +132,7 @@ export function AgentDetailPage() {
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
   const companySettings = useCompanySettings(activeCompanyId);
+  const teamsQuery = useTeams(activeCompanyId);
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
   const routinesQuery = useRoutines(activeCompanyId);
@@ -615,6 +617,7 @@ export function AgentDetailPage() {
               }
               onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
               writtenBy={writtenByAgent}
+              teams={teamsQuery.enabled ? teamsQuery.data : undefined}
               ownInstructions={
                 hasOwnInstructions(connection.server)
                   ? { company: companySettings.data?.agents_edit_own_instructions }
