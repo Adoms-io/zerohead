@@ -690,7 +690,7 @@ mod tests {
         agent.instructions = "Write the site.".into();
         agent.heartbeat_interval_s = Some(600);
         let bo = db.create_agent(agent).unwrap();
-        db.upsert_budget(BudgetScope::Agent, Some(&bo.id), 10, 80, true, 1)
+        db.upsert_budget(BudgetScope::Agent, Some(&bo.id), None, 10, 80, true, 1)
             .unwrap();
         let connector = db
             .create_connector(crate::NewConnector {

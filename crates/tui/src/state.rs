@@ -2210,7 +2210,10 @@ impl AppState {
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
-                let rows = self.spending.row_count(self.company_data.agents.len());
+                let rows = self.spending.row_count(
+                    self.company_data.agents.len(),
+                    crate::spending::budget_teams(self.api_level, &self.company_data.teams).len(),
+                );
                 self.spending.index = self.spending.index.min(rows.saturating_sub(1));
                 if applied.refresh || applied.agents_changed {
                     ActionPostEffect::RefreshCompanySummary
@@ -3483,6 +3486,7 @@ impl AppState {
             let view = crate::spending::SpendView {
                 company_id: &company_id,
                 agents: &self.company_data.agents,
+                teams: crate::spending::budget_teams(self.api_level, &self.company_data.teams),
                 budgets: &self.company_data.budgets.budgets,
                 fault: self.company_data.budgets.fault.as_ref(),
                 now_ms: zerohead_core::now_ms(),
@@ -3509,6 +3513,23 @@ impl AppState {
             crate::spending::SpendEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
             crate::spending::SpendEffect::OpenBudget(None) => {
                 self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::OpenTeamBudget(team_id) => {
+                let team = self
+                    .company_data
+                    .teams
+                    .iter()
+                    .find(|t| t.id == team_id)
+                    .cloned();
+                if let (Some(team), Some(company_id)) = (team, self.active_company_id.clone()) {
+                    let existing = self.company_data.budgets.budgets.iter().find(|b| {
+                        b.scope == BudgetScope::Team && b.team_id.as_ref() == Some(&team.id)
+                    });
+                    self.dialog = Some(Dialog::Budget(BudgetDialog::for_team(
+                        company_id, &team, existing,
+                    )));
+                }
                 KeyAction::None
             }
             crate::spending::SpendEffect::OpenBudget(Some(agent_id)) => {
@@ -4431,6 +4452,7 @@ mod tests {
                     id: BudgetId::from("b1"),
                     scope: BudgetScope::Company,
                     agent_id: None,
+                    team_id: None,
                     limit_e7: 500_000_000, // $50.00
                     warn_percent: 80,
                     hard_stop: true,
@@ -4967,6 +4989,7 @@ mod tests {
                         id: BudgetId::from("b1"),
                         scope: BudgetScope::Agent,
                         agent_id: Some(AgentId::from("a1")),
+                        team_id: None,
                         limit_e7: 100_000_000,
                         warn_percent: 80,
                         hard_stop: true,
@@ -7081,6 +7104,7 @@ mod tests {
             id: BudgetId::from("b1"),
             scope: BudgetScope::Company,
             agent_id: None,
+            team_id: None,
             limit_e7: 250_000_000,
             warn_percent: 80,
             hard_stop: true,

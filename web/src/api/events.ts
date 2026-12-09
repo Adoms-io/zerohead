@@ -616,6 +616,8 @@ export function applyEventToQueryCache(
         removeIfLoaded(prev, frame.data.team_id),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      // A team's budget goes with it (plan/22 milestone 2).
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
       return;
     }
 

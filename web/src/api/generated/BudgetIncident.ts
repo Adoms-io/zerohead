@@ -4,8 +4,13 @@ import type { BudgetId } from "./BudgetId";
 import type { BudgetIncidentKind } from "./BudgetIncidentKind";
 import type { BudgetScope } from "./BudgetScope";
 import type { IncidentId } from "./IncidentId";
+import type { TeamId } from "./TeamId";
 
-export type BudgetIncident = { id: IncidentId, budget_id: BudgetId, budget_scope: BudgetScope, budget_agent_id: AgentId | null, agent_id: AgentId | null, kind: BudgetIncidentKind, 
+export type BudgetIncident = { id: IncidentId, budget_id: BudgetId, budget_scope: BudgetScope, budget_agent_id: AgentId | null, 
+/**
+ * The team of a `team` budget. Left out otherwise.
+ */
+budget_team_id?: TeamId, agent_id: AgentId | null, kind: BudgetIncidentKind, 
 /**
  * UTC calendar month, `YYYY-MM`.
  */

@@ -2,7 +2,7 @@
 
 Agents can be grouped in teams. A team sits under an agent, inside another team, or at the top (under the owner), and its members report to the agent above it.
 
-> **Status (2026-12-09): milestone 1 built** on branch `feature/114-teams` (build 114): teams, nesting, derived reporting, moving agents (by the owner and by the agent above), the screens in the app and the terminal UI. API level 19, company migration `0016_teams.sql`. Milestones 2–4 are planned here and not built. §8 lists what was decided while building.
+> **Status (2026-12-09): milestones 1 and 2 built.** Milestone 1 on branch `feature/114-teams` (build 114): teams, nesting, derived reporting, moving agents (by the owner and by the agent above), the screens in the app and the terminal UI; API level 19, company migration `0016_teams.sql`. Milestone 2 on `feature/114-teams-2`: team budgets, API level 20, company migration `0017_team_budgets.sql`. Milestones 3 and 4 are planned here. §8 lists what was decided while building.
 
 The owner's words (2026-12-09): "Add another capability to group agents, and each group can directly be placed [under] another agent, for example design team, and developer teams (which have 2 further teams called frontend, and backend) can be placed under CTO." Later: "But also add the capability for the parent agent to move the agent into different teams."
 
@@ -79,7 +79,7 @@ The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (
 
 ## 6. Later milestones (planned, not built)
 
-**2. Team budget.** A `team` budget scope that counts this month's spend of every agent in the team and its sub-teams (as they are now, not as they were) and holds them at a hard stop, as an agent budget does. Spending safety: when membership cannot be read, no run starts. Spending → Budgets and the team on the Team page show it. API level 20.
+**2. Team budget (built).** A `team` budget scope that counts this month's spend of every agent in the team and its sub-teams (as they are now, not as they were) and holds them at a hard stop, as an agent budget does. Spending safety: when membership cannot be read, no run starts. Spending → Budgets and the team on the Team page show it. API level 20.
 
 **3. Give a task to a team.** `tasks.assignee_team_id`, exclusive with `assignee_agent_id`. Assigning a task to a team wakes the agent above once, with an `assignment` wakeup carrying the task; it picks a member with the task tools, and may assign it only to a member of that team or its sub-teams. A team at the top has no agent above: the task waits on the owner ("Pick an agent in Design") and counts as needing you. No loop: one wakeup per assignment, never again while the task stays with the team. API level 21.
 
@@ -93,6 +93,8 @@ The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (
 4. **Can the agent above make or rename teams under it?** Not in milestone 1 (only the owner). Recommended: keep it so; ask again if agents need it.
 5. **Duplicate names after an automatic move** (§8.3): allowed today. Recommended: keep it; the owner renames.
 
+The owner answered 1–3 on 2026-12-09 as recommended (as they are now; waits on the owner; the agent above reads and edits), and kept 4 and 5.
+
 ## 8. Decided while building
 
 1. Derived reporting is stored in `reports_to`, recomputed in the transaction of every change (§1), so nothing that reads the org tree had to learn about teams.
@@ -104,3 +106,4 @@ The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (
 7. The sidebar and Tasks name a nested team by its path ("Developers › Frontend"), since a team with no people of its own has no heading there.
 8. The terminal UI shows teams and moves an agent (`m`, through `confirm.rs`); making, renaming and deleting teams is the app's. A team's line there says "One agent, under Cora."
 9. The agent's page in the app hides **Works on its own** while it is in a team, and its **Team** line is not drawn for an agent on its own.
+10. **Team budget** (milestone 2). `Budget.team_id` and `BudgetIncident.budget_team_id`; one budget per team (`budgets_one_team`). Company migration `0017_team_budgets.sql` makes `budgets` and `budget_incidents` again for the new `CHECK`, the incidents' new table first so no incident is lost through `ON DELETE CASCADE`. A team budget applies to an agent whose team is the team or a team inside it (the chain of `parent_team_id`; a team under one of its members is not inside it), and counts the month's spend and unsettled runs of those agents as they are now. The team's people are read only when the company has a team budget; when they cannot be read the check fails and no run starts. Deleting a team deletes its budget in the same transaction. The agent above is not held by its team's budget. Home names no team-held agent among the things that need you (its own budget's slip would raise the wrong budget); the agent's page says "its team's monthly budget". Spending → Budgets has **By team** (the spend of the team's people now, and Set/Change), a team's sheet says "Budget: $0.50 of $2.00 this month" with a link to Spending, and the terminal UI's Budgets has a row per team after the agents.

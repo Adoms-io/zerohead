@@ -272,3 +272,25 @@ export function teamsToJoin(
     .filter(({ team }) => agentAboveTeam(team.id, teams) !== agent.id)
     .map(({ team }) => ({ team, path: teamPath(team, [...teams]) }));
 }
+
+/** The ids of a team and of every team inside it, at any depth. */
+export function teamAndInside(teamId: string, teams: readonly Team[]): Set<string> {
+  const inside = new Set([teamId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const t of teams) {
+      if (t.parent_team_id && inside.has(t.parent_team_id) && !inside.has(t.id)) {
+        inside.add(t.id);
+        grew = true;
+      }
+    }
+  }
+  return inside;
+}
+
+/** The agents a team's budget counts: those in it and in the teams inside it, as they are now. */
+export function teamPeople<A extends Pick<Agent, "team_id">>(teamId: string, agents: readonly A[], teams: readonly Team[]): A[] {
+  const inside = teamAndInside(teamId, teams);
+  return agents.filter((a) => a.team_id != null && inside.has(a.team_id));
+}

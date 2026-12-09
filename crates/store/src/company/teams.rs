@@ -346,6 +346,38 @@ impl CompanyDb {
         read_team(&self.conn(), id)
     }
 
+    /// The live agents in `team` and in the teams inside it, as they are now: whose spend a team
+    /// budget counts and whom it holds.
+    pub fn team_people(&self, team: &TeamId) -> Result<Vec<AgentId>> {
+        let conn = self.conn();
+        let inside = team_and_inside(&load_teams(&conn)?, team);
+        Ok(live_agents(&conn)?
+            .into_iter()
+            .filter(|a| a.team_id.as_ref().is_some_and(|t| inside.contains(t)))
+            .map(|a| a.id)
+            .collect())
+    }
+
+    /// The teams an agent is in: its own team, then each team that team sits inside, going up.
+    pub fn teams_of(&self, agent: &Agent) -> Result<Vec<TeamId>> {
+        let Some(first) = &agent.team_id else {
+            return Ok(Vec::new());
+        };
+        let teams = load_teams(&self.conn())?;
+        let mut chain = vec![first.clone()];
+        while let Some(parent) = teams
+            .iter()
+            .find(|t| Some(&t.id) == chain.last())
+            .and_then(|t| t.parent_team_id.clone())
+        {
+            if chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+        }
+        Ok(chain)
+    }
+
     /// The teams `agent` is the agent above of, oldest first (`plan/22` §3).
     pub fn teams_led_by(&self, agent: &AgentId) -> Result<Vec<Team>> {
         Ok(teams_led_by(&load_teams(&self.conn())?, agent))
@@ -506,6 +538,11 @@ impl CompanyDb {
                 team.parent_team_id.as_ref().map(TeamId::as_str),
                 now
             ],
+        )?;
+        // Its budget goes with it (`plan/22` §6), and the budget's incidents with that.
+        tx.execute(
+            "DELETE FROM budgets WHERE scope = 'team' AND team_id = ?1",
+            [id.as_str()],
         )?;
         tx.execute("DELETE FROM teams WHERE id = ?1", [id.as_str()])?;
         insert_activity(

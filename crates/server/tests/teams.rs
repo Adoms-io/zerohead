@@ -383,3 +383,49 @@ async fn the_agent_above_moves_its_people_with_move_to_team_and_wakes_nobody() {
     assert!(specs.try_recv().is_err(), "no other run started");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_team_has_a_budget_that_goes_with_it() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let design = team(&mut client, &c, "Design", json!({"agent_id": cora["id"]})).await;
+    let budget = client
+        .ok(
+            "budgets.set",
+            json!({"company_id": c, "scope": "team", "team_id": design["id"], "limit_e7": 100_000_000}),
+        )
+        .await["budget"]
+        .clone();
+    assert_eq!(budget["scope"], "team");
+    assert_eq!(budget["team_id"], design["id"]);
+    assert!(budget["agent_id"].is_null(), "{budget}");
+    let listed = client.ok("budgets.list", json!({"company_id": c})).await["budgets"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    let (code, _) = refusal(
+        &mut client,
+        "budgets.set",
+        json!({"company_id": c, "scope": "team", "limit_e7": 1}),
+    )
+    .await;
+    assert_eq!(code, "invalid");
+    let (code, _) = refusal(
+        &mut client,
+        "budgets.set",
+        json!({"company_id": c, "scope": "team", "team_id": "nope", "limit_e7": 1}),
+    )
+    .await;
+    assert_eq!(code, "not_found");
+
+    client
+        .ok(
+            "teams.delete",
+            json!({"company_id": c, "team_id": design["id"]}),
+        )
+        .await;
+    let listed = client.ok("budgets.list", json!({"company_id": c})).await["budgets"].clone();
+    assert!(listed.as_array().unwrap().is_empty(), "{listed}");
+    server.stop().await;
+}

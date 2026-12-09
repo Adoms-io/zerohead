@@ -78,6 +78,41 @@ describe("Teams on the Team page", () => {
     expect(creates[0]).toContain(`"agent_id":"${CORA.id}"`);
   });
 
+  it("a team's sheet says what its people spent against its budget, at level 20", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/agents",
+      routes: ROUTES,
+      serverApiLevel: 20,
+      handlers: {
+        ...handlers(),
+        "budgets.list": () => ({
+          budgets: [
+            {
+              id: "b-design",
+              scope: "team",
+              agent_id: null,
+              team_id: DESIGN.id,
+              limit_e7: 20_000_000,
+              warn_percent: 80,
+              hard_stop: true,
+              reservation_e7: 0,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ],
+        }),
+        "costs.summary": () => ({
+          rows: [{ agent_id: DEE.id, cost_e7: 5_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 }],
+        }),
+      },
+    });
+    await user.click(await main().findByRole("button", { name: /^Team Design/ }));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(sheet.getByText("Budget: $0.50 of $2.00 this month")).toBeInTheDocument();
+    expect(sheet.getByRole("link", { name: "Change it in Spending" })).toHaveAttribute("href", "/budgets");
+  });
+
   it("the sidebar names the team over its people", async () => {
     await renderInShell({ entry: "/agents", routes: ROUTES, handlers: handlers(), serverApiLevel: 19 });
     expect(await screen.findByRole("list", { name: /Design/ })).toHaveTextContent("Dee");

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import type { Agent, Team, TeamPlace } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { agentAboveTeam, teamPath, teamPlaces, teamRowWords } from "../lib/teams";
@@ -33,7 +34,10 @@ export function TeamSheet({
   onCreate,
   onSave,
   onDelete,
+  budget,
 }: {
+  /** The team's budget in words ("Budget: $0.50 of $2.00 this month"), at level 20; else left out. */
+  budget?: string;
   open: boolean;
   team: Team | null;
   under?: TeamPlace;
@@ -158,6 +162,14 @@ export function TeamSheet({
               ) : null}
             </Select>
           </Field>
+          {team && budget ? (
+            <p className="text-sm text-[var(--text-secondary)]">
+              <span>{budget}</span>{" "}
+              <Link to="/budgets" className="font-medium text-[var(--accent-text)] underline underline-offset-2">
+                {budget.startsWith("No budget") ? "Set one in Spending" : "Change it in Spending"}
+              </Link>
+            </p>
+          ) : null}
           {error ? <InlineAlert className="text-sm">{error}</InlineAlert> : null}
           <div className="slip-acts">
             <button type="submit" className="btn btn-main" disabled={busy}>

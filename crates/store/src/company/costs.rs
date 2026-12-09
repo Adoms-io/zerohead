@@ -94,25 +94,28 @@ impl CompanyDb {
 
     /// Spend in `[from, to)` that counts toward a budget (priced and estimated; unpriced rows
     /// are ignored) and the unfinished runs, both in one statement so a cost recorded meanwhile
-    /// is never missed or counted twice. `agent_id` limits both to one agent; without it they
+    /// is never missed or counted twice. `agents` limits both to those agents; without it they
     /// cover the whole company.
     pub fn budget_position(
         &self,
-        agent_id: Option<&AgentId>,
+        agents: Option<&[AgentId]>,
         from: i64,
         to: i64,
     ) -> Result<BudgetPosition> {
+        let agents = agents.map(|ids| {
+            serde_json::Value::from(ids.iter().map(AgentId::as_str).collect::<Vec<_>>()).to_string()
+        });
         let (spend_e7, unsettled_runs) = self.conn().query_row(
             "SELECT
                  (SELECT COALESCE(SUM(cost_e7), 0) FROM costs
                    WHERE created_at >= ?1 AND created_at < ?2
-                     AND (?3 IS NULL OR agent_id = ?3)),
+                     AND (?3 IS NULL OR agent_id IN (SELECT value FROM json_each(?3)))),
                  (SELECT COUNT(*) FROM runs
                    WHERE status IN ('queued', 'running')
-                     AND (?3 IS NULL OR agent_id = ?3)
+                     AND (?3 IS NULL OR agent_id IN (SELECT value FROM json_each(?3)))
                      AND NOT EXISTS (SELECT 1 FROM costs
                                       WHERE costs.run_id = runs.id AND costs.cost_e7 IS NOT NULL))",
-            params![from, to, agent_id.map(AgentId::as_str)],
+            params![from, to, agents],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(BudgetPosition {

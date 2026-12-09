@@ -2,8 +2,13 @@
 import type { AgentId } from "./AgentId";
 import type { BudgetId } from "./BudgetId";
 import type { BudgetScope } from "./BudgetScope";
+import type { TeamId } from "./TeamId";
 
 export type Budget = { id: BudgetId, scope: BudgetScope, agent_id: AgentId | null, 
+/**
+ * The team of a `team` budget. Left out otherwise.
+ */
+team_id?: TeamId, 
 /**
  * Monthly limit in units of $0.0000001.
  */

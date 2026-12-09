@@ -525,6 +525,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
                 company_id: company_id.clone(),
                 scope: BudgetScope::Company,
                 agent_id: None,
+                team_id: None,
                 limit_e7: 0,
                 warn_percent: Some(80),
                 hard_stop: Some(true),

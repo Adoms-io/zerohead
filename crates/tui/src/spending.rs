@@ -12,7 +12,7 @@ use zerohead_core::governance::{
     CostsSummaryResult, SpendFault, UsageClearParams, UsageWindow, UsageWindowsResult,
 };
 use zerohead_core::rpc::Empty;
-use zerohead_core::{AdapterKind, Agent, BudgetId, CompanyId, ErrorCode, IncidentId};
+use zerohead_core::{AdapterKind, Agent, BudgetId, CompanyId, ErrorCode, IncidentId, Team, TeamId};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
@@ -24,6 +24,40 @@ const HOUR_MS: i64 = 3_600_000;
 const MAX_HOLD_MS: i64 = 8 * DAY_MS;
 /// The incidents page size of the app.
 pub const INCIDENT_PAGE: u32 = 25;
+/// From this level a budget can cover a team (`plan/22` milestone 2).
+pub const TEAM_BUDGET_API_LEVEL: u32 = 20;
+
+/// The teams Budgets draws a row for: every team at `TEAM_BUDGET_API_LEVEL`, else none.
+pub fn budget_teams(api_level: u32, teams: &[Team]) -> &[Team] {
+    if api_level >= TEAM_BUDGET_API_LEVEL {
+        teams
+    } else {
+        &[]
+    }
+}
+
+/// The agents a team's budget counts: those in it and in the teams inside it, as they are now.
+pub fn team_people<'a>(team: &TeamId, agents: &'a [Agent], teams: &[Team]) -> Vec<&'a Agent> {
+    let mut inside = vec![team.clone()];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for t in teams {
+            if t.parent_team_id
+                .as_ref()
+                .is_some_and(|p| inside.contains(p))
+                && !inside.contains(&t.id)
+            {
+                inside.push(t.id.clone());
+                grew = true;
+            }
+        }
+    }
+    agents
+        .iter()
+        .filter(|a| a.team_id.as_ref().is_some_and(|t| inside.contains(t)))
+        .collect()
+}
 
 // ---- Time ------------------------------------------------------------------
 
@@ -256,9 +290,23 @@ pub fn incident_amounts(incident: &BudgetIncident) -> String {
     }
 }
 
-pub fn incident_budget_label(incident: &BudgetIncident, agents: &[Agent]) -> String {
+pub fn incident_budget_label(
+    incident: &BudgetIncident,
+    agents: &[Agent],
+    teams: &[Team],
+) -> String {
     if incident.budget_scope == BudgetScope::Company {
         return "Company budget".into();
+    }
+    if incident.budget_scope == BudgetScope::Team {
+        return match incident
+            .budget_team_id
+            .as_ref()
+            .and_then(|id| teams.iter().find(|t| &t.id == id))
+        {
+            Some(team) => format!("{}'s budget", team.name),
+            None => "A team budget".into(),
+        };
     }
     match incident
         .budget_agent_id
@@ -466,8 +514,9 @@ impl Spending {
         }
     }
 
-    pub fn row_count(&self, agents: usize) -> usize {
-        1 + agents + self.incidents.len()
+    /// The company, each agent, each team, then the incidents.
+    pub fn row_count(&self, agents: usize, teams: usize) -> usize {
+        1 + agents + teams + self.incidents.len()
     }
 }
 
@@ -708,9 +757,19 @@ fn clamp(index: &mut usize, len: usize) {
 pub struct SpendView<'a> {
     pub company_id: &'a CompanyId,
     pub agents: &'a [Agent],
+    /// The teams with a budget row: empty below `TEAM_BUDGET_API_LEVEL`.
+    pub teams: &'a [Team],
     pub budgets: &'a [Budget],
     pub fault: Option<&'a SpendFault>,
     pub now_ms: i64,
+}
+
+/// Whom a budget row is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetOwner<'a> {
+    Company,
+    Agent(&'a Agent),
+    Team(&'a Team),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -722,6 +781,8 @@ pub enum SpendEffect {
     Reload(Vec<SpendCall>),
     /// Open the budget form for the company (`None`) or an agent. The app owns that dialog.
     OpenBudget(Option<zerohead_core::AgentId>),
+    /// Open the budget form for a team.
+    OpenTeamBudget(TeamId),
     /// Open the Acknowledge confirmation. The app owns that dialog.
     Acknowledge,
 }
@@ -729,18 +790,24 @@ pub enum SpendEffect {
 /// The budget the selected row is about, and its owner. `None` for an incident row.
 pub fn selected_budget<'a>(
     index: usize,
-    agents: &'a [Agent],
-    budgets: &'a [Budget],
-) -> Option<(Option<&'a Agent>, Option<&'a Budget>)> {
+    view: &SpendView<'a>,
+) -> Option<(BudgetOwner<'a>, Option<&'a Budget>)> {
+    let budgets = view.budgets;
     if index == 0 {
         let budget = budgets.iter().find(|b| b.scope == BudgetScope::Company);
-        return Some((None, budget));
+        return Some((BudgetOwner::Company, budget));
     }
-    let agent = agents.get(index - 1)?;
+    if let Some(agent) = view.agents.get(index - 1) {
+        let budget = budgets
+            .iter()
+            .find(|b| b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&agent.id));
+        return Some((BudgetOwner::Agent(agent), budget));
+    }
+    let team = view.teams.get(index - 1 - view.agents.len())?;
     let budget = budgets
         .iter()
-        .find(|b| b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&agent.id));
-    Some((Some(agent), budget))
+        .find(|b| b.scope == BudgetScope::Team && b.team_id.as_ref() == Some(&team.id));
+    Some((BudgetOwner::Team(team), budget))
 }
 
 pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<SpendEffect> {
@@ -814,7 +881,7 @@ pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<
 }
 
 fn budgets_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<SpendEffect> {
-    let rows = sp.row_count(view.agents.len());
+    let rows = sp.row_count(view.agents.len(), view.teams.len());
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
             sp.index = (sp.index + 1).min(rows - 1);
@@ -833,12 +900,13 @@ fn budgets_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option
         } else {
             SpendEffect::Notice("No spend fault to acknowledge.".into())
         }),
-        KeyCode::Enter => {
-            let (agent, _) = selected_budget(sp.index, view.agents, view.budgets)?;
-            Some(SpendEffect::OpenBudget(agent.map(|a| a.id.clone())))
-        }
+        KeyCode::Enter => Some(match selected_budget(sp.index, view)?.0 {
+            BudgetOwner::Company => SpendEffect::OpenBudget(None),
+            BudgetOwner::Agent(agent) => SpendEffect::OpenBudget(Some(agent.id.clone())),
+            BudgetOwner::Team(team) => SpendEffect::OpenTeamBudget(team.id.clone()),
+        }),
         KeyCode::Char('x') => {
-            let Some((agent, budget)) = selected_budget(sp.index, view.agents, view.budgets) else {
+            let Some((owner, budget)) = selected_budget(sp.index, view) else {
                 return Some(SpendEffect::Handled);
             };
             let Some(budget) = budget else {
@@ -846,7 +914,11 @@ fn budgets_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option
                     "There is no budget here to remove.".into(),
                 ));
             };
-            let subject = agent.map_or("the company".to_owned(), |a| a.name.clone());
+            let subject = match owner {
+                BudgetOwner::Company => "the company".to_owned(),
+                BudgetOwner::Agent(agent) => agent.name.clone(),
+                BudgetOwner::Team(team) => team.name.clone(),
+            };
             sp.overlay = Some(Confirm::new(
                 SpendConfirm::DeleteBudget {
                     budget_id: budget.id.clone(),
@@ -985,6 +1057,7 @@ mod tests {
             id: BudgetId::from(id),
             scope,
             agent_id: agent.map(AgentId::from),
+            team_id: None,
             limit_e7: limit,
             warn_percent: 80,
             hard_stop: true,
@@ -1099,10 +1172,76 @@ mod tests {
         SpendView {
             company_id: company,
             agents,
+            teams: &[],
             budgets,
             fault,
             now_ms: 1_796_558_400_000,
         }
+    }
+
+    #[test]
+    fn a_team_has_a_budget_row_after_the_agents_at_level_20() {
+        let company = CompanyId::from("c1");
+        let mut kit = agent("a2", "Kit");
+        kit.team_id = Some(TeamId::from("t2"));
+        let agents = [agent("a1", "Ada"), kit];
+        let teams = [
+            Team {
+                id: TeamId::from("t1"),
+                name: "Design".into(),
+                parent_agent_id: Some(zerohead_core::AgentId::from("a1")),
+                parent_team_id: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+            Team {
+                id: TeamId::from("t2"),
+                name: "Web".into(),
+                parent_agent_id: None,
+                parent_team_id: Some(TeamId::from("t1")),
+                created_at: 2,
+                updated_at: 2,
+            },
+        ];
+        assert!(budget_teams(TEAM_BUDGET_API_LEVEL - 1, &teams).is_empty());
+        let names: Vec<_> = team_people(&TeamId::from("t1"), &agents, &teams)
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["Kit"],
+            "a team counts the people of the teams inside it"
+        );
+        let mut v = view(&company, &agents, &[], None);
+        v.teams = budget_teams(TEAM_BUDGET_API_LEVEL, &teams);
+        let mut sp = Spending {
+            index: 3, // Design, after the company and two agents
+            ..Spending::default()
+        };
+        assert_eq!(sp.row_count(2, 2), 5);
+        assert_eq!(
+            on_key(&mut sp, press(KeyCode::Enter), &v),
+            Some(SpendEffect::OpenTeamBudget(TeamId::from("t1")))
+        );
+        let incident_of = |id: &str| BudgetIncident {
+            id: IncidentId::from(id),
+            budget_id: BudgetId::from("b"),
+            budget_scope: BudgetScope::Team,
+            budget_agent_id: None,
+            budget_team_id: Some(TeamId::from("t2")),
+            agent_id: None,
+            kind: BudgetIncidentKind::Stop,
+            month: "2026-12".into(),
+            spend_e7: 1,
+            limit_e7: 1,
+            reservation_e7: 0,
+            created_at: 1,
+        };
+        assert_eq!(
+            incident_budget_label(&incident_of("i"), &agents, &teams),
+            "Web's budget"
+        );
     }
 
     #[test]
@@ -1325,6 +1464,7 @@ mod tests {
             budget_id: BudgetId::from("b1"),
             budget_scope: BudgetScope::Company,
             budget_agent_id: None,
+            budget_team_id: None,
             agent_id: None,
             kind: BudgetIncidentKind::Warning,
             month: "2026-12".into(),

@@ -205,6 +205,14 @@ export function hasTeams(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TEAMS_API_LEVEL;
 }
 
+/** From this level a budget can cover a team (`scope: "team"`, `team_id`; plan/22 milestone 2). */
+export const TEAM_BUDGET_API_LEVEL = 20;
+
+/** Whether the computer has team budgets. */
+export function hasTeamBudgets(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_BUDGET_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

@@ -49,7 +49,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 19: teams (`plan/22`): `teams.list`, `create`, `update`, `delete`, the `team.updated` and
 /// `team.deleted` events, `team_id` on `Agent` and `agents.update`, and the agents' tool
 /// `move_to_team`.
-pub const API_LEVEL: u32 = 19;
+/// 20: team budgets (`plan/22` milestone 2): the `team` scope on `Budget`, `BudgetIncident` and
+/// `budgets.set`, with `team_id` and `budget_team_id`.
+pub const API_LEVEL: u32 = 20;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

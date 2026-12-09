@@ -3,7 +3,7 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use zerohead_core::{
     AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind, BudgetScope,
-    IncidentId, enum_str, now_ms, parse_enum,
+    IncidentId, TeamId, enum_str, now_ms, parse_enum,
 };
 
 use super::CompanyDb;
@@ -29,11 +29,14 @@ impl CompanyDb {
             .ok_or_else(|| StoreError::NotFound(format!("budget {id}")))
     }
 
-    /// Inserts or replaces the one budget for this scope. A company has one; an agent has one.
+    /// Inserts or replaces the one budget for this scope: one for the company, one per agent,
+    /// one per team.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_budget(
         &self,
         scope: BudgetScope,
         agent_id: Option<&AgentId>,
+        team_id: Option<&TeamId>,
         limit_e7: i64,
         warn_percent: i64,
         hard_stop: bool,
@@ -41,59 +44,38 @@ impl CompanyDb {
     ) -> Result<Budget> {
         let now = now_ms();
         let id = BudgetId::new();
-        let sql = match scope {
-            BudgetScope::Company => {
-                "INSERT INTO budgets (id, scope, agent_id, limit_e7, warn_percent, hard_stop,
-                     reservation_e7, created_at, updated_at)
-                 VALUES (?1, 'company', NULL, ?2, ?3, ?4, ?5, ?6, ?6)
-                 ON CONFLICT (scope) WHERE scope = 'company' DO UPDATE SET
-                     limit_e7 = excluded.limit_e7,
-                     warn_percent = excluded.warn_percent,
-                     hard_stop = excluded.hard_stop,
-                     reservation_e7 = excluded.reservation_e7,
-                     updated_at = excluded.updated_at
-                 RETURNING *"
-            }
-            BudgetScope::Agent => {
-                "INSERT INTO budgets (id, scope, agent_id, limit_e7, warn_percent, hard_stop,
-                     reservation_e7, created_at, updated_at)
-                 VALUES (?1, 'agent', ?7, ?2, ?3, ?4, ?5, ?6, ?6)
-                 ON CONFLICT (agent_id) WHERE scope = 'agent' DO UPDATE SET
-                     limit_e7 = excluded.limit_e7,
-                     warn_percent = excluded.warn_percent,
-                     hard_stop = excluded.hard_stop,
-                     reservation_e7 = excluded.reservation_e7,
-                     updated_at = excluded.updated_at
-                 RETURNING *"
-            }
+        let conflict = match scope {
+            BudgetScope::Company => "(scope) WHERE scope = 'company'",
+            BudgetScope::Agent => "(agent_id) WHERE scope = 'agent'",
+            BudgetScope::Team => "(team_id) WHERE scope = 'team'",
         };
-        let budget = match scope {
-            BudgetScope::Company => self.conn().query_row(
-                sql,
-                params![
-                    id.as_str(),
-                    limit_e7,
-                    warn_percent,
-                    i64::from(hard_stop),
-                    reservation_e7,
-                    now,
-                ],
-                budget_from_row,
-            )?,
-            BudgetScope::Agent => self.conn().query_row(
-                sql,
-                params![
-                    id.as_str(),
-                    limit_e7,
-                    warn_percent,
-                    i64::from(hard_stop),
-                    reservation_e7,
-                    now,
-                    agent_id.map(AgentId::as_str),
-                ],
-                budget_from_row,
-            )?,
-        };
+        let sql = format!(
+            "INSERT INTO budgets (id, scope, agent_id, team_id, limit_e7, warn_percent, hard_stop,
+                 reservation_e7, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT {conflict} DO UPDATE SET
+                 limit_e7 = excluded.limit_e7,
+                 warn_percent = excluded.warn_percent,
+                 hard_stop = excluded.hard_stop,
+                 reservation_e7 = excluded.reservation_e7,
+                 updated_at = excluded.updated_at
+             RETURNING *"
+        );
+        let budget = self.conn().query_row(
+            &sql,
+            params![
+                id.as_str(),
+                enum_str(&scope),
+                agent_id.map(AgentId::as_str),
+                team_id.map(TeamId::as_str),
+                limit_e7,
+                warn_percent,
+                i64::from(hard_stop),
+                reservation_e7,
+                now,
+            ],
+            budget_from_row,
+        )?;
         Ok(budget)
     }
 
@@ -123,6 +105,7 @@ impl CompanyDb {
             budget_id: budget.id.clone(),
             budget_scope: budget.scope,
             budget_agent_id: budget.agent_id.clone(),
+            budget_team_id: budget.team_id.clone(),
             agent_id: agent_id.cloned(),
             kind,
             month: month.to_owned(),
@@ -134,9 +117,10 @@ impl CompanyDb {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT INTO budget_incidents (id, budget_id, budget_scope, budget_agent_id, agent_id,
-                 kind, month, spend_e7, limit_e7, reservation_e7, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO budget_incidents (id, budget_id, budget_scope, budget_agent_id,
+                 budget_team_id, agent_id, kind, month, spend_e7, limit_e7, reservation_e7,
+                 created_at)
+             VALUES (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 incident.id.as_str(),
                 budget.id.as_str(),
@@ -149,6 +133,7 @@ impl CompanyDb {
                 budget.limit_e7,
                 budget.reservation_e7,
                 now,
+                budget.team_id.as_ref().map(TeamId::as_str),
             ],
         );
         match inserted {
@@ -167,6 +152,7 @@ impl CompanyDb {
                     "incident_id": incident.id,
                     "budget_scope": budget.scope,
                     "budget_agent_id": budget.agent_id,
+                    "budget_team_id": budget.team_id,
                     "kind": kind,
                     "month": month,
                     "agent_id": agent_id,
@@ -264,6 +250,7 @@ fn budget_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Budget> {
         id: row.get::<_, String>("id")?.into(),
         scope: parse_enum(&scope).ok_or_else(|| bad_value("scope", &scope))?,
         agent_id: get_opt_id(row, "agent_id")?,
+        team_id: get_opt_id(row, "team_id")?,
         limit_e7: row.get("limit_e7")?,
         warn_percent: row.get("warn_percent")?,
         hard_stop: row.get::<_, i64>("hard_stop")? != 0,
@@ -281,6 +268,7 @@ fn incident_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BudgetIncident
         budget_id: row.get::<_, String>("budget_id")?.into(),
         budget_scope: parse_enum(&scope).ok_or_else(|| bad_value("budget_scope", &scope))?,
         budget_agent_id: get_opt_id(row, "budget_agent_id")?,
+        budget_team_id: get_opt_id(row, "budget_team_id")?,
         agent_id: get_opt_id(row, "agent_id")?,
         kind: parse_enum(&kind).ok_or_else(|| bad_value("kind", &kind))?,
         month: row.get("month")?,

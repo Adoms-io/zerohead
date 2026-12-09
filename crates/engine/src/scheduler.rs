@@ -1073,6 +1073,7 @@ mod tests {
                     company_id: company.id.clone(),
                     scope: zerohead_core::BudgetScope::Company,
                     agent_id: None,
+                    team_id: None,
                     limit_e7: 100_000_000,
                     warn_percent: None,
                     hard_stop: Some(true),

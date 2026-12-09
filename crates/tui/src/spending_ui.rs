@@ -427,6 +427,63 @@ fn budgets_body(
     }
     lines.push(Line::raw(""));
 
+    let teams = crate::spending::budget_teams(app.api_level, &data.teams);
+    if !teams.is_empty() {
+        lines.push(bold("By team", palette));
+        for (i, team) in teams.iter().enumerate() {
+            let selected = sp.index == 1 + data.agents.len() + i;
+            let people = crate::spending::team_people(&team.id, &data.agents, &data.teams);
+            let (mut priced, mut estimated, mut unpriced) = (0i64, 0i64, 0i64);
+            for person in &people {
+                if let Some(r) = rows
+                    .iter()
+                    .find(|r| r.agent_id.as_ref() == Some(&person.id))
+                {
+                    priced = priced.saturating_add(r.cost_e7);
+                    estimated = estimated.saturating_add(r.estimated_cost_e7);
+                    unpriced = unpriced
+                        .saturating_add(r.unpriced_input_tokens)
+                        .saturating_add(r.unpriced_output_tokens);
+                }
+            }
+            let budget = data
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Team && b.team_id.as_ref() == Some(&team.id));
+            let before = lines.len();
+            let count = if people.len() == 1 {
+                "1 agent".to_owned()
+            } else {
+                format!("{} agents", people.len())
+            };
+            lines.push(row_line(
+                selected,
+                fit(
+                    &format!(
+                        "{} ({count})  {}",
+                        clean(&team.name),
+                        spent_words(priced, estimated, unpriced, budget)
+                    ),
+                    width.saturating_sub(2),
+                ),
+                palette,
+            ));
+            lines.extend(budget_lines(
+                budget,
+                priced.saturating_add(estimated),
+                "No team budget. Its people's own budgets and the company's still apply.",
+                width,
+                palette,
+            ));
+            if selected {
+                selected_at = before;
+                selected_rows = lines.len() - before;
+            }
+        }
+        lines.push(Line::raw(""));
+    }
+
     lines.push(bold("Budget incidents", palette));
     if let Some(error) = sp.incidents_error.as_deref() {
         lines.push(text_line(
@@ -444,7 +501,7 @@ fn budgets_body(
         }
     }
     for (i, incident) in sp.incidents.iter().enumerate() {
-        let selected = sp.index == 1 + data.agents.len() + i;
+        let selected = sp.index == 1 + data.agents.len() + teams.len() + i;
         let before = lines.len();
         lines.push(row_line(
             selected,
@@ -474,7 +531,7 @@ fn budgets_body(
             fit(
                 &format!(
                     "    {} · {} · {}{held}",
-                    incident_budget_label(incident, &data.known_agents()),
+                    incident_budget_label(incident, &data.known_agents(), &data.teams),
                     incident.month,
                     format_utc(incident.created_at)
                 ),

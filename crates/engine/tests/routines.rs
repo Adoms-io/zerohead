@@ -822,6 +822,7 @@ async fn an_agent_held_by_a_budget_gets_nothing_and_the_routine_says_why() {
                 company_id: rig.company.id.clone(),
                 scope: zerohead_core::BudgetScope::Agent,
                 agent_id: Some(rig.agent.id.clone()),
+                team_id: None,
                 limit_e7: 0,
                 warn_percent: None,
                 hard_stop: Some(true),
