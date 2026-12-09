@@ -822,6 +822,9 @@ pub struct AgentFormDialog {
     pub can_openrouter: bool,
     /// The computer has Claude Code's Tools blocked (`BLOCK_TOOLS_API_LEVEL`).
     pub can_block_tools: bool,
+    /// Editing an agent in a team: its manager is the team's agent above, so the
+    /// form neither shows nor sends Reports to or Works on its own.
+    pub in_team: bool,
     pub heartbeat: String,
     pub status: AgentStatus,
     pub instructions: String,
@@ -937,6 +940,7 @@ impl AgentFormDialog {
             can_independent: false,
             can_openrouter: false,
             can_block_tools: false,
+            in_team: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
             instructions: String::new(),
@@ -974,6 +978,7 @@ impl AgentFormDialog {
             can_independent: false,
             can_openrouter: false,
             can_block_tools: false,
+            in_team: agent.team_id.is_some(),
             heartbeat: agent
                 .heartbeat_interval_s
                 .map(|s| s.to_string())
@@ -990,12 +995,11 @@ impl AgentFormDialog {
 
     pub fn fields(&self) -> Vec<AgentFormField> {
         let spec = spec_for(self.adapter);
-        let mut list = vec![
-            AgentFormField::Name,
-            AgentFormField::Title,
-            AgentFormField::ReportsTo,
-        ];
-        if self.can_independent && self.reports_to.is_none() {
+        let mut list = vec![AgentFormField::Name, AgentFormField::Title];
+        if !self.in_team {
+            list.push(AgentFormField::ReportsTo);
+        }
+        if self.can_independent && self.reports_to.is_none() && !self.in_team {
             list.push(AgentFormField::Independent);
         }
         list.push(AgentFormField::Adapter);
@@ -2494,15 +2498,14 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             agent_id,
             name: Some(trimmed_name),
             title: Some(trimmed_title),
-            reports_to: Some(form.reports_to.clone()),
+            reports_to: (!form.in_team).then(|| form.reports_to.clone()),
             adapter: send_settings.then_some(form.adapter),
             adapter_config: built_config,
             status: Some(form.status),
             trust: Some(form.trust),
             heartbeat_interval_s: Some(parsed_heartbeat),
             instructions: Some(form.instructions.clone()),
-            independent: form
-                .can_independent
+            independent: (form.can_independent && !form.in_team)
                 .then_some(form.independent && form.reports_to.is_none()),
             can_edit_own_instructions: None,
             team_id: None,
@@ -3416,6 +3419,25 @@ mod tests {
             },
             other => panic!("expected Calls, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_edit_form_of_an_agent_in_a_team_sends_no_manager() {
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.team_id = Some("t1".into());
+        let sent = save_edit(&ada, &[], INDEPENDENT_API_LEVEL, |form| {
+            assert!(!form.fields().contains(&AgentFormField::ReportsTo));
+            assert!(!form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.reports_to, None);
+        assert_eq!(sent.independent, None);
     }
 
     #[test]

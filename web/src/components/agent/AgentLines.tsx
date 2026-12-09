@@ -193,6 +193,8 @@ function OpenLine<T>({
   const stale = refused || !same(saved, base);
   const { setDirty } = editor;
   useEffect(() => setDirty(dirty), [dirty, setDirty]);
+  // A line that goes away (it turned read-only underneath) leaves no guard behind.
+  useEffect(() => () => setDirty(false), [setDirty]);
   useEffect(() => {
     form.current?.querySelector<HTMLElement>("input, select, textarea, .line-menu")?.focus();
   }, []);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Agent, Team, TeamPlace } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
-import { teamPath, teamPlaces, teamRowWords } from "../lib/teams";
+import { agentAboveTeam, teamPath, teamPlaces, teamRowWords } from "../lib/teams";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { Sheet } from "./Sheet";
 import { Field, InlineAlert, Input, Select } from "./ui";
@@ -66,7 +66,8 @@ export function TeamSheet({
   const members = team ? agents.filter((a) => a.team_id === team.id) : [];
   const inner = team ? teams.filter((t) => t.parent_team_id === team.id) : [];
   const above = team?.parent_agent_id ? agents.find((a) => a.id === team.parent_agent_id) : undefined;
-  const whoAbove = above?.name ?? (team?.parent_team_id ? "the agent above it" : "you");
+  const aboveId = team ? agentAboveTeam(team.id, [...teams]) : null;
+  const whoAbove = aboveId ? (agents.find((a) => a.id === aboveId)?.name ?? "the agent above it") : "you";
 
   async function submit() {
     if (sending.current) return;
