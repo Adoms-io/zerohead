@@ -5,6 +5,7 @@ import type { Agent, Task, Team } from "../api/types";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
 import { ADA, renderInShell } from "../test/harness";
 import { HomePage } from "./HomePage";
+import { TaskDetailPage } from "./TaskDetailPage";
 
 // plan/22 milestone 3: a task given to a team, Home's "Pick an agent in Design" and the
 // assignee menu's teams.
@@ -71,6 +72,37 @@ describe("A task given to a team, on Home", () => {
     await renderInShell({ entry: "/", routes: ROUTES, handlers: handlers(TASK), serverApiLevel: 20 });
     await main().findByRole("heading", { level: 1 });
     expect(main().queryByText(/Pick an agent in/)).toBeNull();
+  });
+});
+
+describe("A task given to a team, on its page", () => {
+  const PAGE_ROUTES = [{ path: "tasks/:taskId", element: <TaskDetailPage /> }];
+  function page(task: Task, agents: Agent[], serverApiLevel = 21) {
+    return renderInShell({
+      entry: `/tasks/${task.id}`,
+      routes: PAGE_ROUTES,
+      handlers: {
+        ...handlers(task, agents),
+        "tasks.get": () => ({ task }),
+        "tasks.comments": () => ({ comments: [] }),
+        "runs.list": () => ({ runs: [] }),
+      },
+      serverApiLevel,
+    });
+  }
+
+  it("names the team and asks the owner to pick an agent when nobody above can", async () => {
+    await page(TASK, [{ ...CORA, status: "paused" }, DEE]);
+    await main().findByRole("heading", { level: 1, name: TASK.title });
+    expect(await main().findByText("Given to Design")).toBeInTheDocument();
+    expect(await main().findByText("Pick an agent")).toBeInTheDocument();
+  });
+
+  it("names the team and says it is with its team while Cora picks", async () => {
+    await page({ ...TASK, asked_agent_id: CORA.id }, [CORA, DEE]);
+    expect(await main().findByText("Given to Design")).toBeInTheDocument();
+    expect(main().getByText("With its team")).toBeInTheDocument();
+    expect(main().queryByText("Pick an agent")).toBeNull();
   });
 });
 

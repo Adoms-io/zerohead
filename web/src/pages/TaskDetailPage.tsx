@@ -48,6 +48,7 @@ import {
   Textarea,
 } from "../components/ui";
 import { asSentence, clockTime, shortDuration } from "../lib/agentsState";
+import { useAgentsState } from "../lib/useAgentsState";
 import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
@@ -169,6 +170,8 @@ export function TaskDetailPage() {
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
   const taskTeams = useTaskTeams(activeCompanyId);
+  // A task given to a team that waits for the owner to pick an agent (Home's "Pick an agent in Design").
+  const { teamTasks } = useAgentsState(activeCompanyId);
   const taskApprovals = useMemo(() => {
     const byId = new Map<string, Approval>();
     for (const a of approvalsAll.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
@@ -288,7 +291,10 @@ export function TaskDetailPage() {
     failedUnseen: seenMark && runs.some((r) => r.status === "failed" && r.seen_at == null),
     runs,
     now,
+    pickAgent: teamTasks.some((w) => w.task.id === task.id),
   });
+  const teamName =
+    !assignee && task.assignee_team_id ? (taskTeams?.find((t) => t.id === task.assignee_team_id)?.name ?? null) : null;
 
   const latestRun = runs[0] ?? null;
   /** The run going on now: Stop is offered only while there is one. */
@@ -423,7 +429,7 @@ export function TaskDetailPage() {
             <div className="meta-row">
               <span className="who">
                 {assignee ? <AgentFace name={assignee.name} ring={stateOf.ring} small /> : null}
-                {assignee ? assignee.name : "Nobody yet"}
+                {assignee ? assignee.name : teamName ? `Given to ${teamName}` : "Nobody yet"}
               </span>
               {stateOf.tone === "alive" && going ? (
                 // The lead says it runs, with the water dot; this says for how long.

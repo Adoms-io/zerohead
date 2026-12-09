@@ -145,6 +145,46 @@ for (const size of SIZES) {
       await expect(main(page).getByText("Store the settings")).toBeVisible();
       await shoot(page, size, "tasks");
 
+      // ---- Milestone 2: a team budget, on Spending's By team ----
+      await rpc(page, "budgets.set", { company_id, scope: "team", team_id: developers, limit_e7: 500_000_000 });
+      // budgets.set sends no event, so a budget set elsewhere shows after a reload.
+      await page.reload();
+      await openSection(page, size.isPhone, "Spending");
+      const byTeam = main(page).getByRole("region", { name: "By team" });
+      await expect(byTeam).toContainText("Developers");
+      await expect(byTeam.getByRole("button", { name: "Change budget for Developers" })).toBeVisible();
+      await byTeam.scrollIntoViewIfNeeded();
+      await shoot(page, size, "spending");
+
+      // ---- Milestone 3: a task given to Design, whose agent above is paused, waits on the owner ----
+      const design = teamId("Design");
+      const given = (
+        await rpc<{ task: { id: string } }>(page, "tasks.create", {
+          company_id,
+          title: "Pick a palette",
+          assignee_team_id: design,
+        })
+      ).task.id;
+      await openSection(page, size.isPhone, "Home");
+      const needs = page.getByRole("region", { name: "What needs you" });
+      await expect(needs).toContainText("Pick an agent in Design.");
+      await shoot(page, size, "home-team-task");
+      await needs.getByRole("link", { name: "Pick an agent" }).click();
+      await expect(page).toHaveURL(new RegExp(`/tasks/${given}$`));
+      await expect(main(page).getByText(/Given to Design/).first()).toBeVisible();
+      await shoot(page, size, "team-task");
+
+      // ---- Milestone 4: a page in Design's memory is named by its team ----
+      await rpc(page, "memory.write", {
+        company_id,
+        path: `teams/${design}/palette.md`,
+        content: "# Palette\n\nStone, water and light.\n",
+        message: "Record the palette",
+      });
+      await openSection(page, size.isPhone, "Memory");
+      await expect(main(page).getByText(/teams\/Design\/palette\.md|teams \/ Design/).first()).toBeVisible();
+      await shoot(page, size, "memory");
+
       // Nothing ran: every agent is paused and teams wake nobody.
       const { runs } = await rpc<{ runs: unknown[] }>(page, "runs.list", { company_id });
       expect(runs).toHaveLength(0);
