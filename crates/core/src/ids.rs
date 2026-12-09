@@ -63,6 +63,7 @@ id!(
     TriggerId,
     TriggerEventId,
     RoutineId,
+    TeamId,
 );
 
 #[cfg(test)]

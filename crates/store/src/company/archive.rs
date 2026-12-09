@@ -3,13 +3,14 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use zerohead_core::{
-    Actor, Agent, AgentId, Approval, ConnectorId, RoutineId, Task, TaskComment, TaskId, WakeupId,
-    now_ms,
+    Actor, Agent, AgentId, Approval, ConnectorId, RoutineId, Task, TaskComment, TaskId, Team,
+    WakeupId, now_ms,
 };
 
 use super::approvals::approval_from_row;
 use super::routines::pause_agent_routines;
 use super::tasks::{get_task, insert_activity};
+use super::teams::{move_teams_up_from, settle};
 use super::{CompanyDb, agent_from_row};
 use crate::{Result, StoreError};
 
@@ -28,6 +29,8 @@ pub struct Archived {
     pub approvals: Vec<Approval>,
     /// Its routines that were running, now paused (`plan/20`).
     pub routines: Vec<RoutineId>,
+    /// The teams that sat under it, now in its place (`plan/22`).
+    pub teams: Vec<Team>,
 }
 
 /// What deleting removed.
@@ -290,6 +293,14 @@ impl CompanyDb {
             )?;
             moved.push(read_agent(&tx, &report)?);
         }
+        // Its teams: now in its place, and their people's managers worked out again.
+        let teams = move_teams_up_from(&tx, &agent, now)?;
+        for changed in settle(&tx, now, &[])? {
+            match moved.iter_mut().find(|m| m.id == changed.id) {
+                Some(slot) => *slot = changed,
+                None => moved.push(changed),
+            }
+        }
 
         let routines = pause_agent_routines(&tx, id, &because, now)?;
         insert_activity(
@@ -316,6 +327,7 @@ impl CompanyDb {
             moved,
             approvals,
             routines,
+            teams,
         })
     }
 

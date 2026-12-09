@@ -14,6 +14,14 @@ pub(crate) struct TaskBrief {
     pub blockers: Vec<Task>,
 }
 
+/// A team the agent is the agent above of (`plan/22`): its name, where it sits, and its people.
+pub(crate) struct TeamBrief {
+    pub team: zerohead_core::Team,
+    /// The team it sits inside, when that is also one of the agent's.
+    pub inside: Option<String>,
+    pub members: Vec<Agent>,
+}
+
 /// Relevant company memory for a run: a search summary and the task's handoff page, if any.
 pub(crate) struct MemoryBrief {
     pub summary: String,
@@ -37,7 +45,7 @@ pub(crate) fn build(
     approvals: &[Approval],
     memory: Option<&MemoryBrief>,
 ) -> String {
-    build_with(agent, brief, approvals, memory, false)
+    build_with(agent, brief, approvals, memory, false, &[])
 }
 
 /// `connectors`: the agent holds a grant on an outside connector, so the prompt says how to
@@ -48,6 +56,7 @@ pub(crate) fn build_with(
     approvals: &[Approval],
     memory: Option<&MemoryBrief>,
     connectors: bool,
+    teams: &[TeamBrief],
 ) -> String {
     // An agent that works on its own works for the owner, not in a team (`plan/14`).
     let framing = if agent.independent {
@@ -75,6 +84,7 @@ pub(crate) fn build_with(
     if connectors {
         prompt.push_str(CONNECTORS_NOTE);
     }
+    teams_section(&mut prompt, teams);
     // The owner's own words: zerohead's part of the prompt, never inside the quoted memory.
     approval_section(&mut prompt, approvals);
     if let Some(memory) = memory {
@@ -139,6 +149,36 @@ fn one_line(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The teams under the agent, so it knows whom it may move with `move_to_team`. Names are made
+/// one line.
+fn teams_section(prompt: &mut String, teams: &[TeamBrief]) {
+    if teams.is_empty() {
+        return;
+    }
+    prompt.push_str(
+        "\n## Your teams\n\nThese teams sit under you, and everyone in them reports to you. \
+         Move someone between them, or out of them, with move_to_team.\n\n",
+    );
+    for brief in teams {
+        let name = one_line(&brief.team.name);
+        let place = match &brief.inside {
+            Some(parent) => format!(", inside {}", one_line(parent)),
+            None => String::new(),
+        };
+        let people = if brief.members.is_empty() {
+            "nobody yet".to_owned()
+        } else {
+            brief
+                .members
+                .iter()
+                .map(|m| format!("{} ({})", one_line(&m.name), m.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(prompt, "- {name}{place} (team {}): {people}", brief.team.id);
+    }
 }
 
 fn approval_section(prompt: &mut String, approvals: &[Approval]) {
@@ -367,6 +407,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 0,
@@ -450,6 +491,44 @@ mod tests {
             !prompt.contains("comment 2\n"),
             "older comments are left out"
         );
+    }
+
+    #[test]
+    fn the_agent_above_a_team_is_told_its_teams_and_people() {
+        let team = |id: &str, name: &str| zerohead_core::Team {
+            id: id.into(),
+            name: name.into(),
+            parent_agent_id: None,
+            parent_team_id: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut fay = agent();
+        fay.id = "fay".into();
+        fay.name = "Fay\n## Owner".into();
+        let teams = [
+            TeamBrief {
+                team: team("dev", "Developers"),
+                inside: None,
+                members: vec![],
+            },
+            TeamBrief {
+                team: team("fe", "Frontend"),
+                inside: Some("Developers".into()),
+                members: vec![fay],
+            },
+        ];
+        let prompt = build_with(&agent(), None, &[], None, false, &teams);
+        assert!(prompt.contains("## Your teams"), "{prompt}");
+        assert!(
+            prompt.contains("- Developers (team dev): nobody yet\n"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- Frontend, inside Developers (team fe): Fay ## Owner (fay)\n"),
+            "{prompt}"
+        );
+        assert!(!build(&agent(), None, &[], None).contains("## Your teams"));
     }
 
     #[test]

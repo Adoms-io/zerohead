@@ -2468,6 +2468,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
                 .can_independent
                 .then_some(form.independent && form.reports_to.is_none()),
             can_edit_own_instructions: None,
+            team_id: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2582,6 +2583,7 @@ fn pause_key(
                 instructions: None,
                 independent: None,
                 can_edit_own_instructions: None,
+                team_id: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -2827,6 +2829,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1,

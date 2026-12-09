@@ -16,6 +16,7 @@ pub mod openrouter;
 pub mod routines;
 pub mod rpc;
 pub mod run_event;
+pub mod teams;
 pub mod triggers;
 pub mod update;
 
@@ -31,6 +32,7 @@ pub use openrouter::*;
 pub use routines::*;
 pub use rpc::{ErrorCode, Request, Response, RpcError};
 pub use run_event::{RunEvent, RunLogEntry, RunOutcome};
+pub use teams::*;
 pub use triggers::*;
 pub use update::*;
 

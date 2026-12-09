@@ -25,6 +25,9 @@ impl Engine {
         for agent in archived.moved {
             self.publish(company_id, Event::AgentUpdated { agent });
         }
+        for team in archived.teams {
+            self.publish(company_id, Event::TeamUpdated { team });
+        }
         for task in archived.tasks {
             self.publish(company_id, Event::TaskUpdated { task });
         }
@@ -120,6 +123,19 @@ impl Engine {
             }
         }
         Ok(deleted)
+    }
+}
+
+impl Engine {
+    /// Announces what a team change did (`plan/22`): the team, the teams that moved and every
+    /// agent whose team or manager changed. Wakes nobody.
+    pub fn announce_teams(&self, company_id: &CompanyId, changed: zerohead_store::TeamsChanged) {
+        for team in changed.team.into_iter().chain(changed.teams) {
+            self.publish(company_id, Event::TeamUpdated { team });
+        }
+        for agent in changed.agents {
+            self.publish(company_id, Event::AgentUpdated { agent });
+        }
     }
 }
 

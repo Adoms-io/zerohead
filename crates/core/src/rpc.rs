@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 111] = [
+pub const METHODS: [&str; 115] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -240,6 +240,10 @@ pub const METHODS: [&str; 111] = [
     "routines.resume",
     "routines.delete",
     "routines.run_now",
+    "teams.list",
+    "teams.create",
+    "teams.update",
+    "teams.delete",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -524,6 +528,14 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional, type = "boolean | null")]
     pub can_edit_own_instructions: Option<Option<bool>>,
+    /// Puts the agent in a team, or `null` takes it out (`plan/22`, API level 19).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "TeamId | null")]
+    pub team_id: Option<Option<crate::ids::TeamId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1424,6 +1436,14 @@ pub struct Methods {
     #[ts(rename = "routines.run_now")]
     pub routines_run_now:
         MethodDef<crate::routines::RoutineParams, crate::routines::RoutineRunNowResult>,
+    #[ts(rename = "teams.list")]
+    pub teams_list: MethodDef<crate::teams::TeamsListParams, crate::teams::TeamsListResult>,
+    #[ts(rename = "teams.create")]
+    pub teams_create: MethodDef<crate::teams::TeamsCreateParams, crate::teams::TeamResult>,
+    #[ts(rename = "teams.update")]
+    pub teams_update: MethodDef<crate::teams::TeamsUpdateParams, crate::teams::TeamResult>,
+    #[ts(rename = "teams.delete")]
+    pub teams_delete: MethodDef<crate::teams::TeamParams, Empty>,
     #[ts(rename = "openrouter.status")]
     pub openrouter_status: MethodDef<Empty, OpenRouterStatus>,
     #[ts(rename = "openrouter.set_key")]

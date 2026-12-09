@@ -127,6 +127,11 @@ pub enum Event {
     },
     #[serde(rename = "routine.deleted")]
     RoutineDeleted { routine_id: RoutineId },
+    /// A team was made, renamed or placed (API level 19, `plan/22`).
+    #[serde(rename = "team.updated")]
+    TeamUpdated { team: crate::teams::Team },
+    #[serde(rename = "team.deleted")]
+    TeamDeleted { team_id: crate::ids::TeamId },
 }
 
 impl Event {
