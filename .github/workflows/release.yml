@@ -199,7 +199,6 @@ jobs:
           {
             printf 'Install or update on Linux or macOS (Apple Silicon):\n\n```sh\ncurl -fsSL https://zerohead.app/install.sh | sh\n```\n\n'
             printf 'Install or update on Windows, in PowerShell:\n\n```powershell\nirm https://zerohead.app/install.ps1 | iex\n```\n\n'
-            printf 'The macOS and Windows programs are not signed with an Apple Developer ID or a code-signing certificate yet.\n\n'
             printf '| Archive | SHA-256 |\n|---|---|\n'
             printf '| [zerohead-%s-linux-x86_64.tar.gz](%s/zerohead-%s-linux-x86_64.tar.gz) | `%s` |\n' "$VERSION" "$base" "$VERSION" "$SHA256_LINUX"
             printf '| [zerohead-%s-macos-aarch64.tar.gz](%s/zerohead-%s-macos-aarch64.tar.gz) | `%s` |\n' "$VERSION" "$base" "$VERSION" "$SHA256_MACOS"

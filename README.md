@@ -28,15 +28,21 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 
 ## Install
 
-On Linux with an x86_64 processor:
+On Linux (x86_64) or macOS (Apple Silicon), in a terminal:
 
 ```sh
 curl -fsSL https://zerohead.app/install.sh | sh
 ```
 
-It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update, or let it update itself (below); add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
+On Windows (x64), in PowerShell:
 
-Releases are published at `zerohead.app` by the release workflow. The latest, 0.2.0, is signed.
+```powershell
+irm https://zerohead.app/install.ps1 | iex
+```
+
+It installs the `zerohead` program for your user, starts it in the background as your own service (a `systemd --user` unit on Linux, a LaunchAgent on macOS, a task that starts when you log on on Windows), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update, or let it update itself (below). To remove it (your data is kept), add `-s -- --uninstall` after `sh` on Linux or macOS; on Windows, see the docs.
+
+Every release is signed and published at `zerohead.app`.
 
 **Updating itself.** A zerohead built with the updater (every release after 0.1.4) asks `zerohead.app` once a day for a newer release, checks that it is signed by zerohead, and installs it between runs: no run is cut short, new runs wait, and the old version comes back if the new one does not start. The check is a plain GET of the release file (and of its signed statement when a newer version is listed) and sends nothing about you. `zerohead update --mode notify` makes it tell you instead and `--mode off` stops the daily check (also Settings → Updates); `zerohead update` updates now. 0.1.4 and older have no updater, so run the install command once more to get it; from then on it updates itself.
 
@@ -88,7 +94,7 @@ Run these from the repository root.
 | Check and test the web app | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web app with live reload | `pnpm --dir web dev` |
 | Check and test the Connect service | `pnpm --dir connect install`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
-| Run Connect end to end on one machine | `pnpm --dir connect interop` |
+| Run Connect end to end locally | `pnpm --dir connect interop` |
 | Build a Linux release (uploads nothing) | `scripts/release-linux.sh <folder>` |
 | Test the installer against that release | `scripts/test-install.sh <folder>` |
 

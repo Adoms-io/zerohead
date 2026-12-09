@@ -289,8 +289,10 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   `~/Library/LaunchAgents`, and never use port 4747 in tests: `scripts/test-install.sh` shows how.
 - Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
   colour on screen. Words on the site say only what the code backs (`PRODUCT.md`, "Evidence on Hand").
-- Public words (`README.md`, `PRODUCT.md`, `site/`) carry no "not tried", "not run for real", "one machine" or
-  "early" caveats: the owner tested zerohead personally and decided so on 2026-12-07, going public. Say what it does
+- zerohead is production software. Public words (`README.md`, `PRODUCT.md`, `site/`, release notes, pull request
+  and commit messages, GitHub releases) carry no "not tried", "only run on CI", "not run for real", "one machine",
+  "early", "coming" or "not … yet" caveats: the owner tested zerohead personally and decided so on 2026-12-07, going
+  public, and again on 2026-12-09. Say what it does
   and its real limits (a missing feature, such as OAuth sign-in for an MCP server), not how much was tried. `plan/06` keeps the record.
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
