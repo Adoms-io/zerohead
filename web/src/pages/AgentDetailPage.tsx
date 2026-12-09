@@ -22,7 +22,7 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
+import { hasArchive, hasBlockTools, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
 import { ConfirmSheet } from "../components/ConfirmSheet";
@@ -543,6 +543,7 @@ export function AgentDetailPage() {
               manager={manager}
               readOnly={retired}
               canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+              canBlockTools={hasBlockTools(connection.server)}
               openRouter={
                 hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
               }

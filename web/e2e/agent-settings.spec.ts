@@ -269,24 +269,26 @@ for (const vp of VIEWPORTS) {
       await expect(line("Headers")).toContainText("Authorization");
 
       // A setting that is on or off is a switch, off unless the owner turned it on.
-      // Ada is saved with a rule and a number of turns that are on no list: each shows as itself.
+      // Ada is saved with a rule that is on no list: it shows as itself.
       const ada = await rpc<{ agent: { id: string } }>(page, "agents.create", {
         company_id: companyId,
         name: "Ada",
         title: "Engineer",
         adapter: "claude_code",
-        adapter_config: { command: FAKE_AGENT_BIN, allowed_tools: "Read Bash(git:*)", max_turns: 40 },
+        adapter_config: { command: FAKE_AGENT_BIN, allowed_tools: "Read Bash(git:*)" },
         trust: "trusted",
       });
       await openAgent("Ada");
-      await expect(line("Load my personal Claude Code settings")).toContainText("Off");
+      // Nothing to load or limit: a run always loads the owner's settings and has no turn limit.
+      await expect(line("Load my personal Claude Code settings")).toHaveCount(0);
+      await expect(line("Maximum turns")).toHaveCount(0);
 
       // The tool's settings with a known short list are menus (2026-12-08). At rest each line
       // says its saved value, or the default's name.
       const tools = "Tools allowed without asking";
       await expect(line("Model")).toContainText("Default");
       await expect(line(tools)).toContainText("Read Bash(git:*)");
-      await expect(line("Maximum turns")).toContainText("40");
+      await expect(line("Tools blocked")).toContainText("None");
       await expect(line("Allowed tools")).toHaveCount(0);
       await shoot(page, vp, "pickers-closed");
 
@@ -364,33 +366,16 @@ for (const vp of VIEWPORTS) {
       await save().click();
       await expect(line(tools)).toContainText("Read Bash(git:*) Edit Bash(git log *)");
 
-      // Maximum turns: No limit, a ladder, the saved 40 as itself, and Other… for any number.
-      await line("Maximum turns").click();
-      const turns = main.getByLabel("Maximum turns", { exact: true });
-      await expect(turns).toHaveValue("40");
-      expect(await turns.locator("option").allTextContents()).toEqual([
-        "No limit",
-        "5",
-        "10",
-        "25",
-        "50",
-        "100",
-        "200",
-        "40",
-        "Other…",
-      ]);
-      await shoot(page, vp, "picker-turns-field");
-      await turns.selectOption({ label: "Other…" });
-      await main.getByLabel("Other number of turns", { exact: true }).fill("0");
+      // Tools blocked: the same menu; every tool not ticked stays available.
+      await line("Tools blocked").click();
+      await main.getByRole("button", { name: /^Tools blocked: / }).click();
+      await page.getByRole("menuitemcheckbox", { name: /^WebFetch/ }).click();
+      await page.keyboard.press("Escape");
+      await shoot(page, vp, "picker-blocked");
       await save().click();
-      await expect(main.getByRole("alert")).toContainText("Maximum turns must be a whole number above 0.");
-      await main.getByLabel("Other number of turns", { exact: true }).fill("75");
-      await shoot(page, vp, "picker-turns-other");
-      await save().click();
-      await expect(line("Maximum turns")).toContainText("75");
+      await expect(line("Tools blocked")).toContainText("WebFetch");
 
-      // What the computer holds is what the menus said: the list with spaces, a number, and,
-      // after No limit, no turns at all.
+      // What the computer holds is what the menus said: the lists with spaces.
       const held = async () =>
         (
           await rpc<{ agent: { adapter_config: Record<string, unknown> } }>(page, "agents.get", {
@@ -402,13 +387,8 @@ for (const vp of VIEWPORTS) {
         command: FAKE_AGENT_BIN,
         model: "claude-own-model-1",
         allowed_tools: "Read Bash(git:*) Edit Bash(git log *)",
-        max_turns: 75,
+        disallowed_tools: "WebFetch",
       });
-      await line("Maximum turns").click();
-      await turns.selectOption({ label: "No limit" });
-      await save().click();
-      await expect(line("Maximum turns")).toContainText("No limit");
-      expect(await held()).not.toHaveProperty("max_turns");
 
       // 4. Every agent runs its task to success.
       for (const [agent, title] of [
