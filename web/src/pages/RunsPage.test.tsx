@@ -154,7 +154,7 @@ describe("Runs", () => {
     const asked = rowOf("/runs/run-asked");
     expect(asked.querySelector(".task-sub")).toHaveTextContent("Asked you to approve: Run the migration.");
     expect(asked.querySelector(".task-state")).toHaveTextContent("Ended, 4 min");
-    expect(asked.querySelector(".task-cost")).toHaveTextContent("$0.2941");
+    expect(asked.querySelector(".task-cost")).toHaveTextContent("$0.30");
 
     // Finished: the answer on one line.
     const done = rowOf("/runs/run-done");

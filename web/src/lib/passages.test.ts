@@ -309,7 +309,7 @@ describe("a task's history, in passages", () => {
       "I will start with the redirect handler and the session code.",
       "Found the cause: an expired session cookie is never cleared.",
       "One test fails: redirect_keeps_next_param.",
-      "Finished after 5 min. Cost $0.3812.",
+      "Finished after 5 min. Cost $0.39.",
     ]);
     expect(passages.map((p) => p.tone)).toEqual(["said", "soft", "said", "said", "said", "soft"]);
     expect(passages[1]!.did.map(didText)).toEqual(["Read the task and the memory page Login flow."]);
@@ -360,7 +360,7 @@ describe("a task's history, in passages", () => {
     });
     expect(heads(decided.passages).slice(-3)).toEqual([
       "Asked you to approve: Run the database migration.",
-      "Finished after 5 min. Cost $0.3812.",
+      "Finished after 5 min. Cost $0.39.",
       "You approved it.",
     ]);
   });
@@ -381,7 +381,7 @@ describe("a task's history, in passages", () => {
       "Ada worked for 2 min and failed. Exited with code 2.",
       "Ada started working.",
       "Second go.",
-      "Finished after 5 min. Cost $0.3812.",
+      "Finished after 5 min. Cost $0.39.",
     ]);
     expect(heads(passages[1]!.inside!)).toEqual(["Ada started working.", "First go.", "Finished after 6 min. Cost $0.21."]);
     expect(passages[1]!.inside![1]!.did.map(didText)).toEqual(["Changed a.rs."]);
@@ -404,7 +404,7 @@ describe("a task's history, in passages", () => {
       "Looking.",
       "You wrote: Check the logout too.",
       "Ada commented: Logout is fine.",
-      "Finished after 5 min. Cost $0.3812.",
+      "Finished after 5 min. Cost $0.39.",
     ]);
     // The call that wrote the comment adds nothing under the passage.
     expect(passages[2]!.did).toEqual([]);
@@ -484,7 +484,7 @@ describe("a task's history, in passages", () => {
       ],
     });
     expect(heads(passages).slice(1)).toEqual([
-      "Ada worked for 5 min and finished. Cost $0.3812.",
+      "Ada worked for 5 min and finished. Cost $0.39.",
       "Bo started working.",
       "Taking over.",
     ]);
@@ -538,7 +538,7 @@ describe("the lead: the one thing that matters now", () => {
     const { passages } = history({
       runs: [input(done, [text("Looking."), text(answer), finished("succeeded", { result_text: answer })])],
     });
-    expect(heads(passages).slice(1)).toEqual(["Ada started working.", "Looking.", "Finished after 5 min. Cost $0.3812."]);
+    expect(heads(passages).slice(1)).toEqual(["Ada started working.", "Looking.", "Finished after 5 min. Cost $0.39."]);
     // A last message that says something else stays, and the answer is the lead.
     const other = history({
       runs: [input({ ...RUN, result_text: "Done." }, [text("All 14 tests pass."), finished("succeeded")])],
