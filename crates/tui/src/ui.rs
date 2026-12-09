@@ -954,6 +954,13 @@ fn push_need_card(
             action_hint = "[a] Approve";
             let where_text = if let Some(ext) = &approval.external {
                 format!("Calls {} on {}. ", ext.tool, ext.connector_name)
+            } else if let Some(hire) = &approval.hire {
+                format!(
+                    "Wants to hire {}, {}, on {}. ",
+                    hire.name,
+                    hire.title,
+                    crate::team::adapter_label(hire.adapter)
+                )
             } else if let Some(task) = approval
                 .task_id
                 .as_ref()
@@ -2371,6 +2378,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -2390,6 +2398,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -3615,6 +3624,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 2,

@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 13] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -239,10 +239,22 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "set_my_instructions",
-        description: "Write your own instructions (and optionally update your title). Only allowed \
-                      during your introduction task.",
+        description: "Write your own instructions (and optionally update your title). Allowed \
+                      during your introduction task, and in any run when the owner lets you \
+                      change your own instructions.",
         properties: r#"{"instructions": {"type": "string"}, "title": {"type": "string"}}"#,
         required: &["instructions"],
+    },
+    Tool {
+        name: "hire_agent",
+        description: "Ask the owner to hire a new agent that reports to you. Nothing is made \
+                      until the owner approves; then it starts paused, and its introduction \
+                      waits for the owner to resume it. Give its name, its role (title), the \
+                      tool that runs it, optionally a model, its first instructions, and why \
+                      you need it. You do not need to stop: you are run again when the owner \
+                      decides.",
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        required: &["name", "title", "adapter", "instructions", "reason"],
     },
 ];
 
@@ -296,6 +308,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
+        "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -319,6 +332,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "task_create"
                 | "approval_request"
                 | "set_my_instructions"
+                | "hire_agent"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -407,6 +421,16 @@ struct ApprovalRequestArgs {
 }
 
 #[derive(Deserialize)]
+struct HireAgentArgs {
+    name: String,
+    title: String,
+    adapter: String,
+    model: Option<String>,
+    instructions: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
 struct SetMyInstructionsArgs {
     instructions: String,
     title: Option<String>,
@@ -461,6 +485,43 @@ impl Caller<'_> {
             )
             .map_err(|error| error.to_string())?;
         Ok(zerohead_engine::Engine::approval_wait_message(&approval))
+    }
+
+    /// Asks the owner to hire an agent that would report to the caller. Records an approval
+    /// and nothing else; the run carries on.
+    fn hire_agent(&self, args: HireAgentArgs) -> ToolOutcome {
+        let adapter = parse_enum(&args.adapter).ok_or_else(|| {
+            format!(
+                "unknown tool `{}`: use claude_code, codex, opencode, cursor or pi",
+                args.adapter
+            )
+        })?;
+        for text in [&args.name, &args.title, &args.instructions, &args.reason] {
+            if has_disallowed_control_chars(text) {
+                return Err(
+                    "the request must not contain control characters other than newline and tab"
+                        .into(),
+                );
+            }
+        }
+        let approval = self
+            .state
+            .engine
+            .request_hire(
+                &self.context.company_id,
+                zerohead_engine::HireAsk {
+                    agent_id: self.context.agent_id.clone(),
+                    run_id: self.context.run_id.clone(),
+                    name: args.name,
+                    title: args.title,
+                    adapter,
+                    model: args.model,
+                    instructions: args.instructions,
+                    reason: args.reason,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(zerohead_engine::Engine::hire_wait_message(&approval))
     }
 
     /// The caller and every agent below it in the tree.
@@ -740,14 +801,10 @@ impl Caller<'_> {
         }
     }
 
-    /// Sets `instructions` (and optionally `title`) on the calling agent only, and only while this
-    /// run is working on that agent's introduction task.
+    /// Sets `instructions` (and optionally `title`) on the calling agent only: in any run when
+    /// it may change its own instructions, otherwise only while this run is working on its
+    /// introduction task.
     fn set_my_instructions(&self, args: SetMyInstructionsArgs) -> ToolOutcome {
-        let Some(run_task_id) = &self.context.task_id else {
-            return Err(
-                "set_my_instructions can only be used during your introduction task".into(),
-            );
-        };
         if has_disallowed_control_chars(&args.instructions) {
             return Err(
                 "instructions must not contain control characters other than newline and tab"
@@ -789,7 +846,7 @@ impl Caller<'_> {
             .db
             .set_agent_instructions_from_tool(
                 &self.context.agent_id,
-                run_task_id,
+                self.context.task_id.as_ref(),
                 &self.context.run_id,
                 instructions,
                 title.as_deref(),
@@ -894,6 +951,7 @@ mod tests {
                 "approval_request",
                 "approval_run",
                 "set_my_instructions",
+                "hire_agent",
             ]
         );
         for tool in &tools {

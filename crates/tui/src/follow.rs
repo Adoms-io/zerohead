@@ -716,6 +716,7 @@ mod tests {
                 instructions_author: None,
                 instructions_updated_at: None,
                 independent: false,
+                can_edit_own_instructions: None,
                 archived_at: None,
                 deleted_at: None,
                 created_at: 1,
@@ -881,6 +882,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1,
             updated_at: 1,
         });
@@ -958,6 +960,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1,
             updated_at: 1,
         });
@@ -996,6 +999,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 1,
             updated_at: 1,
         });

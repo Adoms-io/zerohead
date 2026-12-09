@@ -45,6 +45,7 @@ export const queryKeys = {
   devices: () => ["devices"] as const,
   companies: () => ["companies"] as const,
   company: (companyId: CompanyId) => ["company", companyId] as const,
+  companySettings: (companyId: CompanyId) => ["company-settings", companyId] as const,
   projects: (companyId: CompanyId) => ["projects", companyId] as const,
   agents: (companyId: CompanyId) => ["agents", companyId] as const,
   /** The archive: archived agents that are not deleted yet (API level 9). */
@@ -276,6 +277,12 @@ export function applyEventToQueryCache(
         upsertIfLoaded(prev, company),
       );
       queryClient.setQueryData<Company>(queryKeys.company(company.id), company);
+      return;
+    }
+
+    case "company.settings_updated": {
+      queryClient.setQueryData(queryKeys.companySettings(companyId), frame.data.settings);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }
 

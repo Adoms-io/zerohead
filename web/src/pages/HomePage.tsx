@@ -47,6 +47,7 @@ import { utcMonthStart } from "../lib/governance";
 import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
+import { hireSummary } from "../lib/hiring";
 import { holdSentence } from "../lib/updates";
 import { errorWords, latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
@@ -204,7 +205,9 @@ export function HomePage() {
         const task = approval.task_id ? tasksById.get(approval.task_id) : undefined;
         const where = approval.external
           ? `Calls ${approval.external.tool} on ${approval.external.connector_name}. `
-          : task
+          : approval.hire
+            ? `${hireSummary(approval.hire)} `
+            : task
             ? `${taskLabel(task)}. `
             : "";
         return (

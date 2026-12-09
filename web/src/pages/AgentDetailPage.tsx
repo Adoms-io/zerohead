@@ -14,6 +14,7 @@ import {
   useKnownAgents,
   useMemoryProposals,
   useOpenRouterStatus,
+  useCompanySettings,
   useProjects,
   useReloadAgent,
   useRunAgentNow,
@@ -22,7 +23,13 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
+import {
+  hasArchive,
+  hasIndependentAgents,
+  hasOpenRouter,
+  hasOwnInstructions,
+  hasSeenMark,
+} from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
 import { AgentTasksCard } from "../components/agent/AgentTasksCard";
@@ -93,6 +100,7 @@ export function AgentDetailPage() {
   const reloadAgent = useReloadAgent();
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
+  const companySettings = useCompanySettings(activeCompanyId);
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
   const archiveAgent = useArchiveAgent();
@@ -428,6 +436,11 @@ export function AgentDetailPage() {
             }
             onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
             writtenBy={writtenByAgent}
+            ownInstructions={
+              hasOwnInstructions(connection.server)
+                ? { company: companySettings.data?.agents_edit_own_instructions }
+                : undefined
+            }
             noInstructions={
               introducing
                 ? `${agent.name} is reading ${memoryWords} and writing its instructions.`

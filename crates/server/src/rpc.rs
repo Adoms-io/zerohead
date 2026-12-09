@@ -139,6 +139,8 @@ pub(crate) fn dispatch(
         "companies.create" => call(raw, |p| companies_create(state, p)),
         "companies.get" => call(raw, |p| companies_get(state, p)),
         "companies.update" => call(raw, |p| companies_update(state, p)),
+        "companies.settings" => call(raw, |p| companies_settings(state, p)),
+        "companies.update_settings" => call(raw, |p| companies_update_settings(state, p)),
         "projects.list" => call(raw, |p| projects_list(state, p)),
         "projects.create" => call(raw, |p| projects_create(state, p)),
         "projects.update" => call(raw, |p| projects_update(state, p)),
@@ -312,6 +314,28 @@ fn companies_update(state: &AppState, p: CompaniesUpdateParams) -> Outcome<Compa
     Ok(CompanyResult { company })
 }
 
+fn companies_settings(
+    state: &AppState,
+    p: CompanySettingsParams,
+) -> Outcome<CompanySettingsResult> {
+    Ok(CompanySettingsResult {
+        settings: state.store.company(&p.company_id)?.company_settings()?,
+    })
+}
+
+/// The company's own settings are company data: a remote session changes them like any other.
+fn companies_update_settings(
+    state: &AppState,
+    p: CompanySettingsUpdateParams,
+) -> Outcome<CompanySettingsResult> {
+    let db = state.store.company(&p.company_id)?;
+    let settings = db.update_company_settings(p.agents_edit_own_instructions)?;
+    state
+        .engine
+        .publish(&p.company_id, Event::CompanySettingsUpdated { settings });
+    Ok(CompanySettingsResult { settings })
+}
+
 // Projects
 
 /// Agents run in a project's folder, so it must not depend on where the server was started.
@@ -362,7 +386,6 @@ fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<Project
 /// Maximum character length of an agent's title, enforced on both RPC and `set_my_instructions`.
 pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 200;
 
-const INTRO_TASK_TITLE: &str = "Get to know the company and write your instructions";
 /// The introduction of an agent that works on its own: it works for the owner, not a company.
 const INTRO_TASK_TITLE_ON_ITS_OWN: &str = "Get to know the owner and write your instructions";
 
@@ -375,22 +398,6 @@ fn check_agent_title(text: &str) -> Outcome<String> {
         .into());
     }
     Ok(title)
-}
-
-fn intro_task_description(title: &str) -> String {
-    format!(
-        "You have just joined this company as \"{title}\".\n\
-         \n\
-         1. Read company memory using memory_list, memory_search and memory_read to learn what the \
-         company is working on, its decisions, and its conventions.\n\
-         2. Work out how you should work here in your role.\n\
-         3. If anything is unclear, you may ask the owner a question with task_comment.\n\
-         4. Call set_my_instructions with clear, concise instructions for your future runs (and an \
-         updated title if helpful).\n\
-         5. Mark this task done with task_set_status.\n\
-         \n\
-         If company memory is empty, write sensible starting instructions for your role."
-    )
 }
 
 /// The introduction of an agent that works on its own (`plan/14` §3): its own memory, empty at
@@ -586,7 +593,10 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
                 intro_task_description_on_its_own(&title),
             )
         } else {
-            (INTRO_TASK_TITLE, intro_task_description(&title))
+            (
+                zerohead_engine::hiring::INTRO_TASK_TITLE,
+                zerohead_engine::hiring::intro_task_description(&title),
+            )
         };
         let (agent, task) = db.create_agent_with_introduction(new, intro_title, &description)?;
         state.engine.publish(
@@ -654,6 +664,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         agent.instructions = instructions;
         agent.instructions_author = Some(Actor::User);
         agent.instructions_updated_at = Some(now_ms());
+    }
+    if let Some(own) = p.can_edit_own_instructions {
+        agent.can_edit_own_instructions = own;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {

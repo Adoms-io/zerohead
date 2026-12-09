@@ -18,6 +18,9 @@ pub enum Event {
     CompanyCreated { company: Company },
     #[serde(rename = "company.updated")]
     CompanyUpdated { company: Company },
+    /// The company's own settings changed (`companies.update_settings`).
+    #[serde(rename = "company.settings_updated")]
+    CompanySettingsUpdated { settings: CompanySettings },
     #[serde(rename = "project.created")]
     ProjectCreated { project: Project },
     #[serde(rename = "project.updated")]

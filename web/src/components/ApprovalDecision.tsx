@@ -3,6 +3,7 @@ import { CheckCircle2, XCircle } from "lucide-react";
 import { useDecideApproval } from "../api/hooks";
 import type { Approval, ApprovalDecision as Decision, CompanyId } from "../api/types";
 import { describeDecideError } from "../lib/approvals";
+import { decidedWords } from "../lib/hiring";
 import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Card, Field, InlineAlert, Textarea } from "./ui";
 
@@ -47,7 +48,7 @@ export function ApprovalDecision({
     setError(null);
     const trimmed = reason.trim();
     try {
-      await decide.mutateAsync({
+      const saved = await decide.mutateAsync({
         company_id: companyId,
         approval_id: approval.id,
         decision: choice,
@@ -55,11 +56,7 @@ export function ApprovalDecision({
       });
       setReason("");
       setChoice(null);
-      onDecided(
-        `${choice === "approved" ? "Approved" : "Rejected"}. ${agentName} will run again once${
-          trimmed ? ", and is shown your reason" : ""
-        }.`,
-      );
+      onDecided(decidedWords(choice, saved, agentName, Boolean(trimmed)));
     } catch (err) {
       const described = describeDecideError(err);
       if (described.stale) {

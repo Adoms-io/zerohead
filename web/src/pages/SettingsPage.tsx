@@ -20,6 +20,7 @@ import { OpenRouterCard } from "../components/OpenRouterCard";
 import { ComposioCard } from "../components/ComposioCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { OtherComputersCard } from "../components/OtherComputersCard";
+import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
@@ -266,6 +267,8 @@ export function SettingsPage() {
       </Card>
 
       <AgentToolsSummary />
+
+      <OwnInstructionsCard />
 
       <ComposioCard />
 

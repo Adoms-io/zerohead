@@ -27,6 +27,9 @@ pub const ARCHIVE_API_LEVEL: u32 = 9;
 pub const ARCHIVE_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Agents that work on their own (`plan/14`): the switch is offered and sent from this level.
 pub const INDEPENDENT_API_LEVEL: u32 = 10;
+/// Hiring and own instructions (`plan/21`): `companies.settings` and an agent's
+/// `can_edit_own_instructions`, read from this level.
+pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 16;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -2468,6 +2471,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             independent: form
                 .can_independent
                 .then_some(form.independent && form.reports_to.is_none()),
+            can_edit_own_instructions: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2581,6 +2585,7 @@ fn pause_key(
                 heartbeat_interval_s: None,
                 instructions: None,
                 independent: None,
+                can_edit_own_instructions: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -2825,6 +2830,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1,

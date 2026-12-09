@@ -353,7 +353,9 @@ export function introductionUnderway(
 
 /** The agent's introduction task while it is still to do, for an agent with no instructions. */
 function openIntroduction(agent: Agent, tasks: readonly Task[]): Task | null {
-  if (agent.instructions || agent.archived_at != null || agent.deleted_at != null) return null;
+  // A first draft another agent wrote (a hire, `plan/21`) does not end the introduction.
+  const draft = agent.instructions_author?.startsWith("agent:") && agent.instructions_author !== `agent:${agent.id}`;
+  if ((agent.instructions && !draft) || agent.archived_at != null || agent.deleted_at != null) return null;
   const intro = tasks.find(
     (t) => t.assignee_agent_id === agent.id && t.created_by === "user" && t.created_at === agent.created_at,
   );

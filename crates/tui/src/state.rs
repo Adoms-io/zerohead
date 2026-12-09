@@ -278,6 +278,9 @@ pub struct CompanyData {
     pub connectors: Vec<zerohead_core::connectors::Connector>,
     /// One `triggers.list` at API level 12, for Home's held triggers. A failure leaves it empty.
     pub triggers: Vec<zerohead_core::triggers::Trigger>,
+    /// The company's "Agents can change their own instructions" (`companies.settings`, API level
+    /// 16). `None` below that level or when the call failed.
+    pub own_instructions_company: Option<bool>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -337,6 +340,7 @@ impl Default for CompanyData {
             run_logs: HashMap::new(),
             connectors: Vec::new(),
             triggers: Vec::new(),
+            own_instructions_company: None,
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -1771,7 +1775,7 @@ impl AppState {
             }
             ActionResult::DecideApproval(Ok(approval)) => {
                 let notice = match &self.dialog {
-                    Some(Dialog::Approve(d)) => Some(d.decided_message()),
+                    Some(Dialog::Approve(d)) => Some(d.decided_message(&approval)),
                     _ => None,
                 };
                 self.dialog = None;
@@ -4203,6 +4207,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -4248,6 +4253,7 @@ mod tests {
             decided_at: None,
             reason: None,
             external: None,
+            hire: None,
             created_at: 2_000,
             updated_at: 2_000,
         }

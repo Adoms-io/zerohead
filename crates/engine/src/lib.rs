@@ -8,6 +8,7 @@ mod approvals;
 mod archive;
 mod budgets;
 mod harness;
+pub mod hiring;
 pub mod memory;
 pub mod openrouter;
 mod prompt;
@@ -22,6 +23,7 @@ mod usage;
 pub use approvals::ApprovalAsk;
 pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
+pub use hiring::HireAsk;
 pub use triggers::{OWN_ACTION_WINDOW_MS, TriggerDelivery};
 pub use update::{UPDATING, UpdateHold};
 

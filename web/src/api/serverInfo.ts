@@ -163,6 +163,29 @@ export function hasHarnesses(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= HARNESS_API_LEVEL;
 }
 
+/**
+ * From this level agents may ask to hire agents (`hire_agent`, approvals of kind `hire_agent`
+ * carrying `hire`, `plan/21`). Below it the app shows such an approval as any other.
+ */
+export const HIRING_API_LEVEL = 16;
+
+/** Whether approvals may carry a hire. */
+export function hasHiring(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= HIRING_API_LEVEL;
+}
+
+/**
+ * From this level the computer has the company's settings (`companies.settings`,
+ * `companies.update_settings`, `company.settings_updated`) and `can_edit_own_instructions` on
+ * agents (`plan/21`). Below it the app calls none of them and shows neither switch.
+ */
+export const OWN_INSTRUCTIONS_API_LEVEL = 16;
+
+/** Whether agents can be let change their own instructions. */
+export function hasOwnInstructions(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= OWN_INSTRUCTIONS_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

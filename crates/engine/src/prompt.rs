@@ -192,6 +192,14 @@ fn approval_section(prompt: &mut String, approvals: &[Approval]) {
                 );
             }
         }
+        if let (ApprovalStatus::Approved, Some(hire)) = (approval.status, &approval.hire) {
+            let _ = writeln!(
+                prompt,
+                "The agent you asked to hire, quoted:\n> {}\nIt now reports to you. It is paused \
+                 until the owner resumes it, and then it starts by getting to know the company.",
+                one_line(&hire.name)
+            );
+        }
         match approval.reason.as_deref().map(str::trim) {
             Some(reason) if !reason.is_empty() => {
                 let _ = writeln!(prompt, "Reason: {reason}");
@@ -256,12 +264,15 @@ with approval_run and that ID, once.
 /// The tools and how to work. An agent that works on its own is told about its own memory and
 /// nothing about a team.
 fn how_to_work(prompt: &mut String, own: bool) {
-    let (create, memory) = if own {
-        ("create a task for yourself.", "your memory")
+    let (create, memory, hire) = if own {
+        ("create a task for yourself.", "your memory", "")
     } else {
         (
             "create a task for yourself or for someone who reports to you.",
             "company memory",
+            "- hire_agent: ask the owner to hire a new agent that reports to you, with its name, \
+role, tool, first instructions and why you need it. Nothing is made until the owner approves; \
+then it starts paused. Carry on with your work while you wait.\n",
         )
     };
     let _ = write!(
@@ -285,9 +296,9 @@ blockers cannot be set to done.
 current task. Stop and wait after you call it; you are run again when they decide.
 - approval_run: run a call to an outside tool that the owner approved, by the approval's ID \
 from these instructions.
-- set_my_instructions: write your own instructions (and optionally update your title). Only \
-allowed during your introduction task.
-
+- set_my_instructions: write your own instructions (and optionally update your title). Allowed \
+during your introduction task, and at any time when the owner lets you change them.
+{hire}
 Using {memory}:
 "
     );
@@ -337,6 +348,7 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            can_edit_own_instructions: None,
             archived_at: None,
             deleted_at: None,
             created_at: 0,
@@ -605,6 +617,7 @@ mod tests {
             decided_at: Some(1),
             reason: reason.map(str::to_owned),
             external: None,
+            hire: None,
             created_at: 0,
             updated_at: 1,
         }

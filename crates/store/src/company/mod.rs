@@ -16,15 +16,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Project,
-    ProjectId, RunId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str,
-    now_ms,
+    Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust,
+    CompanySettings, Project, ProjectId, RunId, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+    WakeReason, enum_str, now_ms,
 };
 
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
-pub use approvals::{ApprovalRequest, ExternalRequest};
+pub use approvals::{ApprovalRequest, ExternalRequest, HireDecision, HireLimits};
 pub use archive::{Archived, Deleted};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0011_agent_independent.sql"),
     include_str!("../../migrations/company/0012_composio.sql"),
     include_str!("../../migrations/company/0013_triggers.sql"),
+    include_str!("../../migrations/company/0014_hiring_own_instructions.sql"),
 ];
 
 pub struct CompanyDb {
@@ -186,100 +187,26 @@ impl CompanyDb {
         intro_title: &str,
         intro_description: &str,
     ) -> Result<(Agent, Task)> {
-        let agent_id = AgentId::new();
-        let task_id = TaskId::new();
-        let now = now_ms();
-        let (author, instr_updated_at) = if new.instructions.is_empty() {
-            (None, None)
-        } else {
-            (Some(Actor::User.to_string()), Some(now))
-        };
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
-                 heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 independent, created_at, updated_at, heartbeat_set_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
-            params![
-                agent_id.as_str(),
-                new.name,
-                new.title,
-                new.reports_to.as_ref().map(AgentId::as_str),
-                enum_str(&new.adapter),
-                new.adapter_config.to_string(),
-                enum_str(&new.trust),
-                new.heartbeat_interval_s,
-                new.instructions,
-                author,
-                instr_updated_at,
-                now,
-                new.independent,
-                enum_str(&new_status(new.paused)),
-            ],
-        )?;
-        tasks::insert_activity(
-            &tx,
-            &Actor::User,
-            "agent.created",
-            "agent",
-            agent_id.as_str(),
-            serde_json::json!({}),
-            now,
-        )?;
-        tx.execute(
-            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
-             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 NULL, ?7, NULL, ?8, ?9, ?9)",
-            params![
-                task_id.as_str(),
-                intro_title,
-                intro_description,
-                enum_str(&TaskStatus::Todo),
-                enum_str(&TaskKind::Work),
-                enum_str(&TaskPriority::Medium),
-                agent_id.as_str(),
-                Actor::User.to_string(),
-                now,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE agents SET intro_task_id = ?2 WHERE id = ?1",
-            params![agent_id.as_str(), task_id.as_str()],
-        )?;
-        tasks::insert_activity(
-            &tx,
-            &Actor::User,
-            "task.created",
-            "task",
-            task_id.as_str(),
-            serde_json::json!({"title": intro_title, "assignee_agent_id": agent_id}),
-            now,
-        )?;
-        tasks::insert_wakeup(&tx, &agent_id, Some(&task_id), WakeReason::Assignment, now)?;
-        let agent = tx
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [agent_id.as_str()],
-                agent_from_row,
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
-        let task = tasks::get_task(&tx, &task_id)?;
+        let made =
+            insert_agent_with_introduction(&tx, new, &Actor::User, intro_title, intro_description)?;
         tx.commit()?;
-        Ok((agent, task))
+        Ok(made)
     }
 
-    /// Sets `instructions` (and optionally `title`) on the calling agent only, and only when
-    /// `run_task_id` matches the agent's recorded `intro_task_id`. Records the `tool.set_my_instructions`
-    /// activity entry with the agent as actor in the same transaction.
+    /// Sets `instructions` (and optionally `title`) on the calling agent only, and records the
+    /// `tool.set_my_instructions` activity entry with the agent as actor in the same transaction.
     ///
-    /// Returns `Ok(None)` when the run is not about this agent's introduction task.
+    /// When the agent may change its own instructions (its `can_edit_own_instructions`, or the
+    /// company's setting when that is unset), any run of it may. Otherwise only a run on its
+    /// open introduction task may, and only while the owner has not written the instructions.
+    ///
+    /// Returns `Ok(None)` when this run may not change them.
     pub fn set_agent_instructions_from_tool(
         &self,
         agent_id: &AgentId,
-        run_task_id: &TaskId,
+        run_task_id: Option<&TaskId>,
         run_id: &RunId,
         instructions: &str,
         title: Option<&str>,
@@ -288,29 +215,40 @@ impl CompanyDb {
         let actor = Actor::Agent(agent_id.clone());
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (intro_task_id, author): (Option<String>, Option<String>) = tx
+        let (intro_task_id, author, own): (Option<String>, Option<String>, Option<i64>) = tx
             .query_row(
-                "SELECT intro_task_id, instructions_author FROM agents WHERE id = ?1",
+                "SELECT intro_task_id, instructions_author, can_edit_own_instructions
+                 FROM agents WHERE id = ?1 AND archived_at IS NULL AND deleted_at IS NULL",
                 [agent_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
-        if intro_task_id.as_deref() != Some(run_task_id.as_str()) {
-            return Ok(None);
-        }
-        // Once the owner has written the instructions they are the owner's: a later run on the
-        // introduction task (a comment wakes it) must not overwrite them. A closed task is over.
-        if author.is_some_and(|author| author != actor.to_string()) {
-            return Ok(None);
-        }
-        let open: bool = tx.query_row(
-            "SELECT status NOT IN ('done', 'cancelled') FROM tasks WHERE id = ?1",
-            [run_task_id.as_str()],
-            |row| row.get(0),
-        )?;
-        if !open {
-            return Ok(None);
+        let may_edit = match own {
+            Some(value) => value != 0,
+            None => company_settings(&tx)?.agents_edit_own_instructions,
+        };
+        if !may_edit {
+            let Some(run_task_id) = run_task_id else {
+                return Ok(None);
+            };
+            if intro_task_id.as_deref() != Some(run_task_id.as_str()) {
+                return Ok(None);
+            }
+            // Once the owner has written the instructions they are the owner's: a later run on
+            // the introduction task (a comment wakes it) must not overwrite them. A first draft
+            // by the agent that hired it is not the owner's. A closed task is over.
+            if author.is_some_and(|author| author == Actor::User.to_string()) {
+                return Ok(None);
+            }
+            let open: bool = tx.query_row(
+                "SELECT status NOT IN ('done', 'cancelled') FROM tasks WHERE id = ?1",
+                [run_task_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !open {
+                return Ok(None);
+            }
         }
         tx.execute(
             "UPDATE agents
@@ -349,6 +287,40 @@ impl CompanyDb {
         Ok(Some(agent))
     }
 
+    /// The company's own settings.
+    pub fn company_settings(&self) -> Result<CompanySettings> {
+        company_settings(&self.conn())
+    }
+
+    /// Changes the settings that are given, writes one activity row, and returns them all.
+    pub fn update_company_settings(
+        &self,
+        agents_edit_own_instructions: Option<bool>,
+    ) -> Result<CompanySettings> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE company_settings
+             SET agents_edit_own_instructions = COALESCE(?1, agents_edit_own_instructions),
+                 updated_at = ?2
+             WHERE id = 1",
+            params![agents_edit_own_instructions, now],
+        )?;
+        let settings = company_settings(&tx)?;
+        tasks::insert_activity(
+            &tx,
+            &Actor::User,
+            "company.settings_updated",
+            "company",
+            "settings",
+            serde_json::json!({"agents_edit_own_instructions": settings.agents_edit_own_instructions}),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(settings)
+    }
+
     /// Active and paused agents. Archived and deleted ones are left out: nothing schedules,
     /// lists or picks them (`list_archived_agents` has the archive).
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
@@ -378,7 +350,7 @@ impl CompanyDb {
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
                  adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
                  instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
-                 updated_at = ?13, independent = ?14,
+                 updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
                  heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
@@ -396,6 +368,7 @@ impl CompanyDb {
                 agent.instructions_updated_at,
                 now_ms(),
                 agent.independent,
+                agent.can_edit_own_instructions,
             ],
         )?;
         self.get_agent(&agent.id)
@@ -523,6 +496,110 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
+/// The body of [`CompanyDb::create_agent_with_introduction`], inside a transaction the caller
+/// commits: the agent, its introduction task, both activity rows and the task's one assignment
+/// wakeup. A paused agent's wakeup waits until the owner resumes it.
+pub(super) fn insert_agent_with_introduction(
+    conn: &Connection,
+    new: NewAgent,
+    instructions_author: &Actor,
+    intro_title: &str,
+    intro_description: &str,
+) -> Result<(Agent, Task)> {
+    let agent_id = AgentId::new();
+    let task_id = TaskId::new();
+    let now = now_ms();
+    let (author, instr_updated_at) = if new.instructions.is_empty() {
+        (None, None)
+    } else {
+        (Some(instructions_author.to_string()), Some(now))
+    };
+    conn.execute(
+        "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
+             heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
+             independent, created_at, updated_at, heartbeat_set_at, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
+        params![
+            agent_id.as_str(),
+            new.name,
+            new.title,
+            new.reports_to.as_ref().map(AgentId::as_str),
+            enum_str(&new.adapter),
+            new.adapter_config.to_string(),
+            enum_str(&new.trust),
+            new.heartbeat_interval_s,
+            new.instructions,
+            author,
+            instr_updated_at,
+            now,
+            new.independent,
+            enum_str(&new_status(new.paused)),
+        ],
+    )?;
+    tasks::insert_activity(
+        conn,
+        &Actor::User,
+        "agent.created",
+        "agent",
+        agent_id.as_str(),
+        serde_json::json!({}),
+        now,
+    )?;
+    conn.execute(
+        "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
+             NULL, ?7, NULL, ?8, ?9, ?9)",
+        params![
+            task_id.as_str(),
+            intro_title,
+            intro_description,
+            enum_str(&TaskStatus::Todo),
+            enum_str(&TaskKind::Work),
+            enum_str(&TaskPriority::Medium),
+            agent_id.as_str(),
+            Actor::User.to_string(),
+            now,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE agents SET intro_task_id = ?2 WHERE id = ?1",
+        params![agent_id.as_str(), task_id.as_str()],
+    )?;
+    tasks::insert_activity(
+        conn,
+        &Actor::User,
+        "task.created",
+        "task",
+        task_id.as_str(),
+        serde_json::json!({"title": intro_title, "assignee_agent_id": agent_id}),
+        now,
+    )?;
+    tasks::insert_wakeup(conn, &agent_id, Some(&task_id), WakeReason::Assignment, now)?;
+    let agent = conn
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [agent_id.as_str()],
+            agent_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
+    let task = tasks::get_task(conn, &task_id)?;
+    Ok((agent, task))
+}
+
+/// The company's settings as stored. The one row is made by the migration.
+pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
+    let edit: i64 = conn.query_row(
+        "SELECT agents_edit_own_instructions FROM company_settings WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(CompanySettings {
+        agents_edit_own_instructions: edit != 0,
+    })
+}
+
 pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
@@ -545,6 +622,9 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         instructions_author: get_opt_actor(row, "instructions_author")?,
         instructions_updated_at: row.get("instructions_updated_at")?,
         independent: row.get::<_, i64>("independent")? != 0,
+        can_edit_own_instructions: row
+            .get::<_, Option<i64>>("can_edit_own_instructions")?
+            .map(|value| value != 0),
         archived_at: row.get("archived_at")?,
         deleted_at: row.get("deleted_at")?,
         created_at: row.get("created_at")?,
@@ -648,7 +728,7 @@ pub(crate) mod tests {
             .unwrap();
         let run = RunId::from("run".to_owned());
         let write = |text: &str| {
-            db.set_agent_instructions_from_tool(&agent.id, &task.id, &run, text, None)
+            db.set_agent_instructions_from_tool(&agent.id, Some(&task.id), &run, text, None)
                 .unwrap()
         };
         assert!(

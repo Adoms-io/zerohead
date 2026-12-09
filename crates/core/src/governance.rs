@@ -12,6 +12,31 @@ pub const DEFAULT_RESERVATION_E7: i64 = 5_000_000;
 /// How many approvals one agent may leave waiting.
 pub const MAX_PENDING_APPROVALS: i64 = 5;
 
+/// The kind of an approval raised by the tool `hire_agent`. Only that tool raises it.
+pub const HIRE_AGENT_KIND: &str = "hire_agent";
+
+/// The agent an approval of kind `hire_agent` asks to hire. Nothing is created until the owner
+/// approves it; then the agent is made paused, reporting to the agent that asked, with an
+/// introduction that waits for the owner to resume it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HireRequest {
+    pub name: String,
+    pub title: String,
+    pub adapter: AdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    /// The first draft of the new agent's instructions.
+    pub instructions: String,
+    /// Why the agent that asked needs it.
+    pub reason: String,
+    /// The agent made when the owner approved. Left out until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -216,6 +241,10 @@ pub struct Approval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub external: Option<crate::connectors::ExternalAction>,
+    /// Set for an approval of kind `hire_agent`: the agent it asks to hire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hire: Option<HireRequest>,
     pub created_at: i64,
     pub updated_at: i64,
 }
