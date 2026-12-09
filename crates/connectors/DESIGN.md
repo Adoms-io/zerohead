@@ -12,8 +12,8 @@ listed again in the task report.
 **The gateway is the foundation, and the named services ride on it.** An owner registers an
 outside MCP server with a company. zerohead connects to it as a client, holds its
 credential, and offers its tools to the company's agents through zerohead's own tool
-endpoint (`/mcp`), under zerohead's rules. GitHub is a preset: a known server with a known
-credential and rules to start from. A preset adds no code path. Slack, Google Workspace and
+endpoint (`/mcp`), under zerohead's rules. A preset is a known server with a known credential and rules to
+start from, and adds no code path; none is left (§10). GitHub, Slack, Google Workspace and
 other apps that need an OAuth sign-in come through Composio instead (`plan/11`): a second
 connector kind, `composio`, beside `mcp`, whose tools run by Composio's direct execution under
 the same grants, approvals, call records, redaction and limits (`src/composio.rs`).
@@ -125,7 +125,7 @@ programs, so this is a real cost. The reasons:
 - Its credential travels in its environment, where any process of the same user can read it
   (`/proc/<pid>/environ`, `ps e`). That is a much shorter path to the credential than
   anything in the HTTP design.
-- The one preset (GitHub) is a remote server, and Composio toolkits are reached over HTTPS, so
+- Every preset was a remote server, and Composio toolkits are reached over HTTPS, so
   nothing named in the plan needs it.
 
 A local server can still be used today by running it behind a loopback HTTP bridge and
@@ -456,24 +456,16 @@ preset starts with is **`all_except` the read-only tools**, so anything not know
 read-only needs approval, including tools added later. A preset with no confirmed tool names
 starts with `always`.
 
-Nothing below was checked against a live service: this task may not contact one.
+None is left: `src/presets.json` is an empty list. A connector added from a preset keeps its
+rules, which are stored with it.
 
-### GitHub: works in this version
+### GitHub: retired as a preset
 
-| | |
-|---|---|
-| Server | `https://api.githubcopilot.com/mcp/`, GitHub's hosted server. Confirmed in `github/github-mcp-server`, `docs/remote-server.md` |
-| Credential | A personal access token as a bearer token. The README's configuration shows exactly this |
-| Recommended grant, no approval | `get_me`, `get_file_contents`, `get_commit`, `list_commits`, `list_branches`, `list_tags`, `get_tag`, `list_releases`, `get_latest_release`, `get_release_by_tag`, `search_code`, `search_commits`, `search_repositories`, `issue_read`, `list_issues`, `search_issues`, `list_issue_types`, `get_label`, `pull_request_read`, `list_pull_requests`, `search_pull_requests`, `search_users` |
-| Worth granting, each call approved | `add_issue_comment`, `issue_write`, `create_branch`, `create_or_update_file`, `push_files`, `create_pull_request`, `update_pull_request`, `pull_request_review_write` |
-| Not suggested | `merge_pull_request`, `delete_file`, `delete_repository`, `create_repository`, `fork_repository` and the rest. Grantable, and they need approval |
-| Useful extra headers | `X-MCP-Readonly`, `X-MCP-Toolsets`, `X-MCP-Tools`, `X-MCP-Lockdown`. Confirmed in the same document |
-
-All tool names above are from the README's tool list. Which are read-only is my reading of
-the names. **Unconfirmed:** which kinds of token the hosted server accepts and which scopes
-each tool needs; which protocol revision it speaks (the client handles both). The token's
-own permissions on GitHub are the outer limit of what any agent can do, so a fine-grained
-token limited to the company's repositories is the right start.
+GitHub was a preset for GitHub's hosted MCP server (`https://api.githubcopilot.com/mcp/`) with a
+personal access token. The owner removed it on 2026-12-09: GitHub comes through Composio like
+the other apps. A GitHub connector added before then keeps working, and its address and
+authentication still cannot be changed. A custom server can still point at GitHub's MCP
+server.
 
 ### Slack and Google Workspace: retired as presets
 
@@ -518,7 +510,7 @@ Connect Link, and their tools reach agents as a `composio` connector.
 | `Connector::new(ConnectorConfig, Option<Secret>)` | Checks everything in section 2. `ConnectorConfig` is the storable, non-secret part |
 | `Grant`, `GrantScope`, `ApprovalRule`, `AuthScheme` | Storable as JSON |
 | `SecretKey::load_or_create(path)`, `seal(key, &[company_id, connector_id], secret)`, `open` | Credentials at rest. `SecretKey::decode` and `encode` are for a server that keeps the key elsewhere |
-| `presets()` and `Preset::connector(server, id)` | The presets (GitHub; Slack and Google Workspace were retired for Composio), and the connector each of their servers becomes |
+| `presets()` and `Preset::connector(server, id)` | The presets (none left: Slack, Google Workspace and GitHub were retired for Composio), and the connector each of their servers becomes |
 | `is_connector_tool(name)`, `TOOL_PREFIX` | Routing at the tool endpoint |
 | `ExposedTool::to_mcp()`, `CallOutcome::for_agent()` | The exact JSON and text for the endpoint's answers |
 | `arguments_digest(&Value)` | Matching a repeated call to an approval. `null` and `{}` give one digest |

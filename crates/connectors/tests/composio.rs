@@ -393,10 +393,8 @@ async fn composio_gateway_enforces_grants_approvals_pinned_versions_and_redactio
 }
 
 #[test]
-fn slack_and_google_workspace_presets_are_retired_and_github_stays() {
-    let list = presets();
-    let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["github"]);
+fn every_mcp_preset_is_retired_in_favour_of_composio() {
+    assert!(presets().is_empty());
 }
 
 #[tokio::test]
