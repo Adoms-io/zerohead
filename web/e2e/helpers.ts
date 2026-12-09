@@ -115,6 +115,15 @@ export async function openSection(page: Page, isPhone: boolean, name: string): P
     await nav.getByRole("link", { name: new RegExp(`^${label}`) }).click();
     return;
   }
+  if (label === "Runs") {
+    // Runs is in no menu (a run is reached from its task or its agent); its list still answers
+    // its address. The router follows it without reloading the page.
+    await page.evaluate(() => {
+      window.history.pushState({}, "", "/runs");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    return;
+  }
   await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
   await page.getByRole("menuitem", { name: label, exact: true }).click();
 }

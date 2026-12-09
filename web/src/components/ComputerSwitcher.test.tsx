@@ -769,7 +769,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
 
   it.each([
     ["/agents/ag-1", "/agents"],
-    ["/runs/run-1", "/runs"],
+    ["/runs/run-1", "/tasks"],
     ["/memory/page/readme.md", "/memory"],
     ["/approvals/ap-1", "/approvals"],
     ["/connectors/conn-1", "/connectors"],

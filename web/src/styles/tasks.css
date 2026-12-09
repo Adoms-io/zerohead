@@ -711,3 +711,47 @@ details[open] > summary > .fold-icon {
     align-items: center;
   }
 }
+
+/* The Tasks list in sections (waiting on you, each agent, nobody's). An agent's heading is its
+   face and name, a link to its page, tall enough to press on a phone. */
+.task-group > .label {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 14px 0 0;
+}
+.task-group > .label .who {
+  min-height: 44px;
+  font-weight: 500;
+}
+.task-group > .label .who:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* By agent or All together: two of the filters' pills, the chosen one filled. */
+.grouping {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.grouping .filter {
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.grouping .filter:hover {
+  background: var(--hover);
+}
+.grouping .filter[aria-pressed="true"] {
+  background: var(--current);
+  color: var(--text);
+  font-weight: 600;
+}
+@media (max-width: 599.98px) {
+  .grouping .filter {
+    height: 44px;
+  }
+}
