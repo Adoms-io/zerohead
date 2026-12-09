@@ -203,6 +203,7 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "approval_run",
             "set_my_instructions",
             "hire_agent",
+            "move_to_team",
         ]
     );
     assert_eq!(
