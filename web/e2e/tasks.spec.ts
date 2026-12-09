@@ -176,9 +176,19 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("link", { name: /^Open/ })).toBeVisible();
       await shoot(page, size, "tasks-open");
 
-      // Keyboard: the filters, More filters, then each row, in order, each with a focus ring.
+      // Sections: what waits on you across agents, then each agent's, then nobody's.
+      await expect(main(page).getByRole("heading", { level: 2 })).toHaveText(["Waiting on you", /Ada$/, "Unassigned"]);
+      await expect(main(page).getByRole("heading", { level: 2, name: "Ada" }).getByRole("link")).toHaveAttribute(
+        "href",
+        `/agents/${ada}`,
+      );
+      // Under its agent's heading a row does not name the agent again.
+      await expect(row(page, "Write the December changelog")).not.toContainText("Nobody yet");
+
+      // Keyboard: the filters, More filters, then each section's rows, an agent's name before its
+      // rows, in order, each with a focus ring.
       await main(page).getByRole("link", { name: /^Open/ }).focus();
-      const walk = await tabThrough(page, 8);
+      const walk = await tabThrough(page, 9);
       expect(walk.map((o) => o.name.replace(/\s*\d+$/, ""))).toEqual([
         "Waiting on you",
         "Finished",
@@ -186,6 +196,7 @@ for (const size of SIZES) {
         "More filters",
         expect.stringContaining("Migrate the database"),
         expect.stringContaining("Answer the refund question"),
+        "Ada",
         expect.stringContaining("Fix the login redirect"),
         expect.stringContaining("Write the December changelog"),
       ]);
@@ -268,8 +279,36 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("button", { name: "Stop" })).toBeVisible();
       await shoot(page, size, "run-running");
 
-      // ---- Runs: every row a link that says its run ----
-      await main(page).locator(".crumb").getByRole("link", { name: "Runs" }).click();
+      // The run says where it lives: Tasks, its task, then when; the task link goes back to it.
+      const crumb = main(page).locator(".crumb");
+      await expect(crumb).toHaveText(/^Tasks \/ \d+ \/ \d+ \w+, \d\d:\d\d$/);
+      await expect(crumb.getByRole("link", { name: "Tasks", exact: true })).toHaveAttribute("href", "/tasks");
+      await expect(crumb.getByRole("link").nth(1)).toHaveAttribute("href", /^\/tasks\/[^/]+$/);
+
+      // ---- One agent: its tasks above its runs ----
+      await main(page).locator(".meta-row").getByRole("link", { name: "Ada" }).click();
+      await expect(page.getByRole("heading", { level: 1, name: "Ada" })).toBeVisible();
+      const itsTasks = main(page).getByRole("list", { name: "Its tasks" });
+      await expect(itsTasks.getByRole("link", { name: /Fix the login redirect/ })).toContainText("Running");
+      await expect(itsTasks).not.toContainText("Ada.");
+      const recentRuns = main(page).getByRole("list", { name: "Recent runs" });
+      await expect(recentRuns).toBeVisible();
+      expect(
+        await itsTasks.evaluate(
+          (list, runs) => Boolean(list.compareDocumentPosition(runs!) & Node.DOCUMENT_POSITION_FOLLOWING),
+          await recentRuns.elementHandle(),
+        ),
+      ).toBe(true);
+      await shoot(page, size, "agent-its-tasks");
+
+      // Runs is in no menu now.
+      await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
+      await expect(page.getByRole("menuitem", { name: "Projects", exact: true })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Runs", exact: true })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+
+      // ---- Runs: still there by its address; every row a link that says its run ----
+      await page.goto(`${server.baseUrl}/runs`);
       await expect(page.getByRole("navigation", { name: "Show runs" })).toBeVisible();
       const going = main(page).locator("a.task-row", { hasText: "Ada on Fix the login redirect" });
       await expect(going.locator(".task-state")).toContainText(/^Running, /);

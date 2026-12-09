@@ -393,8 +393,9 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.locator('main a[href^="/agents/"]').filter({ hasText: "Ada" }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
+      // Its tasks lead the page, above its runs.
+      await expect(page.getByRole("list", { name: "Its tasks" }).getByRole("listitem")).toHaveCount(1);
       await page.getByText("Details", { exact: true }).click();
-      await expect(page.getByText("Assigned tasks (1)")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-detail`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-light.png`);
 
