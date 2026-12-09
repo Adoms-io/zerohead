@@ -405,3 +405,17 @@ export async function openNewTaskForm(page: Page, title = ""): Promise<void> {
   await box.press("Enter");
   await expect(page.getByRole("dialog", { name: "New task" })).toBeVisible();
 }
+
+/**
+ * Opens an agent's "Instructions and settings" fold on every page of this context, for specs
+ * that work on the lines inside it. `team.spec.ts` opens it by hand.
+ */
+export async function keepAgentSettingsOpen(context: import("@playwright/test").BrowserContext) {
+  await context.addInitScript(() => {
+    try {
+      window.localStorage.setItem("zerohead.agent_settings_open", "1");
+    } catch {
+      /* no storage: the fold stays closed */
+    }
+  });
+}

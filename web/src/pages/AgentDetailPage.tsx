@@ -60,6 +60,28 @@ import { agentMemoryBase } from "../lib/memoryScope";
  * Every other control of the old page (assigned tasks, direct reports, connectors) is under
  * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
  */
+/** Whether the instructions and settings were left open, in this browser. */
+const SETTINGS_OPEN_KEY = "zerohead.agent_settings_open";
+
+function settingsWereOpen(): boolean {
+  try {
+    return localStorage.getItem(SETTINGS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function rememberSettingsOpen(open: boolean) {
+  try {
+    localStorage.setItem(SETTINGS_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // A browser that keeps nothing just starts closed next time.
+  }
+}
+
+/** Runs drawn at the top of the page; the rest are on Runs, filtered to this agent. */
+const RUNS_SHOWN = 5;
+
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
@@ -104,6 +126,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -414,63 +437,7 @@ export function AgentDetailPage() {
             </ul>
           ) : null}
 
-          <AgentLines
-            agent={agent}
-            agents={agents}
-            manager={manager}
-            readOnly={retired}
-            canWorkOnItsOwn={hasIndependentAgents(connection.server)}
-            openRouter={
-              hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
-            }
-            onUpdate={(patch) =>
-              updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
-            }
-            onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
-            writtenBy={writtenByAgent}
-            noInstructions={
-              introducing
-                ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
-                : `No instructions yet. ${agent.name} works from the task and from ${memoryWords} alone.`
-            }
-            budget={
-              budget ? (
-                <>
-                  {spend ?? ""}{" "}
-                  <span className="line-quiet">
-                    {budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}
-                  </span>
-                </>
-              ) : agent.independent ? (
-                <>
-                  None of its own yet, so only the company's budget caps it{" "}
-                  <Link to="/budgets">Give it a budget</Link>
-                </>
-              ) : (
-                <>
-                  No budget of its own <Link to="/budgets">Open budgets</Link>
-                </>
-              )
-            }
-          />
-
-          {!deleted && (agent.independent || hasOwnMemory) ? (
-            <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
-              <h2 className="label" id="agent-memory-title">
-                Memory
-              </h2>
-              <OwnMemory
-                agentName={agent.name}
-                independent={Boolean(agent.independent)}
-                archived={archived}
-                base={agentMemoryBase(agent.id)}
-                pages={ownPagesQuery.data ?? null}
-                waiting={archived ? 0 : (ownProposalsQuery.data?.length ?? 0)}
-                loading={ownPagesQuery.isLoading}
-              />
-            </section>
-          ) : null}
-
+          {/* What it did comes first: the owner opens an agent to see its work. */}
           <section aria-labelledby="agent-runs-title">
             <h2 className="label" id="agent-runs-title">
               Recent runs
@@ -481,7 +448,7 @@ export function AgentDetailPage() {
               <p className="home-note">{agent.name} has not run yet.</p>
             ) : (
               <ul className="task-list agent-runs" aria-label="Recent runs">
-                {runs.map((run) => {
+                {runs.slice(0, RUNS_SHOWN).map((run) => {
                   const task = run.task_id ? tasksById.get(run.task_id) : null;
                   const stateOf = runStateWords(run, now, seenMark);
                   const cost = formatCostE7(run.cost_e7) ?? (run.estimated_cost_e7 ? `${formatCostE7(run.estimated_cost_e7)} (estimate)` : null);
@@ -522,7 +489,84 @@ export function AgentDetailPage() {
                 })}
               </ul>
             )}
+            {runs.length > RUNS_SHOWN ? (
+              <p className="home-note">
+                <Link to={`/runs?agent=${agent.id}`} className="inline-link">
+                  All its runs
+                </Link>
+              </p>
+            ) : null}
           </section>
+
+          {/* Its instructions and settings wait under one toggle; the page leads with its work.
+              Whether it is open is remembered in this browser only. */}
+          <details
+            className="task-details agent-fold"
+            open={settingsOpen}
+            onToggle={(e) => {
+              const open = e.currentTarget.open;
+              setSettingsOpen(open);
+              rememberSettingsOpen(open);
+            }}
+          >
+            <summary>Instructions and settings</summary>
+            <AgentLines
+              agent={agent}
+              agents={agents}
+              manager={manager}
+              readOnly={retired}
+              canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+              openRouter={
+                hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
+              }
+              onUpdate={(patch) =>
+                updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
+              }
+              onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
+              writtenBy={writtenByAgent}
+              noInstructions={
+                introducing
+                  ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
+                  : `No instructions yet. ${agent.name} works from the task and from ${memoryWords} alone.`
+              }
+              budget={
+                budget ? (
+                  <>
+                    {spend ?? ""}{" "}
+                    <span className="line-quiet">
+                      {budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}
+                    </span>
+                  </>
+                ) : agent.independent ? (
+                  <>
+                    None of its own yet, so only the company's budget caps it{" "}
+                    <Link to="/budgets">Give it a budget</Link>
+                  </>
+                ) : (
+                  <>
+                    No budget of its own <Link to="/budgets">Open budgets</Link>
+                  </>
+                )
+              }
+            />
+          </details>
+
+          {!deleted && (agent.independent || hasOwnMemory) ? (
+            <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
+              <h2 className="label" id="agent-memory-title">
+                Memory
+              </h2>
+              <OwnMemory
+                agentName={agent.name}
+                independent={Boolean(agent.independent)}
+                archived={archived}
+                base={agentMemoryBase(agent.id)}
+                pages={ownPagesQuery.data ?? null}
+                waiting={archived ? 0 : (ownProposalsQuery.data?.length ?? 0)}
+                loading={ownPagesQuery.isLoading}
+              />
+            </section>
+          ) : null}
 
           <details className="task-details">
             <summary>Details</summary>
