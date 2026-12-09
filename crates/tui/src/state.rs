@@ -3568,6 +3568,11 @@ impl AppState {
                 pages: &self.company_data.memory_pages,
                 proposals: &self.company_data.proposals,
                 agents: &self.company_data.agents,
+                teams: if self.api_level >= crate::teams::TEAM_MEMORY_API_LEVEL {
+                    &self.company_data.teams
+                } else {
+                    &[]
+                },
             };
             crate::memory::on_key(&mut self.memory, key, &view)?
         };

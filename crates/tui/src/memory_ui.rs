@@ -1017,7 +1017,7 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
             palette,
         ));
         head.push(picker_value(
-            ed.folder_label(),
+            &ed.folder_label(),
             ed.focus == EditorFocus::Folder,
             palette,
         ));
@@ -1029,7 +1029,7 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
         let saved_as = if ed.file_name.trim().is_empty() {
             None
         } else {
-            normalize_new_memory_path(ed.folder_id(), &ed.file_name).ok()
+            normalize_new_memory_path(&ed.folder_id(), &ed.file_name).ok()
         };
         head.push(input_value(
             &fit(&clean(&ed.file_name), width.saturating_sub(3)),
@@ -1039,7 +1039,10 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
         ));
         if let Some(path) = saved_as {
             head.push(muted_line(
-                fit(&format!("  Will be saved as {}", clean(&path)), width),
+                fit(
+                    &format!("  Will be saved as {}", clean(&ed.path_words(&path))),
+                    width,
+                ),
                 palette,
             ));
         }
