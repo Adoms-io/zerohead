@@ -5631,6 +5631,7 @@ mod tests {
             event: Event::CompanySettingsUpdated {
                 settings: zerohead_core::model::CompanySettings {
                     agents_edit_own_instructions: true,
+                    ..Default::default()
                 },
             },
         });
@@ -5642,6 +5643,7 @@ mod tests {
             event: Event::CompanySettingsUpdated {
                 settings: zerohead_core::model::CompanySettings {
                     agents_edit_own_instructions: false,
+                    ..Default::default()
                 },
             },
         });

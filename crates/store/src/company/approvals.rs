@@ -4,9 +4,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zerohead_core::{
     ActivityId, Actor, Agent, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
-    DELETE_AGENT_KIND, DeleteRequest, EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HIRE_AGENT_KIND,
-    HireRequest, MAX_PENDING_APPROVALS, RunId, Task, TaskId, WakeReason, enum_str, now_ms,
-    parse_enum,
+    DELETE_AGENT_KIND, DeleteRequest, EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HireRequest,
+    MAX_PENDING_APPROVALS, RunId, Task, TaskId, WakeReason, enum_str, now_ms, parse_enum,
 };
 
 use super::archive::{Archived, Deleted, archive_in, delete_in, name_or_id};
@@ -43,23 +42,10 @@ pub struct ExternalRequest {
     pub arguments_summary: String,
 }
 
-/// The limits on asking to hire (`plan/21`). The engine owns the numbers.
-pub struct HireLimits {
-    /// Live agents plus hires waiting for the owner, in the whole company.
-    pub max_live_agents: i64,
-    /// Hires one agent may leave waiting.
-    pub max_pending_per_agent: i64,
-    /// Hires one agent may ask for since `day_start`.
-    pub max_per_day: i64,
-    /// The start of the current day (Unix ms, UTC).
-    pub day_start: i64,
-}
-
 /// What deciding an approval of kind `hire_agent` needs from the engine.
 pub struct HireDecision<'a> {
     /// Why the new agent's tool cannot run agents now, when it cannot.
     pub harness_block: Option<String>,
-    pub max_live_agents: i64,
     pub intro_title: &'a str,
     pub intro_description: &'a str,
 }
@@ -136,18 +122,46 @@ fn hirer_refusal(conn: &rusqlite::Connection, agent_id: &AgentId) -> Result<Opti
     })
 }
 
-fn live_agents(conn: &rusqlite::Connection) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn company_full(max: i64) -> String {
-    format!(
-        "The company has {max} agents, the most it can have, counting hires that wait for the \
-         owner."
+/// Makes a hired agent inside the caller's transaction: it reports to `asker`, never more
+/// trusted with memory than the asker, with the asker as the author of its first instructions
+/// and its introduction task (whose wakeup waits while it is `paused`).
+fn insert_hire(
+    tx: &rusqlite::Connection,
+    asker: &AgentId,
+    request: &HireRequest,
+    intro_title: &str,
+    intro_description: &str,
+    paused: bool,
+) -> Result<(Agent, Task)> {
+    let adapter_config = match &request.model {
+        Some(model) => serde_json::json!({"model": model}),
+        None => serde_json::json!({}),
+    };
+    let trust = tx
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [asker.as_str()],
+            super::agent_from_row,
+        )?
+        .trust;
+    let new = NewAgent {
+        name: request.name.clone(),
+        title: request.title.clone(),
+        reports_to: Some(asker.clone()),
+        adapter: request.adapter,
+        adapter_config,
+        trust,
+        heartbeat_interval_s: None,
+        instructions: request.instructions.clone(),
+        independent: false,
+        paused,
+    };
+    super::insert_agent_with_introduction(
+        tx,
+        new,
+        &Actor::Agent(asker.clone()),
+        intro_title,
+        intro_description,
     )
 }
 
@@ -158,18 +172,45 @@ impl CompanyDb {
         Ok(self.insert_approval(request, None, None)?.0)
     }
 
-    /// Records an approval of kind `hire_agent` carrying the agent to hire, after the limits of
-    /// `plan/21`, in one transaction: the asker may hire, the company is under its cap counting
-    /// hires that wait, the asker has fewer than `max_pending_per_agent` waiting and asked for
-    /// fewer than `max_per_day` since `day_start`. A refusal is a `Conflict` in plain words and
-    /// records nothing. The engine records it with no task, so no task is blocked by it.
-    pub fn request_hire(
+    /// Hires at once, when the company lets agents hire without the owner's approval, in one
+    /// transaction: the setting is on, the asker may hire, and the agent is made active with its
+    /// introduction task, whose wakeup starts its first run. `None` when the setting is off, and
+    /// nothing is made: the hire is then asked of the owner.
+    pub fn hire_at_once(
         &self,
-        request: &ApprovalRequest,
+        asker: &AgentId,
         hire: &HireRequest,
-        limits: &HireLimits,
-    ) -> Result<Approval> {
-        Ok(self.insert_approval(request, None, Some((hire, limits)))?.0)
+        intro_title: &str,
+        intro_description: &str,
+    ) -> Result<Option<(Agent, Task)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !super::company_settings(&tx)?.agents_hire_without_approval {
+            return Ok(None);
+        }
+        if let Some(refusal) = hirer_refusal(&tx, asker)? {
+            return Err(StoreError::Conflict(refusal));
+        }
+        let made = insert_hire(&tx, asker, hire, intro_title, intro_description, false)?;
+        super::tasks::insert_activity(
+            &tx,
+            &Actor::Agent(asker.clone()),
+            "agent.hired",
+            "agent",
+            made.0.id.as_str(),
+            serde_json::json!({"without_approval": true}),
+            now_ms(),
+        )?;
+        tx.commit()?;
+        Ok(Some(made))
+    }
+
+    /// Records an approval of kind `hire_agent` carrying the agent to hire, in one transaction
+    /// that checks the asker may hire (`plan/21`; the owner removed the caps on 2026-12-10, since
+    /// every hire waits for the owner). A refusal is a `Conflict` in plain words and records
+    /// nothing. The engine records it with no task, so no task is blocked by it.
+    pub fn request_hire(&self, request: &ApprovalRequest, hire: &HireRequest) -> Result<Approval> {
+        Ok(self.insert_approval(request, None, Some(hire))?.0)
     }
 
     /// Records an approval of kind `delete_agent` (`plan/23`) for `target`, in one transaction:
@@ -203,7 +244,7 @@ impl CompanyDb {
         &self,
         request: &ApprovalRequest,
         external: Option<&ExternalRequest>,
-        hire: Option<(&HireRequest, &HireLimits)>,
+        hire: Option<&HireRequest>,
     ) -> Result<(Approval, bool)> {
         self.insert_approval_with(request, external, hire, None)
     }
@@ -212,7 +253,7 @@ impl CompanyDb {
         &self,
         request: &ApprovalRequest,
         external: Option<&ExternalRequest>,
-        hire: Option<(&HireRequest, &HireLimits)>,
+        hire: Option<&HireRequest>,
         delete: Option<(&AgentId, i64)>,
     ) -> Result<(Approval, bool)> {
         let now = now_ms();
@@ -239,42 +280,10 @@ impl CompanyDb {
                 return Ok((existing, false));
             }
         }
-        if let Some((_, limits)) = hire {
-            if let Some(refusal) = hirer_refusal(&tx, &request.agent_id)? {
-                return Err(StoreError::Conflict(refusal));
-            }
-            let pending_hires: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM approvals WHERE kind = ?1 AND status = 'pending'",
-                [HIRE_AGENT_KIND],
-                |row| row.get(0),
-            )?;
-            if live_agents(&tx)? + pending_hires >= limits.max_live_agents {
-                return Err(StoreError::Conflict(company_full(limits.max_live_agents)));
-            }
-            let mine: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM approvals
-                 WHERE kind = ?1 AND agent_id = ?2 AND status = 'pending'",
-                params![HIRE_AGENT_KIND, request.agent_id.as_str()],
-                |row| row.get(0),
-            )?;
-            if mine >= limits.max_pending_per_agent {
-                return Err(StoreError::Conflict(format!(
-                    "You already have {mine} hires waiting for the owner. Wait for the owner to \
-                     decide them."
-                )));
-            }
-            let today: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM approvals
-                 WHERE kind = ?1 AND agent_id = ?2 AND created_at >= ?3",
-                params![HIRE_AGENT_KIND, request.agent_id.as_str(), limits.day_start],
-                |row| row.get(0),
-            )?;
-            if today >= limits.max_per_day {
-                return Err(StoreError::Conflict(format!(
-                    "You have asked to hire {today} agents today, the most in one day. Ask \
-                     again tomorrow."
-                )));
-            }
+        if hire.is_some()
+            && let Some(refusal) = hirer_refusal(&tx, &request.agent_id)?
+        {
+            return Err(StoreError::Conflict(refusal));
         }
         let mut delete_json = None;
         if let Some((target, max_pending)) = delete {
@@ -361,7 +370,7 @@ impl CompanyDb {
             .transpose()
             .map_err(|error| StoreError::Conflict(error.to_string()))?;
         let hire_json = hire
-            .map(|(hire, _)| serde_json::to_string(hire))
+            .map(serde_json::to_string)
             .transpose()
             .map_err(|error| StoreError::Conflict(error.to_string()))?;
         tx.execute(
@@ -572,11 +581,7 @@ impl CompanyDb {
             };
             let refusal = match hirer_refusal(&tx, &current.agent_id)? {
                 Some(refusal) => Some(refusal),
-                None if rules.harness_block.is_some() => rules.harness_block.clone(),
-                None if live_agents(&tx)? >= rules.max_live_agents => {
-                    Some(company_full(rules.max_live_agents))
-                }
-                None => None,
+                None => rules.harness_block.clone(),
             };
             match refusal {
                 Some(words) => {
@@ -591,35 +596,13 @@ impl CompanyDb {
                     });
                 }
                 None => {
-                    let adapter_config = match &request.model {
-                        Some(model) => serde_json::json!({"model": model}),
-                        None => serde_json::json!({}),
-                    };
-                    let new = NewAgent {
-                        name: request.name.clone(),
-                        title: request.title.clone(),
-                        reports_to: Some(current.agent_id.clone()),
-                        adapter: request.adapter,
-                        adapter_config,
-                        // Never more trusted with memory than the agent that hired it.
-                        trust: tx
-                            .query_row(
-                                "SELECT * FROM agents WHERE id = ?1",
-                                [current.agent_id.as_str()],
-                                super::agent_from_row,
-                            )?
-                            .trust,
-                        heartbeat_interval_s: None,
-                        instructions: request.instructions.clone(),
-                        independent: false,
-                        paused: true,
-                    };
-                    let (agent, task) = super::insert_agent_with_introduction(
+                    let (agent, task) = insert_hire(
                         &tx,
-                        new,
-                        &Actor::Agent(current.agent_id.clone()),
+                        &current.agent_id,
+                        request,
                         rules.intro_title,
                         rules.intro_description,
+                        true,
                     )?;
                     let mut stored = request.clone();
                     stored.agent_id = Some(agent.id.clone());

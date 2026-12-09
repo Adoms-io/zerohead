@@ -8,4 +8,10 @@ export type CompanySettings = {
  * Agents may change their own instructions in any run, not only during their
  * introduction. Off by default; an agent's own `can_edit_own_instructions` wins.
  */
-agents_edit_own_instructions: boolean, };
+agents_edit_own_instructions: boolean, 
+/**
+ * Agents hire with `hire_agent` at once, without the owner's approval: the agent is made
+ * active and its introduction runs. Off by default (API level 25; an older computer leaves
+ * it out, which reads as off).
+ */
+agents_hire_without_approval: boolean, };

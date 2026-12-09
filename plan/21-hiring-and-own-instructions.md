@@ -2,7 +2,7 @@
 
 An agent can ask to hire another agent, and the owner decides. An agent can be allowed to change its own instructions after its introduction.
 
-> **Status (2026-12-09): built** on branch `feature/110-hiring` (build 110). API level 18 and company migration `0015_hiring_own_instructions.sql`, renumbered at the merge with routines (level 17, `0014_routines.sql`). §6 lists what was decided while building.
+> **Status (2026-12-09): built** on branch `feature/110-hiring` (build 110). API level 18 and company migration `0015_hiring_own_instructions.sql`, renumbered at the merge with routines (level 17, `0014_routines.sql`). §6 lists what was decided while building. On 2026-12-10 the owner removed the caps on hiring (25 agents, 3 waiting, 5 a day): every hire waits for the owner's approval, which is the limit (`an_agent_may_ask_for_any_number_of_hires`), and added the company setting `agents_hire_without_approval` (API level 25): with it on, a hire is made at once, active, with no approval (`with_the_setting_on_a_hire_is_made_at_once_active_and_its_introduction_runs`, Settings → Hiring). The prompt tells agents to hire only when the work needs it.
 
 ## 1. Hiring
 
@@ -24,11 +24,8 @@ Each is refused in plain words when the agent asks, and no approval is recorded:
 |---|---|---|
 | The agent that asks is archived, deleted or works on its own | "Sol works on its own, so it has no team to hire into." | `an_agent_on_its_own_cannot_hire`, `archiving_the_asker_retires_its_hire_so_approving_makes_nothing` |
 | The tool is not a connected agent tool | "Codex is not a connected agent tool, so no agent can run on it. Choose one of: Claude Code." | `a_hire_must_name_a_connected_agent_tool` |
-| The company has 25 live agents, counting hires that wait | "The company has 25 agents, the most it can have, counting hires that wait for the owner." | `a_company_holds_at_most_25_agents_counting_hires_that_wait` |
-| The agent has 3 hires waiting | "You already have 3 hires waiting for the owner. …" | `an_agent_may_leave_three_hires_waiting_and_ask_for_five_a_day` |
-| The agent asked for 5 hires today (UTC day) | "You have asked to hire 5 agents today, the most in one day. …" | `an_agent_may_leave_three_hires_waiting_and_ask_for_five_a_day` |
 
-On **Approve** the computer checks again that the agent that asked is still live and not on its own, that the tool is still connected, and that the company is below 25 live agents. When a check fails, the approval is answered as rejected with the reason "Not hired: <words>" (followed by "The owner's reason: …" when the owner gave one, so the agent sees both), nothing is made, and the agent that asked is still woken once (`approving_checks_again_that_the_tool_is_connected`, `approving_checks_again_that_the_company_has_room`, `approving_checks_again_that_the_asker_still_has_a_team`). Approving twice makes one agent: the second decision is a conflict (`approving_twice_at_once_makes_one_agent`).
+On **Approve** the computer checks again that the agent that asked is still live and not on its own, and that the tool is still connected. When a check fails, the approval is answered as rejected with the reason "Not hired: <words>" (followed by "The owner's reason: …" when the owner gave one, so the agent sees both), nothing is made, and the agent that asked is still woken once (`approving_checks_again_that_the_tool_is_connected`, `approving_checks_again_that_the_asker_still_has_a_team`). Approving twice makes one agent: the second decision is a conflict (`approving_twice_at_once_makes_one_agent`).
 
 ## 3. Own instructions
 

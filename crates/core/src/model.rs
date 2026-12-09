@@ -184,6 +184,11 @@ pub struct CompanySettings {
     /// Agents may change their own instructions in any run, not only during their
     /// introduction. Off by default; an agent's own `can_edit_own_instructions` wins.
     pub agents_edit_own_instructions: bool,
+    /// Agents hire with `hire_agent` at once, without the owner's approval: the agent is made
+    /// active and its introduction runs. Off by default (API level 25; an older computer leaves
+    /// it out, which reads as off).
+    #[serde(default)]
+    pub agents_hire_without_approval: bool,
 }
 
 /// A paired device (a browser or phone holding a device token).

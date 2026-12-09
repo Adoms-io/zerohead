@@ -411,9 +411,12 @@ fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
         (
             "create a task for yourself or for someone who reports to you.",
             "company memory",
-            "- hire_agent: ask the owner to hire a new agent that reports to you, with its name, \
-role, tool, first instructions and why you need it. Nothing is made until the owner approves; \
-then it starts paused. Carry on with your work while you wait.\n",
+            "- hire_agent: hire a new agent that reports to you, with its name, role, tool, first \
+instructions and why you need it. Hire only when the work truly needs another agent: every agent \
+spends the owner's money each time it runs, so first give the work to the agents you have or do \
+it yourself, and never hire two agents for one job. Depending on the owner's setting the hire \
+waits for the owner's approval (and then starts paused) or is made at once; the tool's answer \
+says which. Carry on with your work either way.\n",
         )
     };
     let _ = write!(

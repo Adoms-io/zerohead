@@ -26,7 +26,7 @@ use zerohead_core::{
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
-pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision, HireLimits};
+pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision};
 pub use archive::{Archived, Deleted};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
@@ -63,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0018_team_tasks.sql"),
     include_str!("../../migrations/company/0019_runs_task_index.sql"),
     include_str!("../../migrations/company/0020_delete_requests.sql"),
+    include_str!("../../migrations/company/0021_hire_without_approval.sql"),
 ];
 
 pub struct CompanyDb {
@@ -306,6 +307,7 @@ impl CompanyDb {
     pub fn update_company_settings(
         &self,
         agents_edit_own_instructions: Option<bool>,
+        agents_hire_without_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -313,9 +315,14 @@ impl CompanyDb {
         tx.execute(
             "UPDATE company_settings
              SET agents_edit_own_instructions = COALESCE(?1, agents_edit_own_instructions),
+                 agents_hire_without_approval = COALESCE(?3, agents_hire_without_approval),
                  updated_at = ?2
              WHERE id = 1",
-            params![agents_edit_own_instructions, now],
+            params![
+                agents_edit_own_instructions,
+                now,
+                agents_hire_without_approval
+            ],
         )?;
         let settings = company_settings(&tx)?;
         tasks::insert_activity(
@@ -324,7 +331,10 @@ impl CompanyDb {
             "company.settings_updated",
             "company",
             "settings",
-            serde_json::json!({"agents_edit_own_instructions": settings.agents_edit_own_instructions}),
+            serde_json::json!({
+                "agents_edit_own_instructions": settings.agents_edit_own_instructions,
+                "agents_hire_without_approval": settings.agents_hire_without_approval,
+            }),
             now,
         )?;
         tx.commit()?;
@@ -577,13 +587,15 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let edit: i64 = conn.query_row(
-        "SELECT agents_edit_own_instructions FROM company_settings WHERE id = 1",
+    let (edit, hire): (i64, i64) = conn.query_row(
+        "SELECT agents_edit_own_instructions, agents_hire_without_approval
+         FROM company_settings WHERE id = 1",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
+        agents_hire_without_approval: hire != 0,
     })
 }
 

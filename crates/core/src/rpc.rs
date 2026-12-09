@@ -550,6 +550,8 @@ pub struct CompanySettingsUpdateParams {
     pub company_id: CompanyId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_edit_own_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_hire_without_approval: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
