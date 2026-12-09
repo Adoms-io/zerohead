@@ -118,10 +118,16 @@ describe("a retired agent's name on past records", () => {
     });
     const ship = await main().findByRole("link", { name: /Ship the archive/ });
     const notes = main().getByRole("link", { name: /Write the old notes/ });
-    // The names come with the archive's answers, after the first draw.
-    await waitFor(() => expect(ship).toHaveTextContent("Cy."));
-    await waitFor(() => expect(notes).toHaveTextContent("Bo, deleted."));
-    expect(ship).not.toHaveTextContent("Nobody yet");
+    // The names come with the archive's answers, after the first draw: each task sits under its
+    // agent's heading, never under Unassigned.
+    const sectionOf = (row: HTMLElement) => row.closest("section")!;
+    await waitFor(() =>
+      expect(within(sectionOf(ship)).getByRole("heading", { level: 2 })).toHaveTextContent("Cy"),
+    );
+    await waitFor(() =>
+      expect(within(sectionOf(notes)).getByRole("heading", { level: 2 })).toHaveTextContent("Bo, deleted"),
+    );
+    expect(main().queryByRole("heading", { name: "Unassigned" })).toBeNull();
   });
 
   it("Budgets: an incident keeps the name of the agent it held", async () => {
@@ -175,7 +181,10 @@ describe("a retired agent's name on past records", () => {
       "agents.get": () => ({ agent: BO }),
     });
     expect(await main().findByRole("heading", { level: 1, name: "Bo, deleted's run" })).toBeInTheDocument();
-    expect(main().getByRole("link", { name: "Bo, deleted" })).toHaveAttribute("href", `/agents/${BO.id}`);
+    // The run has no task: it lives under its agent, named in the crumb and the line of facts.
+    for (const link of main().getAllByRole("link", { name: "Bo, deleted" })) {
+      expect(link).toHaveAttribute("href", `/agents/${BO.id}`);
+    }
   });
 
   it("one approval: a deleted agent's decided approval says Bo, deleted", async () => {
@@ -250,7 +259,10 @@ describe("a retired agent's page", () => {
       "agents.get": () => ({ agent: cy }),
     });
     expect(await main().findByText(/^Written by Bo, deleted on/)).toBeInTheDocument();
-    expect(main().getByRole("link", { name: "Bo, deleted" })).toHaveAttribute("href", `/agents/${BO.id}`);
+    // The run has no task: it lives under its agent, named in the crumb and the line of facts.
+    for (const link of main().getAllByRole("link", { name: "Bo, deleted" })) {
+      expect(link).toHaveAttribute("href", `/agents/${BO.id}`);
+    }
   });
 
   it("sends Restore once, even pressed twice before the page draws again", async () => {

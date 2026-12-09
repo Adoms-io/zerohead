@@ -863,3 +863,79 @@ textarea.line-long {
     transition: none;
   }
 }
+
+/* ---------- Routines (plan/20) ---------- */
+/* When a routine is due: how often, then the days and the time on the lines below it. */
+.sched {
+  display: grid;
+  gap: 8px;
+}
+.sched-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.sched-day {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-control);
+  font-size: 14px;
+  cursor: pointer;
+}
+.sched-day:has(input:checked) {
+  border-color: var(--text);
+}
+.sched-day input {
+  accent-color: var(--text);
+}
+.sched-at {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.sched-time {
+  width: 9em;
+}
+.sched-hours {
+  width: 5em;
+}
+.routine-form {
+  display: grid;
+  gap: 16px;
+}
+.routine-field {
+  display: grid;
+  gap: 6px;
+}
+.routine-label {
+  font-size: 14px;
+  color: var(--text);
+}
+.routine-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+textarea.routine-long {
+  min-height: 120px;
+}
+.routine-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+@media (max-width: 639px) {
+  .sched-day,
+  .routine-acts .btn {
+    min-height: 44px;
+  }
+}

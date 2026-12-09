@@ -19,6 +19,8 @@ import {
   ruleProblem,
   settingProblem,
   specFor,
+  shownFields,
+  RETIRED_SETTINGS,
   splitTicks,
   type ChoiceField,
   type SecretRow,
@@ -64,7 +66,7 @@ const KEPT = Symbol("kept");
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Which line is open, and whether it holds a change that is not saved. */
-interface Editor {
+export interface Editor {
   open: string | null;
   request: (id: string) => void;
   close: () => void;
@@ -110,7 +112,7 @@ interface LineProps<T> {
   prose?: boolean;
 }
 
-function Line<T>(props: LineProps<T>) {
+export function Line<T>(props: LineProps<T>) {
   const { editor, id, label, shown, readOnly, prose } = props;
   const isOpen = !readOnly && editor.open === id;
   const button = useRef<HTMLButtonElement>(null);
@@ -325,7 +327,7 @@ function OpenLine<T>({
 }
 
 /** A select with the page's own chevron (an element, not an image, for the hosted app's policy). */
-function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
+export function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <span className="line-select">
       <select className="line-input" {...props} />
@@ -398,9 +400,8 @@ function ChoicePick({
           </label>
           <input
             id={`${id}-other`}
-            className={field.number ? "line-input" : "line-input line-mono"}
+            className="line-input line-mono"
             type="text"
-            inputMode={field.number ? "numeric" : undefined}
             placeholder={field.placeholder}
             autoComplete="off"
             autoCapitalize="off"
@@ -576,6 +577,40 @@ function Switch({
 const quiet = (text: string) => <span className="line-quiet">{text}</span>;
 
 /**
+ * The one open line of a page of lines, and the app's unsaved-changes guard while it holds a
+ * change. A page that turns read-only (an agent archived) closes its open line.
+ */
+export function useLineEditor(readOnly: boolean): Editor {
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const [open, setOpen] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    setUnsavedGuard(dirty);
+    return () => setUnsavedGuard(false);
+  }, [dirty, setUnsavedGuard]);
+  useEffect(() => {
+    if (readOnly) {
+      setOpen(null);
+      setDirty(false);
+    }
+  }, [readOnly]);
+  return {
+    open,
+    // Another line while this one holds a change: the app's own question first.
+    request: (id) =>
+      confirmLeave(() => {
+        setDirty(false);
+        setOpen(id);
+      }),
+    close: () => {
+      setDirty(false);
+      setOpen(null);
+    },
+    setDirty,
+  };
+}
+
+/**
  * The tool's settings as they are saved, in the shape `agents.update` takes them back: every
  * setting that has a value, and the list with each saved value as its marker. `agents.update`
  * replaces `adapter_config` as a whole, so every save of one setting starts from this.
@@ -585,10 +620,11 @@ export function savedSettings(agent: Agent): Record<string, JsonValue> {
   const out: Record<string, JsonValue> = {};
   if (!spec) return out;
   const config = getAdapterConfigRecord(agent.adapter_config);
-  for (const field of spec.fields) {
-    const value = config[field.key];
+  // An older computer still shows its retired settings: carried back so a save does not lose them.
+  for (const key of [...spec.fields.map((field) => field.key), ...(agent.adapter === "claude_code" ? RETIRED_SETTINGS : [])]) {
+    const value = config[key];
     if ((typeof value === "string" && value !== "") || typeof value === "number" || typeof value === "boolean") {
-      out[field.key] = value;
+      out[key] = value;
     }
   }
   const list = config[spec.list.key];
@@ -643,6 +679,8 @@ export interface AgentLinesProps {
   readOnly: boolean;
   /** The computer is at `INDEPENDENT_API_LEVEL`. */
   canWorkOnItsOwn: boolean;
+  /** The computer is at `BLOCK_TOOLS_API_LEVEL`: Claude Code's Tools blocked line. */
+  canBlockTools: boolean;
   /** The computer is at `OPENROUTER_API_LEVEL`: whether its key is set (undefined while not known). */
   openRouter?: { keySet: boolean | undefined } | undefined;
   /** One `agents.update` for this agent. */
@@ -665,6 +703,7 @@ export function AgentLines({
   manager,
   readOnly,
   canWorkOnItsOwn,
+  canBlockTools,
   openRouter,
   onUpdate,
   onReload,
@@ -673,34 +712,7 @@ export function AgentLines({
   budget,
   ownInstructions,
 }: AgentLinesProps) {
-  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
-  const [open, setOpen] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  useEffect(() => {
-    setUnsavedGuard(dirty);
-    return () => setUnsavedGuard(false);
-  }, [dirty, setUnsavedGuard]);
-  // An agent archived while a line was open has nothing to edit any more.
-  useEffect(() => {
-    if (readOnly) {
-      setOpen(null);
-      setDirty(false);
-    }
-  }, [readOnly]);
-  const editor: Editor = {
-    open,
-    // Another line while this one holds a change: the app's own question first.
-    request: (id) =>
-      confirmLeave(() => {
-        setDirty(false);
-        setOpen(id);
-      }),
-    close: () => {
-      setDirty(false);
-      setOpen(null);
-    },
-    setDirty,
-  };
+  const editor = useLineEditor(readOnly);
 
   // What is saved now, for the saves that send the whole settings.
   const now = useRef(agent);
@@ -714,6 +726,8 @@ export function AgentLines({
 
   const spec = specFor(agent.adapter);
   const config = getAdapterConfigRecord(agent.adapter_config);
+  // Claude Code's note says what a newer computer does; an older one still has its switches.
+  const notes = !spec || (agent.adapter === "claude_code" && !canBlockTools) ? [] : spec.notes;
   const toolName = ADAPTER_LABELS[agent.adapter];
   const trust = trustWords(agent.trust);
   const line = {
@@ -815,7 +829,7 @@ export function AgentLines({
           group={ticks !== null}
           shown={
             saved !== "" ? (
-              <span className={field.input === "choice" && field.number ? undefined : "path"}>{saved}</span>
+              <span className="path">{saved}</span>
             ) : (
               quiet(field.input === "ticks" ? "None" : field.defaultLabel)
             )
@@ -848,7 +862,7 @@ export function AgentLines({
           save={({ value }) =>
             settingsWith((settings) => {
               if (value === "") delete settings[field.key];
-              else settings[field.key] = field.input === "choice" && field.number ? Number(value) : value;
+              else settings[field.key] = value;
             })
           }
         />
@@ -1302,7 +1316,7 @@ export function AgentLines({
               }}
             />
           ) : null}
-          {spec ? spec.fields.map(setting) : null}
+          {shownFields(agent.adapter, config, canBlockTools).map(setting)}
           {spec ? (
             <Line<SecretRow[]>
               {...line}
@@ -1352,7 +1366,7 @@ export function AgentLines({
           ) : null}
         </ul>
         {/* The limit that applies to the tool it runs on now. */}
-        {spec && limitNote(agent.adapter, { openrouter: slug !== null }) && open !== "adapter" ? (
+        {spec && limitNote(agent.adapter, { openrouter: slug !== null }) && editor.open !== "adapter" ? (
           <p className="lines-note" data-testid="limit-note">
             {limitNote(agent.adapter, { openrouter: slug !== null })}
           </p>
@@ -1366,11 +1380,11 @@ export function AgentLines({
             <UnavailableSettings config={config} />
           </>
         )}
-        {spec && spec.notes.length > 0 ? (
+        {notes.length > 0 ? (
           <details className="task-details lines-about">
             <summary>How {toolName} runs</summary>
             <div className="lines-notes" data-testid="adapter-notes">
-              {spec.notes.map((text) => (
+              {notes.map((text) => (
                 <p key={text}>
                   <Ticked text={text} />
                 </p>

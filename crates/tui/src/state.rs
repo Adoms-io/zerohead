@@ -279,7 +279,7 @@ pub struct CompanyData {
     /// One `triggers.list` at API level 12, for Home's held triggers. A failure leaves it empty.
     pub triggers: Vec<zerohead_core::triggers::Trigger>,
     /// The company's "Agents can change their own instructions" (`companies.settings`, API level
-    /// 16). `None` below that level or when the call failed.
+    /// 18). `None` below that level or when the call failed.
     pub own_instructions_company: Option<bool>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,

@@ -7,6 +7,7 @@ import {
   assertScreenLayout,
   createAgent,
   ensureScreenshotDirs,
+  keepAgentSettingsOpen,
   openSection,
   rpc,
   saveScreenshot,
@@ -42,6 +43,7 @@ for (const vp of VIEWPORTS) {
       viewport: { width: vp.width, height: vp.height },
       colorScheme: "light",
     });
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     try {

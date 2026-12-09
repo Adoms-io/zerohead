@@ -7,6 +7,7 @@ mod budgets;
 mod connectors;
 mod costs;
 mod faults;
+mod routines;
 mod runs;
 mod tasks;
 mod triggers;
@@ -31,6 +32,7 @@ pub use connectors::{
     StoredConnector,
 };
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
+pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use triggers::{
@@ -52,7 +54,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0011_agent_independent.sql"),
     include_str!("../../migrations/company/0012_composio.sql"),
     include_str!("../../migrations/company/0013_triggers.sql"),
-    include_str!("../../migrations/company/0014_hiring_own_instructions.sql"),
+    include_str!("../../migrations/company/0014_routines.sql"),
+    include_str!("../../migrations/company/0015_hiring_own_instructions.sql"),
 ];
 
 pub struct CompanyDb {

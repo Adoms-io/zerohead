@@ -66,7 +66,12 @@ pub(crate) fn build_with(
              matters most.\n",
         ),
     }
-    how_to_work(&mut prompt, agent.independent);
+    // Only a program the runner starts is given the zerohead CLI; a web service is not.
+    how_to_work(
+        &mut prompt,
+        agent.independent,
+        agent.adapter != zerohead_core::AdapterKind::Http,
+    );
     if connectors {
         prompt.push_str(CONNECTORS_NOTE);
     }
@@ -261,9 +266,19 @@ and wait. When the owner approves, you are run again and told the approval's ID;
 with approval_run and that ID, once.
 ";
 
+/// The zerohead CLI inside a run (`plan/05` §5). Every adapter that starts a program gives it
+/// `ZEROHEAD_BIN` and `ZEROHEAD_AGENT_SESSION`; a web service (`http`) gets neither.
+const CLI_NOTE: &str = "
+The same tools are a command line too, for a script or a shell: run \
+`\"$ZEROHEAD_BIN\" agent …` (in PowerShell, `& $env:ZEROHEAD_BIN agent …`). It works only during \
+this run, as you, and can do the same as the tools and nothing more. `\"$ZEROHEAD_BIN\" agent \
+tools` lists them, `\"$ZEROHEAD_BIN\" agent call <tool> --json '<arguments>'` calls one, and \
+`\"$ZEROHEAD_BIN\" agent --help` shows the shorter forms.
+";
+
 /// The tools and how to work. An agent that works on its own is told about its own memory and
 /// nothing about a team.
-fn how_to_work(prompt: &mut String, own: bool) {
+fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
     let (create, memory, hire) = if own {
         ("create a task for yourself.", "your memory", "")
     } else {
@@ -286,7 +301,8 @@ Use the zerohead tools:
 - task_list_mine: list the tasks assigned to you.
 - task_comment: report progress or ask a question on a task.
 - task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
-blockers cannot be set to done.
+blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
+zerohead marks it done; set in_review or blocked to keep it open.
 - task_create: {create}
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
@@ -298,10 +314,12 @@ current task. Stop and wait after you call it; you are run again when they decid
 from these instructions.
 - set_my_instructions: write your own instructions (and optionally update your title). Allowed \
 during your introduction task, and at any time when the owner lets you change them.
-{hire}
-Using {memory}:
-"
+{hire}"
     );
+    if cli {
+        prompt.push_str(CLI_NOTE);
+    }
+    let _ = write!(prompt, "\nUsing {memory}:\n");
     if own {
         prompt.push_str(
             "- It is yours alone: no other agent can read it, and the memory tools reach only it.\n",
@@ -406,11 +424,14 @@ mod tests {
             "- #3 Design it (todo)",
             "- user: comment 12",
             "task_set_status",
+            "zerohead marks it done; set in_review or blocked to keep it open.",
             "memory_search",
             "decisions/",
             "skills/",
             "knowledge/",
             "Never store secrets.",
+            "\"$ZEROHEAD_BIN\" agent tools",
+            "the same as the tools and nothing more",
         ] {
             assert!(
                 prompt.contains(expected),
@@ -429,6 +450,17 @@ mod tests {
             !prompt.contains("comment 2\n"),
             "older comments are left out"
         );
+    }
+
+    #[test]
+    fn a_web_service_is_not_told_about_the_cli() {
+        let mut web = agent();
+        web.adapter = AdapterKind::Http;
+        let prompt = build(&web, None, &[], None);
+        assert!(!prompt.contains("ZEROHEAD_BIN"), "{prompt}");
+        assert!(prompt.contains("Using company memory:"), "{prompt}");
+        let prompt = build(&agent(), None, &[], None);
+        assert!(prompt.contains("ZEROHEAD_BIN"), "{prompt}");
     }
 
     #[test]

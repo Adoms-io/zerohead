@@ -10,7 +10,7 @@ import { ApprovalsPage } from "./ApprovalsPage";
 
 /** Hiring and own instructions (`plan/21`): the hire in Approvals, the switch, the agent's line. */
 
-const LEVEL = 16;
+const LEVEL = 18;
 
 function hire(partial: Partial<Approval> = {}): Approval {
   return {

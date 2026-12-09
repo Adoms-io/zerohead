@@ -11,15 +11,16 @@ use crate::claude_stream::Parser;
 use crate::platform;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, process,
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session,
+    mcp_file, process,
 };
 
 const HINT: &str = "Install Claude Code so `claude` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, permission_mode, allowed_tools, max_turns, \
-inherit_user_mcp, inherit_user_settings, env, secrets";
+const CONFIG_KEYS: &str = "command, model, permission_mode, allowed_tools, disallowed_tools, \
+env, secrets";
 
 /// `--permission-mode` choices from the captured help text.
 const PERMISSION_MODES: &[&str] = &[
@@ -44,12 +45,8 @@ struct Config {
     permission_mode: Option<String>,
     /// Passed to `--allowedTools` as one argument.
     allowed_tools: Option<String>,
-    max_turns: Option<u64>,
-    /// When false (the default), `--strict-mcp-config` is set so user MCP servers are not loaded.
-    inherit_user_mcp: bool,
-    /// When false (the default), `--setting-sources project,local` is set so the owner's user
-    /// settings, plugins and hooks are not loaded.
-    inherit_user_settings: bool,
+    /// Passed to `--disallowedTools` as one argument: tools the agent may not use at all.
+    disallowed_tools: Option<String>,
     /// Extra environment variables.
     env: BTreeMap<String, String>,
     /// Redacted from output, in addition to the MCP token.
@@ -83,6 +80,7 @@ impl AgentAdapter for ClaudeCode {
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         // The prompt is not an argument: print mode reads it from stdin when none is given.
         process::start(
             command,
@@ -90,7 +88,7 @@ impl AgentAdapter for ClaudeCode {
             spec.timeout,
             Parser::default(),
             secrets,
-            mcp_file,
+            mcp_file.into_iter().chain(session).collect(),
         )
     }
 }
@@ -147,11 +145,11 @@ fn arguments(
     if let Some(session) = &spec.resume_session {
         args.extend(["--resume".to_owned(), session.clone()]);
     }
-    if let Some(turns) = config.max_turns {
-        args.extend(["--max-turns".to_owned(), turns.to_string()]);
-    }
     if let Some(tools) = &config.allowed_tools {
         args.extend(["--allowedTools".to_owned(), tools.clone()]);
+    }
+    if let Some(tools) = &config.disallowed_tools {
+        args.extend(["--disallowedTools".to_owned(), tools.clone()]);
     }
     if let Some(path) = mcp_path {
         args.extend([
@@ -159,13 +157,8 @@ fn arguments(
             path.to_string_lossy().into_owned(),
         ]);
     }
-    // User settings are where personal plugins and hooks live. Project and local still load.
-    if !config.inherit_user_settings {
-        args.extend(["--setting-sources".to_owned(), "project,local".to_owned()]);
-    }
-    if !config.inherit_user_mcp {
-        args.push("--strict-mcp-config".to_owned());
-    }
+    // The owner's own settings, plugins, hooks and MCP servers load as in their own sessions;
+    // zerohead's tools are added beside them.
     Ok(args)
 }
 
@@ -229,19 +222,16 @@ mod tests {
                     "--verbose",
                     "--permission-mode",
                     "bypassPermissions",
-                    "--setting-sources",
-                    "project,local",
-                    "--strict-mcp-config",
                 ],
             ),
             (
-                "model, tools, turns and permission mode",
+                "model, tools and permission mode",
                 plain.clone(),
                 json!({
                     "model": "opus",
                     "permission_mode": "dontAsk",
                     "allowed_tools": "Bash",
-                    "max_turns": 3,
+                    "disallowed_tools": "WebFetch Bash(rm *)",
                 }),
                 vec![
                     "-p",
@@ -252,13 +242,10 @@ mod tests {
                     "dontAsk",
                     "--model",
                     "opus",
-                    "--max-turns",
-                    "3",
                     "--allowedTools",
                     "Bash",
-                    "--setting-sources",
-                    "project,local",
-                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "WebFetch Bash(rm *)",
                 ],
             ),
         ];
@@ -286,9 +273,6 @@ mod tests {
                 "Be brief.",
                 "--resume",
                 "s-1",
-                "--setting-sources",
-                "project,local",
-                "--strict-mcp-config",
             ]
         );
         assert!(args.iter().all(|arg| arg.len() < 1000), "{args:?}");
@@ -307,12 +291,8 @@ mod tests {
         assert!(args.iter().all(|arg| !arg.contains("secret")), "{args:?}");
         let config_at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
         assert_eq!(args[config_at + 1], file.path().to_string_lossy());
-        assert!(
-            args.windows(2).any(|pair| {
-                pair == ["--setting-sources".to_owned(), "project,local".to_owned()]
-            })
-        );
-        assert!(args.ends_with(&["--strict-mcp-config".to_owned()]));
+        assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(!args.iter().any(|arg| arg == "--setting-sources"));
         let text = std::fs::read_to_string(file.path()).unwrap();
         assert!(text.contains("Bearer secret"), "{text}");
         assert!(text.contains("http://127.0.0.1:4747/mcp"), "{text}");
@@ -329,17 +309,6 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         assert!(!dir.exists());
-
-        let inherited = parse_config(&json!({
-            "inherit_user_mcp": true,
-            "inherit_user_settings": true,
-        }))
-        .unwrap();
-        let args = arguments(&spec, &inherited, Some(Path::new("/tmp/mcp.json"))).unwrap();
-        assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
-        assert!(!args.iter().any(|arg| arg == "--setting-sources"));
-        assert!(args.iter().any(|arg| arg == "--mcp-config"));
-        assert!(args.iter().all(|arg| !arg.contains("secret")));
     }
 
     #[test]
@@ -369,9 +338,7 @@ mod tests {
                 "model",
                 "permission_mode",
                 "allowed_tools",
-                "max_turns",
-                "inherit_user_mcp",
-                "inherit_user_settings",
+                "disallowed_tools",
                 "env",
                 "secrets",
             ] {

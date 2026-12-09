@@ -31,8 +31,6 @@ export interface ChoiceField {
   /** Said when that field is saved empty. */
   otherEmpty: string;
   placeholder?: string;
-  /** A whole number above 0, sent as a number. */
-  number?: boolean;
 }
 
 /** Names to tick in a menu, kept as the one string the tool takes. */
@@ -225,6 +223,11 @@ const CLAUDE_TOOLS = [
   { name: "mcp__zerohead", words: "zerohead's own tools: tasks, memory, approvals" },
 ] as const;
 
+/** What Tools blocked offers: never zerohead's own tools, and a checklist is only a checklist here. */
+const CLAUDE_BLOCKABLE = CLAUDE_TOOLS.filter((tool) => tool.name !== "mcp__zerohead").map((tool) =>
+  tool.name === "TodoWrite" ? { ...tool, words: "Keeps a checklist" } : tool,
+);
+
 /**
  * Pi's built-in tools, from "Built-in Tool Names" in its captured help
  * (crates/runner/tests/fixtures/pi/help/help.txt, Pi 1.7.0): the four it has by default, then the
@@ -271,8 +274,21 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         defaultLabel: "Default (bypassPermissions)",
       },
       {
+        // Claude Code's `--disallowedTools`: tools taken away from the agent, in any permission mode.
+        key: "disallowed_tools",
+        label: "Tools blocked",
+        hint: "Tools Claude Code may not use in a run. Every other tool stays available.",
+        input: "ticks",
+        options: CLAUDE_BLOCKABLE,
+        separator: " ",
+        none: "None ticked: every tool is allowed.",
+        add: "Add a rule…",
+        addLabel: "Rule",
+        placeholder: "Bash(rm *)",
+      },
+      {
         // Claude Code's `--allowedTools`: tools that run without a permission prompt. It is not
-        // a limit on which tools exist (that is `--tools`, which zerohead does not pass).
+        // a limit on which tools exist. Shown only where it does something (see `shownFields`).
         key: "allowed_tools",
         label: "Tools allowed without asking",
         hint: "Tools Claude Code may use without asking for permission. This does not limit which tools it has. In the default permission mode (`bypassPermissions`) nothing asks, so it allows nothing more. In a stricter mode a run has nobody to ask, and a tool that would ask is refused unless it is ticked here.",
@@ -284,35 +300,9 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         addLabel: "Rule",
         placeholder: "Bash(git:*)",
       },
-      {
-        key: "max_turns",
-        label: "Maximum turns",
-        hint: "Stops a run after this many turns; a run stopped that way ends as failed.",
-        input: "choice",
-        options: ["5", "10", "25", "50", "100", "200"],
-        defaultLabel: "No limit",
-        other: "Other…",
-        otherLabel: "Other number of turns",
-        otherEmpty: "Type a number of turns, or choose one from the list.",
-        number: true,
-      },
-      {
-        key: "inherit_user_settings",
-        label: "Load my personal Claude Code settings",
-        hint: "Off by default: your own settings, plugins and hooks are not loaded, so runs behave the same for every agent.",
-        input: "checkbox",
-        defaultValue: false,
-      },
-      {
-        key: "inherit_user_mcp",
-        label: "Load my own MCP servers",
-        hint: "Off by default: only zerohead's own tools are available to the agent.",
-        input: "checkbox",
-        defaultValue: false,
-      },
     ],
     list: ENV_LIST,
-    notes: [],
+    notes: ["Each run loads your own Claude Code settings, plugins, hooks and MCP servers, with zerohead's tools beside them."],
   },
   codex: {
     summary: "Runs the Codex command-line tool once per run.",
@@ -498,6 +488,33 @@ export function specFor(kind: AdapterKind): KindSpec | null {
   return isAvailableKind(kind) ? KIND_SPECS[kind] : null;
 }
 
+/**
+ * Claude Code settings an older computer (below `BLOCK_TOOLS_API_LEVEL`) still has and shows.
+ * The app has no line for them; a save carries a saved value back so it is not lost there. A
+ * newer computer drops them and never shows them.
+ */
+export const RETIRED_SETTINGS = ["max_turns", "inherit_user_mcp", "inherit_user_settings"] as const;
+
+/**
+ * The lines an agent's page draws for its tool. Tools blocked needs a computer that has it, and
+ * Tools allowed without asking only does something outside the default permission mode, so it is
+ * drawn there, or while a value is saved.
+ */
+export function shownFields(kind: AdapterKind, config: Record<string, unknown>, canBlockTools: boolean): SettingField[] {
+  const spec = specFor(kind);
+  if (!spec) return [];
+  return spec.fields.filter((field) => {
+    if (kind !== "claude_code") return true;
+    if (field.key === "disallowed_tools") return canBlockTools;
+    if (field.key === "allowed_tools") {
+      const mode = config.permission_mode;
+      const strict = typeof mode === "string" && mode !== "" && mode !== "bypassPermissions";
+      return strict || (typeof config.allowed_tools === "string" && config.allowed_tools !== "");
+    }
+    return true;
+  });
+}
+
 /** The longest text the computer keeps for one setting, in bytes. */
 const MAX_TEXT = 4096;
 
@@ -520,11 +537,6 @@ export function settingProblem(
   else next[field.key] = text;
   if (text !== "") {
     if (new TextEncoder().encode(text).length > MAX_TEXT) return `${field.label} is too long.`;
-    if (field.input === "choice" && field.number) {
-      // Plain digits only: `0x10`, `1e2` and `40.0` are numbers to a browser and not to the computer.
-      if (!/^[1-9]\d*$/.test(text)) return `${field.label} must be a whole number above 0.`;
-      if (!Number.isSafeInteger(Number(text))) return `${field.label} is too large.`;
-    }
     if (kind === "cursor" && field.key === "model" && (text.startsWith("-") || /\p{Cc}/u.test(text))) {
       return "A model name cannot start with - and is on one line.";
     }

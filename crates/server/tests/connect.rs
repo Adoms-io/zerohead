@@ -2210,3 +2210,46 @@ async fn only_one_sign_in_runs_at_a_time() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_remote_session_reads_and_changes_routines_like_any_company_data() {
+    let (service, server, _client) = linked_server().await;
+    let phone = service.add_device("Alice's phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let company = remote.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    remote
+        .ok("events.subscribe", json!({"company_id": company["id"]}))
+        .await;
+    let agent = remote
+        .ok(
+            "agents.create",
+            json!({"company_id": company["id"], "name": "Ada", "title": "Operations",
+                   "adapter": "claude_code", "adapter_config": {}}),
+        )
+        .await["agent"]
+        .clone();
+    let routine = remote
+        .ok(
+            "routines.create",
+            json!({"company_id": company["id"], "title": "Morning check", "agent_id": agent["id"],
+                   "schedule": {"kind": "daily", "at": "09:00"}, "time_zone": "Europe/London"}),
+        )
+        .await["routine"]
+        .clone();
+    assert_eq!(
+        remote.event_named("routine.updated").await["data"]["routine"]["id"],
+        routine["id"]
+    );
+    let paused = remote
+        .ok(
+            "routines.pause",
+            json!({"company_id": company["id"], "routine_id": routine["id"]}),
+        )
+        .await;
+    assert_eq!(paused["routine"]["paused"], true);
+    let listed = remote
+        .ok("routines.list", json!({"company_id": company["id"]}))
+        .await;
+    assert_eq!(listed["routines"][0]["paused"], true);
+    server.stop().await;
+}

@@ -59,7 +59,7 @@ pub(crate) fn start<P: StreamParser + Default>(
     timeout: Duration,
     parser: P,
     secrets: Vec<String>,
-    cleanup: Option<PrivateFile>,
+    cleanup: Vec<PrivateFile>,
 ) -> Result<RunHandle, RunnerError> {
     command
         .stdin(Stdio::piped())
@@ -124,7 +124,7 @@ async fn supervise<P: StreamParser + Default>(
     parser: P,
     prompt: String,
     secrets: Vec<String>,
-    cleanup: Option<PrivateFile>,
+    cleanup: Vec<PrivateFile>,
 ) {
     let mut tree = Tree {
         child,

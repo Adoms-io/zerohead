@@ -524,7 +524,6 @@ export function HomePage() {
             if (!open) close();
           }}
           title="New task"
-          description="Pick the agent and the project. Assigning an active agent starts a run."
         >
           <TaskCreateForm
             companyId={companyId}

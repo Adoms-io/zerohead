@@ -640,6 +640,7 @@ impl RpcClient {
             status: None,
             assignee_agent_id: None,
             project_id: None,
+            routine_id: None,
         };
         let projects_params = ProjectsListParams {
             company_id: company_id.clone(),
@@ -841,7 +842,7 @@ impl RpcClient {
             data.triggers = res.triggers;
         }
 
-        // Whether agents may change their own instructions, for the agent's page (API level 16).
+        // Whether agents may change their own instructions, for the agent's page (API level 18).
         if api_level >= crate::team::OWN_INSTRUCTIONS_API_LEVEL
             && let Ok(res) = self
                 .call::<_, zerohead_core::rpc::CompanySettingsResult>(

@@ -27,9 +27,15 @@ pub const ARCHIVE_API_LEVEL: u32 = 9;
 pub const ARCHIVE_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Agents that work on their own (`plan/14`): the switch is offered and sent from this level.
 pub const INDEPENDENT_API_LEVEL: u32 = 10;
+/// Claude Code's Tools blocked (`disallowed_tools`); its turn limit and "Load my…" switches are
+/// gone, and an older computer's saved values for them are carried back on a save.
+pub const BLOCK_TOOLS_API_LEVEL: u32 = 16;
+/// The Claude Code settings an older computer still has.
+const RETIRED_CLAUDE_SETTINGS: &[&str] =
+    &["max_turns", "inherit_user_mcp", "inherit_user_settings"];
 /// Hiring and own instructions (`plan/21`): `companies.settings` and an agent's
 /// `can_edit_own_instructions`, read from this level.
-pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 16;
+pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -112,7 +118,6 @@ pub enum SettingInputKind {
     Text {
         required: bool,
     },
-    Number,
     Select {
         options: &'static [&'static str],
         default_label: &'static str,
@@ -202,26 +207,10 @@ const CLAUDE_FIELDS: &[SettingFieldSpec] = &[
         kind: SettingInputKind::Text { required: false },
     },
     SettingFieldSpec {
-        key: "max_turns",
-        label: "Maximum turns",
-        placeholder: "",
-        kind: SettingInputKind::Number,
-    },
-    SettingFieldSpec {
-        key: "inherit_user_settings",
-        label: "Load my personal Claude Code settings",
-        placeholder: "",
-        kind: SettingInputKind::Checkbox {
-            default_value: false,
-        },
-    },
-    SettingFieldSpec {
-        key: "inherit_user_mcp",
-        label: "Load my own MCP servers",
-        placeholder: "",
-        kind: SettingInputKind::Checkbox {
-            default_value: false,
-        },
+        key: "disallowed_tools",
+        label: "Tools blocked",
+        placeholder: "WebFetch Bash(rm *)",
+        kind: SettingInputKind::Text { required: false },
     },
 ];
 
@@ -831,6 +820,8 @@ pub struct AgentFormDialog {
     pub can_independent: bool,
     /// The computer keeps an OpenRouter key (`OPENROUTER_API_LEVEL`).
     pub can_openrouter: bool,
+    /// The computer has Claude Code's Tools blocked (`BLOCK_TOOLS_API_LEVEL`).
+    pub can_block_tools: bool,
     pub heartbeat: String,
     pub status: AgentStatus,
     pub instructions: String,
@@ -945,6 +936,7 @@ impl AgentFormDialog {
             independent: false,
             can_independent: false,
             can_openrouter: false,
+            can_block_tools: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
             instructions: String::new(),
@@ -981,6 +973,7 @@ impl AgentFormDialog {
             independent: agent.independent,
             can_independent: false,
             can_openrouter: false,
+            can_block_tools: false,
             heartbeat: agent
                 .heartbeat_interval_s
                 .map(|s| s.to_string())
@@ -1009,8 +1002,10 @@ impl AgentFormDialog {
         if self.can_openrouter && crate::openrouter::routes(self.adapter) {
             list.push(AgentFormField::OpenRouter);
         }
-        for i in 0..spec.fields.len() {
-            list.push(AgentFormField::Setting(i));
+        for (i, field) in spec.fields.iter().enumerate() {
+            if self.shows(field) {
+                list.push(AgentFormField::Setting(i));
+            }
         }
         for i in 0..self.secret_rows.len() {
             list.push(AgentFormField::SecretRow(i));
@@ -1079,9 +1074,22 @@ impl AgentFormDialog {
             .unwrap_or("Top of org (no manager)")
     }
 
+    /// Whether this computer has the setting (Tools blocked needs `BLOCK_TOOLS_API_LEVEL`).
+    pub fn shows(&self, field: &SettingFieldSpec) -> bool {
+        field.key != "disallowed_tools" || self.can_block_tools
+    }
+
     fn build_adapter_config(&self) -> Result<Value, String> {
         let spec = spec_for(self.adapter);
         let mut config = Map::new();
+        // An older computer still has these and shows them: kept, so a save does not lose them.
+        if self.adapter == AdapterKind::ClaudeCode {
+            for key in RETIRED_CLAUDE_SETTINGS {
+                if let Some(value) = self.original_config.get(*key) {
+                    config.insert((*key).to_owned(), value.clone());
+                }
+            }
+        }
         for field in spec.fields {
             match field.kind {
                 SettingInputKind::Checkbox { default_value } => {
@@ -1093,20 +1101,6 @@ impl AgentFormDialog {
                     if val != default_value {
                         config.insert(field.key.to_owned(), Value::Bool(val));
                     }
-                }
-                SettingInputKind::Number => {
-                    let text = self
-                        .text_values
-                        .get(field.key)
-                        .map(|s| s.trim())
-                        .unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let parsed = text.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| {
-                        format!("{} must be a positive whole number.", field.label)
-                    })?;
-                    config.insert(field.key.to_owned(), json!(parsed));
                 }
                 SettingInputKind::Text { required } => {
                     let text = self
@@ -1484,6 +1478,7 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
             let mut form = AgentFormDialog::new_edit(view.company_id.clone(), agent, view.agents);
             form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
             form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
+            form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             Some(TeamEffect::Handled)
         }
@@ -1919,6 +1914,7 @@ fn onboard_key(
                 let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
                 form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
                 form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
+                form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
                 form.name = d.name;
                 form.title = d.role;
                 if let Some(kind) = chosen {
@@ -2257,7 +2253,7 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
                             _ => {}
                         }
                     }
-                    SettingInputKind::Text { .. } | SettingInputKind::Number => {
+                    SettingInputKind::Text { .. } => {
                         if key.code == KeyCode::Enter {
                             form.focus_index = cycle(form.focus_index, fields.len(), true);
                         } else {
@@ -3204,6 +3200,56 @@ mod tests {
                 other => panic!("expected UpdateAgent, got {other:?}"),
             },
             other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_older_computer_keeps_its_claude_code_switches_and_has_no_tools_blocked() {
+        let company = CompanyId::from("c1");
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({"model": "sonnet", "inherit_user_mcp": true, "max_turns": 40});
+        for (level, blocks) in [(15, false), (BLOCK_TOOLS_API_LEVEL, true)] {
+            let view = TeamView {
+                company_id: &company,
+                api_level: level,
+                agents: std::slice::from_ref(&ada),
+                projects: &[],
+                harnesses: None,
+                archived: &[],
+                tasks: &[],
+                zone: None,
+            };
+            let mut team = Team {
+                open_agent: Some("a1".into()),
+                ..Team::default()
+            };
+            on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+            let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay else {
+                panic!("no form");
+            };
+            let blocked = spec_for(AdapterKind::ClaudeCode)
+                .fields
+                .iter()
+                .position(|field| field.key == "disallowed_tools")
+                .unwrap();
+            assert_eq!(
+                form.fields().contains(&AgentFormField::Setting(blocked)),
+                blocks,
+                "level {level}"
+            );
+            form.text_values.insert("model".into(), "opus".into());
+            let config = form.build_adapter_config().unwrap();
+            assert_eq!(
+                config,
+                json!({"model": "opus", "inherit_user_mcp": true, "max_turns": 40})
+            );
         }
     }
 

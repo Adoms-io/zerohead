@@ -1189,6 +1189,9 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
 
     // Adapter settings
     for (idx, field) in spec.fields.iter().enumerate() {
+        if !form.shows(field) {
+            continue;
+        }
         let is_f = focused == AgentFormField::Setting(idx);
         match field.kind {
             SettingInputKind::Checkbox { default_value } => {
@@ -1225,7 +1228,7 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
                     &mut focus_row,
                 );
             }
-            SettingInputKind::Text { .. } | SettingInputKind::Number => {
+            SettingInputKind::Text { .. } => {
                 let cur = form
                     .text_values
                     .get(field.key)

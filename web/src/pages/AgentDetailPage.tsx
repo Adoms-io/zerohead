@@ -10,6 +10,7 @@ import {
   useDeleteAgent,
   useRestoreAgent,
   useCostsSummary,
+  useCreateRoutine,
   useCreateTask,
   useKnownAgents,
   useMemoryProposals,
@@ -17,6 +18,7 @@ import {
   useCompanySettings,
   useProjects,
   useReloadAgent,
+  useRoutines,
   useRunAgentNow,
   useRuns,
   useTasks,
@@ -25,18 +27,22 @@ import {
 import { useApi } from "../api/provider";
 import {
   hasArchive,
+  hasBlockTools,
   hasIndependentAgents,
   hasOpenRouter,
   hasOwnInstructions,
+  hasRoutines,
   hasSeenMark,
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
-import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
+import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
+import { nextWords, scheduleWords } from "../lib/routines";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
@@ -59,6 +65,7 @@ import {
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 import { agentMemoryBase } from "../lib/memoryScope";
+import { agentTaskList } from "../lib/tasks";
 
 /**
  * One agent: who it is and what it does now, what needs the owner (a hold, an approval), its
@@ -67,6 +74,28 @@ import { agentMemoryBase } from "../lib/memoryScope";
  * Every other control of the old page (assigned tasks, direct reports, connectors) is under
  * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
  */
+/** Whether the instructions and settings were left open, in this browser. */
+const SETTINGS_OPEN_KEY = "zerohead.agent_settings_open";
+
+function settingsWereOpen(): boolean {
+  try {
+    return localStorage.getItem(SETTINGS_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function rememberSettingsOpen(open: boolean) {
+  try {
+    localStorage.setItem(SETTINGS_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // A browser that keeps nothing just starts closed next time.
+  }
+}
+
+/** Runs drawn at the top of the page; the rest are on Runs, filtered to this agent. */
+const RUNS_SHOWN = 5;
+
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
@@ -83,6 +112,7 @@ export function AgentDetailPage() {
   const month = useThisMonth();
   const costsQuery = useCostsSummary(activeCompanyId, month, "agent");
   const { state, rows, now } = useAgentLines(activeCompanyId);
+  const rowFacts = useTaskRowFacts(activeCompanyId);
   // Its own memory (`plan/14`): kept when it stops working on its own, so asked for either way;
   // never for a deleted agent, whose memory went with its folder (`plan/12` §5).
   const ownMemoryLevel =
@@ -103,6 +133,9 @@ export function AgentDetailPage() {
   const companySettings = useCompanySettings(activeCompanyId);
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
+  const routinesQuery = useRoutines(activeCompanyId);
+  const createRoutine = useCreateRoutine();
+  const [newRoutine, setNewRoutine] = useState(false);
   const archiveAgent = useArchiveAgent();
   const restoreAgent = useRestoreAgent();
   const deleteAgent = useDeleteAgent();
@@ -112,6 +145,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -171,6 +205,7 @@ export function AgentDetailPage() {
   const manager = agent.reports_to ? (known.find((a) => a.id === agent.reports_to) ?? null) : null;
   const directReports = agents.filter((a) => a.reports_to === agent.id);
   const runs = runsQuery.data ?? [];
+  const itsTasks = agentTaskList(tasksQuery.data ?? [], rowFacts.waiting, rowFacts.runningIds);
   const pending = pendingApprovalsQuery.data ?? [];
   const holds = agentHolds(agent, now, pendingByAgent(pending).get(agent.id) ?? 0);
   const firstNeedsYou = holds.find((h) => h.tone !== "info")?.key;
@@ -422,65 +457,74 @@ export function AgentDetailPage() {
             </ul>
           ) : null}
 
-          <AgentLines
-            agent={agent}
-            agents={agents}
-            manager={manager}
-            readOnly={retired}
-            canWorkOnItsOwn={hasIndependentAgents(connection.server)}
-            openRouter={
-              hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
-            }
-            onUpdate={(patch) =>
-              updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
-            }
-            onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
-            writtenBy={writtenByAgent}
-            ownInstructions={
-              hasOwnInstructions(connection.server)
-                ? { company: companySettings.data?.agents_edit_own_instructions }
-                : undefined
-            }
-            noInstructions={
-              introducing
-                ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
-                : `No instructions yet. ${agent.name} works from the task and from ${memoryWords} alone.`
-            }
-            budget={
-              budget ? (
-                <>
-                  {spend ?? ""}{" "}
-                  <span className="line-quiet">
-                    {budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}
-                  </span>
-                </>
-              ) : agent.independent ? (
-                <>
-                  None of its own yet, so only the company's budget caps it{" "}
-                  <Link to="/budgets">Give it a budget</Link>
-                </>
-              ) : (
-                <>
-                  No budget of its own <Link to="/budgets">Open budgets</Link>
-                </>
-              )
-            }
-          />
+          {/* Its work comes first: the owner opens an agent to see what it has and what it did. */}
+          <section aria-labelledby="agent-tasks-title">
+            <h2 className="label" id="agent-tasks-title">
+              Its tasks
+            </h2>
+            {tasksQuery.isLoading ? (
+              <p className="home-note">Loading its tasks.</p>
+            ) : itsTasks.shown.length === 0 ? (
+              <p className="home-note">{agent.name} has no tasks.</p>
+            ) : (
+              <ul className="task-list" aria-label="Its tasks">
+                {itsTasks.shown.map((task) => (
+                  <TaskRow key={task.id} task={task} facts={rowFacts} showAgent={false} />
+                ))}
+              </ul>
+            )}
+            {itsTasks.more ? (
+              <p className="home-note">
+                <Link to={`/tasks?show=all&agent=${agent.id}`} className="inline-link">
+                  All its tasks
+                </Link>
+              </p>
+            ) : null}
+          </section>
 
-          {!deleted && (agent.independent || hasOwnMemory) ? (
-            <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
-              <h2 className="label" id="agent-memory-title">
-                Memory
+          {hasRoutines(connection.server) && !deleted ? (
+            <section aria-labelledby="agent-routines-title" data-testid="agent-routines">
+              <h2 className="label" id="agent-routines-title">
+                Routines
               </h2>
-              <OwnMemory
-                agentName={agent.name}
-                independent={Boolean(agent.independent)}
-                archived={archived}
-                base={agentMemoryBase(agent.id)}
-                pages={ownPagesQuery.data ?? null}
-                waiting={archived ? 0 : (ownProposalsQuery.data?.length ?? 0)}
-                loading={ownPagesQuery.isLoading}
-              />
+              {(() => {
+                const mine = (routinesQuery.data ?? []).filter((r) => r.agent_id === agent.id);
+                return mine.length === 0 ? (
+                  <p className="home-note">
+                    No routine gives {agent.name} work on a schedule.{" "}
+                    {retired ? null : (
+                      <button type="button" className="link-btn" onClick={() => setNewRoutine(true)}>
+                        New routine
+                      </button>
+                    )}
+                  </p>
+                ) : (
+                  <>
+                    <ul className="task-list" aria-label={`${agent.name}'s routines`}>
+                      {mine.map((routine) => (
+                        <li key={routine.id}>
+                          <Link to={`/routines/${routine.id}`} className="task-row">
+                            <span className="task-main">
+                              <span className="task-title">{routine.title}</span>
+                              <span className="task-sub">
+                                {scheduleWords(routine.schedule)} ({routine.time_zone}) · {nextWords(routine, Date.now())}
+                              </span>
+                            </span>
+                            <span className="task-state">{routine.last_note ?? ""}</span>
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                    {retired ? null : (
+                      <p className="home-note">
+                        <button type="button" className="link-btn" onClick={() => setNewRoutine(true)}>
+                          New routine
+                        </button>
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </section>
           ) : null}
 
@@ -494,7 +538,7 @@ export function AgentDetailPage() {
               <p className="home-note">{agent.name} has not run yet.</p>
             ) : (
               <ul className="task-list agent-runs" aria-label="Recent runs">
-                {runs.map((run) => {
+                {runs.slice(0, RUNS_SHOWN).map((run) => {
                   const task = run.task_id ? tasksById.get(run.task_id) : null;
                   const stateOf = runStateWords(run, now, seenMark);
                   const cost = formatCostE7(run.cost_e7) ?? (run.estimated_cost_e7 ? `${formatCostE7(run.estimated_cost_e7)} (estimate)` : null);
@@ -535,17 +579,94 @@ export function AgentDetailPage() {
                 })}
               </ul>
             )}
+            {runs.length > RUNS_SHOWN ? (
+              <p className="home-note">
+                <Link to={`/runs?agent=${agent.id}`} className="inline-link">
+                  All its runs
+                </Link>
+              </p>
+            ) : null}
           </section>
+
+          {/* Its instructions and settings wait under one toggle; the page leads with its work.
+              Whether it is open is remembered in this browser only. */}
+          <details
+            className="task-details agent-fold"
+            open={settingsOpen}
+            onToggle={(e) => {
+              const open = e.currentTarget.open;
+              setSettingsOpen(open);
+              rememberSettingsOpen(open);
+            }}
+          >
+            <summary>Instructions and settings</summary>
+            <AgentLines
+              agent={agent}
+              agents={agents}
+              manager={manager}
+              readOnly={retired}
+              canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+              canBlockTools={hasBlockTools(connection.server)}
+              openRouter={
+                hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
+              }
+              onUpdate={(patch) =>
+                updateAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id, ...patch })
+              }
+              onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
+              writtenBy={writtenByAgent}
+              ownInstructions={
+                hasOwnInstructions(connection.server)
+                  ? { company: companySettings.data?.agents_edit_own_instructions }
+                  : undefined
+              }
+              noInstructions={
+                introducing
+                  ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
+                  : `No instructions yet. ${agent.name} works from the task and from ${memoryWords} alone.`
+              }
+              budget={
+                budget ? (
+                  <>
+                    {spend ?? ""}{" "}
+                    <span className="line-quiet">
+                      {budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}
+                    </span>
+                  </>
+                ) : agent.independent ? (
+                  <>
+                    None of its own yet, so only the company's budget caps it{" "}
+                    <Link to="/budgets">Give it a budget</Link>
+                  </>
+                ) : (
+                  <>
+                    No budget of its own <Link to="/budgets">Open budgets</Link>
+                  </>
+                )
+              }
+            />
+          </details>
+
+          {!deleted && (agent.independent || hasOwnMemory) ? (
+            <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
+              <h2 className="label" id="agent-memory-title">
+                Memory
+              </h2>
+              <OwnMemory
+                agentName={agent.name}
+                independent={Boolean(agent.independent)}
+                archived={archived}
+                base={agentMemoryBase(agent.id)}
+                pages={ownPagesQuery.data ?? null}
+                waiting={archived ? 0 : (ownProposalsQuery.data?.length ?? 0)}
+                loading={ownPagesQuery.isLoading}
+              />
+            </section>
+          ) : null}
 
           <details className="task-details">
             <summary>Details</summary>
             <div className="agent-more">
-              <AgentTasksCard
-                agentName={agent.name}
-                tasks={tasksQuery.data ?? []}
-                loading={tasksQuery.isLoading}
-                onAssignTask={retired ? undefined : () => setTaskTitle("")}
-              />
               {directReports.length > 0 ? (
                 <section>
                   <h2 className="label">Direct reports</h2>
@@ -622,6 +743,21 @@ export function AgentDetailPage() {
           void navigate("/agents");
         }}
       />
+
+      {hasRoutines(connection.server) ? (
+        <NewRoutineSheet
+          open={newRoutine}
+          onOpenChange={setNewRoutine}
+          companyId={activeCompanyId}
+          agents={agents}
+          agentId={agent.id}
+          onCreate={(params) => createRoutine.mutateAsync(params)}
+          onCreated={(routine) => {
+            setNewRoutine(false);
+            void navigate(`/routines/${routine.id}`);
+          }}
+        />
+      ) : null}
 
       <Sheet
         open={taskTitle !== null}

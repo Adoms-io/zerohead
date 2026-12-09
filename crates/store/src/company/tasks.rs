@@ -2,16 +2,22 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, Row, ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+};
 use serde_json::json;
 use zerohead_core::{
-    ActivityId, Actor, AgentId, CommentId, ProjectId, RunId, Task, TaskComment, TaskId, TaskKind,
-    TaskPriority, TaskStatus, WakeReason, WakeupId, enum_str, now_ms,
+    ActivityId, Actor, AgentId, CommentId, ProjectId, Run, RunId, Task, TaskComment, TaskId,
+    TaskKind, TaskPriority, TaskStatus, WakeReason, WakeupId, enum_str, now_ms,
 };
 
 use super::{CompanyDb, get_actor};
 use crate::db::{get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
+
+/// The engine's note on a task it marked done after a run. The app and the terminal say it as
+/// it is (`web/src/lib/whatHappened.ts`, `crates/tui/src/what_happened.rs`).
+pub const AUTO_DONE_NOTE: &str = "Marked done: the run finished and nothing was left to do.";
 
 /// What `create_task` needs.
 #[derive(Debug, Clone)]
@@ -49,6 +55,8 @@ pub struct TaskFilter {
     pub status: Option<TaskStatus>,
     pub assignee_agent_id: Option<AgentId>,
     pub project_id: Option<ProjectId>,
+    /// Only the tasks this routine made.
+    pub routine_id: Option<zerohead_core::RoutineId>,
 }
 
 impl CompanyDb {
@@ -109,13 +117,15 @@ impl CompanyDb {
         let status = filter.status.as_ref().map(enum_str);
         let assignee = filter.assignee_agent_id.as_ref().map(AgentId::as_str);
         let project = filter.project_id.as_ref().map(ProjectId::as_str);
+        let routine = filter.routine_id.as_ref().map(|id| id.as_str());
         select_tasks(
             &self.conn(),
             "WHERE (?1 IS NULL OR status = ?1)
                AND (?2 IS NULL OR assignee_agent_id = ?2)
                AND (?3 IS NULL OR project_id = ?3)
+               AND (?4 IS NULL OR routine_id = ?4)
              ORDER BY number",
-            params![status, assignee, project],
+            params![status, assignee, project, routine],
         )
     }
 
@@ -218,6 +228,101 @@ impl CompanyDb {
         }
         tx.commit()?;
         Ok((before, after))
+    }
+
+    /// Marks a succeeded run's task done when nothing is pending (`plan/05` §7), in one
+    /// transaction: the task is still the run's agent's and open (`backlog`, `todo` or
+    /// `in_progress`), the owner did not set its status since the run was made, and it has no
+    /// pending approval, open blocker, open child, pending or claimed wakeup of that agent, and
+    /// is not an introduction whose agent has no instructions yet, nor has a trigger's note added
+    /// since the run was made (the agent has not read it), nor has another run that was made at
+    /// or after this one or is still going (only the newest run closes its task). A tie on
+    /// `created_at` (`>=`) keeps the task open on purpose. Writes `task.auto_done` and
+    /// the engine's note as a comment; wakes nobody. `None` when anything kept the task open.
+    pub fn auto_done_task(&self, run: &Run) -> Result<Option<(Task, TaskComment)>> {
+        let Some(task_id) = &run.task_id else {
+            return Ok(None);
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let nothing_pending = tx
+            .query_row(
+                "SELECT 1 FROM tasks t
+                 WHERE t.id = ?1 AND t.assignee_agent_id = ?2
+                   AND t.status IN ('backlog', 'todo', 'in_progress')
+                   AND NOT EXISTS (SELECT 1 FROM activity
+                       WHERE entity_type = 'task' AND entity_id = t.id AND actor = ?3
+                         AND action = 'task.updated' AND created_at >= ?4
+                         AND json_extract(details, '$.status') IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM approvals
+                       WHERE task_id = t.id AND status = 'pending')
+                   AND NOT EXISTS (SELECT 1 FROM task_blockers b
+                       JOIN tasks o ON o.id = b.blocked_by_task_id
+                       WHERE b.task_id = t.id AND o.status NOT IN ('done', 'cancelled'))
+                   AND NOT EXISTS (SELECT 1 FROM tasks c
+                       WHERE c.parent_task_id = t.id AND c.status NOT IN ('done', 'cancelled'))
+                   AND NOT EXISTS (SELECT 1 FROM wakeups w
+                       WHERE w.agent_id = ?2 AND w.task_id = t.id
+                         AND w.status IN ('pending', 'claimed'))
+                   AND NOT EXISTS (SELECT 1 FROM agents a
+                       WHERE a.intro_task_id = t.id AND trim(a.instructions) = '')
+                   AND NOT EXISTS (SELECT 1 FROM trigger_events
+                       WHERE task_id = t.id AND outcome = 'added_to_task' AND handled_at >= ?4)
+                   AND NOT EXISTS (SELECT 1 FROM runs r
+                       WHERE r.task_id = t.id AND r.id != ?5
+                         AND (r.created_at >= ?4 OR r.finished_at IS NULL))",
+                params![
+                    task_id.as_str(),
+                    run.agent_id.as_str(),
+                    Actor::User.to_string(),
+                    run.created_at,
+                    run.id.as_str()
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !nothing_pending {
+            return Ok(None);
+        }
+        let patch = TaskPatch {
+            status: Some(TaskStatus::Done),
+            ..TaskPatch::default()
+        };
+        let (before, task) = update_task_inner(&tx, task_id, patch)?;
+        // After the run's end, so "What happened" never puts the note above it.
+        let now = now_ms().max(run.finished_at.map_or(0, |finished| finished + 1));
+        insert_activity(
+            &tx,
+            &Actor::System,
+            "task.auto_done",
+            "task",
+            task_id.as_str(),
+            json!({"run_id": run.id, "status": {"from": before.status, "to": task.status}}),
+            now,
+        )?;
+        let comment = TaskComment {
+            id: CommentId::new(),
+            task_id: task_id.clone(),
+            author: Actor::System,
+            body: AUTO_DONE_NOTE.to_owned(),
+            created_at: now,
+        };
+        tx.execute(
+            "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![comment.id.as_str(), task_id.as_str(), Actor::System.to_string(), comment.body, now],
+        )?;
+        insert_activity(
+            &tx,
+            &Actor::System,
+            "comment.created",
+            "task",
+            task_id.as_str(),
+            json!({"comment_id": comment.id}),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(Some((task, comment)))
     }
 
     /// Adds a comment and atomically records its activity and eligible wakeup.
@@ -406,7 +511,11 @@ pub(super) fn insert_task_bundle(
     Ok(id)
 }
 
-fn update_task_inner(tx: &Transaction<'_>, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {
+pub(super) fn update_task_inner(
+    tx: &Transaction<'_>,
+    id: &TaskId,
+    patch: TaskPatch,
+) -> Result<(Task, Task)> {
     let now = now_ms();
     let before = get_task(tx, id)?;
     let mut after = before.clone();

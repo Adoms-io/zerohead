@@ -18,8 +18,9 @@ mod usage;
 pub use company::{
     ApprovalRequest, Archived, BudgetPosition, CompanyDb, ComposioConnectorPatch, ConnectorPatch,
     Deleted, ExternalRequest, HireDecision, HireLimits, NewAgent, NewComposioConnector,
-    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter,
-    RunFinish, StoredConnector, TaskFilter, TaskPatch,
+    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewTask, RecordedProcess,
+    RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, StoredConnector, TaskFilter,
+    TaskPatch,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

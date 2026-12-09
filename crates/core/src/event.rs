@@ -119,6 +119,14 @@ pub enum Event {
     },
     #[serde(rename = "trigger.deleted")]
     TriggerDeleted { trigger_id: TriggerId },
+    /// A routine was made or changed: its lines, paused or resumed, what it did when it was due
+    /// (API level 17).
+    #[serde(rename = "routine.updated")]
+    RoutineUpdated {
+        routine: Box<crate::routines::Routine>,
+    },
+    #[serde(rename = "routine.deleted")]
+    RoutineDeleted { routine_id: RoutineId },
 }
 
 impl Event {

@@ -281,6 +281,14 @@ fn assign(agent: Option<&Agent>) -> TaskPatch {
     }
 }
 
+/// Gives `task` an open subtask so a run that succeeds leaves it open (`plan/05` §7): for tests
+/// of what happens across several runs of one task.
+fn keep_open(db: &CompanyDb, task: &Task) {
+    let mut child = new_task("Still open", None, Actor::User);
+    child.parent_task_id = Some(task.id.clone());
+    db.create_task(child).unwrap();
+}
+
 fn me(agent: &Agent) -> Actor {
     Actor::Agent(agent.id.clone())
 }
@@ -410,7 +418,8 @@ async fn an_assigned_task_is_run_logged_and_announced() {
             "run.event",
             "memory.changed", // handoff
             "run.finished",
-            "task.updated", // released
+            "comment.created", // marked done: nothing was left to do
+            "task.updated",    // released and done
         ]
     );
 }
@@ -477,6 +486,7 @@ async fn comments_wake_the_assignee_unless_it_or_zerohead_wrote_them() {
     let h = harness(Mode::Succeed);
     let (agent, colleague) = (h.agent("Ada"), h.agent("Bob"));
     let task = h.task("Ship it", Some(&agent));
+    keep_open(&h.db, &task);
     h.run_once().await;
     assert!(h.pending().is_empty());
 
@@ -1270,6 +1280,7 @@ async fn running_by_hand_needs_an_active_agent_and_one_of_its_tasks() {
     let h = harness(Mode::Succeed);
     let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
     let bobs = h.task("Bob's", Some(&bob));
+    keep_open(&h.db, &bobs);
     h.run_once().await;
 
     let wrong_task = h.engine.run_now(&h.company.id, &ada.id, Some(&bobs.id));
@@ -1421,6 +1432,11 @@ async fn a_hung_agent_is_killed_at_the_timeout() {
         )]
     );
     assert_eq!(h.db.get_task(&task.id).unwrap().checkout_run_id, None);
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().status,
+        TaskStatus::Todo,
+        "a timed-out run leaves its task open"
+    );
     h.run_once().await;
     assert_eq!(h.runs().len(), 1, "a timed-out run is not retried");
 }
@@ -1689,6 +1705,7 @@ async fn prompt_includes_memory_summary_and_handoff_and_omits_them_when_empty() 
             },
         )
         .unwrap();
+    keep_open(&db, &task);
     engine.tick().await.unwrap();
     tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
 
@@ -2245,6 +2262,7 @@ async fn an_agent_on_its_own_reads_and_hands_off_to_its_own_memory_only() {
             },
         )
         .unwrap();
+    keep_open(&db, &task);
     engine.tick().await.unwrap();
     tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
 
@@ -2506,4 +2524,333 @@ async fn deleting_an_agent_on_its_own_removes_its_own_memory() {
     assert!(!h.engine.has_agent_memory(&h.company.id, &sol.id));
     assert!(!folder.exists(), "nothing makes it again");
     h.shutdown().await;
+}
+
+// ---- Auto-done: a task is done by itself when its run succeeded and nothing is pending ----
+
+/// The engine's note when it marks a task done after a run.
+const AUTO_DONE_NOTE: &str = "Marked done: the run finished and nothing was left to do.";
+
+/// Runs the agent's one wakeup for `task` with `during` standing in for what the agent and the
+/// owner do while it runs, and returns the task afterwards.
+async fn run_with(
+    h: &Harness,
+    task: &Task,
+    during: impl Fn(&Engine, &RunSpec) + Send + Sync + 'static,
+) -> Task {
+    let engine = h.engine.clone();
+    *h.stub.during_run.lock().unwrap() = Some(Arc::new(move |spec| during(&engine, spec)));
+    h.run_once().await;
+    *h.stub.during_run.lock().unwrap() = None;
+    h.db.get_task(&task.id).unwrap()
+}
+
+fn status(status: TaskStatus) -> TaskPatch {
+    TaskPatch {
+        status: Some(status),
+        ..TaskPatch::default()
+    }
+}
+
+fn auto_done_entries(h: &Harness) -> Vec<zerohead_core::Activity> {
+    h.db.list_activity(500)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.action == "task.auto_done")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_succeeded_run_marks_its_task_done_and_wakes_nothing() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    let mut events = h.engine.subscribe();
+
+    h.run_once().await;
+    let run = h.runs().remove(0);
+    assert_eq!(run.status, RunStatus::Succeeded);
+    let after = h.db.get_task(&task.id).unwrap();
+    assert_eq!(after.status, TaskStatus::Done);
+    assert_eq!(after.checkout_run_id, None);
+    assert_eq!(
+        h.comments(&task),
+        [(Actor::System, AUTO_DONE_NOTE.to_owned())]
+    );
+    let entries = auto_done_entries(&h);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor, Actor::System);
+    assert_eq!(entries[0].entity_id, task.id.as_str());
+    assert_eq!(entries[0].details["run_id"], json!(run.id));
+    let seen = drain(&mut events);
+    assert!(
+        seen.iter().any(|event| matches!(event,
+            Event::TaskUpdated { task: t } if t.id == task.id && t.status == TaskStatus::Done)),
+        "task.updated says it is done"
+    );
+
+    assert!(h.pending().is_empty(), "marking it done woke nobody");
+    for _ in 0..3 {
+        h.run_once().await;
+    }
+    assert_eq!(h.runs().len(), 1, "no run follows");
+}
+
+#[tokio::test]
+async fn a_task_given_to_another_agent_during_the_run_stays_open() {
+    let h = harness(Mode::Succeed);
+    let ada = h.agent("Ada");
+    let bo = h.agent("Bo");
+    let task = h.task("Ship it", Some(&ada));
+    let (company_id, task_id, bo_) = (h.company.id.clone(), task.id.clone(), bo.clone());
+    // Condition 1. Bo is paused so its assignment wakeup does not run here.
+    h.db.set_agent_status(&bo.id, AgentStatus::Paused).unwrap();
+    let after = run_with(&h, &task, move |engine, _| {
+        engine
+            .update_task(&company_id, &Actor::User, &task_id, assign(Some(&bo_)))
+            .unwrap();
+    })
+    .await;
+    assert_eq!(after.status, TaskStatus::Todo);
+    assert!(auto_done_entries(&h).is_empty());
+}
+
+#[tokio::test]
+async fn the_status_the_agent_set_wins() {
+    for kept in [
+        TaskStatus::InReview,
+        TaskStatus::Blocked,
+        TaskStatus::Cancelled,
+    ] {
+        let h = harness(Mode::Succeed);
+        let agent = h.agent("Ada");
+        let task = h.task("Ship it", Some(&agent));
+        let (company_id, task_id, actor) = (h.company.id.clone(), task.id.clone(), me(&agent));
+        let after = run_with(&h, &task, move |engine, _| {
+            engine
+                .update_task(&company_id, &actor, &task_id, status(kept))
+                .unwrap();
+        })
+        .await;
+        assert_eq!(after.status, kept, "condition 2: {kept:?} is kept");
+        assert!(auto_done_entries(&h).is_empty());
+        assert!(h.comments(&task).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_only_starts_its_task_still_gets_it_done() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    let (company_id, task_id, actor) = (h.company.id.clone(), task.id.clone(), me(&agent));
+    let after = run_with(&h, &task, move |engine, _| {
+        engine
+            .update_task(
+                &company_id,
+                &actor,
+                &task_id,
+                status(TaskStatus::InProgress),
+            )
+            .unwrap();
+    })
+    .await;
+    assert_eq!(after.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn a_status_the_owner_set_during_the_run_wins_even_an_open_one() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    let (company_id, task_id) = (h.company.id.clone(), task.id.clone());
+    let after = run_with(&h, &task, move |engine, _| {
+        engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &task_id,
+                status(TaskStatus::Backlog),
+            )
+            .unwrap();
+    })
+    .await;
+    assert_eq!(
+        after.status,
+        TaskStatus::Backlog,
+        "condition 2: the owner's status"
+    );
+    assert!(auto_done_entries(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_pending_approval_keeps_the_task_open() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    let (company_id, task_id, actor, agent_id) = (
+        h.company.id.clone(),
+        task.id.clone(),
+        me(&agent),
+        agent.id.clone(),
+    );
+    let after = run_with(&h, &task, move |engine, spec| {
+        engine
+            .request_approval(
+                &company_id,
+                zerohead_engine::ApprovalAsk {
+                    agent_id: agent_id.clone(),
+                    run_id: RunId::from(spec.run_id.clone()),
+                    task_id: Some(task_id.clone()),
+                    title: "Ship it?".into(),
+                    details: String::new(),
+                    kind: None,
+                },
+            )
+            .unwrap();
+        // The approval blocked the task; the agent then moves it back. Condition 3 alone must
+        // keep it open.
+        engine
+            .update_task(
+                &company_id,
+                &actor,
+                &task_id,
+                status(TaskStatus::InProgress),
+            )
+            .unwrap();
+    })
+    .await;
+    assert_eq!(after.status, TaskStatus::InProgress);
+    assert!(auto_done_entries(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_open_blocker_keeps_the_task_open() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let blocker = h.task("First", None);
+    let mut new = new_task("Then", Some(&agent), Actor::User);
+    new.blocked_by = vec![blocker.id.clone()];
+    let task = h.engine.create_task(&h.company.id, new).unwrap();
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().status,
+        TaskStatus::Todo,
+        "condition 4"
+    );
+    assert!(auto_done_entries(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_open_child_task_keeps_the_task_open() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Parent", Some(&agent));
+    let mut child = new_task("Child", None, Actor::User);
+    child.parent_task_id = Some(task.id.clone());
+    h.engine.create_task(&h.company.id, child).unwrap();
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().status,
+        TaskStatus::Todo,
+        "condition 5"
+    );
+}
+
+#[tokio::test]
+async fn a_comment_during_the_run_keeps_the_task_open_for_the_next_run() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    let (company_id, task_id) = (h.company.id.clone(), task.id.clone());
+    let after = run_with(&h, &task, move |engine, _| {
+        engine
+            .add_comment(&company_id, &Actor::User, &task_id, "Also the docs")
+            .unwrap();
+    })
+    .await;
+    assert_eq!(after.status, TaskStatus::Todo, "condition 6");
+    assert_eq!(h.pending(), [(Some(task.id.clone()), WakeReason::Comment)]);
+
+    // The comment's run reads it, finishes, and nothing is left.
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert_eq!(h.db.get_task(&task.id).unwrap().status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn an_introduction_stays_open_until_the_agent_has_instructions() {
+    let h = harness(Mode::Succeed);
+    let new = NewAgent {
+        name: "Ada".into(),
+        title: "Engineer".into(),
+        reports_to: None,
+        adapter: AdapterKind::ClaudeCode,
+        adapter_config: json!({}),
+        trust: AgentTrust::Trusted,
+        heartbeat_interval_s: None,
+        instructions: String::new(),
+        paused: false,
+        independent: false,
+    };
+    let (_agent, intro) =
+        h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")
+            .unwrap();
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        h.db.get_task(&intro.id).unwrap().status,
+        TaskStatus::Todo,
+        "condition 7"
+    );
+    assert!(auto_done_entries(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_introduction_is_done_once_the_agent_wrote_its_instructions() {
+    let h = harness(Mode::Succeed);
+    let new = NewAgent {
+        name: "Ada".into(),
+        title: "Engineer".into(),
+        reports_to: None,
+        adapter: AdapterKind::ClaudeCode,
+        adapter_config: json!({}),
+        trust: AgentTrust::Trusted,
+        heartbeat_interval_s: None,
+        instructions: String::new(),
+        paused: false,
+        independent: false,
+    };
+    let (agent, intro) =
+        h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")
+            .unwrap();
+    let db = h.db.clone();
+    let (agent_id, intro_id) = (agent.id.clone(), intro.id.clone());
+    let after = run_with(&h, &intro, move |_, spec| {
+        db.set_agent_instructions_from_tool(
+            &agent_id,
+            Some(&intro_id),
+            &RunId::from(spec.run_id.clone()),
+            "I write the release notes.",
+            None,
+        )
+        .unwrap();
+    })
+    .await;
+    assert_eq!(after.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn a_failed_run_leaves_its_task_open() {
+    let h = harness(Mode::Fail);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    h.run_once().await;
+    assert_eq!(h.db.get_task(&task.id).unwrap().status, TaskStatus::Todo);
+    assert!(auto_done_entries(&h).is_empty());
 }

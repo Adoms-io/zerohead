@@ -52,15 +52,7 @@ impl Drop for Pairing {
 }
 
 fn computer_name() -> String {
-    let name = ["ZEROHEAD_COMPUTER_NAME", "COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .unwrap_or_else(|| "zerohead computer".to_owned());
-    name.trim().chars().take(100).collect()
+    zerohead_runner::platform::computer_name()
 }
 
 /// What an owner is told about a refused call, in plain words.

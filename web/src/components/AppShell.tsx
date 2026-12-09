@@ -215,6 +215,8 @@ export function AppShell({ companies }: { companies: Company[] }) {
     location.pathname.startsWith("/runs/") ||
     location.pathname === "/settings/agent-tools" ||
     location.pathname === "/agents" ||
+    location.pathname === "/routines" ||
+    location.pathname.startsWith("/routines/") ||
     (location.pathname.startsWith("/agents/") && memoryScreen === null) ||
     (memoryScreen !== null && isDrawnMemory(memoryScreen));
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;

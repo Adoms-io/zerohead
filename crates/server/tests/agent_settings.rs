@@ -315,7 +315,11 @@ async fn settings_are_checked_against_their_adapter() {
             json!({"permission_mode": "yolo"}),
             "permission_mode",
         ),
-        ("claude_code", json!({"max_turns": "many"}), "max_turns"),
+        (
+            "claude_code",
+            json!({"disallowed_tools": ""}),
+            "disallowed_tools",
+        ),
         ("claude_code", json!({"secrets": ["abcdefghij"]}), "secrets"),
         ("codex", json!({"sandbox": "none"}), "sandbox"),
         (
@@ -358,7 +362,7 @@ async fn settings_are_checked_against_their_adapter() {
     for (adapter, config) in [
         (
             "claude_code",
-            json!({"inherit_user_settings": true, "permission_mode": "plan", "max_turns": 4}),
+            json!({"permission_mode": "plan", "disallowed_tools": "WebFetch"}),
         ),
         ("codex", json!({"sandbox": "read-only"})),
         ("opencode", json!({"agent": "build", "auto_approve": false})),
@@ -716,5 +720,69 @@ async fn names_that_are_words_of_an_object_are_ordinary_rows() {
         stored_config(&server, &company_id, id)["env"],
         json!({"constructor": "value-one-1", "toString": "changed-2222", "__proto__": "value-three-3"})
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_claude_code_agent_saved_with_retired_settings_still_runs_and_saves() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    // Saved before the owner's own settings, MCP servers and no turn limit became the rule.
+    let mut config = fake_agent("text_only");
+    config["max_turns"] = json!(5);
+    config["inherit_user_mcp"] = json!(true);
+    config["inherit_user_settings"] = json!(false);
+    let agent = {
+        let id: zerohead_core::CompanyId = company_id.as_str().into();
+        let db = server.server.store().company(&id).unwrap();
+        db.create_agent(zerohead_store::NewAgent {
+            name: "Old".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: zerohead_core::AdapterKind::ClaudeCode,
+            adapter_config: config,
+            trust: zerohead_core::AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            paused: false,
+            independent: false,
+        })
+        .unwrap()
+    };
+    let agent_id = agent.id.to_string();
+    // The app no longer sees them; a run never passes them to the runner.
+    let got = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert!(got["adapter_config"].get("max_turns").is_none(), "{got}");
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Go", "assignee_agent_id": agent_id}),
+        )
+        .await;
+    let finished = client.event_named("run.finished").await["data"]["run"].clone();
+    assert_eq!(finished["status"], "succeeded", "{finished}");
+
+    // An older app sends them back with a save: taken, and they are gone from what is stored.
+    let mut sent = got["adapter_config"].clone();
+    sent["max_turns"] = json!(5);
+    sent["inherit_user_mcp"] = json!(true);
+    sent["disallowed_tools"] = json!("WebFetch");
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": agent_id, "adapter_config": sent}),
+        )
+        .await;
+    let stored = stored_config(&server, &company_id, &agent_id);
+    for key in ["max_turns", "inherit_user_mcp", "inherit_user_settings"] {
+        assert!(stored.get(key).is_none(), "{key} still stored: {stored}");
+    }
+    assert_eq!(stored["disallowed_tools"], "WebFetch");
     server.stop().await;
 }

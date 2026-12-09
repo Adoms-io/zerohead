@@ -92,7 +92,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       </QueryClientProvider>,
     );
 
-    return { sockets, client, queryClient };
+    return { sockets, client, queryClient, router };
   }
 
   function defaultHandler(
@@ -401,7 +401,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       created_at: 3000,
     };
 
-    const { sockets } = mountApp(
+    const { sockets, router } = mountApp(
       "/tasks",
       defaultHandler((frame, ws) => {
         switch (frame.method) {
@@ -459,7 +459,8 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     await go(user, "Team");
     expect(await within(screen.getByRole("main")).findByText("Alpha Agent")).toBeInTheDocument();
 
-    await go(user, "Runs");
+    // Runs is not in the menus; its list is still reached by its address.
+    await act(() => router.navigate("/runs"));
     expect(await screen.findByText("Alpha run output")).toBeInTheDocument();
 
     await go(user, "Projects");
@@ -505,7 +506,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     expect(screen.queryByText("Alpha Agent")).not.toBeInTheDocument();
 
     // 4. Runs screen: MUST NOT show Alpha's run; shows offline state
-    await go(user, "Runs");
+    await act(() => router.navigate("/runs"));
     expect(await screen.findByText(/Offline — cannot load runs/i)).toBeInTheDocument();
     expect(screen.queryByText("Alpha run output")).not.toBeInTheDocument();
 

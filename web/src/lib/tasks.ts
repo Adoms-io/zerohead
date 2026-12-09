@@ -305,3 +305,82 @@ export function finishedTodayCount(tasks: readonly Task[], now: number): number 
   start.setHours(0, 0, 0, 0);
   return tasks.filter((t) => t.status === "done" && t.updated_at >= start.getTime()).length;
 }
+
+// ---- Grouped by agent ----------------------------------------------------------
+
+/** One section of the Tasks list: the tasks that wait on the owner, one agent's, or nobody's. */
+export type TaskGroup =
+  | { kind: "waiting"; tasks: Task[] }
+  | { kind: "agent"; agentId: string; tasks: Task[] }
+  | { kind: "unassigned"; tasks: Task[] };
+
+/**
+ * The Tasks list in sections: what waits on the owner first, across agents; then each agent's
+ * tasks in the Team order (`agentOrder`; an agent not in it, archived or deleted, after those);
+ * then the tasks nobody has. `tasks` is already sorted; each section keeps that order. Empty
+ * sections are left out. With `oneSection` (the agent filter is on) nothing is split off.
+ */
+export function groupTasks(
+  tasks: readonly Task[],
+  waiting: ReadonlySet<string>,
+  agentOrder: readonly string[],
+  oneSection = false,
+): TaskGroup[] {
+  const waits = oneSection ? [] : tasks.filter((t) => waiting.has(t.id));
+  const rest = oneSection ? tasks : tasks.filter((t) => !waiting.has(t.id));
+  const byAgent = new Map<string, Task[]>();
+  const nobody: Task[] = [];
+  for (const task of rest) {
+    if (!task.assignee_agent_id) nobody.push(task);
+    else byAgent.set(task.assignee_agent_id, [...(byAgent.get(task.assignee_agent_id) ?? []), task]);
+  }
+  const order = [
+    ...agentOrder.filter((id) => byAgent.has(id)),
+    ...[...byAgent.keys()].filter((id) => !agentOrder.includes(id)),
+  ];
+  const groups: TaskGroup[] = [];
+  if (waits.length > 0) groups.push({ kind: "waiting", tasks: waits });
+  for (const agentId of order) groups.push({ kind: "agent", agentId, tasks: byAgent.get(agentId)! });
+  if (nobody.length > 0) groups.push({ kind: "unassigned", tasks: nobody });
+  return groups;
+}
+
+/** How many of an agent's tasks its page shows, and how many of those may be done. */
+export const AGENT_TASKS_SHOWN = 8;
+export const AGENT_DONE_SHOWN = 3;
+
+/**
+ * An agent's tasks on its page: the open ones in the list's order (waiting on the owner, then
+ * running, then the rest), then a few done most recently; `more` when some are not shown.
+ */
+export function agentTaskList(
+  tasks: readonly Task[],
+  waiting: ReadonlySet<string>,
+  runningIds: ReadonlySet<string>,
+): { shown: Task[]; more: boolean } {
+  const open = sortTasks(tasks.filter(isOpenTask), waiting, runningIds);
+  const done = tasks.filter((t) => !isOpenTask(t)).sort((a, b) => b.updated_at - a.updated_at);
+  const shown = [...open, ...done.slice(0, AGENT_DONE_SHOWN)].slice(0, AGENT_TASKS_SHOWN);
+  return { shown, more: shown.length < tasks.length };
+}
+
+/** How the Tasks list is drawn: in sections by agent, or all together as one list. */
+export type TaskGrouping = "agent" | "flat";
+export const TASK_GROUPING_KEY = "zerohead.tasks_grouping";
+
+/** The choice kept on this device; By agent when nothing (or nothing readable) is kept. */
+export function readTaskGrouping(): TaskGrouping {
+  try {
+    return localStorage.getItem(TASK_GROUPING_KEY) === "flat" ? "flat" : "agent";
+  } catch {
+    return "agent";
+  }
+}
+
+export function keepTaskGrouping(value: TaskGrouping): void {
+  try {
+    localStorage.setItem(TASK_GROUPING_KEY, value);
+  } catch {
+    // A browser that keeps nothing starts By agent next time.
+  }
+}

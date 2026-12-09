@@ -2,7 +2,7 @@
 
 An agent can ask to hire another agent, and the owner decides. An agent can be allowed to change its own instructions after its introduction.
 
-> **Status (2026-12-09): built** on branch `feature/110-hiring` (build 110). API level 16 and company migration `0014_hiring_own_instructions.sql`; both may be renumbered at merge, because another branch also adds a `0014` (`0014_routines.sql`). §6 lists what was decided while building.
+> **Status (2026-12-09): built** on branch `feature/110-hiring` (build 110). API level 18 and company migration `0015_hiring_own_instructions.sql`, renumbered at the merge with routines (level 17, `0014_routines.sql`). §6 lists what was decided while building.
 
 ## 1. Hiring
 
@@ -45,7 +45,7 @@ When the effective value is on, `set_my_instructions` works in any run, also aft
 - **An agent's page:** a line, "Can change its own instructions", with three choices: Company setting (On or Off), On, Off.
 - **Terminal UI:** Home and Approvals say the hire in the same words; its details are the approval's readable text; deciding uses the existing dialog and says the same result. The agent's page shows the effective value (not editable there).
 
-The app shows a hire whenever an approval carries `hire`, which only a level-16 computer sends, so that needs no level check. The switch and the agent's line are shown only at `OWN_INSTRUCTIONS_API_LEVEL` (16).
+The app shows a hire whenever an approval carries `hire`, which only a level-18 computer sends, so that needs no level check. The switch and the agent's line are shown only at `OWN_INSTRUCTIONS_API_LEVEL` (18).
 
 ## 5. Spending safety
 
@@ -53,7 +53,7 @@ Hiring adds no run of its own: the request waits for the owner; the decision wak
 
 ## 6. Decided while building
 
-1. The migration is `0014`, the API level 16; both may move at merge.
+1. The migration is `0015` and the API level 18 (first `0014` and 16, moved at the merge with routines).
 2. Company settings are a single-row table, not columns on `companies` in `instance.sqlite`: they belong to the company's own database, which travels with it.
 3. A hire approval has no task, so a finished task never leaves a hire hanging, and the decision's wakeup is a plain approval wakeup.
 4. At request time the cap counts live agents plus hires that wait; on Approve it counts live agents only (the one being decided is the one being made).
