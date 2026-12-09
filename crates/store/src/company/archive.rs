@@ -320,7 +320,6 @@ impl CompanyDb {
             now,
         )?;
         // A team's task asked of it: the ask is spent, so the owner is asked (`plan/22`).
-        let mut tasks = tasks;
         for task in settled.tasks {
             if !tasks.iter().any(|t| t.id == task.id) {
                 tasks.push(task);

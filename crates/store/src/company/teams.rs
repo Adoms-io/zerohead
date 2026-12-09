@@ -823,7 +823,11 @@ mod tests {
         }
     }
 
-    fn join(db: &CompanyDb, agent: &AgentId, team: Option<&TeamId>) -> Result<(Agent, Vec<Agent>)> {
+    fn join(
+        db: &CompanyDb,
+        agent: &AgentId,
+        team: Option<&TeamId>,
+    ) -> Result<(Agent, TeamsChanged)> {
         let current = db.get_agent(agent).unwrap();
         db.save_agent_and_team(&current, Some(team))
     }
@@ -882,7 +886,7 @@ mod tests {
         join(&db, &dee, Some(&o.design)).unwrap();
         let (saved, others) = join(&db, &fay, Some(&o.frontend)).unwrap();
         assert_eq!(saved.team_id.as_ref(), Some(&o.frontend));
-        assert!(others.is_empty());
+        assert!(others.agents.is_empty());
         assert_eq!(boss_of(&db, &dee).as_ref(), Some(&o.cora));
         assert_eq!(
             boss_of(&db, &fay).as_ref(),
@@ -1152,7 +1156,7 @@ mod tests {
         assert_eq!(led, ["Design", "Developers", "Frontend", "Backend"]);
 
         let moved = db.move_agent_by(&o.cora, &fay, Some(&o.backend)).unwrap();
-        assert_eq!(moved[0].team_id.as_ref(), Some(&o.backend));
+        assert_eq!(moved.agents[0].team_id.as_ref(), Some(&o.backend));
         db.move_agent_by(&o.cora, &dee, None).unwrap();
         let dee_now = db.get_agent(&dee).unwrap();
         assert_eq!(
