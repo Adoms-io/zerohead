@@ -49,6 +49,8 @@ pub struct TaskFilter {
     pub status: Option<TaskStatus>,
     pub assignee_agent_id: Option<AgentId>,
     pub project_id: Option<ProjectId>,
+    /// Only the tasks this routine made.
+    pub routine_id: Option<zerohead_core::RoutineId>,
 }
 
 impl CompanyDb {
@@ -109,13 +111,15 @@ impl CompanyDb {
         let status = filter.status.as_ref().map(enum_str);
         let assignee = filter.assignee_agent_id.as_ref().map(AgentId::as_str);
         let project = filter.project_id.as_ref().map(ProjectId::as_str);
+        let routine = filter.routine_id.as_ref().map(|id| id.as_str());
         select_tasks(
             &self.conn(),
             "WHERE (?1 IS NULL OR status = ?1)
                AND (?2 IS NULL OR assignee_agent_id = ?2)
                AND (?3 IS NULL OR project_id = ?3)
+               AND (?4 IS NULL OR routine_id = ?4)
              ORDER BY number",
-            params![status, assignee, project],
+            params![status, assignee, project, routine],
         )
     }
 

@@ -11,6 +11,7 @@ mod harness;
 pub mod memory;
 pub mod openrouter;
 mod prompt;
+mod routines;
 mod run_log;
 mod scheduler;
 mod tasks;
@@ -22,6 +23,7 @@ mod usage;
 pub use approvals::ApprovalAsk;
 pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
+pub use routines::{ROUTINE_LATE_MS, next_due, task_title, zone_of};
 pub use triggers::{OWN_ACTION_WINDOW_MS, TriggerDelivery};
 pub use update::{UPDATING, UpdateHold};
 

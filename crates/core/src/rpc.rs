@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 102] = [
+pub const METHODS: [&str; 109] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -231,6 +231,13 @@ pub const METHODS: [&str; 102] = [
     "triggers.update",
     "triggers.delete",
     "triggers.events",
+    "routines.list",
+    "routines.create",
+    "routines.update",
+    "routines.pause",
+    "routines.resume",
+    "routines.delete",
+    "routines.run_now",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -537,6 +544,9 @@ pub struct TasksListParams {
     pub assignee_agent_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    /// Only the tasks this routine made (API level 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_id: Option<RoutineId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1362,6 +1372,24 @@ pub struct Methods {
     #[ts(rename = "triggers.events")]
     pub triggers_events:
         MethodDef<crate::triggers::TriggersEventsParams, crate::triggers::TriggersEventsResult>,
+    #[ts(rename = "routines.list")]
+    pub routines_list:
+        MethodDef<crate::routines::RoutinesListParams, crate::routines::RoutinesListResult>,
+    #[ts(rename = "routines.create")]
+    pub routines_create:
+        MethodDef<crate::routines::RoutinesCreateParams, crate::routines::RoutineResult>,
+    #[ts(rename = "routines.update")]
+    pub routines_update:
+        MethodDef<crate::routines::RoutinesUpdateParams, crate::routines::RoutineResult>,
+    #[ts(rename = "routines.pause")]
+    pub routines_pause: MethodDef<crate::routines::RoutineParams, crate::routines::RoutineResult>,
+    #[ts(rename = "routines.resume")]
+    pub routines_resume: MethodDef<crate::routines::RoutineParams, crate::routines::RoutineResult>,
+    #[ts(rename = "routines.delete")]
+    pub routines_delete: MethodDef<crate::routines::RoutineParams, Empty>,
+    #[ts(rename = "routines.run_now")]
+    pub routines_run_now:
+        MethodDef<crate::routines::RoutineParams, crate::routines::RoutineRunNowResult>,
     #[ts(rename = "openrouter.status")]
     pub openrouter_status: MethodDef<Empty, OpenRouterStatus>,
     #[ts(rename = "openrouter.set_key")]

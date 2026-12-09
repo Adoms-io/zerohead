@@ -38,7 +38,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// introduction waits for the owner to resume it).
 /// 15: `marketing_opt_in` on `connect.account` (the sign-up's "Email me news about zerohead";
 /// the service asks the address to confirm before anyone is opted in).
-pub const API_LEVEL: u32 = 15;
+/// 16: routines (`routines.list`, `create`, `update`, `pause`, `resume`, `delete`, `run_now`,
+/// the `routine.updated` and `routine.deleted` events, and `routine_id` on `tasks.list`).
+pub const API_LEVEL: u32 = 16;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

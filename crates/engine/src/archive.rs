@@ -34,6 +34,7 @@ impl Engine {
         for approval in archived.approvals {
             self.publish(company_id, Event::ApprovalDecided { approval });
         }
+        self.announce_routines(company_id, &db, &archived.routines);
         Ok(archived.agent)
     }
 
@@ -69,6 +70,7 @@ impl Engine {
         // Its own memory (`plan/14`) is in that folder: forgotten first, then removed with it.
         self.forget_agent_memory(company_id, &deleted.agent.id);
         remove_agent_folder(&self.inner.store.company_dir(company_id), &deleted.agent.id);
+        self.announce_routines(company_id, &db, &deleted.routines);
         for connector_id in deleted.grants {
             self.publish(
                 company_id,

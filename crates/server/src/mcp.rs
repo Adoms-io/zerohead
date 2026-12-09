@@ -507,6 +507,7 @@ impl Caller<'_> {
             status,
             assignee_agent_id: Some(self.context.agent_id.clone()),
             project_id: None,
+            routine_id: None,
         };
         let tasks = self
             .db
