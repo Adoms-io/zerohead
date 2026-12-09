@@ -24,6 +24,7 @@ import {
   type Run,
   type SpendFault,
   type Task,
+  type Team,
 } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { ApproveSheet, taskLabel } from "../components/ApproveSheet";
@@ -52,6 +53,7 @@ import { hireSummary } from "../lib/hiring";
 import { holdSentence } from "../lib/updates";
 import { errorWords, latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
+import { teamPeople } from "../lib/teams";
 import { useAgentsState } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
 
@@ -59,6 +61,7 @@ type Dialog =
   | { type: "approve"; approval: Approval }
   | { type: "budget"; scope: "company" }
   | { type: "budget"; scope: "agent"; agent: Agent }
+  | { type: "budget"; scope: "team"; team: Team; budget: Budget }
   | { type: "acknowledge"; fault: SpendFault }
   | { type: "task"; title: string }
   | null;
@@ -278,6 +281,30 @@ export function HomePage() {
             <Link to={`/connectors/${trigger.connector_id}`} className={main}>
               Look
             </Link>
+          </Slip>
+        );
+      }
+      case "held_team": {
+        const { team, budget } = item;
+        const spent = sumE7(
+          teamPeople(team.id, state.agents, state.teams).map((a) => spentByAgent(a.id) ?? 0),
+        );
+        return (
+          <Slip
+            say={
+              <>
+                <b>{team.name}</b> has used up its budget, and its agents are held.
+              </>
+            }
+            meta={`${formatMoneyE7(spent)} of ${formatMoneyE7(budget.limit_e7)} this month. No new run starts for them until you raise ${team.name}'s budget or the month ends.`}
+          >
+            <button
+              type="button"
+              className={main}
+              onClick={() => setDialog({ type: "budget", scope: "team", team, budget })}
+            >
+              Raise {team.name}&rsquo;s budget
+            </button>
           </Slip>
         );
       }
@@ -514,18 +541,29 @@ export function HomePage() {
           title={
             dialog.scope === "company"
               ? "Raise the company budget"
-              : `Raise ${dialog.agent.name}'s budget`
+              : dialog.scope === "team"
+                ? `Raise ${dialog.team.name}'s budget`
+                : `Raise ${dialog.agent.name}'s budget`
           }
         >
           <BudgetForm
             companyId={companyId}
             scope={dialog.scope}
             {...(dialog.scope === "agent" ? { agentId: dialog.agent.id } : {})}
-            subject={dialog.scope === "company" ? "the whole company" : dialog.agent.name}
+            {...(dialog.scope === "team" ? { teamId: dialog.team.id } : {})}
+            subject={
+              dialog.scope === "company"
+                ? "the whole company"
+                : dialog.scope === "team"
+                  ? dialog.team.name
+                  : dialog.agent.name
+            }
             budget={
               dialog.scope === "company"
                 ? state.budgets.budgets.find((b) => b.scope === "company")
-                : budgetOf(dialog.agent.id)
+                : dialog.scope === "team"
+                  ? dialog.budget
+                  : budgetOf(dialog.agent.id)
             }
             onDone={close}
           />

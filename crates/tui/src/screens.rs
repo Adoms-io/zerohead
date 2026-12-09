@@ -193,6 +193,7 @@ fn task_row<'a>(
                         && approval.task_id.as_ref() == Some(&task.id)
                 }),
             failed_unseen: failed_unseen(app, &task.id),
+            pick_agent: picks_agent(app, task),
             runs,
             now: now_ms,
         },
@@ -206,11 +207,14 @@ fn task_row<'a>(
     } else {
         String::new()
     };
-    let who = match (agent, project) {
-        (Some(agent), Some(project)) => format!("{}, in {}.", agent.name, project.name),
-        (Some(agent), None) => format!("{}.", agent.name),
-        (None, Some(project)) => format!("Nobody yet, in {}.", project.name),
-        (None, None) => "Nobody yet.".into(),
+    let team = team_of(app, task);
+    let who = match (agent, team, project) {
+        (Some(agent), _, Some(project)) => format!("{}, in {}.", agent.name, project.name),
+        (Some(agent), _, None) => format!("{}.", agent.name),
+        (None, Some(team), Some(project)) => format!("Given to {team}, in {}.", project.name),
+        (None, Some(team), None) => format!("Given to {team}."),
+        (None, None, Some(project)) => format!("Nobody yet, in {}.", project.name),
+        (None, None, None) => "Nobody yet.".into(),
     };
     let blockers = task.blocked_by.len();
     let children = app
@@ -406,6 +410,27 @@ fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palet
     };
     lines.push(styled(input, style));
     paint(frame, area, lines, 0, palette);
+}
+
+/// The path of the team a task is given to ("Developers › Frontend"), when it is (plan/22).
+fn team_of(app: &AppState, task: &Task) -> Option<String> {
+    let teams = &app.company_data.teams;
+    let team = teams
+        .iter()
+        .find(|t| Some(&t.id) == task.assignee_team_id.as_ref())?;
+    Some(crate::teams::team_path(team, teams))
+}
+
+/// Given to a team, and nobody above it can pick: the owner picks (plan/22).
+fn picks_agent(app: &AppState, task: &Task) -> bool {
+    crate::teams::team_tasks_waiting(
+        std::slice::from_ref(task),
+        &app.company_data.agents,
+        &app.company_data.teams,
+    )
+    .into_iter()
+    .next()
+    .is_some()
 }
 
 fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHappened {
@@ -782,6 +807,7 @@ fn meta_line(app: &AppState, task: &Task, now_ms: i64, palette: &Palette) -> Lin
                     && approval.task_id.as_ref() == Some(&task.id)
             }),
             failed_unseen: failed_unseen(app, &task.id),
+            pick_agent: picks_agent(app, task),
             runs: &runs,
             now: now_ms,
         },
@@ -789,6 +815,7 @@ fn meta_line(app: &AppState, task: &Task, now_ms: i64, palette: &Palette) -> Lin
     let mut spans = vec![Span::styled(
         agent
             .map(|agent| agent.name.clone())
+            .or_else(|| team_of(app, task).map(|team| format!("Given to {team}")))
             .unwrap_or_else(|| "Nobody yet".into()),
         text_style(palette),
     )];

@@ -676,7 +676,7 @@ fn render_change_detail(
             ),
             palette,
         ));
-        push_change_paths(&mut lines, change, palette);
+        push_change_paths(&mut lines, app, change, palette);
     }
     lines.push(Line::raw(""));
 
@@ -696,14 +696,19 @@ fn render_change_detail(
     paint(frame, area, lines, offset, palette);
 }
 
-fn push_change_paths(lines: &mut Vec<Line<'static>>, change: &MemoryChange, palette: &Palette) {
+fn push_change_paths(
+    lines: &mut Vec<Line<'static>>,
+    app: &AppState,
+    change: &MemoryChange,
+    palette: &Palette,
+) {
     for item in &change.paths {
         lines.push(Line::from(vec![
             Span::styled(
                 format!("  [{}] ", change_tag(item.action)),
                 secondary_style(palette),
             ),
-            Span::styled(clean(&item.path), muted_style(palette)),
+            Span::styled(clean(&path_words(app, &item.path)), muted_style(palette)),
         ]));
     }
 }
@@ -830,7 +835,7 @@ fn render_proposal_detail(
         Line::from(vec![
             Span::styled("● ", amber_style(palette)),
             Span::styled(
-                clean(&proposal.path),
+                clean(&path_words(app, &proposal.path)),
                 text_style(palette).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),

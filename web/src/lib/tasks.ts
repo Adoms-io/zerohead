@@ -4,6 +4,7 @@ import {
   countWord,
   heldByCompanyBudget,
   heldByOwnBudget,
+  heldByTeamBudget,
   heldBySpendFault,
   shortDuration,
   type FaceRing,
@@ -179,6 +180,7 @@ export function taskState(task: Task, facts: TaskStateFacts): TaskState {
   if (agent) {
     if (heldBySpendFault(agent)) return you("Held until you acknowledge");
     if (heldByCompanyBudget(agent)) return you("Held, company budget used up");
+    if (heldByTeamBudget(agent)) return you("Held, team budget used up");
     if (heldByOwnBudget(agent)) return you("Held, budget used up");
   }
   if (facts.runs[0]?.status === "failed") {

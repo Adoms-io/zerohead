@@ -50,6 +50,8 @@ export type NeedItem =
   | { kind: "team_task"; key: string; task: Task; team: Team }
   | { kind: "composio_expired"; key: string; connector: Connector }
   | { kind: "trigger_held"; key: string; trigger: Trigger; appName: string }
+  /** A team budget is used up: its people are held (plan/22). */
+  | { kind: "held_team"; key: string; team: Team; budget: Budget }
   | { kind: "held_agent"; key: string; agent: Agent }
   | { kind: "proposal"; key: string; proposal: MemoryProposal }
   | { kind: "failed_run"; key: string; run: Run };
@@ -79,6 +81,8 @@ export interface AgentsStateInput {
   triggers?: readonly Trigger[] | undefined;
   /** Tasks given to a team that wait for the owner to pick an agent (`teamTasksWaiting`, level 21). */
   teamTasks?: readonly { task: Task; team: Team }[] | undefined;
+  /** The company's teams (level 20), to name a team held by its budget. */
+  teams?: readonly Team[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -103,6 +107,10 @@ export function heldByCompanyBudget(agent: Agent): boolean {
 
 export function heldByOwnBudget(agent: Agent): boolean {
   return holdsOf(agent).some((h) => h.type === "budget_reached" && h.scope === "agent");
+}
+
+export function heldByTeamBudget(agent: Agent): boolean {
+  return holdsOf(agent).some((h) => h.type === "budget_reached" && h.scope === "team");
 }
 
 export function heldBySpendFault(agent: Agent): boolean {
@@ -182,6 +190,15 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     const appName =
       input.connectors?.find((c) => c.id === trigger.connector_id)?.name ?? trigger.toolkit;
     needs.push({ kind: "trigger_held", key: `trigger:${trigger.id}`, trigger, appName });
+  }
+  // One line per team budget that holds anyone, not one per held agent.
+  for (const budget of budgets.budgets) {
+    if (budget.scope !== "team") continue;
+    const holds = agents.some((agent) =>
+      holdsOf(agent).some((h) => h.type === "budget_reached" && h.budget_id === budget.id),
+    );
+    const team = input.teams?.find((t) => t.id === budget.team_id);
+    if (holds && team) needs.push({ kind: "held_team", key: `held_team:${budget.id}`, team, budget });
   }
   for (const agent of agents) {
     if (heldByOwnBudget(agent)) needs.push({ kind: "held_agent", key: `held:${agent.id}`, agent });
@@ -356,6 +373,7 @@ export function agentLine(
   if (context.waitingFor) return you(`${context.waitingFor.label} is not connected`);
   if (heldBySpendFault(agent)) return you("Held until you acknowledge");
   if (heldByCompanyBudget(agent)) return you("Held, company budget used up");
+  if (heldByTeamBudget(agent)) return you("Held, team budget used up");
   if (heldByOwnBudget(agent)) return you("Held, budget used up");
   if (context.pendingApprovals > 0) return you("Waiting on you");
   if (context.runningRun) {

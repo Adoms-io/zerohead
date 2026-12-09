@@ -1023,6 +1023,40 @@ fn push_need_card(
                 ),
             ]));
         }
+        NeedItem::HeldTeam { team, budget } => {
+            action_hint = "[b] Raise budget";
+            let spent: i64 = crate::spending::team_people(
+                &team.id,
+                &app.company_data.agents,
+                &app.company_data.teams,
+            )
+            .into_iter()
+            .filter_map(|a| {
+                app.company_data.costs.as_ref().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.agent_id.as_ref() == Some(&a.id))
+                        .map(|r| r.cost_e7.saturating_add(r.estimated_cost_e7))
+                })
+            })
+            .sum();
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(team.name.clone(), strong),
+                Span::styled(" has used up its budget, and its agents are held.", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(
+                    format!(
+                        "{} of {} this month. No new run starts for them until you raise {}'s budget or the month ends.",
+                        format_money_e7(spent),
+                        format_money_e7(budget.limit_e7),
+                        team.name
+                    ),
+                    meta,
+                ),
+            ]));
+        }
         NeedItem::Proposal { proposal } => {
             action_hint = "[Enter] Open Memory";
             let author = &proposal.author.name;
@@ -1313,7 +1347,9 @@ fn render_keybar(
             r.needs.iter().any(|n| {
                 matches!(
                     n,
-                    NeedItem::CompanyBudget { .. } | NeedItem::HeldAgent { .. }
+                    NeedItem::CompanyBudget { .. }
+                        | NeedItem::HeldAgent { .. }
+                        | NeedItem::HeldTeam { .. }
                 )
             })
         }) {
@@ -4023,6 +4059,63 @@ mod tests {
             assert!(text.contains("Change the adapter?"), "{w}x{h}:\n{text}");
             assert!(text.contains("Keep current"), "{w}x{h}:\n{text}");
         }
+    }
+
+    #[test]
+    fn memory_changes_and_a_proposal_name_a_teams_folder_by_its_team() {
+        use crate::memory::MemoryTab;
+        use zerohead_core::{
+            MemoryAuthor, MemoryChange, MemoryChangedPath, MemoryPathAction, MemoryProposal,
+        };
+        let mut app = sample_app();
+        app.api_level = crate::teams::TEAM_MEMORY_API_LEVEL;
+        app.company_data.teams = vec![zerohead_core::Team {
+            id: zerohead_core::TeamId::from("team-7f3a"),
+            name: "Design".into(),
+            parent_agent_id: None,
+            parent_team_id: None,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        app.memory.changes = vec![MemoryChange {
+            id: "1111111122223333".into(),
+            author_name: "Ada".into(),
+            author_id: "agent:a1".into(),
+            message: "Brand notes".into(),
+            changed_at: 170_000,
+            paths: vec![MemoryChangedPath {
+                path: "teams/team-7f3a/brand.md".into(),
+                action: MemoryPathAction::Added,
+            }],
+            changed: true,
+        }];
+        app.memory.changes_loaded = true;
+        app.memory
+            .diffs_cache
+            .insert("1111111122223333".into(), String::new());
+        app.company_data.proposals = vec![MemoryProposal {
+            id: "pr1".into(),
+            path: "teams/team-7f3a/logo.md".into(),
+            content: "# Logo".into(),
+            author: MemoryAuthor {
+                id: "agent:a1".into(),
+                name: "Ada".into(),
+            },
+            message: "Logo rules".into(),
+            created_at: 175_000,
+        }];
+        app.screen = Screen::Memory;
+        app.memory.tab = MemoryTab::Changes;
+        app.memory.open_change = Some("1111111122223333".into());
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("teams/Design/brand.md"), "{text}");
+        assert!(!text.contains("team-7f3a"), "{text}");
+        app.memory.open_change = None;
+        app.memory.tab = MemoryTab::Proposals;
+        app.memory.open_proposal = Some("pr1".into());
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("teams/Design/logo.md"), "{text}");
+        assert!(!text.contains("team-7f3a"), "{text}");
     }
 
     #[test]

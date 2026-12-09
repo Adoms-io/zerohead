@@ -1336,7 +1336,11 @@ fn listed<'a>(browse: &Browse, view: &View<'a>) -> Listed<'a> {
     } else {
         &[]
     };
-    let waiting = waiting_task_ids(view.approvals, unseen);
+    let mut waiting = waiting_task_ids(view.approvals, unseen);
+    // A team's task nobody above can pick waits on the owner too (plan/22).
+    for (task, _) in crate::teams::team_tasks_waiting(view.tasks, view.agents, view.teams) {
+        waiting.insert(task.id.to_string());
+    }
     let runs_by = latest_runs_by_task(view.runs);
     let running = running_ids(&runs_by);
     let filtered: Vec<&Task> = narrowed
@@ -1549,6 +1553,34 @@ mod tests {
             .iter()
             .filter(|call| matches!(call, Call::MarkSeen(_)))
             .count()
+    }
+
+    #[test]
+    fn a_teams_task_nobody_above_can_pick_waits_on_the_owner() {
+        let mut given = task("t1", 1, "Count the chairs", 20);
+        given.assignee_team_id = Some(zerohead_core::TeamId::from("ops"));
+        let plain = task("t2", 2, "Other", 10);
+        let w = world(vec![given, plain], vec![], vec![agent("ada", "Ada")]);
+        let teams = [zerohead_core::Team {
+            id: zerohead_core::TeamId::from("ops"),
+            name: "Ops".into(),
+            parent_agent_id: None,
+            parent_team_id: None,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let view = View {
+            teams: &teams,
+            ..w.view(SEEN_MARK_API_LEVEL)
+        };
+        let browse = Browse {
+            filter: TaskFilter::Waiting,
+            ..Browse::default()
+        };
+        let board = task_board(&browse, &view, 100, &TimeZone::UTC);
+        assert_eq!(board.counts.waiting, 1);
+        let shown: Vec<&str> = board.shown.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(shown, ["t1"]);
     }
 
     #[test]

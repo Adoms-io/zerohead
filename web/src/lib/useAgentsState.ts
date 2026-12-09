@@ -16,7 +16,7 @@ import {
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio, hasIndependentAgents, hasSeenMark, hasTeamTasks } from "../api/serverInfo";
+import { hasComposio, hasIndependentAgents, hasSeenMark, hasTeamBudgets, hasTeamTasks } from "../api/serverInfo";
 import type { AgentId, CompanyId, MemoryProposal } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
@@ -89,7 +89,8 @@ export function useAgentsState(companyId: CompanyId | null) {
   // Tasks given to a team that wait for the owner to pick an agent (level 21; asks nothing below
   // it). Neither answer holds the rest of the state back.
   const teamTasksOn = hasTeamTasks(connection.server);
-  const teams = useTeams(teamTasksOn ? companyId : null);
+  // The teams also name a team held by its budget (level 20).
+  const teams = useTeams(hasTeamBudgets(connection.server) ? companyId : null);
   const tasks = useTasks(teamTasksOn ? companyId : null);
   const teamTasks = useMemo(
     () => (teamTasksOn ? teamTasksWaiting(tasks.data ?? [], agents.data ?? [], teams.data ?? []) : []),
@@ -120,6 +121,7 @@ export function useAgentsState(companyId: CompanyId | null) {
       connectors: connectors.data,
       triggers: triggers.data,
       teamTasks,
+      teams: teams.data,
     });
   }, [
     companyId,
@@ -138,6 +140,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     connectors.data,
     triggers.data,
     teamTasks,
+    teams.data,
   ]);
 
   return {
@@ -151,6 +154,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     runs: runs.data ?? [],
     /** Tasks given to a team that wait for the owner to pick an agent (level 21). */
     teamTasks,
+    /** The company's teams (level 20; empty below it). */
+    teams: teams.data ?? [],
     harnesses: harnesses.data,
     /** The agent whose own memory a proposal waits in; `null` for company memory. */
     proposalAgent: (id: string) => proposalAgent.get(id) ?? null,
