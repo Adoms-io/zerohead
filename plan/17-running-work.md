@@ -4,6 +4,14 @@
 the same day (web only, no server change, no new API level). Section 14 says what was decided
 while building, in the fix round after its review, and what was left out.**
 
+**2026-12-09, decided with the owner ("a run should always be inside a task, and a task under the
+agent"): Runs left the menus.** More no longer has Runs. A run is reached from its task (What
+happened, Show the raw log) or from its agent's page (Recent runs, All its runs); `/runs` and
+`/runs/:id` still answer their links. A run's crumb says where it lives: Tasks / the task's number
+/ when, or for a run with no task Team / the agent / when. An agent's page shows Its tasks above
+Recent runs, and the Tasks list is grouped: Waiting on you, then each agent in the Team's order,
+then Unassigned.
+
 The owner's words (2026-12-08): "Also update the design of the running tasks, it looks very
 weird, look at how others are building agents and use a nicer UI." The owner chose all four
 screens: one task while an agent works, Home, the Tasks list, and Runs with the run log.

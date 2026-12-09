@@ -302,8 +302,11 @@ for (const vp of VIEWPORTS) {
       const taskDialog = page.getByRole("dialog");
       await taskDialog.getByLabel("Title").fill("Ship the walking skeleton");
       await taskDialog.getByLabel("Description").fill("Verify the full core loop end to end.");
-      await taskDialog.getByLabel("Priority").selectOption("high");
       await taskDialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Staff Engineer" });
+      // Everything else has a default and waits under More options.
+      await expect(taskDialog.getByLabel("Priority")).toBeHidden();
+      await taskDialog.getByText("More options").click();
+      await taskDialog.getByLabel("Priority").selectOption("high");
       await taskDialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
       await taskDialog.getByRole("button", { name: "Create task" }).click();
 
@@ -393,8 +396,9 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.locator('main a[href^="/agents/"]').filter({ hasText: "Ada" }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
+      // Its tasks lead the page, above its runs.
+      await expect(page.getByRole("list", { name: "Its tasks" }).getByRole("listitem")).toHaveCount(1);
       await page.getByText("Details", { exact: true }).click();
-      await expect(page.getByText("Assigned tasks (1)")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-detail`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-light.png`);
 
@@ -795,6 +799,7 @@ for (const vp of VIEWPORTS) {
       await taskDialog1
         .getByLabel("Assignee", { exact: true })
         .selectOption({ label: "Ada — Staff Engineer" });
+      await taskDialog1.getByText("More options").click();
       await taskDialog1
         .getByLabel("Project", { exact: true })
         .selectOption({ label: "Core Repo" });
@@ -887,6 +892,8 @@ for (const vp of VIEWPORTS) {
 
       // Confirm agent detail screen shows trust level
       await page.getByRole("main").getByRole("link", { name: /Junior/ }).first().click();
+      // Its settings are under one toggle, closed until opened.
+      await page.locator("main summary", { hasText: "Instructions and settings" }).click();
       await expect(page.getByText("Pages wait for your review")).toBeVisible();
 
       // Assign a task to Junior to trigger a proposal
@@ -897,6 +904,7 @@ for (const vp of VIEWPORTS) {
       await taskDialog2
         .getByLabel("Assignee", { exact: true })
         .selectOption({ label: "Junior — Apprentice" });
+      await taskDialog2.getByText("More options").click();
       await taskDialog2
         .getByLabel("Project", { exact: true })
         .selectOption({ label: "Core Repo" });

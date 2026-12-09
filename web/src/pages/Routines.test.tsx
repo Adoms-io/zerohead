@@ -44,7 +44,7 @@ function computer() {
 describe("Routines (plan/20)", () => {
   it("asks nothing of a computer older than routines, on the list or a routine's page", async () => {
     for (const entry of ["/routines", "/routines/routine-1"]) {
-      const { calls } = await renderInShell({ entry, routes: ROUTES, handlers: computer(), serverApiLevel: 15 });
+      const { calls } = await renderInShell({ entry, routes: ROUTES, handlers: computer(), serverApiLevel: 16 });
       const main = await screen.findByRole("main");
       expect(
         await within(main).findByText("This computer runs a zerohead without routines. Update it to use them."),
@@ -57,12 +57,12 @@ describe("Routines (plan/20)", () => {
     }
   });
 
-  it("lists each routine in words at level 16, and Run now asks before it sends anything", async () => {
+  it("lists each routine in words at level 17, and Run now asks before it sends anything", async () => {
     const { calls } = await renderInShell({
       entry: "/routines/routine-1",
       routes: ROUTES,
       handlers: computer(),
-      serverApiLevel: 16,
+      serverApiLevel: 17,
     });
     const main = await screen.findByRole("main");
     expect(await within(main).findByRole("heading", { level: 1, name: "Morning check" })).toBeInTheDocument();

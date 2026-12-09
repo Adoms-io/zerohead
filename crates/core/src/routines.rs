@@ -1,4 +1,4 @@
-//! Routines (`plan/20`, API level 16): work an agent is given at set clock times. When a routine
+//! Routines (`plan/20`, API level 17): work an agent is given at set clock times. When a routine
 //! is due, zerohead makes one task from it for its agent; the task's normal `assignment` wakeup
 //! is the only way a routine leads to a run.
 

@@ -13,8 +13,8 @@ use crate::pi_stream::Parser;
 use crate::process::StreamParser;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, platform,
-    process,
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session,
+    mcp_file, platform, process,
 };
 
 const HINT: &str = "Install Pi so `pi` is on PATH, or set `command` in the adapter config to \
@@ -124,6 +124,7 @@ impl AgentAdapter for Pi {
             }
         }
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         // Prompt is passed after `--` so a leading dash is never parsed as a flag; stdin is closed.
         process::start(
             command,
@@ -131,7 +132,7 @@ impl AgentAdapter for Pi {
             spec.timeout,
             NoSession::default(),
             secrets,
-            Some(agent_dir),
+            std::iter::once(agent_dir).chain(session).collect(),
         )
     }
 }

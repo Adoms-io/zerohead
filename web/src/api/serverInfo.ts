@@ -106,6 +106,17 @@ export function hasTriggers(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level Claude Code takes `disallowed_tools` (Tools blocked), and a run always loads the
+ * owner's own settings and MCP servers (no Maximum turns or "Load my…" switches any more).
+ */
+export const BLOCK_TOOLS_API_LEVEL = 16;
+
+/** Whether the computer can block tools for a Claude Code agent. */
+export function hasBlockTools(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= BLOCK_TOOLS_API_LEVEL;
+}
+
+/**
  * From this level the computer keeps one OpenRouter key for the install (`openrouter.*`, the
  * `openrouter.changed` event, `plan/15`). Below it the app offers no OpenRouter chip, card or line.
  */
@@ -140,7 +151,7 @@ export function hasMarketingOptIn(server: ServerInfo | null): boolean {
 }
 
 /** From this level the computer keeps routines (`routines.*`, `routine.*` events; `plan/20`). */
-export const ROUTINES_API_LEVEL = 16;
+export const ROUTINES_API_LEVEL = 17;
 
 /** Whether the computer keeps routines: More → Routines and an agent's routines. */
 export function hasRoutines(server: ServerInfo | null): boolean {

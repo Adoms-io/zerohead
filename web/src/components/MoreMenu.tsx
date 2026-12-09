@@ -7,7 +7,6 @@ import {
   FolderGit2,
   ListChecks,
   Monitor,
-  Play,
   Plug,
   Plus,
   Repeat,
@@ -23,7 +22,6 @@ import { useUnsavedGuard } from "./UnsavedGuard";
 
 /** What More holds (plan/07 §3), in this order. */
 export const MORE_ITEMS = [
-  { to: "/runs", label: "Runs", icon: Play, match: ["/runs"] },
   // Only on a computer that keeps routines (`ROUTINES_API_LEVEL`).
   { to: "/routines", label: "Routines", icon: Repeat, match: ["/routines"] },
   { to: "/projects", label: "Projects", icon: FolderGit2, match: ["/projects"] },

@@ -21,7 +21,9 @@ use crate::cursor_stream::Parser;
 use crate::platform;
 use crate::redact::{for_run, redact};
 use crate::summary::shorten;
-use crate::{AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, process};
+use crate::{
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session, process,
+};
 
 const HINT: &str = "Install Cursor's command-line agent so `cursor-agent` is on PATH (see \
 cursor.com/cli), or set `command` in the adapter config to the full path of the executable";
@@ -89,6 +91,7 @@ impl AgentAdapter for Cursor {
                 command.env_remove(URL_ENV).env_remove(TOKEN_ENV);
             }
         }
+        let session = agent_session::add(&mut command, &spec)?;
         // The prompt is not an argument: it cannot start a flag, and it is not in the process list.
         process::start(
             command,
@@ -96,7 +99,7 @@ impl AgentAdapter for Cursor {
             spec.timeout,
             Parser::default(),
             secrets,
-            None,
+            session.into_iter().collect(),
         )
     }
 }

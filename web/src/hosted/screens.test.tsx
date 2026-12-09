@@ -10,6 +10,7 @@ const service = vi.hoisted(() => ({
   signUp: vi.fn(),
   listDevices: vi.fn(),
   removeDevice: vi.fn(),
+  renameComputer: vi.fn(),
 }));
 
 vi.mock("./service", async (original) => ({
@@ -259,6 +260,41 @@ describe("Computers", () => {
       <ComputersScreen account={ACCOUNT} deviceClient={fakeDeviceClient({ listComputers: async () => list })} autoOpen preferredId="c1" onOpen={onOpen} onSignOut={() => undefined} onForget={() => undefined} />,
     );
     await waitFor(() => expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: "c1" })));
+  });
+
+  it("renames a computer on the service, once per press, and shows the new name", async () => {
+    let answer: (record: ComputerRecord) => void = () => undefined;
+    service.renameComputer.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    const list = [computer({ id: "c1", name: "zerohead computer" }), computer({ id: "c2", name: "zerohead computer" })];
+    render(
+      <ComputersScreen account={ACCOUNT} deviceClient={fakeDeviceClient({ listComputers: async () => list })} autoOpen={false} preferredId={null} onOpen={() => undefined} onSignOut={() => undefined} onForget={() => undefined} />,
+    );
+    const user = userEvent.setup();
+    const [first] = await screen.findAllByRole("button", { name: "Rename zerohead computer" });
+    await user.click(first!);
+    const field = screen.getByRole("textbox", { name: "Computer name" });
+    await user.clear(field);
+    await user.type(field, "Studio Mac");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(service.renameComputer).toHaveBeenCalledTimes(1);
+    expect(service.renameComputer).toHaveBeenCalledWith("c1", "Studio Mac");
+    answer(computer({ id: "c1", name: "Studio Mac" }));
+    expect(await screen.findByText("Studio Mac")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Rename zerohead computer" })).toHaveLength(1);
+  });
+
+  it("says why a rename was refused and keeps the field", async () => {
+    service.renameComputer.mockRejectedValue(new DeviceRequestError(400, "invalid_request", "name must be between 1 and 100 characters"));
+    render(
+      <ComputersScreen account={ACCOUNT} deviceClient={fakeDeviceClient()} autoOpen={false} preferredId={null} onOpen={() => undefined} onSignOut={() => undefined} onForget={() => undefined} />,
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Rename Studio Mac" }));
+    await user.type(screen.getByRole("textbox", { name: "Computer name" }), " 2");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Computer name" })).toHaveValue("Studio Mac 2");
   });
 
   it("with no computer, shows the command that links one, with this address", async () => {

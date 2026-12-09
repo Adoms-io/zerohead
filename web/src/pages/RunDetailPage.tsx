@@ -39,15 +39,27 @@ function Frame({ children }: { children: ReactNode }) {
   );
 }
 
-const BACK = (
-  <Link
-    to="/runs"
-    className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-  >
-    <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-    Back to runs
-  </Link>
-);
+/**
+ * Where a run lives: its task, or for a run with no task (a scheduled wake-up) its agent.
+ * Before the run is known, Tasks.
+ */
+function runHome(run: { task_id: string | null; agent_id: string } | undefined) {
+  if (!run) return { to: "/tasks", label: "Back to tasks" };
+  if (run.task_id) return { to: `/tasks/${run.task_id}`, label: "Back to the task" };
+  return { to: `/agents/${run.agent_id}`, label: "Back to the agent" };
+}
+
+function Back({ to, label }: { to: string; label: string }) {
+  return (
+    <Link
+      to={to}
+      className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+    >
+      <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+      {label}
+    </Link>
+  );
+}
 
 /** The error's last lines: what the lead of a failed run shows of it. */
 const ERROR_LINES = 12;
@@ -128,7 +140,7 @@ export function RunDetailPage() {
     return (
       <Frame>
         <div className="space-y-4">
-          {BACK}
+          <Back {...runHome(run)} />
           <OfflineState resource="this run" onReconnect={reconnectNow} />
         </div>
       </Frame>
@@ -139,7 +151,7 @@ export function RunDetailPage() {
     return (
       <Frame>
         <div className="space-y-4">
-          {BACK}
+          <Back {...runHome(run)} />
           <ErrorState
             title="Could not load run"
             message={formatErrorMessage(runQuery.error, "This run may not exist.")}
@@ -185,7 +197,17 @@ export function RunDetailPage() {
         <div className="col">
           <header>
             <p className="crumb">
-              <Link to="/runs">Runs</Link> /{" "}
+              {run.task_id ? (
+                <>
+                  <Link to="/tasks">Tasks</Link> /{" "}
+                  <Link to={`/tasks/${run.task_id}`}>{task ? task.number : "Task"}</Link> /{" "}
+                </>
+              ) : (
+                <>
+                  <Link to="/agents">Team</Link> /{" "}
+                  <Link to={`/agents/${run.agent_id}`}>{agentName}</Link> /{" "}
+                </>
+              )}
               {new Date(started).toLocaleDateString("en-GB", { day: "numeric", month: "long" })},{" "}
               {new Date(started).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
             </p>

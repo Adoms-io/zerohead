@@ -38,9 +38,11 @@ use crate::ids::{DeviceId, RemoteId};
 /// introduction waits for the owner to resume it).
 /// 15: `marketing_opt_in` on `connect.account` (the sign-up's "Email me news about zerohead";
 /// the service asks the address to confirm before anyone is opted in).
-/// 16: routines (`routines.list`, `create`, `update`, `pause`, `resume`, `delete`, `run_now`,
+/// 16: Claude Code's `disallowed_tools` (Tools blocked); its `max_turns`, `inherit_user_mcp` and
+/// `inherit_user_settings` are gone (a run always loads the owner's settings and MCP servers).
+/// 17: routines (`routines.list`, `create`, `update`, `pause`, `resume`, `delete`, `run_now`,
 /// the `routine.updated` and `routine.deleted` events, and `routine_id` on `tasks.list`).
-pub const API_LEVEL: u32 = 16;
+pub const API_LEVEL: u32 = 17;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

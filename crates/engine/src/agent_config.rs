@@ -38,7 +38,6 @@ enum Ty {
     Text,
     Url,
     Bool,
-    Count,
     OneOf(&'static [&'static str]),
 }
 
@@ -69,10 +68,12 @@ const CLAUDE_CODE: &[Setting] = &[
     opt("model", Ty::Text),
     opt("permission_mode", Ty::OneOf(PERMISSION_MODES)),
     opt("allowed_tools", Ty::Text),
-    opt("max_turns", Ty::Count),
-    opt("inherit_user_mcp", Ty::Bool),
-    opt("inherit_user_settings", Ty::Bool),
+    opt("disallowed_tools", Ty::Text),
 ];
+/// Claude Code settings that are gone: a run always loads the owner's own settings and MCP
+/// servers and has no turn limit. Agents saved with them keep working: a save drops them and a
+/// run never passes them on.
+const RETIRED: &[&str] = &["max_turns", "inherit_user_mcp", "inherit_user_settings"];
 const CODEX: &[Setting] = &[
     opt("command", Ty::Text),
     opt("model", Ty::Text),
@@ -237,7 +238,7 @@ fn prepare_in(
     let list = list_key(kind);
     let mut out = Map::new();
     for (key, value) in sent {
-        if key == list {
+        if key == list || (kind == AdapterKind::ClaudeCode && RETIRED.contains(&key.as_str())) {
             continue;
         }
         let Some(setting) = settings(kind).iter().find(|setting| setting.key == key) else {
@@ -329,12 +330,6 @@ fn check_setting(adapter: &str, setting: &Setting, value: &Value) -> Result<Valu
     match (setting.ty, value) {
         (Ty::Bool, Value::Bool(_)) => Ok(value.clone()),
         (Ty::Bool, _) => Err(format!("adapter_config.{key}: must be true or false")),
-        (Ty::Count, Value::Number(number)) if number.as_u64().is_some_and(|n| n > 0) => {
-            Ok(value.clone())
-        }
-        (Ty::Count, _) => Err(format!(
-            "adapter_config.{key}: must be a whole number above 0"
-        )),
         (ty, Value::String(text)) => {
             let text = text.trim();
             if text.is_empty() {
@@ -492,6 +487,7 @@ pub fn config_for_run(config: &Value) -> Value {
     let mut config = config.clone();
     let values = secret_values(&config);
     if let Some(object) = config.as_object_mut() {
+        object.retain(|key, _| !RETIRED.contains(&key.as_str()));
         object.insert("secrets".to_owned(), json!(values));
     }
     config
@@ -521,9 +517,35 @@ mod tests {
     }
 
     #[test]
+    fn retired_claude_code_settings_are_dropped_on_save_and_never_reach_a_run() {
+        let stored = json!({
+            "model": "opus", "max_turns": 5, "inherit_user_mcp": true,
+            "inherit_user_settings": false, "env": {"K": "a-long-secret-value"},
+        });
+        // The app sends back what it was shown; an older app also sends the old keys.
+        let sent = json!({
+            "model": "opus", "max_turns": 5, "inherit_user_mcp": true,
+            "inherit_user_settings": false, "disallowed_tools": "WebFetch",
+            "env": {"K": {"set": true}},
+        });
+        let saved = prepare(AdapterKind::ClaudeCode, Some(&stored), &sent).unwrap();
+        assert_eq!(
+            saved,
+            json!({"model": "opus", "disallowed_tools": "WebFetch", "env": {"K": "a-long-secret-value"}})
+        );
+        let run = config_for_run(&stored);
+        for key in RETIRED {
+            assert!(run.get(key).is_none(), "{key} reached the run");
+        }
+        assert_eq!(run["model"], "opus");
+        // Only Claude Code had them: another adapter still refuses the name.
+        assert!(err(AdapterKind::Codex, None, json!({"max_turns": 5})).contains("max_turns"));
+    }
+
+    #[test]
     fn mask_keeps_names_and_hides_every_value() {
         let stored = json!({
-            "command": "claude", "model": "opus", "max_turns": 3,
+            "command": "claude", "model": "opus", "inherit_user_mcp": true,
             "env": {"ANTHROPIC_API_KEY": "sk-secret-value", "OTHER": "x"},
             "secrets": ["sk-secret-value"],
             "api_key": "sk-typed-into-a-wrong-key",
@@ -532,7 +554,7 @@ mod tests {
         assert_eq!(
             view,
             json!({
-                "command": "claude", "model": "opus", "max_turns": 3,
+                "command": "claude", "model": "opus",
                 "env": {"ANTHROPIC_API_KEY": {"set": true}, "OTHER": {"set": true}},
             })
         );
@@ -758,16 +780,6 @@ mod tests {
             ),
             (
                 AdapterKind::ClaudeCode,
-                json!({"max_turns": 0}),
-                "max_turns",
-            ),
-            (
-                AdapterKind::ClaudeCode,
-                json!({"max_turns": "3"}),
-                "max_turns",
-            ),
-            (
-                AdapterKind::ClaudeCode,
                 json!({"permission_mode": "yolo"}),
                 "permission_mode",
             ),
@@ -948,7 +960,6 @@ mod tests {
                     })],
                     Ty::Url => vec![json!("http://127.0.0.1:9/run")],
                     Ty::Bool => vec![json!(true), json!(false)],
-                    Ty::Count => vec![json!(3)],
                     Ty::OneOf(choices) => choices.iter().map(|choice| json!(choice)).collect(),
                 };
                 for sample in samples {
@@ -1003,7 +1014,7 @@ mod tests {
             (AdapterKind::ClaudeCode, json!({})),
             (
                 AdapterKind::ClaudeCode,
-                json!({"command": "claude", "model": "opus", "permission_mode": "plan", "allowed_tools": "Bash", "max_turns": 5, "inherit_user_mcp": true, "inherit_user_settings": false, "env": {"K": "v"}}),
+                json!({"command": "claude", "model": "opus", "permission_mode": "plan", "allowed_tools": "Bash", "disallowed_tools": "WebFetch Bash(rm *)", "env": {"K": "v"}}),
             ),
             (
                 AdapterKind::Codex,

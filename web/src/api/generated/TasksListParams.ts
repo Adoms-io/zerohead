@@ -7,6 +7,6 @@ import type { TaskStatus } from "./TaskStatus";
 
 export type TasksListParams = { company_id: CompanyId, status?: TaskStatus, assignee_agent_id?: AgentId, project_id?: ProjectId, 
 /**
- * Only the tasks this routine made (API level 16).
+ * Only the tasks this routine made (API level 17).
  */
 routine_id?: RoutineId, };

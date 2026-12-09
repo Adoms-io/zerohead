@@ -1,4 +1,4 @@
-//! Routines over the client protocol (`plan/20`, API level 16). The clock rules are tested with a
+//! Routines over the client protocol (`plan/20`, API level 17). The clock rules are tested with a
 //! fixed clock in `crates/engine/tests/routines.rs`; here the methods, their refusals and events.
 //! Runs go to the holding adapter, which starts no process.
 
@@ -40,7 +40,7 @@ fn every_day(company_id: &str, agent_id: &str) -> Value {
 
 #[tokio::test]
 async fn the_api_level_has_routines() {
-    const { assert!(API_LEVEL >= 16) };
+    const { assert!(API_LEVEL >= 17) };
     for method in [
         "routines.list",
         "routines.create",
