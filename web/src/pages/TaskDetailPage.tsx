@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
-import { Link, useParams } from "react-router";
-import { AlertTriangle, ArrowLeft, CornerDownLeft, GitPullRequest, Link2, Save } from "lucide-react";
+import { Link, useParams, useSearchParams } from "react-router";
+import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, CornerDownLeft, GitPullRequest, Link2, Save } from "lucide-react";
 import {
   useAddTaskComment,
   useAgents,
@@ -25,9 +25,9 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Agent, Approval, Run, TaskId } from "../api/types";
-import { AgentFace } from "../components/AgentFace";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
+import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
@@ -47,7 +47,7 @@ import {
   OfflineState,
   Textarea,
 } from "../components/ui";
-import { asSentence, clockTime, shortDuration } from "../lib/agentsState";
+import { asSentence, clockTime } from "../lib/agentsState";
 import { useAgentsState } from "../lib/useAgentsState";
 import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
@@ -58,7 +58,16 @@ import { taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
-import { spanWords, whatHappened } from "../lib/whatHappened";
+import {
+  needsFromYou,
+  roundAgents,
+  roundCost,
+  roundWords,
+  spanWords,
+  whatHappened,
+  type Round,
+  type RoundState,
+} from "../lib/whatHappened";
 
 /** At most this many of a task's newest runs are read for "What happened"; an older one is a line with nothing to open. */
 // ponytail: a task with more runs than the server's page of them shows the newest page only.
@@ -78,11 +87,24 @@ function Frame({ children }: { children: ReactNode }) {
 /** The error's last lines: what the lead of a failed task shows of it. */
 const ERROR_LINES = 12;
 
+/** A round's first words for its line in the map: its first line, cut short. */
+function firstWords(text: string): string {
+  const line = text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+}
+
+/** A round's mark in the map: water while it runs, amber while it waits on the owner, a ring when finished. */
+function RoundMark({ state }: { state: RoundState }) {
+  if (state === "failed") return <AlertTriangle className="alert-icon" aria-hidden="true" />;
+  const tone = state === "running" ? "alive" : state === "waiting" ? "you" : state === "finished" ? "done" : undefined;
+  return <span className="dot" data-tone={tone} aria-hidden="true" />;
+}
+
 /**
- * One task (plan/17 §5.1): its title, the line of facts, the lead (the one thing that matters now:
- * the request that waits, the live step, the answer, or why it failed), what happened in passages
- * (from the runs' structured events), and the box to write to the agent. Stop asks first. Every
- * other control of the task lives under Details.
+ * One task (plan/24): in the middle the answer (the state line, what the agent needs from the
+ * owner, the live step or why it failed, the newest answer and its fold); at the side the map of
+ * rounds, which shows an older round in the middle when pressed (`?round=`). Stop asks first.
+ * Every other control of the task lives under Details.
  */
 export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
@@ -142,6 +164,8 @@ export function TaskDetailPage() {
   const [stopping, setStopping] = useState<Run | null>(null);
   const [draft, setDraft] = useState("");
   const [dockError, setDockError] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
   const sending = useRef(false);
 
   // Reset local editor state when navigating to a different task
@@ -154,6 +178,7 @@ export function TaskDetailPage() {
     setStopping(null);
     setDraft("");
     setDockError(null);
+    setHistoryOpen(false);
   }, [taskId]);
 
   useEffect(() => {
@@ -296,17 +321,19 @@ export function TaskDetailPage() {
   const teamName =
     !assignee && task.assignee_team_id ? (taskTeams?.find((t) => t.id === task.assignee_team_id)?.name ?? null) : null;
 
-  const latestRun = runs[0] ?? null;
   /** The run going on now: Stop is offered only while there is one. */
   const going = runs.find((r) => r.status === "running") ?? null;
-  // The request that waits is the lead, as a slip; otherwise the newest run says what matters now.
-  const lead = pending.length > 0 || history?.lead?.kind === "asked" ? null : (history?.lead ?? null);
-  const done = task.status === "done";
-  // A task that is done says when its last run finished and after how long.
-  const stateText =
-    done && latestRun?.status === "succeeded" && latestRun.finished_at != null
-      ? `Finished ${clockTime(latestRun.finished_at, now)}, after ${spanWords(latestRun.started_at ?? latestRun.created_at, latestRun.finished_at)}`
-      : stateOf.text;
+  const lead = history?.lead ?? null;
+  // The state in words and whose move it is (plan/24 §2). "In review, waiting on you" is this
+  // page's own: the lists and Home count only what `waitingTaskIds` counts.
+  const pageState: { text: string; tone: "plain" | "you" | "alive" | "done"; alert?: boolean } =
+    stateOf.tone === "alive" && going
+      ? { text: `${nameOf(going.agent_id)} is working`, tone: "alive" }
+      : stateOf.tone !== "you" && !stateOf.alert && task.status === "in_review" && !runs.some((r) => r.status === "queued")
+        ? { text: "In review, waiting on you", tone: "you" }
+        : task.status === "done"
+          ? { text: "Done", tone: "done" }
+          : { text: stateOf.text, tone: stateOf.tone === "alive" ? "alive" : stateOf.tone, ...(stateOf.alert ? { alert: true } : {}) };
 
   async function patch(changes: TaskPatchFields): Promise<boolean> {
     if (!task) return false;
@@ -396,61 +423,121 @@ export function TaskDetailPage() {
   const files = history?.changedFiles ?? [];
   const pagesRead = history?.pagesRead ?? [];
   const pagesWritten = history?.pagesWritten ?? [];
-  // The answer has what the run left under it; in every other state those links are under the list.
-  const answered = lead?.kind === "answer";
+  const handoffLink = hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null;
+  const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
+
+  // The rounds, the one shown in the middle (`?round=`, 1 is the oldest; the newest has none), and its runs.
+  const allRounds = history?.rounds ?? [];
+  const newestRound = allRounds[allRounds.length - 1] ?? null;
+  const asked = Number(searchParams.get("round"));
+  const shown =
+    Number.isInteger(asked) && asked >= 1 && asked < allRounds.length ? allRounds[asked - 1]! : newestRound;
+  const onNewest = shown === newestRound;
+  const pick = (round: Round) =>
+    setSearchParams(round === newestRound ? {} : { round: String(round.number) }, { replace: false });
+  const shownRuns = shown?.runs ?? [];
+  // A round with no run of its own (a comment on a task that is done) shows the task's newest run's log.
+  const shownLastRun = shownRuns[shownRuns.length - 1]?.input.run ?? (onNewest ? (runs[0] ?? null) : null);
+
+  // What the agent needs from the owner (plan/24 §3): a request that waits, or the asks of the
+  // newest answer of a task in review. Only on the newest round.
+  const inReview = task.status === "in_review";
+  const asks = inReview && newestRound?.output ? needsFromYou(newestRound.output.text) : null;
+  const card = onNewest && (pending.length > 0 || asks !== null);
+  const askerName = pending[0] ? nameOf(pending[0].agent_id) : (assignee?.name ?? newestRound?.output?.by ?? "the agent");
+
+  // The answer in the middle: the shown round's, else (while the newest round runs, or when nothing
+  // ran in it) the last one given. A newest round that has not run yet shows what the owner asked.
+  const lastAnswer =
+    onNewest && shown && !shown.output && (shown.state === "running" || shown.state === "starting" || shown.state === "quiet")
+      ? ([...allRounds].reverse().find((r) => r.output)?.output ?? null)
+      : null;
+  const output = shown?.output ?? lastAnswer;
+  const outputText = output && onNewest && asks && output === newestRound?.output ? asks.rest : output?.text;
+  const showRequest =
+    shown !== null && (!onNewest || (!shown.output && ((shown.state !== "running" && shown.state !== "starting") || !lastAnswer)));
+
+  // The totals: every run's time, added up, and the task's cost as the list says it.
+  const totalTime = runs.reduce((sum, r) => {
+    if (r.status === "queued") return sum;
+    const from = r.started_at ?? r.created_at;
+    return sum + Math.max(0, (r.finished_at ?? (r.status === "running" ? now : r.updated_at)) - from);
+  }, 0);
+  const runsWords = runs.length > 0 ? `${runs.length} ${runs.length === 1 ? "run" : "runs"}` : null;
+  const timeWords = totalTime > 0 ? spanWords(0, totalTime) : null;
+  const facts = [
+    assignee ? assignee.name : teamName ? `Given to ${teamName}` : "Nobody yet",
+    runsWords,
+    cost?.short ?? null,
+    timeWords,
+    project?.name ?? null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   const filesLink =
     files.length > 0 ? (
       <button type="button" aria-expanded={panel === "files"} aria-controls="task-files" onClick={() => togglePanel("files")}>
         {files.length} {files.length === 1 ? "file" : "files"} changed
       </button>
     ) : null;
-  const filesPanel =
-    panel === "files" ? (
-      <ul className="raw-panel" id="task-files">
-        {files.map((file) => (
-          <li key={file}>
-            <code>{file}</code>
-          </li>
-        ))}
-      </ul>
-    ) : null;
-  const handoffLink = hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null;
-  const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
+
+  /** The box that writes to the agent: in the card when the card is shown, else docked at the bottom. */
+  const writeBox = (label: string) => (
+    <>
+      {dockError ? (
+        <p className="dock-note" role="alert">
+          {dockError}
+        </p>
+      ) : assignee ? (
+        <p className="dock-note">Sending this wakes {assignee.name}.</p>
+      ) : null}
+      <form className="write" onSubmit={(e) => void send(e)}>
+        <label className="sr-only" htmlFor="task-write">
+          {label}
+        </label>
+        <textarea
+          id="task-write"
+          rows={1}
+          placeholder={label}
+          autoComplete="off"
+          value={draft}
+          readOnly={addComment.isPending}
+          aria-busy={addComment.isPending}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onWriteKey}
+        />
+        <button
+          type="submit"
+          className="icon-btn"
+          aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
+          disabled={addComment.isPending}
+        >
+          <CornerDownLeft className="icon" aria-hidden="true" />
+        </button>
+      </form>
+    </>
+  );
 
   return (
     <div className="home task-page">
       <div className="home-body">
-        <div className="col">
-          <header>
+        <div className="task-grid">
+          <header className="task-head">
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
             <h1 className="say">{task.title}</h1>
-            <div className="meta-row">
-              <span className="who">
-                {assignee ? <AgentFace name={assignee.name} ring={stateOf.ring} small /> : null}
-                {assignee ? assignee.name : teamName ? `Given to ${teamName}` : "Nobody yet"}
+            <div className="meta-row state-line">
+              <span className="state-words">
+                {pageState.alert ? (
+                  <AlertTriangle className="alert-icon" aria-hidden="true" />
+                ) : (
+                  <span className="dot" data-tone={pageState.tone === "plain" ? undefined : pageState.tone} aria-hidden="true" />
+                )}
+                <span className="who-words">{pageState.text}</span>
               </span>
-              {stateOf.tone === "alive" && going ? (
-                // The lead says it runs, with the water dot; this says for how long.
-                <span>{shortDuration(going.started_at ?? going.created_at, now)}</span>
-              ) : (
-                <span className={stateOf.tone === "you" ? "you-text" : undefined}>
-                  {stateOf.alert ? (
-                    <AlertTriangle className="alert-icon" aria-hidden="true" />
-                  ) : (
-                    <span
-                      className="dot"
-                      data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
-                      aria-hidden="true"
-                    />
-                  )}
-                  {stateText}
-                </span>
-              )}
-              {project ? <span>{project.name}</span> : null}
-              {/* What a run costs is known when it ends: nothing is said of the cost while one goes. */}
-              {cost && !going ? <span>{done ? cost.total : cost.long}</span> : null}
+              <span>{facts}</span>
               {going ? (
                 <button type="button" className="btn btn-plain meta-end" onClick={() => setStopping(going)}>
                   Stop
@@ -466,154 +553,246 @@ export function TaskDetailPage() {
             {saveError ? <InlineAlert className="mt-3">{saveError}</InlineAlert> : null}
           </header>
 
-          {links.length > 0 ? (
-            <aside className="task-links" aria-labelledby="task-links">
-              <h2 className="label" id="task-links">
-                Links
-              </h2>
-              <ul>
-                {links.map((link) => (
-                  <li key={link.url}>
-                    <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
-                      {link.pullRequest ? (
-                        <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      ) : (
-                        <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      )}
-                      <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
-                    </a>
+          <div className="task-side" data-open={historyOpen || undefined}>
+            <button
+              type="button"
+              className="hist-row"
+              aria-expanded={historyOpen}
+              aria-controls="task-rail"
+              onClick={() => setHistoryOpen((o) => !o)}
+            >
+              <span>
+                History · {allRounds.length} {allRounds.length === 1 ? "round" : "rounds"}
+              </span>
+              <ChevronDown className="fold-icon" aria-hidden="true" />
+            </button>
+            <aside className="task-rail" id="task-rail" aria-label="What happened">
+              {runsWords ? (
+                <p className="rail-total">
+                  {cost ? <b>{cost.short}</b> : null}
+                  {[cost ? "" : null, runsWords, timeWords].filter((w) => w !== null).join(" · ")}
+                </p>
+              ) : null}
+              <h2 className="label">What happened</h2>
+              <ol className="rounds">
+                {allRounds.map((round) => (
+                  <li key={round.key}>
+                    <button
+                      type="button"
+                      className="round"
+                      aria-current={round === shown ? "true" : undefined}
+                      onClick={() => pick(round)}
+                    >
+                      <RoundMark state={round.state} />
+                      <span>
+                        <span className="q">
+                          <i>{clockTime(round.at, now)}</i>
+                          {round.asker ? `${round.asker}: ` : ""}
+                          {firstWords(round.request)}
+                        </span>
+                        <span className="m">{roundWords(round)}</span>
+                      </span>
+                    </button>
                   </li>
                 ))}
-              </ul>
+              </ol>
             </aside>
-          ) : null}
+            {links.length > 0 ? (
+              <aside className="task-links" aria-labelledby="task-links">
+                <h2 className="label" id="task-links">
+                  Links
+                </h2>
+                <ul>
+                  {links.map((link) => (
+                    <li key={link.url}>
+                      <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
+                        {link.pullRequest ? (
+                          <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </aside>
+            ) : null}
+          </div>
 
-          {pending.length > 0 ? (
-            <section aria-label="Waiting on you">
-              <ul className="slips">
-                {pending.map((approval, index) => {
-                  const ask = approvalAsk(approval);
-                  return (
-                    <li key={approval.id}>
-                      <div className="slip slip-tall">
-                        <div className="slip-body">
+          <div className="task-centre">
+            {!onNewest && shown ? (
+              <p className="round-back">
+                <span>
+                  Round {shown.number} of {allRounds.length}
+                </span>{" "}
+                · <Link to={{ search: "" }}>Back to the newest</Link>
+              </p>
+            ) : null}
+
+            {card ? (
+              <section className="needs" aria-labelledby="needs-title">
+                <h2 id="needs-title">
+                  <span className="dot" data-tone="you" aria-hidden="true" />
+                  What {askerName} needs from you
+                </h2>
+                {pending.length > 0 ? (
+                  <ul className="needs-asks">
+                    {pending.map((approval, index) => {
+                      const ask = approvalAsk(approval);
+                      return (
+                        <li key={approval.id} className="needs-ask">
                           <p className="slip-say">
                             <b>{nameOf(approval.agent_id)}</b> asks: {asSentence(approval.title)}
                           </p>
                           <p className="slip-meta">{ask.reason}</p>
                           {ask.command ? <pre className="cmd">{ask.command}</pre> : null}
-                          {ask.moreBlocks > 0 ? (
-                            <p className="slip-meta">and {ask.moreBlocks} more in the details</p>
-                          ) : null}
-                        </div>
-                        <div className="slip-acts">
-                          <button
-                            type="button"
-                            className={index === 0 ? "btn btn-main" : "btn"}
-                            onClick={() => setApproving(approval)}
-                          >
-                            Approve
-                          </button>
-                          <Link to={`/approvals/${approval.id}`} className="btn btn-plain">
-                            Look first
-                          </Link>
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ) : lead ? (
-            <section className="lead" aria-label="Now">
-              {lead.kind === "live" ? (
-                <p className="lead-now">
-                  <span className="dot" data-tone="alive" aria-hidden="true" />
-                  <Parts parts={lead.step.parts} base={memoryBase} />
-                </p>
-              ) : lead.kind === "failed" ? (
-                <>
-                  <p className="lead-now">
-                    <AlertTriangle className="alert-icon" aria-hidden="true" />
-                    {lead.text}
-                  </p>
-                  {lead.error.length > 0 ? <pre className="cmd">{lead.error.slice(-ERROR_LINES).join("\n")}</pre> : null}
-                  <p className="lead-note">
-                    {lead.note}
-                    {assignee ? ` Write to ${assignee.name} below to have it try again.` : null}
-                  </p>
-                </>
-              ) : (
-                <p className="lead-now">{lead.text}</p>
-              )}
-              {answered && (filesLink || pagesWritten.length > 0 || handoffLink) ? (
-                <>
-                  <div className="raw">
-                    {filesLink}
-                    {pagesWritten.length > 0 ? (
-                      <button
-                        type="button"
-                        aria-expanded={panel === "written"}
-                        aria-controls="task-written"
-                        onClick={() => togglePanel("written")}
-                      >
-                        {pagesWritten.length} memory {pagesWritten.length === 1 ? "page" : "pages"} written
-                      </button>
-                    ) : null}
-                    {handoffLink}
-                  </div>
-                  {filesPanel}
-                  {panel === "written" ? (
-                    <ul className="raw-panel" id="task-written">
-                      {pagesWritten.map((page) => (
-                        <li key={page.path}>
-                          <Link to={memoryPageHref(page.path, memoryBase)}>{page.title}</Link>
+                          {ask.moreBlocks > 0 ? <p className="slip-meta">and {ask.moreBlocks} more in the details</p> : null}
+                          <div className="slip-acts">
+                            <button
+                              type="button"
+                              className={index === 0 ? "btn btn-main" : "btn"}
+                              onClick={() => setApproving(approval)}
+                            >
+                              Approve
+                            </button>
+                            <Link to={`/approvals/${approval.id}`} className="btn btn-plain">
+                              Look first
+                            </Link>
+                          </div>
                         </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </>
-              ) : null}
-            </section>
-          ) : null}
+                      );
+                    })}
+                  </ul>
+                ) : null}
+                {asks ? (
+                  <ol className="needs-list">
+                    {asks.asks.map((item, i) => (
+                      <li key={i}>
+                        <SafeMarkdown content={item} className="needs-md" />
+                      </li>
+                    ))}
+                  </ol>
+                ) : null}
+                <div className="needs-reply">{writeBox(`Reply to ${askerName}`)}</div>
+              </section>
+            ) : null}
 
-          <section aria-labelledby="what-happened">
-            <h2 className="label" id="what-happened">
-              What happened
-            </h2>
-            {/* Keyed by the task: a fold opened on one task is not open on the next. */}
-            <Story key={task.id} passages={history?.passages ?? []} now={now} base={memoryBase} />
+            {onNewest && lead && lead.kind !== "answer" && lead.kind !== "asked" && pending.length === 0 ? (
+              <section className="lead" aria-label="Now">
+                {lead.kind === "live" ? (
+                  <p className="lead-now">
+                    <span className="dot" data-tone="alive" aria-hidden="true" />
+                    <Parts parts={lead.step.parts} base={memoryBase} />
+                  </p>
+                ) : lead.kind === "failed" ? (
+                  <>
+                    <p className="lead-now">
+                      <AlertTriangle className="alert-icon" aria-hidden="true" />
+                      {lead.text}
+                    </p>
+                    {lead.error.length > 0 ? <pre className="cmd">{lead.error.slice(-ERROR_LINES).join("\n")}</pre> : null}
+                    <p className="lead-note">
+                      {lead.note}
+                      {assignee ? ` Write to ${assignee.name} below to have it try again.` : null}
+                    </p>
+                  </>
+                ) : (
+                  <p className="lead-now">{lead.text}</p>
+                )}
+              </section>
+            ) : null}
+
+            {shown && (showRequest || (output && outputText) || shown.notes.length > 0) ? (
+              <section className="answer" aria-label="Answer">
+                {showRequest ? (
+                  <>
+                    <p className="by">
+                      {shown.asker ? `${shown.asker} asked at ${clockTime(shown.at, now)}` : clockTime(shown.at, now)}
+                    </p>
+                    <SafeMarkdown content={shown.request} className="answer-md answer-request" />
+                  </>
+                ) : null}
+                {output && outputText ? (
+                  <>
+                    <p className="by">
+                      {lastAnswer
+                        ? `${output.by}'s last answer, ${clockTime(output.at, now)}`
+                        : `${output.by} answered at ${clockTime(output.at, now)}`}
+                    </p>
+                    <SafeMarkdown content={outputText} className="answer-md" />
+                  </>
+                ) : null}
+                {shown.notes.map((note) => (
+                  <p key={note.key} className="home-note">
+                    {note.text}
+                  </p>
+                ))}
+              </section>
+            ) : null}
+
+            {shown && shown.story.length > 0 ? (
+              // Keyed by the round: a fold opened on one round is not open on the next.
+              <details className="round-fold" key={`${task.id}:${shown.key}`}>
+                <summary>
+                  <ChevronRight className="fold-icon" aria-hidden="true" />
+                  <span>
+                    {[
+                      `What ${roundAgents(shown)} did`,
+                      shown.state !== "running" && shown.duration > 0 ? spanWords(0, shown.duration) : null,
+                      roundCost(shown),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </summary>
+                <Story passages={shown.story} now={now} base={memoryBase} />
+              </details>
+            ) : null}
+
             {!runsQuery.isLoading && runs.length === 0 ? (
               <p className="home-note">No run has worked on this task yet.</p>
             ) : null}
             <div className="raw">
-              {latestRun ? <Link to={`/runs/${latestRun.id}?view=raw`}>Show the raw log</Link> : null}
-              {answered ? null : filesLink}
+              {shownLastRun ? <Link to={`/runs/${shownLastRun.id}?view=raw`}>Show the raw log</Link> : null}
+              {filesLink}
               {pagesRead.length > 0 ? (
-                <button
-                  type="button"
-                  aria-expanded={panel === "pages"}
-                  aria-controls="task-pages"
-                  onClick={() => togglePanel("pages")}
-                >
+                <button type="button" aria-expanded={panel === "pages"} aria-controls="task-pages" onClick={() => togglePanel("pages")}>
                   {pagesRead.length} memory {pagesRead.length === 1 ? "page" : "pages"} read
                 </button>
               ) : null}
-              {answered ? null : handoffLink}
+              {pagesWritten.length > 0 ? (
+                <button
+                  type="button"
+                  aria-expanded={panel === "written"}
+                  aria-controls="task-written"
+                  onClick={() => togglePanel("written")}
+                >
+                  {pagesWritten.length} memory {pagesWritten.length === 1 ? "page" : "pages"} written
+                </button>
+              ) : null}
+              {handoffLink}
             </div>
-            {answered ? null : filesPanel}
-            {panel === "pages" ? (
-              <ul className="raw-panel" id="task-pages">
-                {pagesRead.map((page) => (
+            {panel === "files" ? (
+              <ul className="raw-panel" id="task-files">
+                {files.map((file) => (
+                  <li key={file}>
+                    <code>{file}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {panel === "pages" || panel === "written" ? (
+              <ul className="raw-panel" id={panel === "pages" ? "task-pages" : "task-written"}>
+                {(panel === "pages" ? pagesRead : pagesWritten).map((page) => (
                   <li key={page.path}>
                     <Link to={memoryPageHref(page.path, memoryBase)}>{page.title}</Link>
                   </li>
                 ))}
               </ul>
             ) : null}
-          </section>
 
-          <details className="task-details">
+            <details className="task-details">
             <summary>Details</summary>
             <div className="task-details-body">
               <Card className="p-4">
@@ -703,44 +882,15 @@ export function TaskDetailPage() {
               <TaskRunsCard runs={runs} agentsById={agentsById} loading={runsQuery.isLoading} />
             </div>
           </details>
+          </div>
         </div>
       </div>
 
-      <div className="home-dock">
-        <div className="col">
-          {dockError ? (
-            <p className="dock-note" role="alert">
-              {dockError}
-            </p>
-          ) : assignee ? (
-            <p className="dock-note">Sending this wakes {assignee.name}.</p>
-          ) : null}
-          <form className="write" onSubmit={(e) => void send(e)}>
-            <label className="sr-only" htmlFor="task-write">
-              {writeLabel}
-            </label>
-            <textarea
-              id="task-write"
-              rows={1}
-              placeholder={writeLabel}
-              autoComplete="off"
-              value={draft}
-              readOnly={addComment.isPending}
-              aria-busy={addComment.isPending}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={onWriteKey}
-            />
-            <button
-              type="submit"
-              className="icon-btn"
-              aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
-              disabled={addComment.isPending}
-            >
-              <CornerDownLeft className="icon" aria-hidden="true" />
-            </button>
-          </form>
+      {card ? null : (
+        <div className="home-dock">
+          <div className="col">{writeBox(writeLabel)}</div>
         </div>
-      </div>
+      )}
 
       <ConfirmSheet
         open={stopping !== null}

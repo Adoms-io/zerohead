@@ -4,6 +4,10 @@
 the same day (web only, no server change, no new API level). Section 14 says what was decided
 while building, in the fix round after its review, and what was left out.**
 
+**One task's page is redrawn by plan/24 (2026-12-10): the answer in the middle, the history as
+rounds in a map at the side. What this plan says of the task's lead and "What happened" holds for
+the run's own page; on the task it is superseded.**
+
 **2026-12-09, decided with the owner ("a run should always be inside a task, and a task under the
 agent"): Runs left the menus.** More no longer has Runs. A run is reached from its task (What
 happened, Show the raw log) or from its agent's page (Recent runs, All its runs); `/runs` and

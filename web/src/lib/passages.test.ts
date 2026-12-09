@@ -300,26 +300,30 @@ const approval = (status: Approval["status"], extra: Partial<Approval> = {}): Ap
 });
 const heads = (passages: Passage[]) => passages.map((p) => partsText(p.parts));
 
-describe("a task's history, in passages", () => {
-  it("starts with what the owner wrote, then the run: its start with what it did first, its words, its ending", () => {
-    const { passages } = history({ runs: [input({ ...RUN, result_text: "Fixed." }, [...LOOK, finished("succeeded")])] });
+/** Every round's fold, one after the other, as the page tells them. */
+const fold = (h: { rounds: { story: Passage[] }[] }) => h.rounds.flatMap((r) => r.story);
+
+describe("a task's history: each round's fold (plan/24 §4)", () => {
+  it("opens with what the owner wrote; the fold tells the run's start with what it did first, its words, its ending", () => {
+    const h = history({ runs: [input({ ...RUN, result_text: "Fixed." }, [...LOOK, finished("succeeded")])] });
+    expect(h.rounds.map((r) => r.request)).toEqual([TASK.description]);
+    expect(h.rounds[0]!.at).toBe(TASK.created_at);
+    expect(h.rounds[0]!.output?.text).toBe("Fixed.");
+    const passages = fold(h);
     expect(heads(passages)).toEqual([
-      "You wrote: The login redirect loops when the session cookie has expired. Fix it and add a test.",
       "Ada started working.",
       "I will start with the redirect handler and the session code.",
       "Found the cause: an expired session cookie is never cleared.",
       "One test fails: redirect_keeps_next_param.",
       "Finished after 5 min. Cost $0.39.",
     ]);
-    expect(passages.map((p) => p.tone)).toEqual(["said", "soft", "said", "said", "said", "soft"]);
-    expect(passages[1]!.did.map(didText)).toEqual(["Read the task and the memory page Login flow."]);
-    expect(passages[0]!.at).toBe(TASK.created_at);
+    expect(passages.map((p) => p.tone)).toEqual(["soft", "said", "said", "said", "soft"]);
+    expect(passages[0]!.did.map(didText)).toEqual(["Read the task and the memory page Login flow."]);
   });
 
   it("says each ending with how long the run took", () => {
     const end = (run: Run, events: unknown[] = []) => {
-      const { passages } = history({ runs: [input(run, events)] });
-      const last = passages[passages.length - 1]!;
+      const last = fold(history({ runs: [input(run, events)] })).at(-1)!;
       return [partsText(last.parts), last.tone];
     };
     const failed: Run = {
@@ -342,154 +346,125 @@ describe("a task's history, in passages", () => {
     expect(end({ ...RUN, finished_at: BASE + 40 * SEC, cost_e7: null })).toEqual(["Finished after 40 s.", "soft"]);
   });
 
-  it("ends with the amber request and no Finished when the run ended by asking", () => {
-    const asked = history({
-      runs: [input(RUN, [text("I am asking before I run it."), finished("succeeded")])],
-      approvals: [approval("pending")],
-    });
-    const last = asked.passages[asked.passages.length - 1]!;
-    expect([partsText(last.parts), last.tone]).toEqual([
+  it("ends with the amber request and no Finished when the run ended by asking; the answer opens the next round", () => {
+    const asked = fold(
+      history({
+        runs: [input(RUN, [text("I am asking before I run it."), finished("succeeded")])],
+        approvals: [approval("pending")],
+      }),
+    );
+    expect([partsText(asked.at(-1)!.parts), asked.at(-1)!.tone]).toEqual([
       "Asked you to approve: Run the database migration. Waiting for you.",
       "you",
     ]);
-    expect(heads(asked.passages).some((h) => h.startsWith("Finished"))).toBe(false);
-    // Once it is answered the run's ending is said again, and the answer after it.
+    expect(heads(asked).some((h) => h.startsWith("Finished"))).toBe(false);
+    // Once it is answered the run's ending is said again, and the answer is the next round's request.
     const decided = history({
       runs: [input(RUN, [text("I am asking before I run it."), finished("succeeded")])],
       approvals: [approval("approved", { decided_at: BASE + 9 * MIN })],
     });
-    expect(heads(decided.passages).slice(-3)).toEqual([
+    expect(heads(decided.rounds[0]!.story).slice(-2)).toEqual([
       "Asked you to approve: Run the database migration.",
       "Finished after 5 min. Cost $0.39.",
-      "You approved it.",
     ]);
+    expect(decided.rounds[1]).toMatchObject({ asker: null, request: "You approved: Run the database migration" });
   });
 
-  it("shows the newest run in passages, and each earlier run as one line that opens", () => {
+  it("tells every run of a round in its fold, oldest first; a run whose log was not read says only how it went", () => {
     const first: Run = { ...RUN, id: "run-0", started_at: BASE - 40 * MIN, created_at: BASE - 40 * MIN, finished_at: BASE - 34 * MIN, cost_e7: 2_100_000 };
     const failed: Run = { ...RUN, id: "run-f", status: "failed", cost_e7: null, started_at: BASE - 20 * MIN, created_at: BASE - 20 * MIN, finished_at: BASE - 18 * MIN, error: "exited with code 2: boom" };
-    const { passages } = history({
+    const h = history({
       runs: [
         input({ ...RUN, result_text: "Done." }, [text("Second go."), finished("succeeded")]),
         input(first, [text("First go."), ...did("Edit", "a.rs"), finished("succeeded")]),
         input(failed, undefined),
       ],
     });
-    expect(heads(passages)).toEqual([
-      "You wrote: The login redirect loops when the session cookie has expired. Fix it and add a test.",
-      "Ada worked for 6 min and finished. Cost $0.21.",
-      "Ada worked for 2 min and failed. Exited with code 2.",
+    expect(h.rounds).toHaveLength(1);
+    expect(heads(fold(h))).toEqual([
+      "Ada started working.",
+      "First go.",
+      "Finished after 6 min. Cost $0.21.",
+      "Ada started working.",
+      "Failed after 2 min. Exited with code 2.",
       "Ada started working.",
       "Second go.",
       "Finished after 5 min. Cost $0.39.",
     ]);
-    expect(heads(passages[1]!.inside!)).toEqual(["Ada started working.", "First go.", "Finished after 6 min. Cost $0.21."]);
-    expect(passages[1]!.inside![1]!.did.map(didText)).toEqual(["Changed a.rs."]);
-    // A run whose log was not read has nothing to open.
-    expect(passages[2]!.inside).toBeUndefined();
+    expect(fold(h)[1]!.did.map(didText)).toEqual(["Changed a.rs."]);
+    expect(h.rounds[0]!.output?.text).toBe("Done.");
   });
 
-  it("puts comments and answered approvals at their times, between the passages", () => {
+  it("puts the owner's later words in a round of their own, and the agent's comment with the run that wrote it", () => {
     const comments: TaskComment[] = [
       { id: "c1", task_id: "task-1", author: "user", body: "Check the logout too.", created_at: BASE + 20 * SEC },
       { id: "c2", task_id: "task-1", author: "agent:agent-1", body: "Logout is fine.", created_at: BASE + 4 * MIN },
       { id: "c3", task_id: "task-1", author: "system", body: "Run failed: exited with code 1", created_at: BASE + 4 * MIN },
     ];
-    const { passages } = history({
+    const h = history({
       comments,
       runs: [input(RUN, [text("Looking."), call("mcp__zerohead__task_comment", "{}"), result("mcp__zerohead__task_comment"), finished("succeeded")])],
     });
-    expect(heads(passages).slice(1)).toEqual([
-      "Ada started working.",
-      "Looking.",
-      "You wrote: Check the logout too.",
-      "Ada commented: Logout is fine.",
-      "Finished after 5 min. Cost $0.39.",
-    ]);
+    expect(h.rounds.map((r) => r.request)).toEqual([TASK.description, "Check the logout too."]);
+    // The comment is the round's answer, and not said again in its fold.
+    expect(h.rounds[0]!.output).toMatchObject({ text: "Logout is fine.", by: "Ada" });
+    expect(heads(h.rounds[0]!.story)).toEqual(["Ada started working.", "Looking.", "Finished after 5 min. Cost $0.39."]);
     // The call that wrote the comment adds nothing under the passage.
-    expect(passages[2]!.did).toEqual([]);
+    expect(h.rounds[0]!.story[1]!.did).toEqual([]);
+    expect(h.rounds[1]!.state).toBe("quiet");
   });
 
-  it("says the title when there is no description", () => {
-    const { passages } = whatHappened({
-      task: { ...TASK, description: "  " },
-      comments: [],
-      runs: [],
-      approvals: [],
-      nameOf: (actor) => actor,
-      context: {},
-      now: BASE,
-    });
-    expect(heads(passages)).toEqual(["You wrote: Fix the login redirect"]);
-  });
-
-  it("does not say twice what the engine's own note on a failed run says", () => {
-    const comments: TaskComment[] = [
-      { id: "s1", task_id: "task-1", author: "system", body: "Run failed: exited with code 1. It will not be retried automatically.", created_at: BASE + 6 * MIN },
-      { id: "s2", task_id: "task-1", author: "system", body: "Moved to review.", created_at: BASE + 7 * MIN },
-    ];
-    const { passages } = history({
-      comments,
-      runs: [input({ ...RUN, status: "failed", cost_e7: null, error: "exited with code 1" }, undefined)],
-    });
-    expect(heads(passages).filter((h) => h.toLowerCase().includes("exited with code 1"))).toHaveLength(1);
-    // Another note from zerohead is said as it was written.
-    expect(heads(passages)).toContain("Moved to review.");
-  });
-
-  it("says the engine's note when it marked the task done after the run, after the run's ending", () => {
+  it("keeps the engine's note when it marked the task done after the run", () => {
     const comments: TaskComment[] = [
       {
         id: "s1",
         task_id: "task-1",
         author: "system",
         body: "Marked done: the run finished and nothing was left to do.",
-        // What the engine writes: one millisecond after the run's end. A note in the same
-        // millisecond would be said above the run's ending.
         created_at: RUN.finished_at! + 1,
       },
     ];
-    const { passages } = history({ comments, runs: [input(RUN, [finished("succeeded")])] });
-    expect(heads(passages).at(-1)).toBe("Marked done: the run finished and nothing was left to do.");
-    expect(passages.at(-1)!.tone).toBe("soft");
+    const h = history({ comments, runs: [input(RUN, [finished("succeeded")])] });
+    expect(h.rounds[0]!.notes.map((n) => n.text)).toEqual(["Marked done: the run finished and nothing was left to do."]);
   });
 
-  it("says the answer of a run that sent no message, when the answer is not the lead", () => {
+  it("makes the answer of a run that sent no message its round's answer, and keeps it out of the fold", () => {
     const run = input({ ...RUN, result_text: "Refund sent to Marta." }, [finished("succeeded")]);
-    // The request is the lead: the answer is in the list, before the request.
     const asked = history({ runs: [run], approvals: [approval("pending")] });
-    expect(heads(asked.passages).slice(-2)).toEqual([
-      "Refund sent to Marta.",
+    expect(asked.rounds[0]!.output?.text).toBe("Refund sent to Marta.");
+    expect(heads(asked.rounds[0]!.story)).toEqual([
+      "Ada started working.",
       "Asked you to approve: Run the database migration. Waiting for you.",
     ]);
-    // With nothing asked the answer is the lead and the list does not repeat it.
     const plain = history({ runs: [run] });
     expect(plain.lead).toEqual({ kind: "answer", text: "Refund sent to Marta." });
-    expect(heads(plain.passages)).not.toContain("Refund sent to Marta.");
+    expect(heads(fold(plain))).not.toContain("Refund sent to Marta.");
   });
 
   it("tells nothing of a run that waits to start, and a log still loading adds nothing", () => {
     const queued = history({ runs: [input({ ...RUN, status: "queued", started_at: null, finished_at: null }, undefined)] });
-    expect(heads(queued.passages)).toHaveLength(1);
+    expect(fold(queued)).toEqual([]);
     const loading = history({ runs: [input({ ...RUN, status: "running", finished_at: null }, undefined)] });
-    expect(heads(loading.passages).slice(1)).toEqual(["Ada started working."]);
+    expect(heads(fold(loading))).toEqual(["Ada started working."]);
   });
 
-  it("puts the passages of two agents' runs in time order", () => {
+  it("puts two agents' runs in time order in the fold, and the lead is the newest run's", () => {
     const other: Run = { ...RUN, id: "run-2", agent_id: "agent-2", status: "running", started_at: BASE + 10 * MIN, created_at: BASE + 10 * MIN, finished_at: null };
-    const { passages, lead } = history({
+    const h = history({
       runs: [
         { run: other, agentName: "Bo", adapter: "pi", entries: log([text("Taking over.")], BASE + 11 * MIN) },
         input({ ...RUN, result_text: "Done." }, [text("First."), ...did("Edit", "a.rs"), finished("succeeded")]),
       ],
     });
-    expect(heads(passages).slice(1)).toEqual([
-      "Ada worked for 5 min and finished. Cost $0.39.",
+    expect(heads(fold(h))).toEqual([
+      "Ada started working.",
+      "First.",
+      "Finished after 5 min. Cost $0.39.",
       "Bo started working.",
       "Taking over.",
     ]);
-    // The lead is the newest run's.
-    expect(lead?.kind).toBe("live");
+    expect(h.rounds[0]!.state).toBe("running");
+    expect(h.lead?.kind).toBe("live");
   });
 
   it("lists the files changed, the pages read and the pages written, across runs", () => {
@@ -523,8 +498,10 @@ describe("the lead: the one thing that matters now", () => {
     const quiet = lead(running, [text("Thinking.")]);
     expect(quiet?.kind === "live" && partsText(quiet.step.parts)).toBe("Working.");
     // The live step is the lead, not a line of the list.
-    const { passages } = history({ runs: [input(running, [text("Go."), call("Bash", "cargo test")])] });
-    expect(heads(passages).slice(1)).toEqual(["Ada started working.", "Go."]);
+    expect(heads(fold(history({ runs: [input(running, [text("Go."), call("Bash", "cargo test")])] })))).toEqual([
+      "Ada started working.",
+      "Go.",
+    ]);
   });
 
   it("is the agent's answer in full when the run finished, said once", () => {
@@ -535,16 +512,16 @@ describe("the lead: the one thing that matters now", () => {
       text: answer,
     });
     // The message that is the answer is not said a second time in the list.
-    const { passages } = history({
-      runs: [input(done, [text("Looking."), text(answer), finished("succeeded", { result_text: answer })])],
-    });
-    expect(heads(passages).slice(1)).toEqual(["Ada started working.", "Looking.", "Finished after 5 min. Cost $0.39."]);
+    const passages = fold(
+      history({ runs: [input(done, [text("Looking."), text(answer), finished("succeeded", { result_text: answer })])] }),
+    );
+    expect(heads(passages)).toEqual(["Ada started working.", "Looking.", "Finished after 5 min. Cost $0.39."]);
     // A last message that says something else stays, and the answer is the lead.
     const other = history({
       runs: [input({ ...RUN, result_text: "Done." }, [text("All 14 tests pass."), finished("succeeded")])],
     });
     expect(other.lead).toEqual({ kind: "answer", text: "Done." });
-    expect(heads(other.passages)).toContain("All 14 tests pass.");
+    expect(heads(fold(other))).toContain("All 14 tests pass.");
     // With no answer of its own, the last thing the agent said is the lead.
     expect(lead({ ...RUN, result_text: null }, [text("All 14 tests pass."), finished("succeeded")])).toEqual({
       kind: "answer",

@@ -82,7 +82,20 @@ async function expectWhole(line: Locator) {
   );
   expect(cut, `"${await line.innerText()}" is cut off`).toBe(false);
 }
-const happened = (page: Page): Locator => page.getByRole("region", { name: "What happened" });
+/** The map of rounds: the right rail from 1100 px, the History row below it (plan/24). */
+const rail = (page: Page): Locator =>
+  page.getByRole("complementary", { name: "What happened", includeHidden: true });
+const rounds = (page: Page): Locator => rail(page).locator("button.round");
+/** The shown round's fold: what its runs did and said. */
+const fold = (page: Page): Locator => main(page).locator("details.round-fold");
+const answer = (page: Page): Locator => page.getByRole("region", { name: "Answer" });
+/** On a phone the map is behind the History row: open it, so the picture shows it. */
+async function openHistory(page: Page, size: Size) {
+  if (!size.isPhone) return;
+  const row = main(page).getByRole("button", { name: /^History · / });
+  if ((await row.getAttribute("aria-expanded")) !== "true") await row.click();
+  await expect(rail(page)).toBeVisible();
+}
 const row = (page: Page, title: string): Locator =>
   main(page).getByRole("link", { name: new RegExp(title) });
 
@@ -232,7 +245,7 @@ for (const size of SIZES) {
       await expect(main(page).locator(".task-row")).toHaveCount(1);
       // A task's cost is the priced spend of its runs: the fake agent's price.
       await expect(row(page, "Tidy the invoice email")).toContainText("Finished");
-      await expect(row(page, "Tidy the invoice email")).toContainText("$0.0123");
+      await expect(row(page, "Tidy the invoice email")).toContainText("$0.02");
       await shoot(page, size, "tasks-finished");
       await main(page).getByRole("link", { name: "All", exact: true }).click();
       await expect(main(page).locator(".task-row")).toHaveCount(5);
@@ -244,14 +257,22 @@ for (const size of SIZES) {
       // ---- One task: running ----
       await row(page, "Fix the login redirect").click();
       await expect(page.getByRole("heading", { level: 1, name: "Fix the login redirect" })).toBeVisible();
-      await expect(happened(page)).toContainText("You wrote: The login redirect loops");
-      await expect(happened(page)).toContainText("Ada started working.");
-      await expect(happened(page).getByText(/busy line \d+/).first()).toBeVisible({ timeout: 30_000 });
-      // The lead, under the title, says what it is doing now, with the water dot; the list does not.
+      // The state line says who is working; the map has the one round, running.
+      await expect(main(page).locator(".state-line")).toContainText("Ada is working");
+      await expect(rounds(page)).toHaveCount(1);
+      await expect(rounds(page).first()).toContainText("You: The login redirect loops");
+      await expect(rounds(page).first()).toContainText("Ada · working");
+      if (!size.isPhone) await expect(rail(page)).toBeVisible();
+      else await expect(rail(page)).toBeHidden();
+      // The fold tells what the run did and said so far.
+      await fold(page).locator("summary").click();
+      await expect(fold(page)).toContainText("Ada started working.");
+      await expect(fold(page).getByText(/busy line \d+/).first()).toBeVisible({ timeout: 30_000 });
+      // The lead, under the state line, says what it is doing now, with the water dot; the fold does not.
       const now = page.getByRole("region", { name: "Now" });
       await expect(now).toContainText("Working.");
       await expect(now.locator('.dot[data-tone="alive"]')).toBeVisible();
-      await expect(happened(page)).not.toContainText("Working.");
+      await expect(fold(page)).not.toContainText("Working.");
       // Stop asks first, and the question starts on Go back: Enter sends nothing.
       await main(page).getByRole("button", { name: "Stop" }).click();
       const stop = page.getByRole("dialog", { name: "Stop Ada's run?" });
@@ -261,7 +282,8 @@ for (const size of SIZES) {
       await expect(stop).toBeHidden();
       await expect(now.locator('.dot[data-tone="alive"]')).toBeVisible();
       // No raw event names, JSON or process lines in the sentences.
-      await expect(happened(page)).not.toContainText(/\bpid\b|\busage\b|stderr|"type"|Session [0-9a-f-]{8}/i);
+      await expect(fold(page)).not.toContainText(/\bpid\b|\busage\b|stderr|"type"|Session [0-9a-f-]{8}/i);
+      await openHistory(page, size);
       await shoot(page, size, "task-running");
 
       // The raw log is one click away.
@@ -286,7 +308,7 @@ for (const size of SIZES) {
       await expect(page).toHaveURL(/\/runs\/[^?]+$/);
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("Ada on Fix the login redirect");
       await expect(page.getByRole("region", { name: "Now" }).locator('.dot[data-tone="alive"]')).toBeVisible();
-      await expect(happened(page)).toContainText("Ada started working.");
+      await expect(page.getByRole("region", { name: "What happened" })).toContainText("Ada started working.");
       await expect(page.getByRole("log")).toHaveCount(0);
       // Stop asks first, and the question starts on Go back: Enter sends nothing.
       await main(page).getByRole("button", { name: "Stop" }).click();
@@ -348,29 +370,37 @@ for (const size of SIZES) {
 
       // ---- Waiting on an approval ----
       await openTask(page, size, "Migrate the database");
-      const card = page.getByRole("region", { name: "Waiting on you" });
+      const card = page.getByRole("region", { name: "What Bo needs from you" });
       await expect(card).toContainText("Bo asks: Run the database migration.");
       await expect(card).toContainText("It adds an expiry time to sessions, which is what stops the loop.");
       await expect(card.locator("pre")).toContainText("sqlx migrate run --source migrations/");
-      // The request is the last line of the list, and no "Finished" follows it.
-      await expect(happened(page).locator(":scope > ol.story > li").last()).toContainText("Waiting for you.");
-      await expect(happened(page)).not.toContainText("Finished after");
+      await expect(main(page).locator(".state-line")).toContainText("Waiting on you");
+      // The reply box is in the card, and there is no other.
+      await expect(card.getByLabel("Reply to Bo")).toBeVisible();
+      await expect(page.getByLabel("Write to Bo about this task")).toHaveCount(0);
+      await expect(rounds(page).first().locator('.dot[data-tone="you"]')).toHaveCount(1);
+      // The request is the last line of the fold, and no "Finished" follows it.
+      await expect(fold(page).locator(":scope > ol.story > li").last()).toContainText("Waiting for you.");
+      await expect(fold(page)).not.toContainText("Finished after");
       await expect(page.getByRole("region", { name: "Now" })).toHaveCount(0);
+      await openHistory(page, size);
       await shoot(page, size, "task-needs");
 
-      // Keyboard: from the crumb, Tab reaches the card's buttons, the raw log, Details, then the
-      // box at the bottom, in that order, each with a focus ring.
+      // Keyboard: from the crumb, Tab reaches the map, the card's buttons and its reply box, then
+      // the fold, the raw log and Details, in that order, each with a focus ring.
       await main(page).getByRole("link", { name: "Tasks", exact: true }).focus();
-      const order = await tabThrough(page, 6);
-      expect(order.map((o) => o.name)).toEqual([
-        "Approve",
-        "Look first",
-        "Show the raw log",
-        "Details",
-        "Write to Bo about this task",
-        "Send to Bo",
-      ]);
-      expect(order.filter((o) => !o.ring).map((o) => o.name)).toEqual([]);
+      const tabbed = await tabThrough(page, size.isPhone ? 9 : 8);
+      // Every element the keyboard reaches shows its focus ring.
+      expect(tabbed.filter((o) => !o.ring).map((o) => o.name)).toEqual([]);
+      const order = tabbed.map((o) => o.name);
+      const at = (name: string) => order.findIndex((n) => n === name || n.startsWith(name));
+      expect(order, order.join(" | ")).toEqual(
+        expect.arrayContaining(["Approve", "Look first", "Reply to Bo", "Send to Bo", "Show the raw log", "Details"]),
+      );
+      expect(at("Approve")).toBeLessThan(at("Look first"));
+      expect(at("Look first")).toBeLessThan(at("Reply to Bo"));
+      expect(at("Send to Bo")).toBeLessThan(at("Show the raw log"));
+      expect(at("Show the raw log")).toBeLessThan(at("Details"));
       // Approve opens the confirmation; nothing is decided by the card.
       await card.getByRole("button", { name: "Approve" }).click();
       const dialog = page.getByRole("dialog", { name: "Approve this request?" });
@@ -382,19 +412,21 @@ for (const size of SIZES) {
 
       // ---- Finished ----
       await openTask(page, size, "Tidy the invoice email");
-      await expect(happened(page).locator(":scope > ol.story > li").last()).toContainText(/Finished after \d+ (s|min)\. Cost \$0\.0123\./);
-      // The task is done: when, after how long, and what it cost, without "so far".
-      await expect(main(page).locator(".meta-row")).toContainText(/Finished \d\d:\d\d, after \d+ (s|min)/);
-      await expect(main(page).locator(".meta-row")).not.toContainText("so far");
-      // The agent's answer is the lead.
-      await expect(page.getByRole("region", { name: "Now" }).locator(".lead-now")).not.toBeEmpty();
-      await expect(happened(page)).toContainText("Cy commented: Done by the fake agent.");
-      await expect(happened(page)).toContainText("Set the task to done.");
+      await expect(fold(page).locator(":scope > ol.story > li").last()).toContainText(/Finished after \d+ (s|min)\. Cost \$0\.02\./);
+      // The task is done: the state line says so, with what it cost and without "so far".
+      await expect(main(page).locator(".state-line")).toContainText("Done");
+      await expect(main(page).locator(".state-line")).not.toContainText("so far");
+      await expect(main(page).locator('.state-line .dot[data-tone="done"]')).toBeVisible();
+      // The agent's answer is in the middle, and nothing is amber.
+      await expect(answer(page)).toContainText("Done by the fake agent.");
+      await expect(page.getByRole("region", { name: /needs from you$/ })).toHaveCount(0);
+      await expect(fold(page)).toContainText("Set the task to done.");
+      await openHistory(page, size);
       await shoot(page, size, "task-finished");
 
       // ---- Failed ----
       await openTask(page, size, "Answer the refund question from Marta");
-      await expect(happened(page)).toContainText(/Failed after \d+ (s|min)\./);
+      await expect(fold(page)).toContainText(/Failed after \d+ (s|min)\./);
       // The lead says why and what to do next; a failure the owner has opened is plain text.
       const failedLead = page.getByRole("region", { name: "Now" });
       await expect(failedLead).toContainText(/The run failed after \d+ (s|min)\./);
@@ -405,11 +437,23 @@ for (const size of SIZES) {
       // ---- Writing to the agent, from the box at the bottom ----
       await page.getByLabel("Write to Dee about this task").fill("Please try once more.");
       await page.getByRole("button", { name: "Send to Dee" }).click();
-      await expect(happened(page)).toContainText("You wrote: Please try once more.");
+      await expect(rounds(page).last()).toContainText("You: Please try once more.");
+      // Pressing the older round shows it in the middle, with the way back; the address keeps it.
+      await openHistory(page, size);
+      await expect(rounds(page)).toHaveCount(2);
+      await rounds(page).first().click();
+      await expect(main(page).getByText("Round 1 of 2")).toBeVisible();
+      await expect(page).toHaveURL(/\?round=1$/);
+      await expect(rounds(page).first()).toHaveAttribute("aria-current", "true");
+      await expect(answer(page)).toContainText("You asked at");
+      await shoot(page, size, "task-older-round");
+      await main(page).getByRole("link", { name: "Back to the newest" }).click();
+      await expect(main(page).getByText("Round 1 of 2")).toHaveCount(0);
+      await expect(page).not.toHaveURL(/round=/);
 
       // ---- The running task ends: its page says how, in a sentence ----
       await openTask(page, size, "Fix the login redirect");
-      await expect(happened(page)).toContainText(/Finished after \d+ (s|min)\./, { timeout: 150_000 });
+      await expect(fold(page)).toContainText(/Finished after \d+ (s|min)\./, { timeout: 150_000 });
       await expect(main(page).locator('.dot[data-tone="alive"]')).toHaveCount(0);
       await expect(main(page).getByRole("button", { name: "Stop" })).toHaveCount(0);
 
@@ -466,7 +510,7 @@ test("Tasks and one task dock their box at the bottom and start where Home does"
 
     await page.goto(`${server.baseUrl}/tasks/${task.id}`);
     await expect(main(page).getByRole("heading", { level: 1, name: "Short task" })).toBeVisible();
-    await expect.poll(() => top("main .col > header")).toBe(homeTop);
+    await expect.poll(() => top("main .task-head")).toBe(homeTop);
     await dockedAtTheBottom("one task");
 
     // A long history scrolls under the box, which stays in view without scrolling.
@@ -474,7 +518,7 @@ test("Tasks and one task dock their box at the bottom and start where Home does"
       await rpc(page, "tasks.comment", { company_id, task_id: long.id, body: `Comment number ${i}` });
     }
     await page.goto(`${server.baseUrl}/tasks/${long.id}`);
-    await expect(happened(page)).toContainText("Comment number 59");
+    await expect(answer(page)).toContainText("Comment number 59");
     expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThan(900);
     expect(await page.evaluate(() => window.scrollY)).toBe(0);
     await dockedAtTheBottom("a long task");

@@ -336,13 +336,14 @@ for (const vp of VIEWPORTS) {
       await expect(
         page.getByRole("heading", { level: 1, name: "Ship the walking skeleton" }),
       ).toBeVisible();
-      const happened = page.getByRole("region", { name: "What happened" });
-      await expect(happened.getByText("Done by the fake agent.")).toBeVisible();
+      const shown = page.getByRole("region", { name: "Answer" });
+      await expect(shown.getByText("Done by the fake agent.")).toBeVisible();
 
       // Post a user comment from the box at the bottom
       await page.getByLabel("Write to Ada about this task").fill("Looks great — verified in browser.");
       await page.getByRole("button", { name: "Send to Ada" }).click();
-      await expect(happened.getByText("Looks great — verified in browser.")).toBeVisible();
+      // On a task that is done the comment wakes nobody: it is a round of its own, shown in the middle.
+      await expect(shown.getByText("Looks great — verified in browser.")).toBeVisible();
 
       // On phone, verify sticky header and sticky bottom nav stay pinned during scroll
       if (vp.isPhone) {

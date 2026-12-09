@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
@@ -248,12 +248,8 @@ describe("TaskDetailPage", () => {
     await user.type(commentBox, "Please verify edge cases.");
     await user.click(screen.getByRole("button", { name: "Send to Ada" }));
     await waitFor(() => {
-      // It is said in "What happened" (and listed under Details).
-      expect(
-        within(screen.getByRole("region", { name: "What happened" })).getByText(
-          "Please verify edge cases.",
-        ),
-      ).toBeInTheDocument();
+      // Nothing has run, so it joins what the owner asked, shown in the middle (and listed under Details).
+      expect(screen.getByRole("region", { name: "Answer" })).toHaveTextContent("Please verify edge cases.");
     });
 
     // Clear assignee and project -> must send explicit null (I7)

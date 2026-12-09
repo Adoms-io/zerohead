@@ -131,9 +131,10 @@ for (const size of SIZES) {
       await shoot(page, size, "tasks");
       await page.getByRole("main").getByRole("link", { name: new RegExp(title) }).click();
       await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
-      const story = page.getByRole("region", { name: "What happened" });
-      await expect(story).toContainText("Ada started working.");
-      await expect(story).toContainText("Marked done: the run finished and nothing was left to do.");
+      await expect(page.locator("main details.round-fold")).toContainText("Ada started working.");
+      await expect(page.getByRole("region", { name: "Answer" })).toContainText(
+        "Marked done: the run finished and nothing was left to do.",
+      );
       await shoot(page, size, "task");
 
       await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();

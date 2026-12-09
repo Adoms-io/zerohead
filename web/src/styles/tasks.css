@@ -128,6 +128,9 @@
   border-bottom: 1px solid var(--line);
   color: inherit;
 }
+.task-centre {
+  min-width: 0;
+}
 .task-row:hover {
   background: var(--hover);
 }
@@ -333,7 +336,7 @@
   color: var(--light);
 }
 .said b,
-.earlier b {
+.round-fold b {
   font-weight: 650;
 }
 .said code {
@@ -363,7 +366,7 @@
   color: inherit;
 }
 .did > summary,
-.earlier > summary {
+.round-fold > summary {
   display: inline-flex;
   align-items: flex-start;
   gap: 4px;
@@ -372,11 +375,11 @@
   border-radius: 4px;
 }
 .did > summary::-webkit-details-marker,
-.earlier > summary::-webkit-details-marker {
+.round-fold > summary::-webkit-details-marker {
   display: none;
 }
 .did > summary:hover,
-.earlier > summary:hover {
+.round-fold > summary:hover {
   color: var(--text-secondary);
 }
 .fold-icon {
@@ -403,13 +406,13 @@ details[open] > summary > .fold-icon {
   width: 58px;
   font-size: 12.5px;
 }
-/* An earlier run of the task: one line that opens to its own passages. */
-.earlier {
+/* A round's fold (plan/24): one line that opens to what its runs did and said. */
+.round-fold {
   font-size: 13.5px;
   line-height: 1.5;
   color: var(--text-muted);
 }
-.earlier > .story {
+.round-fold > .story {
   padding: 10px 0 4px;
 }
 .link-btn {
@@ -555,7 +558,7 @@ details[open] > summary > .fold-icon {
   }
   /* A fold's line is its own 44 px target without moving the lines around it. */
   .did > summary,
-  .earlier > summary {
+  .round-fold > summary {
     padding: 13px 0;
     margin: -13px 0;
   }
@@ -591,6 +594,253 @@ details[open] > summary > .fold-icon {
 }
 .task-page .home-dock {
   padding-top: 10px;
+}
+
+/* ---------- one task (plan/24): the answer in the middle, the history as a map ---------- */
+.task-grid {
+  max-width: var(--column-width);
+  margin: 0 auto;
+}
+.state-words {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text);
+}
+/* A round that finished, and a task that is done: the plain ring. */
+.dot[data-tone="done"] {
+  background: transparent;
+}
+
+/* The map: the total, then each round as one button. Below 1100 px it is the History row and
+   opens in place under it. */
+.hist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 16px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.hist-row:hover {
+  color: var(--text);
+}
+.task-side[data-open] .hist-row {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.task-side[data-open] .hist-row .fold-icon {
+  transform: rotate(180deg);
+}
+.task-rail {
+  display: none;
+  font-size: 13px;
+}
+.task-side[data-open] .task-rail {
+  display: block;
+  padding: 4px 8px 10px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 var(--rounded-card) var(--rounded-card);
+}
+/* The total is on the state line already. */
+.task-side[data-open] .rail-total,
+.task-side[data-open] .task-rail > .label {
+  display: none;
+}
+.rail-total {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-secondary);
+}
+.rail-total b {
+  color: var(--text);
+  font-weight: 600;
+}
+.task-rail > .label {
+  margin: 14px 0 6px;
+}
+.rounds {
+  display: grid;
+  gap: 2px;
+}
+.round {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.round:hover {
+  background: var(--hover);
+}
+.round[aria-current="true"] {
+  background: var(--current);
+}
+.round > .dot,
+.round > .alert-icon {
+  margin-top: 6px;
+}
+.round .q,
+.round .m {
+  display: block;
+}
+.round .q {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.round .q i {
+  margin-right: 6px;
+  font-style: normal;
+  color: var(--text-muted);
+}
+.round .m {
+  color: var(--text-muted);
+}
+.task-side .task-links {
+  margin-top: 14px;
+}
+.task-side .task-links ul {
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Back from an older round. */
+.round-back {
+  margin-top: 22px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.round-back a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+/* What the agent needs from the owner: the one amber thing on the page. */
+.needs {
+  margin-top: 22px;
+  padding: 14px 16px 16px;
+  border: 1px solid color-mix(in srgb, var(--light) 35%, transparent);
+  border-radius: var(--rounded-card);
+  background: var(--needs-raised);
+}
+.needs h2 {
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.needs-list {
+  display: grid;
+  gap: 6px;
+  padding-left: 20px;
+  list-style: decimal;
+}
+.needs-list li::marker {
+  color: var(--text-muted);
+}
+.needs-asks {
+  display: grid;
+  gap: 14px;
+}
+.needs-ask .slip-acts {
+  margin-top: 10px;
+}
+.needs-reply {
+  margin-top: 14px;
+}
+.needs .write {
+  background: var(--page);
+}
+
+/* The answer, drawn as Markdown at reading width, and the fold under it. */
+.answer {
+  margin-top: 24px;
+}
+.answer .by {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.answer .answer-md + .by {
+  margin-top: 18px;
+}
+.answer-request,
+.answer-request :is(p, li, ul, ol) {
+  color: var(--text-secondary);
+}
+.round-fold {
+  margin-top: 14px;
+}
+
+@media (min-width: 1100px) {
+  .task-grid {
+    display: grid;
+    grid-template-columns: minmax(0, var(--column-width)) 300px;
+    column-gap: 40px;
+    align-items: start;
+    max-width: calc(var(--column-width) + 340px);
+  }
+  .task-head,
+  .task-centre {
+    grid-column: 1;
+  }
+  /* Sticky, and never taller than the screen: a long history scrolls inside it. */
+  .task-side {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    position: sticky;
+    top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+  }
+  .hist-row {
+    display: none;
+  }
+  .task-rail,
+  .task-side[data-open] .task-rail {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+  .task-side[data-open] .rail-total,
+  .task-side[data-open] .task-rail > .label {
+    display: block;
+  }
+  /* The box at the bottom lines up with the middle column. */
+  .task-page .home-dock .col {
+    max-width: calc(var(--column-width) + 340px);
+    padding-right: 340px;
+  }
+}
+@media (max-width: 599.98px) {
+  .round {
+    min-height: 44px;
+  }
+  .round-back a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
 }
 
 /* ---------- one run (plan/17 §5) ---------- */
@@ -740,26 +990,6 @@ details[open] > summary > .fold-icon {
     min-height: 44px;
   }
 }
-/* With room beside the column, the links sit to its side, level with the title. */
-@media (min-width: 1620px) {
-  .task-page .col {
-    position: relative;
-  }
-  .task-links {
-    position: absolute;
-    top: 0;
-    left: calc(100% + 36px);
-    width: 220px;
-  }
-  .task-links .label {
-    margin-top: 0;
-  }
-  .task-links ul {
-    flex-direction: column;
-    gap: 2px;
-  }
-}
-
 /* The Tasks list in sections (waiting on you, each agent, nobody's). An agent's heading is its
    face and name, a link to its page, tall enough to press on a phone. */
 .task-group > .label {

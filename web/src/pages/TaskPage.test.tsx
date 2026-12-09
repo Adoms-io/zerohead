@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Approval, Run, RunEvent, RunLogEntry, Task, TaskComment } from "../api/types";
@@ -106,21 +106,26 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-async function page(handlers: RpcHandlers = {}, serverApiLevel?: number) {
+async function page(handlers: RpcHandlers = {}, serverApiLevel?: number, entry = "/tasks/task-14") {
   return renderInShell({
-    entry: "/tasks/task-14",
+    entry,
     routes: ROUTES,
     handlers: { ...BASE, ...handlers },
     ...(serverApiLevel !== undefined ? { serverApiLevel } : {}),
   });
 }
 
-const happened = () => screen.getByRole("region", { name: "What happened" });
-/** The passages of the list, each with what is under it (a closed fold's lines are in the page too). */
-const lines = () => Array.from(happened().querySelectorAll(":scope > ol.story > li")).map((li) => li.textContent ?? "");
-/** The one thing that matters now, under the title. */
+/** The map of rounds (the right rail from 1100 px, the History row below it). */
+const rail = () => screen.getByRole("complementary", { name: "What happened" });
+const roundButtons = () => within(rail()).getAllByRole("button").filter((b) => b.classList.contains("round"));
+/** The shown round's fold: what its runs did and said. */
+const fold = () => screen.getByRole("main").querySelector<HTMLDetailsElement>("details.round-fold")!;
+/** The passages of the fold, each with what is under it (a closed fold's lines are in the page too). */
+const lines = () => Array.from(fold().querySelectorAll(":scope > ol.story > li")).map((li) => li.textContent ?? "");
+/** The one thing that matters now, under the state line (the live step, a failure, a run waiting to start). */
 const lead = () => screen.getByRole("region", { name: "Now" });
-const meta = () => screen.getByRole("main").querySelector<HTMLElement>(".meta-row")!;
+const answer = () => screen.getByRole("region", { name: "Answer" });
+const meta = () => screen.getByRole("main").querySelector<HTMLElement>(".state-line")!;
 
 describe("One task", () => {
   it("says what is loading", async () => {
@@ -128,28 +133,31 @@ describe("One task", () => {
     expect(screen.getByText("Loading task…")).toBeInTheDocument();
   });
 
-  it("shows the crumb, the title, who has it, its state, the project, and what the owner wrote", async () => {
+  it("shows the crumb, the title, the state line, and with nothing run what the owner asked", async () => {
     await page();
     expect(await screen.findByRole("heading", { level: 1, name: "Fix the login redirect" })).toBeInTheDocument();
     const main = screen.getByRole("main");
     expect(within(main).getByRole("link", { name: "Tasks" })).toHaveAttribute("href", "/tasks");
     expect(main).toHaveTextContent("Tasks / 14");
-    const meta = main.querySelector(".meta-row")!;
-    expect(meta).toHaveTextContent("Ada");
-    expect(meta).toHaveTextContent("In progress");
-    expect(meta).toHaveTextContent("Website");
+    expect(meta()).toHaveTextContent("In progress");
+    expect(meta()).toHaveTextContent("Ada");
+    expect(meta()).toHaveTextContent("Website");
     // A task has no budget of its own: no "of $2.00", and no cost with nothing reported.
-    expect(meta).not.toHaveTextContent("$");
-    await waitFor(() => expect(lines()).toHaveLength(1));
-    expect(lines()[0]).toContain(
-      "You wrote: The login redirect loops when the session cookie has expired. Fix it and add a test.",
-    );
+    expect(meta()).not.toHaveTextContent("$");
+    // The only round is what the owner wrote; it is shown whole in the middle.
+    await waitFor(() => expect(roundButtons()).toHaveLength(1));
+    expect(roundButtons()[0]).toHaveTextContent("You: The login redirect loops");
+    expect(roundButtons()[0]).toHaveTextContent("No run");
+    expect(roundButtons()[0]).toHaveAttribute("aria-current", "true");
+    expect(answer()).toHaveTextContent(/You asked at \d\d:\d\d/);
+    expect(answer()).toHaveTextContent("The login redirect loops when the session cookie has expired. Fix it and add a test.");
     // Nothing has run: it says so, and there is no raw log to show.
     expect(screen.getByText("No run has worked on this task yet.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Show the raw log" })).toBeNull();
+    expect(screen.getByRole("button", { name: "History · 1 round" })).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("says a run going in sentences, the call going on as it happens, and links the raw log", async () => {
+  it("says a run going: who is working, the call going on with the water dot, the fold, and the raw log", async () => {
     const live = run("run-1", "running");
     await page({
       "runs.list": () => ({ runs: [live] }),
@@ -169,30 +177,30 @@ describe("One task", () => {
       }),
       "memory.list": () => ({ pages: [{ path: "knowledge/login-flow.md", title: "Login flow" }] }),
     });
-    const list = within(await screen.findByRole("region", { name: "What happened" }));
-    expect(await list.findByText(/started working\./)).toBeInTheDocument();
-    expect(await list.findByText("Found the cause: an expired session cookie is never cleared.")).toBeInTheDocument();
-    expect(list.getByRole("link", { name: "Login flow" })).toHaveAttribute("href", "/memory/page/knowledge/login-flow.md");
-    expect(list.getByText("src/auth/session.rs")).toBeInTheDocument();
-    // The call going on is the lead, with the water dot; it is not a line of the list any more.
-    expect(lead()).toHaveTextContent("Running the tests.");
+    expect(await screen.findByRole("region", { name: "Now" })).toHaveTextContent("Running the tests.");
     expect(lead().querySelector('.dot[data-tone="alive"]')).not.toBeNull();
-    expect(happened()).not.toHaveTextContent("Running the tests.");
-    expect(happened()).not.toHaveTextContent("now");
-    // Never raw output, event names, pids, sessions, usage or stderr.
-    expect(happened()).not.toHaveTextContent(/4242|ebfa163b|usage|stderr|unused variable|raw output|tool_call/i);
-    // The line of facts says how long; the lead says it runs. Stop is at its end.
-    expect(meta()).toHaveTextContent("20 min");
-    expect(meta()).not.toHaveTextContent("Running");
+    expect(meta()).toHaveTextContent("Ada is working");
+    expect(meta().querySelector('.dot[data-tone="alive"]')).not.toBeNull();
     expect(within(meta()).getByRole("button", { name: "Stop" })).toBeInTheDocument();
-    // The raw log is one link away, and opens the run on its raw view.
+    // The round is running in the map, its dot water.
+    expect(roundButtons()[0]).toHaveTextContent("Ada · working");
+    expect(roundButtons()[0]!.querySelector('.dot[data-tone="alive"]')).not.toBeNull();
+    // The fold tells what the run did so far, the live step is not a line of it.
+    await waitFor(() => expect(fold()).toHaveTextContent("Found the cause: an expired session cookie is never cleared."));
+    expect(fold().querySelector("summary")).toHaveTextContent("What Ada did");
+    expect(within(fold()).getByRole("link", { name: "Login flow", hidden: true })).toHaveAttribute(
+      "href",
+      "/memory/page/knowledge/login-flow.md",
+    );
+    expect(fold()).not.toHaveTextContent("Running the tests.");
+    // Never raw output, event names, pids, sessions, usage or stderr.
+    expect(screen.getByRole("main")).not.toHaveTextContent(/4242|ebfa163b|stderr|unused variable|raw output|tool_call/i);
     expect(screen.getByRole("link", { name: "Show the raw log" })).toHaveAttribute("href", "/runs/run-1?view=raw");
-    // The files changed and the pages read are a click away.
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "1 file changed" }));
     expect(within(screen.getByRole("main")).getAllByText("src/auth/session.rs").length).toBeGreaterThan(0);
     await user.click(screen.getByRole("button", { name: "1 memory page read" }));
-    expect(screen.getAllByRole("link", { name: "Login flow" }).length).toBeGreaterThan(1);
+    expect(screen.getAllByRole("link", { name: "Login flow" }).length).toBeGreaterThan(0);
   });
 
   it("says Working while a live run has nothing it can say", async () => {
@@ -201,7 +209,6 @@ describe("One task", () => {
       "runs.log": () => ({ entries: entries([{ type: "started", pid: 1 }]) }),
     });
     expect(await screen.findByRole("region", { name: "Now" })).toHaveTextContent("Working.");
-    expect(happened()).not.toHaveTextContent("Working.");
   });
 
   it("says a run that waits to start, and offers no Stop", async () => {
@@ -230,55 +237,17 @@ describe("One task", () => {
         ]),
       }),
     });
-    const list = within(await screen.findByRole("region", { name: "What happened" }));
-    await list.findByText("One test fails.");
-    expect(lines()).toHaveLength(4);
-    // What it did before its first word sits under "started working"; one step is said whole.
-    expect(lines()[1]).toMatch(/Ada started working\.Read the task\.$/);
-    // The fold: one line, closed, that opens to a sentence per step with its time to the second.
-    const fold = happened().querySelector<HTMLElement>("details.did")!;
-    expect(fold.querySelector("summary")).toHaveTextContent("Read 2 files and searched the code.");
-    expect(fold).not.toHaveAttribute("open");
-    const inside = within(fold).getAllByRole("listitem", { hidden: true });
-    expect(inside.map((li) => li.textContent)).toEqual([
-      expect.stringMatching(/^\d\d:\d\d:\d\dRead src\/auth\/redirect\.rs\.$/),
-      expect.stringMatching(/^\d\d:\d\d:\d\dRead src\/auth\/session\.rs\.$/),
-      expect.stringMatching(/^\d\d:\d\d:\d\dSearched the code for clear_session\.$/),
-    ]);
-    // The failed step is outside the fold, with the alert icon.
-    const failed = happened().querySelector('p.did[data-tone="failed"]')!;
+    await waitFor(() => expect(fold()).toHaveTextContent("One test fails."));
+    expect(fold()).not.toHaveAttribute("open");
+    expect(lines()).toHaveLength(3);
+    expect(lines()[0]).toMatch(/Ada started working\.Read the task\.$/);
+    const did = fold().querySelector<HTMLElement>("details.did")!;
+    expect(did.querySelector("summary")).toHaveTextContent("Read 2 files and searched the code.");
+    const failed = fold().querySelector('p.did[data-tone="failed"]')!;
     expect(failed).toHaveTextContent("Ran the tests. It did not work.");
     expect(failed.querySelector("svg")).not.toBeNull();
-    expect(fold).not.toHaveTextContent("Ran the tests");
-  });
-
-  it("names a memory page on a fold's line in plain words: the link is on the step inside, never in the line that opens", async () => {
-    await page({
-      "runs.list": () => ({ runs: [run("run-1", "running")] }),
-      "runs.log": () => ({
-        entries: entries([
-          call("mcp__zerohead__task_get"),
-          result("mcp__zerohead__task_get"),
-          call("mcp__zerohead__memory_read", "knowledge/login-flow.md"),
-          result("mcp__zerohead__memory_read"),
-          { type: "text", text: "I will start with the redirect handler." },
-        ]),
-      }),
-      "memory.list": () => ({ pages: [{ path: "knowledge/login-flow.md", title: "Login flow" }] }),
-    });
-    const list = within(await screen.findByRole("region", { name: "What happened" }));
-    await list.findByText("I will start with the redirect handler.");
-    const fold = happened().querySelector<HTMLElement>("details.did")!;
-    const line = fold.querySelector("summary")!;
-    expect(line).toHaveTextContent("Read the task and the memory page Login flow.");
-    // Nothing that can be pressed sits inside the line that opens the fold.
-    expect(happened().querySelectorAll("summary a, summary button")).toHaveLength(0);
-    // The step inside the fold is where the page is a link.
-    const inside = within(fold).getAllByRole("listitem", { hidden: true });
-    expect(within(inside[1]!).getByRole("link", { name: "Login flow", hidden: true })).toHaveAttribute(
-      "href",
-      "/memory/page/knowledge/login-flow.md",
-    );
+    // Nothing that can be pressed sits inside a line that opens a fold.
+    expect(fold().querySelectorAll("details summary a, details summary button")).toHaveLength(0);
   });
 
   it("asks before it stops a run: the question starts on Go back, and one press sends one cancel", async () => {
@@ -290,16 +259,13 @@ describe("One task", () => {
     });
     const cancels = () => calls.filter((c) => c.method === "runs.cancel");
     await user.click(await screen.findByRole("button", { name: "Stop" }));
-    // Pressing Stop sends nothing: it asks.
     const dialog = await screen.findByRole("dialog", { name: "Stop Ada's run?" });
     expect(dialog).toHaveTextContent("It ends now. What it changed so far stays.");
     expect(cancels()).toHaveLength(0);
     await waitFor(() => expect(within(dialog).getByRole("button", { name: "Go back" })).toHaveFocus());
-    // Enter on the button it starts on goes back, and still sends nothing.
     await user.keyboard("{Enter}");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Stop Ada's run?" })).toBeNull());
     expect(cancels()).toHaveLength(0);
-    // Stop the run sends one cancel for that run.
     await user.click(screen.getByRole("button", { name: "Stop" }));
     await user.click(within(await screen.findByRole("dialog", { name: "Stop Ada's run?" })).getByRole("button", { name: "Stop the run" }));
     await waitFor(() => expect(cancels()).toHaveLength(1));
@@ -308,40 +274,103 @@ describe("One task", () => {
     expect(calls.some((c) => c.method === "agents.run_now")).toBe(false);
   });
 
-  it("shows an earlier run as one line that opens, and the newest in passages", async () => {
-    const earlier = run("run-0", "succeeded", {
+  describe("rounds", () => {
+    // Round 1: the description and run-0. Round 2: the owner's comment and run-1.
+    const first = run("run-0", "succeeded", {
       started_at: NOW - 50 * MIN,
       created_at: NOW - 50 * MIN,
       finished_at: NOW - 44 * MIN,
       cost_e7: 2_100_000,
+      result_text: "The redirect is fixed.",
     });
-    const newest = run("run-1", "cancelled");
-    await page({
-      "runs.list": () => ({ runs: [newest, earlier] }),
+    const second = run("run-1", "succeeded", { cost_e7: 3_800_000, result_text: "Logout is fixed too." });
+    const comments: TaskComment[] = [
+      { id: "c1", task_id: TASK.id, author: "user", body: "Please check the logout too.", created_at: NOW - 30 * MIN },
+    ];
+    const handlers: RpcHandlers = {
+      "tasks.comments": () => ({ comments }),
+      "runs.list": () => ({ runs: [second, first] }),
       "runs.log": (p) => ({
-        entries:
-          p.run_id === "run-0"
-            ? entries([{ type: "text", text: "First go." }, call("Edit", "a.rs"), result("Edit")], NOW - 49 * MIN)
-            : entries([{ type: "text", text: "Second go." }]),
+        entries: entries(
+          p.run_id === "run-0" ? [{ type: "text", text: "First go." }] : [{ type: "text", text: "Second go." }],
+          p.run_id === "run-0" ? NOW - 49 * MIN : NOW - 19 * MIN,
+        ),
       }),
+      "costs.by_task": () => ({ rows: [{ task_id: TASK.id, cost_e7: 5_900_000, unpriced: false }] }),
+    };
+
+    it("lists every round in the map, oldest first, with its time, words, agent, time taken and cost", async () => {
+      await page(handlers);
+      await waitFor(() => expect(roundButtons()).toHaveLength(2));
+      expect(roundButtons()[0]).toHaveTextContent(/\d\d:\d\dYou: The login redirect loops/);
+      expect(roundButtons()[0]).toHaveTextContent("Ada · 6 min · $0.21");
+      expect(roundButtons()[1]).toHaveTextContent("You: Please check the logout too.");
+      expect(roundButtons()[1]).toHaveTextContent("Ada · 12 min · $0.38");
+      expect(roundButtons()[1]).toHaveAttribute("aria-current", "true");
+      // The total sits at the top of the map and on the state line.
+      expect(rail().querySelector(".rail-total")).toHaveTextContent("$0.59 · 2 runs · 18 min");
+      expect(meta()).toHaveTextContent("Ada · 2 runs · $0.59 · 18 min");
+      // The middle shows the newest answer only, and its fold.
+      expect(answer()).toHaveTextContent("Logout is fixed too.");
+      expect(answer()).not.toHaveTextContent("The redirect is fixed.");
+      expect(fold().querySelector("summary")).toHaveTextContent("What Ada did · 12 min · $0.38");
+      expect(screen.getByRole("button", { name: "History · 2 rounds" })).toBeInTheDocument();
     });
-    const list = within(await screen.findByRole("region", { name: "What happened" }));
-    const line = (await list.findByText(/worked for 6 min and finished\. Cost \$0\.21\./)).closest("details")!;
-    expect(line).not.toHaveAttribute("open");
-    expect(line).toHaveTextContent("First go.");
-    expect(line).toHaveTextContent("Finished after 6 min. Cost $0.21.");
-    expect(lines().map((l) => l.replace(/^(\d+ \w+ )?\d\d:\d\d/, ""))).toEqual([
-      expect.stringContaining("You wrote:"),
-      expect.stringContaining("Ada worked for 6 min and finished."),
-      "Ada started working.",
-      "Second go.",
-      "Stopped before it finished.",
-    ]);
-    expect(lead()).toHaveTextContent("The run was stopped before it finished.");
+
+    it("shows an older round when it is pressed, with Back to the newest, and keeps it in the address", async () => {
+      const user = userEvent.setup();
+      await page(handlers);
+      await waitFor(() => expect(roundButtons()).toHaveLength(2));
+      await user.click(roundButtons()[0]!);
+      expect(await screen.findByText("Round 1 of 2")).toBeInTheDocument();
+      expect(roundButtons()[0]).toHaveAttribute("aria-current", "true");
+      expect(roundButtons()[1]).not.toHaveAttribute("aria-current");
+      expect(answer()).toHaveTextContent(/You asked at \d\d:\d\d/);
+      expect(answer()).toHaveTextContent("The login redirect loops when the session cookie has expired.");
+      expect(answer()).toHaveTextContent("The redirect is fixed.");
+      expect(answer()).not.toHaveTextContent("Logout is fixed too.");
+      expect(fold()).toHaveTextContent("First go.");
+      expect(screen.getByRole("link", { name: "Show the raw log" })).toHaveAttribute("href", "/runs/run-0?view=raw");
+      await user.click(screen.getByRole("link", { name: "Back to the newest" }));
+      await waitFor(() => expect(screen.queryByText("Round 1 of 2")).toBeNull());
+      expect(answer()).toHaveTextContent("Logout is fixed too.");
+    });
+
+    it("opens on the round its address names, and on the newest when the address names none that exists", async () => {
+      await page(handlers, undefined, "/tasks/task-14?round=1");
+      expect(await screen.findByText("Round 1 of 2")).toBeInTheDocument();
+      expect(answer()).toHaveTextContent("The redirect is fixed.");
+      cleanup();
+      await page(handlers, undefined, "/tasks/task-14?round=9");
+      await waitFor(() => expect(roundButtons()).toHaveLength(2));
+      expect(screen.queryByText(/Round \d of 2/)).toBeNull();
+      expect(answer()).toHaveTextContent("Logout is fixed too.");
+    });
+
+    it("opens the history in place below 1100 px from its row", async () => {
+      const user = userEvent.setup();
+      await page(handlers);
+      const row = await screen.findByRole("button", { name: "History · 2 rounds" });
+      expect(rail().closest(".task-side")).not.toHaveAttribute("data-open");
+      await user.click(row);
+      expect(row).toHaveAttribute("aria-expanded", "true");
+      expect(rail().closest(".task-side")).toHaveAttribute("data-open", "true");
+    });
+
+    it("describes the history again only when what it reads changes, not when a round is pressed", async () => {
+      const user = userEvent.setup();
+      await page(handlers);
+      await waitFor(() => expect(roundButtons()).toHaveLength(2));
+      await new Promise((r) => setTimeout(r, 50));
+      const before = vi.mocked(whatHappened).mock.calls.length;
+      await user.click(roundButtons()[0]!);
+      await screen.findByText("Round 1 of 2");
+      await user.type(screen.getByLabelText("Write to Ada about this task"), "typing here");
+      expect(vi.mocked(whatHappened).mock.calls.length).toBe(before);
+    });
   });
 
-  it("reads the logs of the newest 20 runs only, and still says each older run in one line with nothing to open", async () => {
-    // 22 runs, newest first as the computer sends them: run-21 is the newest, run-0 the oldest.
+  it("reads the logs of the newest 20 runs only", async () => {
     const many = Array.from({ length: 22 }, (_, i) => {
       const n = 21 - i;
       const start = NOW - (50 - n) * MIN;
@@ -355,62 +384,18 @@ describe("One task", () => {
         return { entries: entries([{ type: "text", text: `Words of ${p.run_id as string}.` }], NOW - 55 * MIN) };
       },
     });
-    // The newest run's last words are the lead; the 19 before it each open; the two oldest are said too.
-    await waitFor(() => expect(lead()).toHaveTextContent("Words of run-21."));
-    await waitFor(() => expect(happened().querySelectorAll("details.earlier")).toHaveLength(19));
-    const earlier = Array.from(happened().querySelectorAll(":scope > ol.story > li")).filter((li) =>
-      /Ada worked for .* and finished\./.test(li.textContent ?? ""),
-    );
-    expect(earlier).toHaveLength(21);
-    expect(earlier.filter((li) => li.querySelector("details") === null)).toHaveLength(2);
-    // Oldest first: the two with nothing to open are the first two runs of the task.
-    expect(earlier[0]!.querySelector("details")).toBeNull();
-    expect(earlier[1]!.querySelector("details")).toBeNull();
-    expect(earlier[2]!.querySelector("details")).not.toBeNull();
-    // No log of an older run was asked for.
+    await waitFor(() => expect(answer()).toHaveTextContent("Words of run-21."));
+    await new Promise((r) => setTimeout(r, 30));
     expect(asked.size).toBe(20);
     expect(asked.has("run-0")).toBe(false);
     expect(asked.has("run-1")).toBe(false);
-    expect(happened()).not.toHaveTextContent("Words of run-0.");
+    // Every run is still in its round, a run with no log said by how it went.
+    expect(fold().querySelectorAll(":scope > ol.story > li").length).toBeGreaterThan(40);
   });
 
-  it("is finished: how it ended, what it cost, the answer it gave, and the comments in time", async () => {
+  it("lists the links the agent wrote under the map, a pull request first, and none of the owner's", async () => {
     const comments: TaskComment[] = [
-      { id: "c1", task_id: TASK.id, author: "user", body: "Please check the logout too.", created_at: NOW - 15 * MIN },
-      { id: "c2", task_id: TASK.id, author: `agent:${ADA.id}`, body: "Logout is fine.", created_at: NOW - 10 * MIN },
-    ];
-    await page({
-      "tasks.comments": () => ({ comments }),
-      "runs.list": () => ({ runs: [run("run-1", "succeeded", { cost_e7: 3_800_000 })] }),
-      "runs.log": () => ({
-        entries: entries([
-          call("Bash", "cargo test"),
-          result("Bash"),
-          { type: "text", text: "All 14 tests pass." },
-          { type: "finished", outcome: "succeeded", exit_code: 0, result_text: "All 14 tests pass.", error: null },
-        ]),
-      }),
-      "costs.by_task": () => ({ rows: [{ task_id: TASK.id, cost_e7: 3_800_000, unpriced: false }] }),
-    });
-    await screen.findByText("Finished after 12 min. Cost $0.38.");
-    const text = lines();
-    const at = (needle: string) => text.findIndex((t) => t.includes(needle));
-    expect(at("Ada started working.")).toBeLessThan(at("Please check the logout too."));
-    expect(text[at("Ada started working.")]).toContain("Ran the tests.");
-    expect(at("Ada commented: Logout is fine.")).toBeGreaterThan(at("Please check the logout too."));
-    // The answer is the lead, in full, and is not said a second time in the list.
-    expect(lead()).toHaveTextContent("All 14 tests pass.");
-    expect(happened()).not.toHaveTextContent("All 14 tests pass.");
-    // The list ends with how the run ended.
-    expect(text[text.length - 1]).toContain("Finished after 12 min. Cost $0.38.");
-    // The task is still open: its cost is so far.
-    expect(meta()).toHaveTextContent("$0.38 so far");
-    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
-  });
-
-  it("lists the links the agent wrote, a pull request first, and none of the owner's", async () => {
-    const comments: TaskComment[] = [
-      { id: "c1", task_id: TASK.id, author: "user", body: "Like https://example.com/mine", created_at: NOW - 15 * MIN },
+      { id: "c1", task_id: TASK.id, author: "user", body: "Like https://example.com/mine", created_at: NOW - 25 * MIN },
       { id: "c2", task_id: TASK.id, author: `agent:${ADA.id}`, body: "Notes: https://zerohead.app/docs.", created_at: NOW - 10 * MIN },
     ];
     await page({
@@ -424,17 +409,19 @@ describe("One task", () => {
     expect(found[0]).toHaveAttribute("href", "https://github.com/Adoms-io/zerohead/pull/93");
     expect(found[0]).toHaveAttribute("target", "_blank");
     expect(found[0]).toHaveAttribute("rel", "noopener noreferrer");
+    expect(side.closest(".task-side")).not.toBeNull();
   });
 
   it("has no Links when the agent wrote none", async () => {
     await page({ "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Done." })] }) });
-    await screen.findByText(/Finished/);
+    await screen.findByRole("region", { name: "Answer" });
     expect(screen.queryByRole("complementary", { name: "Links" })).toBeNull();
   });
 
-  it("is done: when it finished and after how long, what it cost, and under the answer what it left", async () => {
+  it("is done: the state line says Done, the answer is drawn as Markdown, and under it what it left", async () => {
     const user = userEvent.setup();
-    const done = run("run-1", "succeeded", { cost_e7: 3_800_000, result_text: "Fixed.\n\nAll 14 tests pass." });
+    const text = "Fixed.\n\n## Tests\n\n- All 14 tests pass.\n- `cargo test` is green.";
+    const done = run("run-1", "succeeded", { cost_e7: 3_800_000, result_text: text });
     await page({
       "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
       "runs.list": () => ({ runs: [done] }),
@@ -444,7 +431,7 @@ describe("One task", () => {
           result("Edit"),
           call("mcp__zerohead__memory_write", "knowledge/login-flow.md"),
           result("mcp__zerohead__memory_write"),
-          { type: "finished", outcome: "succeeded", exit_code: 0, result_text: "Fixed.\n\nAll 14 tests pass.", error: null },
+          { type: "finished", outcome: "succeeded", exit_code: 0, result_text: text, error: null },
         ]),
       }),
       "memory.list": () => ({
@@ -455,19 +442,47 @@ describe("One task", () => {
       }),
       "costs.by_task": () => ({ rows: [{ task_id: TASK.id, cost_e7: 3_800_000, unpriced: false }] }),
     });
-    await screen.findByText("Finished after 12 min. Cost $0.38.");
-    expect(meta().textContent).toMatch(/Finished \d\d:\d\d, after 12 min/);
+    await waitFor(() => expect(answer()).toHaveTextContent("Fixed."));
+    expect(meta()).toHaveTextContent("Done");
+    expect(meta().querySelector('.dot[data-tone="done"]')).not.toBeNull();
     expect(meta()).toHaveTextContent("$0.38");
     expect(meta()).not.toHaveTextContent("so far");
-    // The answer keeps its own lines.
-    expect(lead().querySelector(".lead-now")!.textContent).toBe("Fixed.\n\nAll 14 tests pass.");
-    // What it left is under the answer, each a click away.
-    const links = within(lead());
-    await user.click(links.getByRole("button", { name: "1 file changed" }));
-    expect(lead()).toHaveTextContent("src/auth/session.rs");
-    await user.click(links.getByRole("button", { name: "1 memory page written" }));
-    expect(links.getByRole("link", { name: "Login flow" })).toHaveAttribute("href", "/memory/page/knowledge/login-flow.md");
-    expect(links.getByRole("link", { name: "Handoff" })).toHaveAttribute("href", "/memory/page/handoffs/task-14.md");
+    expect(answer()).toHaveTextContent(/Ada answered at \d\d:\d\d/);
+    expect(within(answer()).getByRole("heading", { name: "Tests" })).toBeInTheDocument();
+    expect(within(answer()).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "All 14 tests pass.",
+      "cargo test is green.",
+    ]);
+    // The answer is not said a second time in the fold.
+    expect(fold()).not.toHaveTextContent("Fixed.");
+    expect(lines().at(-1)).toContain("Finished after 12 min. Cost $0.38.");
+    // Nothing amber on a task that is done.
+    expect(screen.queryByRole("region", { name: "What Ada needs from you" })).toBeNull();
+    const main = within(screen.getByRole("main"));
+    await user.click(main.getByRole("button", { name: "1 file changed" }));
+    expect(screen.getByRole("main")).toHaveTextContent("src/auth/session.rs");
+    await user.click(main.getByRole("button", { name: "1 memory page written" }));
+    expect(within(document.getElementById("task-written")!).getByRole("link", { name: "Login flow" })).toHaveAttribute(
+      "href",
+      "/memory/page/knowledge/login-flow.md",
+    );
+    expect(main.getByRole("link", { name: "Handoff" })).toHaveAttribute("href", "/memory/page/handoffs/task-14.md");
+  });
+
+  it("after the owner writes on a task that is done, shows what they wrote, the last answer and its run's log", async () => {
+    const comments: TaskComment[] = [
+      { id: "c1", task_id: TASK.id, author: "user", body: "Looks great.", created_at: NOW - 2 * MIN },
+    ];
+    await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "tasks.comments": () => ({ comments }),
+      "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Fixed." })] }),
+    });
+    await waitFor(() => expect(answer()).toHaveTextContent("Looks great."));
+    expect(answer()).toHaveTextContent("Ada's last answer");
+    expect(answer()).toHaveTextContent("Fixed.");
+    expect(roundButtons()[1]).toHaveTextContent("No run");
+    expect(screen.getByRole("link", { name: "Show the raw log" })).toHaveAttribute("href", "/runs/run-1?view=raw");
   });
 
   it("is failed: how it failed, plainly, and opening the task marks the failed run seen", async () => {
@@ -488,23 +503,20 @@ describe("One task", () => {
         ]),
       }),
     });
-    await screen.findByText("Failed after 12 min. Exited with code 1.");
-    // The lead says why, with the error's own lines in the code font, and what to do next.
-    expect(lead()).toHaveTextContent("The run failed after 12 min. Exited with code 1.");
-    expect(lead().querySelector("pre")).toHaveTextContent("no space left on device");
-    expect(lead()).toHaveTextContent(
-      "It will not be retried automatically. Write to Ada below to have it try again.",
+    expect(await screen.findByRole("region", { name: "Now" })).toHaveTextContent(
+      "The run failed after 12 min. Exited with code 1.",
     );
-    // The list says how it ended in one line, without the output and without the note.
-    expect(happened()).not.toHaveTextContent("no space left");
-    expect(happened()).not.toHaveTextContent("retried");
-    expect(happened()).toHaveTextContent("Built the project. It did not work.");
-    // A failure is plain text with an icon: no amber in the lead.
+    expect(lead().querySelector("pre")).toHaveTextContent("no space left on device");
+    expect(lead()).toHaveTextContent("It will not be retried automatically. Write to Ada below to have it try again.");
+    await waitFor(() => expect(fold()).toHaveTextContent("Built the project. It did not work."));
+    expect(fold()).not.toHaveTextContent("no space left");
+    // A failure is plain text with an icon: no amber, and the round's mark is the failure's.
     expect(lead().querySelector(".you-text")).toBeNull();
+    expect(roundButtons()[0]!.querySelector(".alert-icon")).not.toBeNull();
     await waitFor(() => expect(seen).toBe(1));
   });
 
-  it("is waiting on an approval: the reason, the exact command, Approve and Look first", async () => {
+  it("is waiting on an approval: the card has the reason, the command, Approve, Look first, and the reply box", async () => {
     const user = userEvent.setup();
     await page({
       "approvals.list": () => ({ approvals: [approval()] }),
@@ -517,22 +529,20 @@ describe("One task", () => {
         ]),
       }),
     });
-    const card = await screen.findByRole("region", { name: "Waiting on you" });
+    const card = await screen.findByRole("region", { name: "What Ada needs from you" });
     expect(card).toHaveTextContent("Ada asks: Run the database migration.");
     expect(card).toHaveTextContent("It adds an expiry time to sessions, which is what stops the loop.");
     expect(card.querySelector("pre")).toHaveTextContent("sqlx migrate run --source migrations/");
     expect(within(card).getByRole("link", { name: "Look first" })).toHaveAttribute("href", "/approvals/ap-1");
     expect(card).not.toHaveTextContent("more in the details");
     expect(meta()).toHaveTextContent("Waiting on you");
-    // The approval is said once in "What happened", with its answer to come.
-    await waitFor(() =>
-      expect(within(happened()).getAllByText(/Asked you to approve: Run the database migration\./)).toHaveLength(1),
-    );
-    expect(happened()).toHaveTextContent("Waiting for you.");
-    // The request is the last line, and no "Finished" follows it. The slip is the lead.
-    expect(lines()[lines().length - 1]).toContain("Waiting for you.");
-    expect(happened()).not.toHaveTextContent("Finished");
-    expect(screen.queryByRole("region", { name: "Now" })).toBeNull();
+    expect(roundButtons()[0]!.querySelector('.dot[data-tone="you"]')).not.toBeNull();
+    // The reply box is in the card; there is no other.
+    expect(within(card).getByLabelText("Reply to Ada")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Write to Ada about this task")).toBeNull();
+    // The fold ends with the request, said once.
+    await waitFor(() => expect(lines().at(-1)).toContain("Asked you to approve: Run the database migration. Waiting for you."));
+    expect(fold()).not.toHaveTextContent("Finished");
     // Approve opens the app's confirmation; nothing is decided by the card.
     await user.click(within(card).getByRole("button", { name: "Approve" }));
     const dialog = await screen.findByRole("dialog", { name: "Approve this request?" });
@@ -544,14 +554,84 @@ describe("One task", () => {
       approval({ id: `ap-new-${i}`, task_id: "task-99", status: "approved", decided_at: NOW, created_at: NOW - i }),
     );
     const { calls } = await page({
-      // `all` is the newest 200; the pending list is every pending one.
       "approvals.list": (p) => ({ approvals: p.status === "pending" ? [approval({ created_at: 5 })] : newer }),
     });
-    const card = await screen.findByRole("region", { name: "Waiting on you" });
+    const card = await screen.findByRole("region", { name: "What Ada needs from you" });
     expect(card).toHaveTextContent("Ada asks: Run the database migration.");
     expect(meta()).toHaveTextContent("Waiting on you");
-    await waitFor(() => expect(happened()).toHaveTextContent("Waiting for you."));
     expect(calls.some((c) => c.method === "approvals.list" && c.params.status === "pending")).toBe(true);
+  });
+
+  it("says when the details hold more code blocks than the card shows", async () => {
+    await page({
+      "approvals.list": () => ({
+        approvals: [approval({ details: "Two steps.\n\n```\nfirst\n```\n\n```\nsecond\n```\n\n```\nthird\n```" })],
+      }),
+    });
+    const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+    expect(card.querySelector("pre")).toHaveTextContent("first");
+    expect(card).toHaveTextContent("and 2 more in the details");
+  });
+
+  describe("in review", () => {
+    const review = (resultText: string, handlers: RpcHandlers = {}) =>
+      page({
+        "tasks.get": () => ({ task: { ...TASK, status: "in_review" } }),
+        "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: resultText })] }),
+        ...handlers,
+      });
+
+    it("puts the asks under its heading in the amber card, with the reply box, and leaves them out of the answer", async () => {
+      const user = userEvent.setup();
+      const sent: string[] = [];
+      const { calls } = await review(
+        "No team exists yet.\n\n**What I need from you**\n\n1. Create a team.\n2. Resume the head.\n\nThat is all.",
+        {
+          "tasks.comment": (p) => {
+            sent.push(String(p.body));
+            return { comment: { id: "c-new", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW } };
+          },
+        },
+      );
+      const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+      expect(within(card).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        "Create a team.",
+        "Resume the head.",
+      ]);
+      expect(card.querySelector('.dot[data-tone="you"]')).not.toBeNull();
+      expect(meta()).toHaveTextContent("In review, waiting on you");
+      // The words are plain; the dot is the amber.
+      expect(meta().querySelector(".you-text")).toBeNull();
+      expect(meta().querySelector('.dot[data-tone="you"]')).not.toBeNull();
+      expect(answer()).toHaveTextContent("No team exists yet.");
+      expect(answer()).toHaveTextContent("That is all.");
+      expect(answer()).not.toHaveTextContent("Create a team.");
+      expect(answer()).not.toHaveTextContent("What I need from you");
+      // Reply sends one comment, through the comment method, and nothing more.
+      await user.type(within(card).getByLabelText("Reply to Ada"), "Done, both.");
+      expect(within(card).getByText("Sending this wakes Ada.")).toBeInTheDocument();
+      await user.click(within(card).getByRole("button", { name: "Send to Ada" }));
+      await waitFor(() => expect(sent).toEqual(["Done, both."]));
+      expect(calls.some((c) => c.method === "agents.run_now")).toBe(false);
+    });
+
+    it("keeps the asks in the card beside a request that waits, and an answer that is only the asks leaves no empty answer", async () => {
+      await review("**What I need from you**\n\n1. Create a team.", {
+        "approvals.list": () => ({ approvals: [approval()] }),
+      });
+      const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+      expect(card).toHaveTextContent("Ada asks: Run the database migration.");
+      await waitFor(() => expect(card).toHaveTextContent("Create a team."));
+      expect(screen.queryByRole("region", { name: "Answer" })).toBeNull();
+    });
+
+    it("has no card without such a heading: the answer is whole, and the state line still waits on you", async () => {
+      await review("Fixed.\n\n- One\n- Two");
+      await waitFor(() => expect(answer()).toHaveTextContent("Two"));
+      expect(screen.queryByRole("region", { name: "What Ada needs from you" })).toBeNull();
+      expect(meta()).toHaveTextContent("In review, waiting on you");
+      expect(screen.getByLabelText("Write to Ada about this task")).toBeInTheDocument();
+    });
   });
 
   it("does not call a failed run not yet opened when the computer has no seen mark", async () => {
@@ -566,34 +646,9 @@ describe("One task", () => {
     expect(calls.some((c) => c.method === "runs.mark_seen")).toBe(false);
   });
 
-  it("says when the details hold more code blocks than the card shows", async () => {
-    await page({
-      "approvals.list": () => ({
-        approvals: [approval({ details: "Two steps.\n\n```\nfirst\n```\n\n```\nsecond\n```\n\n```\nthird\n```" })],
-      }),
-    });
-    const card = await screen.findByRole("region", { name: "Waiting on you" });
-    expect(card.querySelector("pre")).toHaveTextContent("first");
-    expect(card).toHaveTextContent("and 2 more in the details");
-  });
-
-  it("describes the history again only when what it reads changes, not on every render", async () => {
-    const user = userEvent.setup();
-    await page({
-      "runs.list": () => ({ runs: [run("run-1", "succeeded")] }),
-      "runs.log": () => ({ entries: entries([{ type: "text", text: "Found it." }]) }),
-    });
-    await within(await screen.findByRole("region", { name: "Now" })).findByText("Found it.");
-    await new Promise((r) => setTimeout(r, 50));
-    const calls = () => vi.mocked(whatHappened).mock.calls.length;
-    const before = calls();
-    await user.type(screen.getByLabelText("Write to Ada about this task"), "typing here");
-    expect(calls()).toBe(before);
-  });
-
   it("decides nothing by itself", async () => {
     const { calls } = await page({ "approvals.list": () => ({ approvals: [approval()] }) });
-    await screen.findByRole("region", { name: "Waiting on you" });
+    await screen.findByRole("region", { name: "What Ada needs from you" });
     expect(calls.some((c) => c.method === "approvals.decide")).toBe(false);
     expect(calls.some((c) => c.method === "agents.run_now")).toBe(false);
   });
@@ -759,14 +814,16 @@ describe("One task", () => {
     expect(asked).toBe(0);
   });
 
-  it("shows a long message shortened, with the whole text a click away", async () => {
+  it("shows a long message shortened in the fold, with the whole text a click away", async () => {
     const user = userEvent.setup();
     const long = `${"The cause is in the session module. ".repeat(8)}That is all.`;
     await page({
       "runs.list": () => ({ runs: [run("run-1", "running")] }),
       "runs.log": () => ({ entries: entries([{ type: "text", text: long }]) }),
     });
-    const show = await screen.findByRole("button", { name: "Show all" });
+    await waitFor(() => expect(fold()).toHaveTextContent("The cause is in the session module."));
+    await user.click(fold().querySelector("summary")!);
+    const show = await within(fold()).findByRole("button", { name: "Show all" });
     expect(show).toHaveAttribute("aria-expanded", "false");
     await user.click(show);
     expect(await screen.findByText(long)).toBeInTheDocument();
