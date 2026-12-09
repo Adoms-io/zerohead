@@ -30,7 +30,7 @@ import {
   subscribePwaUpdate,
 } from "../lib/pwa";
 import { listRouteForDetailPath } from "../lib/routes";
-import { agentsByTeam } from "../lib/teams";
+import { agentsByTeam, teamPath } from "../lib/teams";
 import { useAgentRows } from "../lib/useAgentRows";
 import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
@@ -300,7 +300,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 <div key={team?.id ?? "no-team"} className="side-team">
                   {team ? (
                     <p className="side-team-label" id={`side-team-${team.id}`}>
-                      {team.name}
+                      {teamPath(team, teams ?? [])}
                     </p>
                   ) : null}
                   <ul

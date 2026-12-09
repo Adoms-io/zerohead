@@ -10,7 +10,7 @@ import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ErrorState, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
-import { agentsByTeam } from "../lib/teams";
+import { agentsByTeam, teamPath } from "../lib/teams";
 import { TASK_STATUS_LABELS, TASK_STATUS_ORDER } from "../lib/format";
 import {
   NO_PROJECT,
@@ -318,7 +318,7 @@ export function TasksPage() {
                   aria-labelledby={`tasks-team-${team.id}`}
                 >
                   <h2 className="team-label" id={`tasks-team-${team.id}`}>
-                    {team.name}
+                    {teamPath(team, teams ?? [])}
                   </h2>
                   {sections}
                 </section>
