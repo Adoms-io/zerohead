@@ -146,18 +146,36 @@ for (const size of SIZES) {
       await shoot(page, size, "tasks");
 
       // ---- Milestone 2: a team budget, on Spending's By team ----
-      await rpc(page, "budgets.set", { company_id, scope: "team", team_id: developers, limit_e7: 500_000_000 });
-      // budgets.set sends no event, so a budget set elsewhere shows after a reload.
-      await page.reload();
       await openSection(page, size.isPhone, "Spending");
       const byTeam = main(page).getByRole("region", { name: "By team" });
       await expect(byTeam).toContainText("Developers");
+      // A budget set elsewhere shows at once: budget.updated (API level 23), no reload.
+      await rpc(page, "budgets.set", { company_id, scope: "team", team_id: developers, limit_e7: 500_000_000 });
       await expect(byTeam.getByRole("button", { name: "Change budget for Developers" })).toBeVisible();
       await byTeam.scrollIntoViewIfNeeded();
       await shoot(page, size, "spending");
 
-      // ---- Milestone 3: a task given to Design, whose agent above is paused, waits on the owner ----
+      // ---- A team held by its budget: one line on Home that raises that budget ----
       const design = teamId("Design");
+      const designBudget = (
+        await rpc<{ budget: { id: string } }>(page, "budgets.set", {
+          company_id,
+          scope: "team",
+          team_id: design,
+          limit_e7: 0,
+        })
+      ).budget.id;
+      await openSection(page, size.isPhone, "Home");
+      const held = page.getByRole("region", { name: "What needs you" });
+      await expect(held).toContainText("Design has used up its budget, and its agents are held.");
+      await shoot(page, size, "home-team-budget");
+      await held.getByRole("button", { name: "Raise Design’s budget" }).click();
+      await expect(page.getByRole("dialog", { name: "Raise Design's budget" })).toBeVisible();
+      await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+      await rpc(page, "budgets.delete", { company_id, budget_id: designBudget });
+      await expect(held).not.toContainText("Design has used up its budget");
+
+      // ---- Milestone 3: a task given to Design, whose agent above is paused, waits on the owner ----
       const given = (
         await rpc<{ task: { id: string } }>(page, "tasks.create", {
           company_id,
@@ -184,6 +202,16 @@ for (const size of SIZES) {
       await openSection(page, size.isPhone, "Memory");
       await expect(main(page).getByText(/teams\/Design\/palette\.md|teams \/ Design/).first()).toBeVisible();
       await shoot(page, size, "memory");
+
+      // ---- The owner makes a page in Design's folder from New page ----
+      await main(page).getByRole("link", { name: "New page" }).click();
+      await main(page).getByLabel("Folder").selectOption(`teams/${design}`);
+      await main(page).getByLabel("File name").fill("type");
+      await expect(main(page).getByText("Will be saved as teams/Design/type.md")).toBeVisible();
+      await main(page).getByLabel("Markdown content").fill("# Type\n\nFigtree for text.\n");
+      await shoot(page, size, "memory-new-team");
+      await main(page).getByRole("button", { name: "Create page" }).click();
+      await expect(page).toHaveURL(new RegExp(`/memory/page/teams/${design}/type\\.md$`));
 
       // Nothing ran: every agent is paused and teams wake nobody.
       const { runs } = await rpc<{ runs: unknown[] }>(page, "runs.list", { company_id });

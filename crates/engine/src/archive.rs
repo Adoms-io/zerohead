@@ -73,7 +73,20 @@ impl Engine {
         actor: &Actor,
     ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
+        // Its budget goes with it: said to every device too (API level 23).
+        let budget = db
+            .list_budgets()?
+            .into_iter()
+            .find(|b| b.agent_id.as_ref() == Some(agent_id));
         let deleted = db.delete_agent_as(agent_id, actor)?;
+        if let Some(budget) = budget {
+            self.publish(
+                company_id,
+                Event::BudgetDeleted {
+                    budget_id: budget.id,
+                },
+            );
+        }
         // Its own memory (`plan/14`) is in that folder: forgotten first, then removed with it.
         self.forget_agent_memory(company_id, &deleted.agent.id);
         remove_agent_folder(&self.inner.store.company_dir(company_id), &deleted.agent.id);

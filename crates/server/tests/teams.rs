@@ -488,6 +488,74 @@ async fn a_team_change_refreshes_who_its_budget_holds() {
     server.stop().await;
 }
 
+/// A budget set or deleted, in every scope, is said to every device (API level 23), so another
+/// device's screens follow without a reload.
+#[tokio::test]
+async fn a_budget_change_reaches_every_device() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let mut other = server.client().await;
+    other.ok("events.subscribe", json!({"company_id": c})).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let design = team(&mut client, &c, "Design", json!({"agent_id": cora["id"]})).await;
+    drain(&mut other).await;
+    for scope in [
+        json!({"scope": "company"}),
+        json!({"scope": "agent", "agent_id": cora["id"]}),
+        json!({"scope": "team", "team_id": design["id"]}),
+    ] {
+        let mut params = json!({"company_id": c, "limit_e7": 50_000_000});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(scope.as_object().unwrap().clone());
+        let budget = client.ok("budgets.set", params).await["budget"].clone();
+        let events = drain(&mut other).await;
+        let said = events
+            .iter()
+            .find(|e| e["event"] == "budget.updated")
+            .unwrap_or_else(|| panic!("no budget.updated for {scope} in {events:?}"));
+        assert_eq!(said["data"]["budget"], budget, "{scope}");
+
+        client
+            .ok(
+                "budgets.delete",
+                json!({"company_id": c, "budget_id": budget["id"]}),
+            )
+            .await;
+        let events = drain(&mut other).await;
+        let said = events
+            .iter()
+            .find(|e| e["event"] == "budget.deleted")
+            .unwrap_or_else(|| panic!("no budget.deleted for {scope} in {events:?}"));
+        assert_eq!(said["data"]["budget_id"], budget["id"], "{scope}");
+    }
+    // A team's budget removed with its team is said too.
+    let budget = client
+        .ok(
+            "budgets.set",
+            json!({"company_id": c, "scope": "team", "team_id": design["id"], "limit_e7": 1}),
+        )
+        .await["budget"]
+        .clone();
+    drain(&mut other).await;
+    client
+        .ok(
+            "teams.delete",
+            json!({"company_id": c, "team_id": design["id"]}),
+        )
+        .await;
+    let events = drain(&mut other).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "budget.deleted" && e["data"]["budget_id"] == budget["id"]),
+        "{events:?}"
+    );
+    server.stop().await;
+}
+
 /// Deleting a team takes its tasks back to nobody, and says so to every device.
 #[tokio::test]
 async fn deleting_a_team_announces_its_tasks() {

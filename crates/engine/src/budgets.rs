@@ -250,6 +250,13 @@ impl Engine {
             hard_stop,
             reservation_e7,
         )?;
+        // Every device follows (API level 23).
+        self.publish(
+            company_id,
+            Event::BudgetUpdated {
+                budget: budget.clone(),
+            },
+        );
         // A new limit, warning point or hard-stop setting starts the month's notices over, so
         // crossing it is announced again.
         let now = zerohead_core::now_ms();
@@ -289,6 +296,12 @@ impl Engine {
     pub fn delete_budget(&self, company_id: &CompanyId, budget_id: &BudgetId) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
         db.delete_budget(budget_id)?;
+        self.publish(
+            company_id,
+            Event::BudgetDeleted {
+                budget_id: budget_id.clone(),
+            },
+        );
         if let Err(error) = self.refresh_holds(company_id, &db, zerohead_core::now_ms()) {
             tracing::error!(%error, "could not refresh budget holds after deleting a budget");
         }

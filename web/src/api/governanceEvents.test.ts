@@ -214,3 +214,41 @@ describe("budget and usage events", () => {
     expect(qc.getQueryState(queryKeys.costs("c1", 0, 1, "day"))?.isInvalidated).toBe(true);
   });
 });
+
+describe("budget events (API level 23)", () => {
+  const budget = (id: string, limit: number) =>
+    ({
+      id,
+      scope: "team",
+      agent_id: null,
+      team_id: "team-1",
+      limit_e7: limit,
+      warn_percent: 80,
+      hard_stop: true,
+      reservation_e7: 0,
+      created_at: 1,
+      updated_at: 1,
+    }) as const;
+
+  it("a budget set on another device joins or replaces the loaded list; a removed one leaves it", () => {
+    const qc = client();
+    const fault = { raised_at: 1, detail: "x" };
+    qc.setQueryData<BudgetsListResult>(queryKeys.budgets("c1"), { budgets: [budget("b1", 10)], fault });
+    applyEventToQueryCache(qc, frame("budget.updated", { budget: budget("b1", 20) }));
+    applyEventToQueryCache(qc, frame("budget.updated", { budget: budget("b2", 30) }, 2));
+    const after = qc.getQueryData<BudgetsListResult>(queryKeys.budgets("c1"))!;
+    expect(after.budgets.map((b) => [b.id, b.limit_e7])).toEqual([
+      ["b1", 20],
+      ["b2", 30],
+    ]);
+    expect(after.fault).toEqual(fault);
+    applyEventToQueryCache(qc, frame("budget.deleted", { budget_id: "b1" }, 3));
+    expect(qc.getQueryData<BudgetsListResult>(queryKeys.budgets("c1"))!.budgets.map((b) => b.id)).toEqual(["b2"]);
+  });
+
+  it("never creates a budget list that was not loaded", () => {
+    const qc = client();
+    applyEventToQueryCache(qc, frame("budget.updated", { budget: budget("b1", 10) }));
+    expect(qc.getQueryData(queryKeys.budgets("c1"))).toBeUndefined();
+  });
+});

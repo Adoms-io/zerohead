@@ -4079,6 +4079,22 @@ impl AppState {
                 self.company_data.budgets.fault = Some(fault.clone());
                 EventSideEffect::RefreshCompanySummary
             }
+            // A budget set, changed or removed on another device (API level 23).
+            Event::BudgetUpdated { budget } => {
+                let budgets = &mut self.company_data.budgets.budgets;
+                match budgets.iter_mut().find(|b| b.id == budget.id) {
+                    Some(slot) => *slot = budget.clone(),
+                    None => budgets.push(budget.clone()),
+                }
+                EventSideEffect::None
+            }
+            Event::BudgetDeleted { budget_id } => {
+                self.company_data
+                    .budgets
+                    .budgets
+                    .retain(|b| &b.id != budget_id);
+                EventSideEffect::None
+            }
             Event::BudgetFaultCleared {} => {
                 self.company_data.budgets.fault = None;
                 EventSideEffect::RefreshCompanySummary
@@ -5007,6 +5023,67 @@ mod tests {
             },
         });
         assert!(app.company_data.unseen_failed.is_empty());
+    }
+
+    #[test]
+    fn a_budget_set_or_removed_on_another_device_is_followed() {
+        let budget = |id: &str, limit: i64| Budget {
+            id: BudgetId::from(id),
+            scope: BudgetScope::Company,
+            agent_id: None,
+            team_id: None,
+            limit_e7: limit,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut app = AppState {
+            company_data: CompanyData {
+                loaded: true,
+                budgets: BudgetsListResult {
+                    budgets: vec![budget("b1", 10)],
+                    fault: None,
+                },
+                ..CompanyData::default()
+            },
+            active_company_id: Some(CompanyId::from("c1")),
+            ..AppState::default()
+        };
+        let frame = |seq, event| EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq,
+            event,
+        };
+        app.apply_event(&frame(
+            1,
+            Event::BudgetUpdated {
+                budget: budget("b1", 20),
+            },
+        ));
+        app.apply_event(&frame(
+            2,
+            Event::BudgetUpdated {
+                budget: budget("b2", 30),
+            },
+        ));
+        let limits: Vec<(String, i64)> = app
+            .company_data
+            .budgets
+            .budgets
+            .iter()
+            .map(|b| (b.id.to_string(), b.limit_e7))
+            .collect();
+        assert_eq!(limits, [("b1".to_owned(), 20), ("b2".to_owned(), 30)]);
+        app.apply_event(&frame(
+            3,
+            Event::BudgetDeleted {
+                budget_id: BudgetId::from("b1"),
+            },
+        ));
+        assert_eq!(app.company_data.budgets.budgets.len(), 1);
+        assert_eq!(app.company_data.budgets.budgets[0].id, BudgetId::from("b2"));
     }
 
     #[test]

@@ -756,7 +756,20 @@ fn teams_update(state: &AppState, p: TeamsUpdateParams) -> Outcome<TeamResult> {
 
 fn teams_delete(state: &AppState, p: TeamParams) -> Outcome<Empty> {
     let db = state.store.company(&p.company_id)?;
+    // Its budget goes with it: said to every device too (API level 23).
+    let budget = db
+        .list_budgets()?
+        .into_iter()
+        .find(|b| b.team_id.as_ref() == Some(&p.team_id));
     let changed = db.delete_team(&p.team_id)?;
+    if let Some(budget) = budget {
+        state.engine.publish(
+            &p.company_id,
+            Event::BudgetDeleted {
+                budget_id: budget.id,
+            },
+        );
+    }
     state.engine.publish(
         &p.company_id,
         Event::TeamDeleted {
