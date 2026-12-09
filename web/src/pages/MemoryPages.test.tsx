@@ -1299,7 +1299,7 @@ describe("Memory screens", () => {
     expect(queries).toEqual(["sqlite", "nonexistent"]);
   });
 
-  it("shows the automatic handoff notice and deletes a page with base_revision only after confirmation", async () => {
+  it("shows the old handoff notice and deletes a page with base_revision only after confirmation", async () => {
     const user = userEvent.setup();
     const deletedCalls: Array<{ path?: string; base_revision?: string }> = [];
 
@@ -1361,7 +1361,7 @@ describe("Memory screens", () => {
 
     expect(
       await screen.findByText(
-        /written automatically by zerohead and is replaced after each run/i,
+        /written by an older zerohead after a run on this task/i,
       ),
     ).toBeInTheDocument();
 

@@ -153,6 +153,22 @@ impl CompanyDb {
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The newest finished run on a task that left a result, for the next run's prompt. A run
+    /// by a low-trust agent is skipped, so its output never reaches another prompt without the
+    /// owner's approval.
+    pub fn last_run_with_result(&self, task_id: &TaskId) -> Result<Option<Run>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT runs.* FROM runs JOIN agents ON agents.id = runs.agent_id
+             WHERE runs.task_id = ?1 AND runs.status NOT IN ('queued', 'running')
+               AND agents.trust <> 'low'
+               AND TRIM(COALESCE(runs.result_text, ''), ' ' || char(9, 10, 13)) <> ''
+             ORDER BY runs.id DESC LIMIT 1",
+        )?;
+        let mut runs = statement.query_map(params![task_id.as_str()], run_from_row)?;
+        Ok(runs.next().transpose()?)
+    }
+
     /// Records that the owner opened a finished run: sets `seen_at` once and never changes it
     /// again. Returns the run and whether this call changed it. A run that has not finished is
     /// left alone (it can still fail, and then it must need the owner). Touches nothing else:
@@ -582,6 +598,62 @@ mod tests {
         assert!(finished.finished_at.is_some());
         assert_eq!(db.get_task(&task.id).unwrap().checkout_run_id, None);
         assert!(!db.has_active_run(&agent.id).unwrap());
+    }
+
+    #[test]
+    fn the_last_run_with_a_result_skips_runs_going_low_trust_runs_and_runs_with_no_result() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("t", Some(&agent.id))).unwrap();
+        let mut low = new_agent("Low", None);
+        low.trust = zerohead_core::AgentTrust::Low;
+        let low = db.create_agent(low).unwrap();
+        let run_by = |agent: &AgentId, result: Option<&str>| {
+            db.add_wakeup(agent, Some(&task.id), WakeReason::Assignment)
+                .unwrap();
+            let wakeup = db.pending_wakeups().unwrap().remove(0);
+            let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+            if let Some(result) = result {
+                let mut end = finish(RunStatus::Failed);
+                end.result_text = Some(result.into());
+                db.finish_run(&run.id, end).unwrap();
+            }
+            run
+        };
+        let run = |result: Option<&str>| run_by(&agent.id, result);
+        assert!(db.last_run_with_result(&task.id).unwrap().is_none());
+        let first = run(Some("first"));
+        run(Some("  \n"));
+        let last = db.last_run_with_result(&task.id).unwrap().unwrap();
+        assert_eq!(last.id, first.id, "a blank result is no result");
+        assert_eq!(last.status, RunStatus::Failed);
+        // A low-trust agent's result never reaches another prompt (`plan/05` §8).
+        run_by(&low.id, Some("low"));
+        assert_eq!(
+            db.last_run_with_result(&task.id).unwrap().unwrap().id,
+            first.id,
+            "a low-trust agent's run is skipped"
+        );
+        // Another task's run is never this task's last run.
+        let other = db.create_task(new_task("other", Some(&agent.id))).unwrap();
+        db.add_wakeup(&agent.id, Some(&other.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let elsewhere = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        let mut end = finish(RunStatus::Succeeded);
+        end.result_text = Some("elsewhere".into());
+        db.finish_run(&elsewhere.id, end).unwrap();
+        assert_eq!(
+            db.last_run_with_result(&task.id).unwrap().unwrap().id,
+            first.id,
+            "another task's run is skipped"
+        );
+        run(None); // still queued
+        assert_eq!(
+            db.last_run_with_result(&task.id).unwrap().unwrap().id,
+            first.id,
+            "a run still going is not the last run"
+        );
     }
 
     #[test]

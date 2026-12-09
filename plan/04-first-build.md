@@ -51,7 +51,7 @@ Each milestone ends with something usable. CI runs on Windows, macOS and Linux f
   | `decisions/` | What was approved or rejected and why, and the user's preferences |
   | `skills/` | How-tos written from finished tasks, updated when they fail |
   | `knowledge/` | Facts about each codebase, customer and document |
-  | `handoffs/` | What each agent was doing, so work resumes cleanly after a restart or a change of agent |
+  | `handoffs/` | Older installs may have these pages (what each run on a task ended with); zerohead no longer writes them, and the next run on a task is told the last run's result from the database instead (`plan/06` decision 94) |
 
 - **Writes:** agents update memory as they finish work. Every change is a git commit shown in a change feed, and undo reverts it. Changes from low-trust agents wait for the user's approval.
 - **Reaching agents:** each run starts with a short summary of the relevant memory, and agents can search, read and write memory through tools that zerohead serves over MCP.

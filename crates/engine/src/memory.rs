@@ -1,21 +1,19 @@
 //! Company memory integration: lazy per-company [`MemoryRepo`] opening, type conversions,
-//! prompt summaries and automatic task handoffs. An agent that works on its own has a memory of
+//! and prompt summaries. An agent that works on its own has a memory of
 //! its own (`plan/14`); [`MemoryScope`] says which memory is meant, and every run-side use goes
 //! through [`MemoryScope::for_agent`].
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, MemoryAuthor, MemoryChange,
-    MemoryChangedPath, MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal,
-    MemoryProposalResolution, MemorySearchHit, MemorySnippetPart, Run, Task, Team, TeamId,
-    enum_str, now_ms,
+    Actor, Agent, AgentId, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
+    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemoryProposalResolution,
+    MemorySearchHit, MemorySnippetPart, Task, Team, TeamId,
 };
 use zerohead_memory::{
-    Author, Change, ChangedPath, MemoryError, MemoryRepo, Page, PageInfo, PathAction, Proposal,
-    SearchHit, SnippetPart,
+    Author, Change, ChangedPath, MemoryRepo, Page, PageInfo, PathAction, Proposal, SearchHit,
+    SnippetPart,
 };
 use zerohead_store::CompanyDb;
 
@@ -24,12 +22,8 @@ use crate::{Engine, Result, lock};
 
 /// Character cap for the `summary_for` block included in a run's prompt.
 pub(crate) const PROMPT_SUMMARY_MAX_CHARS: usize = 4_000;
-/// Character cap for a task's previous handoff included in a run's prompt.
-pub(crate) const PROMPT_HANDOFF_MAX_CHARS: usize = 4_000;
 /// How many of a team's pages a run's prompt names.
 pub(crate) const PROMPT_TEAM_PAGES_MAX: usize = 30;
-/// Character cap for the run's final result text stored in a handoff page.
-pub(crate) const HANDOFF_RESULT_MAX_CHARS: usize = 8_000;
 
 #[derive(Default)]
 pub(crate) struct MemorySlotState {
@@ -235,9 +229,8 @@ impl Engine {
         guard.repo = None;
     }
 
-    /// Reads the relevant summary and (when present) the task's handoff for a run's prompt, from
-    /// the memory the agent uses. Any memory failure is logged and treated as empty so it never
-    /// prevents a run.
+    /// Reads the relevant summary for a run's prompt, from the memory the agent uses. Any memory
+    /// failure is logged and treated as empty so it never prevents a run.
     pub(crate) fn memory_brief(
         &self,
         company_id: &CompanyId,
@@ -282,24 +275,6 @@ impl Engine {
                 String::new()
             }
         };
-        let handoff = task.and_then(|task| {
-            let path = handoff_path(task.number);
-            match repo.read(&path) {
-                Ok(page) if !page.content.trim().is_empty() => {
-                    Some(truncate_chars(&page.content, PROMPT_HANDOFF_MAX_CHARS))
-                }
-                Ok(_) | Err(MemoryError::NotFound(_)) => None,
-                Err(error) => {
-                    tracing::warn!(
-                        company = %company_id,
-                        path = %path,
-                        %error,
-                        "could not read task handoff for prompt"
-                    );
-                    None
-                }
-            }
-        });
         let team_pages = match (team_memory, &scope) {
             (Some(team_memory), MemoryScope::Company) if !team_memory.teams.is_empty() => {
                 let listed = repo.list(Some("teams")).unwrap_or_else(|error| {
@@ -323,121 +298,15 @@ impl Engine {
             }
             _ => Vec::new(),
         };
-        if summary.trim().is_empty() && handoff.is_none() && team_pages.is_empty() {
+        if summary.trim().is_empty() && team_pages.is_empty() {
             None
         } else {
             Some(MemoryBrief {
                 summary,
-                handoff,
                 team_pages,
             })
         }
     }
-
-    /// Writes `handoffs/task-<number>.md` when a task run finishes with a non-empty result.
-    /// Never fails the run: any error is logged and ignored. Never wakes any agent.
-    pub(crate) fn write_handoff(&self, company_id: &CompanyId, db: &CompanyDb, run: &Run) {
-        let Some(task_id) = &run.task_id else {
-            return;
-        };
-        let Some(result_text) = run
-            .result_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            return;
-        };
-        let task = match db.get_task(task_id) {
-            Ok(task) => task,
-            Err(error) => {
-                tracing::warn!(
-                    company = %company_id,
-                    run = %run.id,
-                    task = %task_id,
-                    %error,
-                    "could not load task for automatic handoff"
-                );
-                return;
-            }
-        };
-        let agent = match db.get_agent(&run.agent_id) {
-            Ok(agent) => agent,
-            Err(error) => {
-                tracing::warn!(
-                    company = %company_id,
-                    run = %run.id,
-                    agent = %run.agent_id,
-                    %error,
-                    "could not load agent for automatic handoff"
-                );
-                return;
-            }
-        };
-        if agent.trust == AgentTrust::Low {
-            return;
-        }
-        // The handoff goes to the memory the agent uses: its own when it works on its own.
-        let scope = MemoryScope::for_agent(&agent);
-        // The run's end is recorded before this, so the agent may have been archived since; its
-        // own memory then stays as it was (`plan/12` with `plan/14`). A deleted agent's memory is
-        // not found by `memory_in`.
-        if scope.agent_id().is_some() && agent.archived_at.is_some() {
-            return;
-        }
-        let repo = match self.memory_in(company_id, &scope) {
-            Ok(repo) => repo,
-            Err(error) => {
-                tracing::warn!(
-                    company = %company_id,
-                    run = %run.id,
-                    %error,
-                    "could not open memory to write task handoff"
-                );
-                return;
-            }
-        };
-
-        let path = handoff_path(task.number);
-        let finished_at = format_utc_ms(run.finished_at.unwrap_or_else(now_ms));
-        let outcome = enum_str(&run.status);
-        let task_title = sanitize_single_line(&task.title, "untitled");
-        let agent_name = sanitize_single_line(&agent.name, "agent");
-        let agent_title = sanitize_single_line(&agent.title, "agent");
-        let capped_result = truncate_chars(result_text, HANDOFF_RESULT_MAX_CHARS);
-        let mut content = String::new();
-        let _ = writeln!(content, "# Handoff: Task #{} — {}", task.number, task_title);
-        let _ = writeln!(content);
-        let _ = writeln!(content, "- Agent: {agent_name} ({agent_title})");
-        let _ = writeln!(content, "- Outcome: {outcome}");
-        let _ = writeln!(content, "- Finished: {finished_at}");
-        let _ = writeln!(content);
-        let _ = writeln!(content, "## Result");
-        let _ = writeln!(content);
-        let _ = writeln!(content, "{capped_result}");
-
-        let message = format!("Handoff for task #{} ({agent_name})", task.number);
-        match repo.write(&path, &content, &author_for_system(), &message) {
-            Ok(change) => {
-                if change.changed {
-                    self.publish(company_id, scope.changed(to_core_change(change)));
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    company = %company_id,
-                    run = %run.id,
-                    path = %path,
-                    %error,
-                    "could not write automatic task handoff"
-                );
-            }
-        }
-    }
-}
-
-pub fn handoff_path(task_number: i64) -> String {
-    format!("handoffs/task-{task_number}.md")
 }
 
 pub fn author_for_user() -> Author {
@@ -565,33 +434,6 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// Formats Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
-fn format_utc_ms(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let sec_of_day = secs.rem_euclid(86_400);
-    let hour = sec_of_day / 3600;
-    let minute = (sec_of_day % 3600) / 60;
-    let second = sec_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-/// Howard Hinnant's algorithm converting days since 1970-01-01 to `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,13 +460,6 @@ mod tests {
         );
         assert!(lock(&engine.inner.memory).is_empty(), "nothing cached");
         assert!(!agent_memory_dir(&store.company_dir(&company.id), &ghost).exists());
-    }
-
-    #[test]
-    fn utc_formatting_matches_known_timestamps() {
-        assert_eq!(format_utc_ms(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc_ms(1_700_000_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(format_utc_ms(1_709_164_800_000), "2024-02-29T00:00:00Z");
     }
 
     #[test]

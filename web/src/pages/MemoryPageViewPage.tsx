@@ -531,8 +531,8 @@ export function MemoryPageViewPage() {
           ) : null}
           {isHandoff ? (
             <p className="home-note" role="note">
-              This handoff page is written automatically by zerohead and is replaced after each run
-              on this task.
+              This handoff page was written by an older zerohead after a run on this task. zerohead
+              no longer writes these pages.
             </p>
           ) : null}
 

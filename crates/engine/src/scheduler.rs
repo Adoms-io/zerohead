@@ -15,7 +15,8 @@ use zerohead_store::{CompanyDb, RunFinish, new_token};
 
 use crate::agent_config;
 use crate::budgets::StartCheck;
-use crate::prompt::{self, TaskBrief};
+use crate::memory::truncate_chars;
+use crate::prompt::{self, LastRun, PROMPT_LAST_RUN_MAX_CHARS, TaskBrief};
 use crate::run_log::RunLog;
 use crate::{ActiveRun, Engine, EngineError, Result, RunContext, lock};
 
@@ -477,6 +478,7 @@ impl Engine {
             Some(task) => Some(TaskBrief {
                 comments: db.list_comments(&task.id)?,
                 blockers: db.blockers_of(&task.id)?,
+                last_run: last_run(db, &task),
                 team: team_task_brief(db, &task, &agent.id)?,
                 task,
             }),
@@ -836,7 +838,6 @@ impl Engine {
         if let Err(error) = self.refresh_holds(&context.company_id, db, clock) {
             tracing::error!(run = %context.run_id, %error, "could not refresh budget holds after finishing run");
         }
-        self.write_handoff(&context.company_id, db, &run);
         // The asked agent's run on a team's task has ended, however it ended: it is not asked
         // again, and the task waits for the owner if it is still the team's (`plan/22`).
         if let Some(task_id) = &run.task_id
@@ -930,6 +931,29 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
         .unwrap_or(agent.created_at)
         .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+/// What the last finished run on the task ended with, for the next run's prompt. It replaces
+/// the handoff pages older versions wrote into memory. A read that fails is only logged.
+fn last_run(db: &CompanyDb, task: &Task) -> Option<LastRun> {
+    let run = match db.last_run_with_result(&task.id) {
+        Ok(run) => run?,
+        Err(error) => {
+            tracing::warn!(task = %task.id, %error, "could not read the task's last run for the prompt");
+            return None;
+        }
+    };
+    let agent = db
+        .get_agent(&run.agent_id)
+        .map_or_else(|_| "another agent".to_owned(), |agent| agent.name);
+    Some(LastRun {
+        agent,
+        status: run.status,
+        result: truncate_chars(
+            run.result_text.as_deref().unwrap_or_default().trim(),
+            PROMPT_LAST_RUN_MAX_CHARS,
+        ),
+    })
 }
 
 /// For the agent asked about a team's task: the team and the people it may give it to.

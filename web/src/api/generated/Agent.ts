@@ -44,7 +44,7 @@ instructions_author?: Actor,
 instructions_updated_at?: number, 
 /**
  * The agent works on its own: it has no manager, nobody reports to it, and its memory
- * tools, prompt and handoffs use its own memory instead of the company's (`plan/14`).
+ * tools and prompt use its own memory instead of the company's (`plan/14`).
  * Left out when false.
  */
 independent?: boolean, 

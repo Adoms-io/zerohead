@@ -361,12 +361,11 @@ for (const size of SIZES) {
       // Keyboard: from the crumb, Tab reaches the card's buttons, the raw log, Details, then the
       // box at the bottom, in that order, each with a focus ring.
       await main(page).getByRole("link", { name: "Tasks", exact: true }).focus();
-      const order = await tabThrough(page, 7);
+      const order = await tabThrough(page, 6);
       expect(order.map((o) => o.name)).toEqual([
         "Approve",
         "Look first",
         "Show the raw log",
-        "Handoff",
         "Details",
         "Write to Bo about this task",
         "Send to Bo",

@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0016_teams.sql"),
     include_str!("../../migrations/company/0017_team_budgets.sql"),
     include_str!("../../migrations/company/0018_team_tasks.sql"),
+    include_str!("../../migrations/company/0019_runs_task_index.sql"),
 ];
 
 pub struct CompanyDb {

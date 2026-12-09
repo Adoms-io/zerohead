@@ -918,7 +918,8 @@ impl Caller<'_> {
             .map_err(|error| crate::rpc::map_memory_error(error, None).message)?;
         if is_handoffs_path(&path) {
             return Err(
-                "agents cannot write under handoffs/; zerohead writes handoffs automatically"
+                "agents cannot write under handoffs/; it holds older task handoffs, kept as \
+                 they were"
                     .into(),
             );
         }
@@ -1036,7 +1037,7 @@ impl Caller<'_> {
     }
 }
 
-/// Checks whether a validated memory path targets the engine-owned `handoffs/` folder,
+/// Checks whether a validated memory path targets the retired `handoffs/` folder,
 /// comparing the top-level folder name without regard to case.
 fn is_handoffs_path(validated_path: &str) -> bool {
     validated_path
