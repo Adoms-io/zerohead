@@ -123,14 +123,17 @@ for (const size of SIZES) {
 
       // The other screens keep their content inside the new shell.
       await openSection(page, size.isPhone, "Tasks");
-      // The run ended but the busy agent never closed the task: it is still open, and the title
-      // says so in words.
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText("One task is open.");
+      // The run finished with nothing pending, so zerohead marked the task done (`plan/05` §7):
+      // nothing is open, and the task is under Finished.
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Nothing is open.");
+      await page.getByRole("main").getByRole("link", { name: "Finished", exact: true }).click();
       await expect(page.getByRole("main").getByRole("link", { name: new RegExp(title) })).toBeVisible();
       await shoot(page, size, "tasks");
       await page.getByRole("main").getByRole("link", { name: new RegExp(title) }).click();
       await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
-      await expect(page.getByRole("region", { name: "What happened" })).toContainText("Ada started working.");
+      const story = page.getByRole("region", { name: "What happened" });
+      await expect(story).toContainText("Ada started working.");
+      await expect(story).toContainText("Marked done: the run finished and nothing was left to do.");
       await shoot(page, size, "task");
 
       await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();

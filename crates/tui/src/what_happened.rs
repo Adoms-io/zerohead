@@ -2119,6 +2119,40 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn the_engine_note_on_a_task_it_marked_done_is_said_after_the_run() {
+        let task = sample_task();
+        let run = sample_run(RunStatus::Succeeded, None, None);
+        let comment = TaskComment {
+            id: CommentId::from("s1"),
+            task_id: task.id.clone(),
+            author: Actor::System,
+            body: "Marked done: the run finished and nothing was left to do.".into(),
+            // What the engine writes: one millisecond after the run's end. A note in the same
+            // millisecond would be said above "Finished.".
+            created_at: run.finished_at.unwrap_or(BASE) + 1,
+        };
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: std::slice::from_ref(&comment),
+            runs: vec![RunInput {
+                run: &run,
+                agent_name: "Ada".into(),
+                adapter: Some(AdapterKind::ClaudeCode),
+                entries: None,
+            }],
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let lines: Vec<_> = history.steps.iter().map(step_text).collect();
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("Marked done: the run finished and nothing was left to do.")
+        );
+    }
+
     fn sample_task() -> Task {
         Task {
             id: TaskId::from("task-1"),

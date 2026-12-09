@@ -275,7 +275,8 @@ Use the zerohead tools:
 - task_list_mine: list the tasks assigned to you.
 - task_comment: report progress or ask a question on a task.
 - task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
-blockers cannot be set to done.
+blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
+zerohead marks it done; set in_review or blocked to keep it open.
 - task_create: {create}
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
@@ -394,6 +395,7 @@ mod tests {
             "- #3 Design it (todo)",
             "- user: comment 12",
             "task_set_status",
+            "zerohead marks it done; set in_review or blocked to keep it open.",
             "memory_search",
             "decisions/",
             "skills/",

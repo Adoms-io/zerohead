@@ -225,6 +225,25 @@ impl Harness {
             .unwrap()
     }
 
+    /// Gives `task` an open subtask, so a run that succeeds leaves it open (`plan/05` §7): these
+    /// tests ask for an approval on the task after its run has ended.
+    fn keep_open(&self, task: &Task) {
+        self.db
+            .create_task(NewTask {
+                title: "Still open".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: None,
+                parent_task_id: Some(task.id.clone()),
+                created_by: Actor::User,
+                blocked_by: Vec::new(),
+            })
+            .unwrap();
+    }
+
     fn budget(
         &self,
         scope: BudgetScope,
@@ -771,6 +790,7 @@ async fn deciding_an_approval_wakes_the_agent_once_with_the_decision_in_the_prom
     let ada = h.agent("Ada");
     h.enqueue(succeeded(vec![]));
     let task = h.task("Ship it", &ada);
+    h.keep_open(&task);
     h.run_once().await;
     let run_id = h.runs()[0].id.clone();
 
@@ -1018,6 +1038,7 @@ async fn a_decision_stands_when_memory_cannot_be_written() {
     let ada = h.agent("Ada");
     h.enqueue(succeeded(vec![]));
     let task = h.task("Ship it", &ada);
+    h.keep_open(&task);
     h.run_once().await;
     let run_id = h.runs()[0].id.clone();
     h.engine
@@ -1969,6 +1990,7 @@ async fn a_failed_launch_leaves_the_decision_for_the_next_run() {
     let ada = h.agent("Ada");
     h.enqueue(succeeded(vec![]));
     let task = h.task("Ship it", &ada);
+    h.keep_open(&task);
     h.run_once().await;
     let run_id = h.runs()[0].id.clone();
     let approval = h
@@ -2025,6 +2047,7 @@ async fn a_decision_wakeup_for_a_budget_held_agent_waits_for_the_budget() {
     let ada = h.agent("Ada");
     h.enqueue(succeeded(vec![]));
     let task = h.task("Ship it", &ada);
+    h.keep_open(&task);
     h.run_once().await;
     let run_id = h.runs()[0].id.clone();
     let approval = h

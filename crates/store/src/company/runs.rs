@@ -460,7 +460,7 @@ mod tests {
     use super::*;
     use crate::company::tasks::tests::new_task;
     use crate::company::tests::{company_db, new_agent};
-    use zerohead_core::WakeupStatus;
+    use zerohead_core::{TaskStatus, WakeupStatus};
 
     fn finish(status: RunStatus) -> RunFinish {
         RunFinish {
@@ -902,5 +902,51 @@ mod tests {
         let row = of(&estimated.id).unwrap();
         assert_eq!((row.cost_e7, row.unpriced), (None, true));
         assert!(of(&silent.id).is_none());
+    }
+
+    /// A later run for the task that failed keeps it open, even when the earlier run that
+    /// succeeded asks to close it afterwards (its `finish` is not under the tick's lock).
+    #[test]
+    fn only_the_newest_run_for_a_task_can_close_it() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("t", Some(&agent.id))).unwrap();
+        let claim = || {
+            let wakeup = db.pending_wakeups().unwrap().remove(0);
+            db.claim_wakeup(&wakeup).unwrap().unwrap()
+        };
+        db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+            .unwrap();
+        let first = claim();
+        let first = db
+            .finish_run(&first.id, finish(RunStatus::Succeeded))
+            .unwrap();
+        db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Comment)
+            .unwrap();
+        let second = claim();
+        db.finish_run(&second.id, finish(RunStatus::Failed))
+            .unwrap();
+
+        assert!(db.auto_done_task(&first).unwrap().is_none());
+        assert_eq!(db.get_task(&task.id).unwrap().status, TaskStatus::Todo);
+    }
+
+    #[test]
+    fn the_done_note_comes_after_the_run_ended() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("t", Some(&agent.id))).unwrap();
+        db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        let mut run = db
+            .finish_run(&run.id, finish(RunStatus::Succeeded))
+            .unwrap();
+        // A run whose end is recorded in the future stands in for one in the same millisecond.
+        let finished = now_ms() + 60_000;
+        run.finished_at = Some(finished);
+        let (_task, note) = db.auto_done_task(&run).unwrap().unwrap();
+        assert_eq!(note.created_at, finished + 1);
     }
 }

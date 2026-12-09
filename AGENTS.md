@@ -306,7 +306,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - **Spending safety:** a bug must never make agents run in a loop, because each run
   spends the owner's subscription. When a budget or usage check cannot be made, the
   run does not start. Nothing that only reports (incidents, events, pushes, decision
-  pages) may wake an agent; only an approval decision does, once. **The one exception**
+  pages) may wake an agent; only an approval decision does, once. A run that succeeded marks its task done when nothing is pending on it (`plan/05` §7, "Done after a run": still its agent's, open, no owner status change, approval, open blocker or child, waiting wakeup, unwritten introduction or new trigger note); that wakes nobody, and a comment on a done task wakes nobody either. **The one exception**
   (`plan/11` §6, `plan/05` §7): a Composio trigger the owner set to **Create a task**
   turns an outside event into a task whose normal `assignment` wakeup starts a run, under
   limits kept in the engine: one open task per trigger (later events are notes that wake
