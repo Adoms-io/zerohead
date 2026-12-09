@@ -292,6 +292,9 @@
 .agents {
   min-height: 0;
   overflow-y: auto;
+  /* In a short window only this list scrolls; its bar is thin and quiet, with no arrows. */
+  scrollbar-width: thin;
+  scrollbar-color: var(--field-line) transparent;
 }
 /* Agents grouped by team (plan/22): the team's name above its agents. */
 .side-team-label {
