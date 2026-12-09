@@ -419,6 +419,7 @@ for (const vp of VIEWPORTS) {
         const taskDialog = page.getByRole("dialog");
         await taskDialog.getByLabel("Title").fill(title);
         await taskDialog.getByLabel("Assignee", { exact: true }).selectOption({ label: agent });
+        await taskDialog.getByText("More options").click();
         await taskDialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
         await taskDialog.getByRole("button", { name: "Create task" }).click();
         await expect(taskDialog).toBeHidden();
