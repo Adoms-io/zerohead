@@ -712,6 +712,52 @@ details[open] > summary > .fold-icon {
   }
 }
 
+/* ---------- links the agents wrote (a pull request first) ---------- */
+.task-links ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.task-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  max-width: 100%;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.task-links a:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+.task-links svg {
+  color: var(--text-muted);
+}
+@media (max-width: 599.98px) {
+  .task-links a {
+    min-height: 44px;
+  }
+}
+/* With room beside the column, the links sit to its side, level with the title. */
+@media (min-width: 1620px) {
+  .task-page .col {
+    position: relative;
+  }
+  .task-links {
+    position: absolute;
+    top: 0;
+    left: calc(100% + 36px);
+    width: 220px;
+  }
+  .task-links .label {
+    margin-top: 0;
+  }
+  .task-links ul {
+    flex-direction: column;
+    gap: 2px;
+
 /* The Tasks list in sections (waiting on you, each agent, nobody's). An agent's heading is its
    face and name, a link to its page, tall enough to press on a phone. */
 .task-group > .label {
