@@ -60,7 +60,7 @@ const KEPT = Symbol("kept");
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Which line is open, and whether it holds a change that is not saved. */
-interface Editor {
+export interface Editor {
   open: string | null;
   request: (id: string) => void;
   close: () => void;
@@ -106,7 +106,7 @@ interface LineProps<T> {
   prose?: boolean;
 }
 
-function Line<T>(props: LineProps<T>) {
+export function Line<T>(props: LineProps<T>) {
   const { editor, id, label, shown, readOnly, prose } = props;
   const isOpen = !readOnly && editor.open === id;
   const button = useRef<HTMLButtonElement>(null);
@@ -321,7 +321,7 @@ function OpenLine<T>({
 }
 
 /** A select with the page's own chevron (an element, not an image, for the hosted app's policy). */
-function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
+export function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <span className="line-select">
       <select className="line-input" {...props} />
@@ -571,6 +571,40 @@ function Switch({
 const quiet = (text: string) => <span className="line-quiet">{text}</span>;
 
 /**
+ * The one open line of a page of lines, and the app's unsaved-changes guard while it holds a
+ * change. A page that turns read-only (an agent archived) closes its open line.
+ */
+export function useLineEditor(readOnly: boolean): Editor {
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const [open, setOpen] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    setUnsavedGuard(dirty);
+    return () => setUnsavedGuard(false);
+  }, [dirty, setUnsavedGuard]);
+  useEffect(() => {
+    if (readOnly) {
+      setOpen(null);
+      setDirty(false);
+    }
+  }, [readOnly]);
+  return {
+    open,
+    // Another line while this one holds a change: the app's own question first.
+    request: (id) =>
+      confirmLeave(() => {
+        setDirty(false);
+        setOpen(id);
+      }),
+    close: () => {
+      setDirty(false);
+      setOpen(null);
+    },
+    setDirty,
+  };
+}
+
+/**
  * The tool's settings as they are saved, in the shape `agents.update` takes them back: every
  * setting that has a value, and the list with each saved value as its marker. `agents.update`
  * replaces `adapter_config` as a whole, so every save of one setting starts from this.
@@ -668,34 +702,7 @@ export function AgentLines({
   writtenBy,
   budget,
 }: AgentLinesProps) {
-  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
-  const [open, setOpen] = useState<string | null>(null);
-  const [dirty, setDirty] = useState(false);
-  useEffect(() => {
-    setUnsavedGuard(dirty);
-    return () => setUnsavedGuard(false);
-  }, [dirty, setUnsavedGuard]);
-  // An agent archived while a line was open has nothing to edit any more.
-  useEffect(() => {
-    if (readOnly) {
-      setOpen(null);
-      setDirty(false);
-    }
-  }, [readOnly]);
-  const editor: Editor = {
-    open,
-    // Another line while this one holds a change: the app's own question first.
-    request: (id) =>
-      confirmLeave(() => {
-        setDirty(false);
-        setOpen(id);
-      }),
-    close: () => {
-      setDirty(false);
-      setOpen(null);
-    },
-    setDirty,
-  };
+  const editor = useLineEditor(readOnly);
 
   // What is saved now, for the saves that send the whole settings.
   const now = useRef(agent);
@@ -1320,7 +1327,7 @@ export function AgentLines({
           ) : null}
         </ul>
         {/* The limit that applies to the tool it runs on now. */}
-        {spec && limitNote(agent.adapter, { openrouter: slug !== null }) && open !== "adapter" ? (
+        {spec && limitNote(agent.adapter, { openrouter: slug !== null }) && editor.open !== "adapter" ? (
           <p className="lines-note" data-testid="limit-note">
             {limitNote(agent.adapter, { openrouter: slug !== null })}
           </p>

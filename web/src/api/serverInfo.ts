@@ -150,6 +150,14 @@ export function hasMarketingOptIn(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= MARKETING_API_LEVEL;
 }
 
+/** From this level the computer keeps routines (`routines.*`, `routine.*` events; `plan/20`). */
+export const ROUTINES_API_LEVEL = 17;
+
+/** Whether the computer keeps routines: More → Routines and an agent's routines. */
+export function hasRoutines(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ROUTINES_API_LEVEL;
+}
+
 /**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).

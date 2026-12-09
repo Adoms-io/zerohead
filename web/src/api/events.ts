@@ -20,6 +20,7 @@ import type {
   TaskComment,
   TaskId,
   TaskStatus,
+  Routine,
   Trigger,
 } from "./types";
 
@@ -132,6 +133,7 @@ export const queryKeys = {
   openRouterWaiting: (companyId: CompanyId) => ["openrouter-waiting", companyId] as const,
   /** Every trigger of a company (API level 12); each list is filtered in the app. */
   triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
+  routines: (companyId: CompanyId) => ["routines", companyId] as const,
   triggerEventsAll: (companyId: CompanyId) => ["trigger-events", companyId] as const,
   triggerEvents: (companyId: CompanyId, triggerId: string | null) =>
     ["trigger-events", companyId, triggerId ?? "all"] as const,
@@ -574,6 +576,22 @@ export function applyEventToQueryCache(
         removeIfLoaded(prev, frame.data.trigger_id),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.triggerEventsAll(companyId) });
+      return;
+    }
+
+    case "routine.updated": {
+      const routine = frame.data.routine;
+      queryClient.setQueryData<Routine[]>(queryKeys.routines(companyId), (prev) =>
+        upsertIfLoaded(prev, routine),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "routine.deleted": {
+      queryClient.setQueryData<Routine[]>(queryKeys.routines(companyId), (prev) =>
+        removeIfLoaded(prev, frame.data.routine_id),
+      );
       return;
     }
 

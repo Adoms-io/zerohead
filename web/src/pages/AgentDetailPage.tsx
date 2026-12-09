@@ -10,19 +10,21 @@ import {
   useDeleteAgent,
   useRestoreAgent,
   useCostsSummary,
+  useCreateRoutine,
   useCreateTask,
   useKnownAgents,
   useMemoryProposals,
   useOpenRouterStatus,
   useProjects,
   useReloadAgent,
+  useRoutines,
   useRunAgentNow,
   useRuns,
   useTasks,
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasArchive, hasBlockTools, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
+import { hasArchive, hasBlockTools, hasIndependentAgents, hasOpenRouter, hasRoutines, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
 import { ConfirmSheet } from "../components/ConfirmSheet";
@@ -30,6 +32,8 @@ import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCar
 import { Sheet } from "../components/Sheet";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
+import { nextWords, scheduleWords } from "../lib/routines";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
@@ -119,6 +123,9 @@ export function AgentDetailPage() {
   const openRouterStatus = useOpenRouterStatus();
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
+  const routinesQuery = useRoutines(activeCompanyId);
+  const createRoutine = useCreateRoutine();
+  const [newRoutine, setNewRoutine] = useState(false);
   const archiveAgent = useArchiveAgent();
   const restoreAgent = useRestoreAgent();
   const deleteAgent = useDeleteAgent();
@@ -465,6 +472,52 @@ export function AgentDetailPage() {
             ) : null}
           </section>
 
+          {hasRoutines(connection.server) && !deleted ? (
+            <section aria-labelledby="agent-routines-title" data-testid="agent-routines">
+              <h2 className="label" id="agent-routines-title">
+                Routines
+              </h2>
+              {(() => {
+                const mine = (routinesQuery.data ?? []).filter((r) => r.agent_id === agent.id);
+                return mine.length === 0 ? (
+                  <p className="home-note">
+                    No routine gives {agent.name} work on a schedule.{" "}
+                    {retired ? null : (
+                      <button type="button" className="link-btn" onClick={() => setNewRoutine(true)}>
+                        New routine
+                      </button>
+                    )}
+                  </p>
+                ) : (
+                  <>
+                    <ul className="task-list" aria-label={`${agent.name}'s routines`}>
+                      {mine.map((routine) => (
+                        <li key={routine.id}>
+                          <Link to={`/routines/${routine.id}`} className="task-row">
+                            <span className="task-main">
+                              <span className="task-title">{routine.title}</span>
+                              <span className="task-sub">
+                                {scheduleWords(routine.schedule)} ({routine.time_zone}) · {nextWords(routine, Date.now())}
+                              </span>
+                            </span>
+                            <span className="task-state">{routine.last_note ?? ""}</span>
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                    {retired ? null : (
+                      <p className="home-note">
+                        <button type="button" className="link-btn" onClick={() => setNewRoutine(true)}>
+                          New routine
+                        </button>
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
+            </section>
+          ) : null}
+
           <section aria-labelledby="agent-runs-title">
             <h2 className="label" id="agent-runs-title">
               Recent runs
@@ -675,6 +728,21 @@ export function AgentDetailPage() {
           void navigate("/agents");
         }}
       />
+
+      {hasRoutines(connection.server) ? (
+        <NewRoutineSheet
+          open={newRoutine}
+          onOpenChange={setNewRoutine}
+          companyId={activeCompanyId}
+          agents={agents}
+          agentId={agent.id}
+          onCreate={(params) => createRoutine.mutateAsync(params)}
+          onCreated={(routine) => {
+            setNewRoutine(false);
+            void navigate(`/routines/${routine.id}`);
+          }}
+        />
+      ) : null}
 
       <Sheet
         open={taskTitle !== null}

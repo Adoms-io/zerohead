@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event,
-    MemoryProposalResolution, RpcError, TaskKind, TaskPriority, TaskStatus, now_ms,
+    MemoryProposalResolution, RoutineParams, RoutineResult, RoutineRunNowResult,
+    RoutinesCreateParams, RoutinesListParams, RoutinesListResult, RoutinesUpdateParams, RpcError,
+    TaskKind, TaskPriority, TaskStatus, now_ms,
 };
 use zerohead_engine::memory::{
     MemoryScope, author_for_user, to_core_change, to_core_page, to_core_page_info,
@@ -226,6 +228,13 @@ pub(crate) fn dispatch(
         "harness.disconnect" => call(raw, |p| harness_disconnect(state, p)),
         "harness.install" => call(raw, |p| harness_install(state, p)),
         "harness.waiting" => call(raw, |p| harness_waiting(state, p)),
+        "routines.list" => call(raw, |p| routines_list(state, p)),
+        "routines.create" => call(raw, |p| routines_create(state, p)),
+        "routines.update" => call(raw, |p| routines_update(state, p)),
+        "routines.pause" => call(raw, |p| routines_pause(state, p)),
+        "routines.resume" => call(raw, |p| routines_resume(state, p)),
+        "routines.delete" => call(raw, |p| routines_delete(state, p)),
+        "routines.run_now" => call(raw, |p| routines_run_now(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -724,6 +733,58 @@ fn harness_waiting(state: &AppState, p: HarnessWaitingParams) -> Outcome<Harness
     })
 }
 
+// Routines (`plan/20`): company data, so a remote session reads and changes them too.
+
+fn routines_list(state: &AppState, p: RoutinesListParams) -> Outcome<RoutinesListResult> {
+    Ok(RoutinesListResult {
+        routines: state
+            .engine
+            .list_routines(&p.company_id, p.agent_id.as_ref())?,
+    })
+}
+
+fn routines_create(state: &AppState, p: RoutinesCreateParams) -> Outcome<RoutineResult> {
+    Ok(RoutineResult {
+        routine: state.engine.create_routine(p, now_ms())?,
+    })
+}
+
+fn routines_update(state: &AppState, p: RoutinesUpdateParams) -> Outcome<RoutineResult> {
+    Ok(RoutineResult {
+        routine: state.engine.update_routine(p, now_ms())?,
+    })
+}
+
+fn routines_pause(state: &AppState, p: RoutineParams) -> Outcome<RoutineResult> {
+    Ok(RoutineResult {
+        routine: state
+            .engine
+            .pause_routine(&p.company_id, &p.routine_id, now_ms())?,
+    })
+}
+
+fn routines_resume(state: &AppState, p: RoutineParams) -> Outcome<RoutineResult> {
+    Ok(RoutineResult {
+        routine: state
+            .engine
+            .resume_routine(&p.company_id, &p.routine_id, now_ms())?,
+    })
+}
+
+fn routines_delete(state: &AppState, p: RoutineParams) -> Outcome<Empty> {
+    state
+        .engine
+        .delete_routine(&p.company_id, &p.routine_id, now_ms())?;
+    Ok(Empty {})
+}
+
+fn routines_run_now(state: &AppState, p: RoutineParams) -> Outcome<RoutineRunNowResult> {
+    let (routine, task) = state
+        .engine
+        .run_routine_now(&p.company_id, &p.routine_id, now_ms())?;
+    Ok(RoutineRunNowResult { routine, task })
+}
+
 // Tasks
 
 fn tasks_list(state: &AppState, p: TasksListParams) -> Outcome<TasksListResult> {
@@ -731,6 +792,7 @@ fn tasks_list(state: &AppState, p: TasksListParams) -> Outcome<TasksListResult> 
         status: p.status,
         assignee_agent_id: p.assignee_agent_id,
         project_id: p.project_id,
+        routine_id: p.routine_id,
     };
     Ok(TasksListResult {
         tasks: state.store.company(&p.company_id)?.list_tasks(&filter)?,

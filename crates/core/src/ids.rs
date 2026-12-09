@@ -62,6 +62,7 @@ id!(
     ConnectorCallId,
     TriggerId,
     TriggerEventId,
+    RoutineId,
 );
 
 #[cfg(test)]

@@ -3,10 +3,12 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use zerohead_core::{
-    Actor, Agent, AgentId, Approval, ConnectorId, Task, TaskComment, TaskId, WakeupId, now_ms,
+    Actor, Agent, AgentId, Approval, ConnectorId, RoutineId, Task, TaskComment, TaskId, WakeupId,
+    now_ms,
 };
 
 use super::approvals::approval_from_row;
+use super::routines::pause_agent_routines;
 use super::tasks::{get_task, insert_activity};
 use super::{CompanyDb, agent_from_row};
 use crate::{Result, StoreError};
@@ -24,6 +26,8 @@ pub struct Archived {
     pub moved: Vec<Agent>,
     /// Its pending approvals, now rejected by zerohead so no decision wakes it.
     pub approvals: Vec<Approval>,
+    /// Its routines that were running, now paused (`plan/20`).
+    pub routines: Vec<RoutineId>,
 }
 
 /// What deleting removed.
@@ -32,6 +36,8 @@ pub struct Deleted {
     pub agent: Agent,
     /// The connectors it had been granted; the grants are gone.
     pub grants: Vec<ConnectorId>,
+    /// Its routines that were still running, now paused (`plan/20`).
+    pub routines: Vec<RoutineId>,
 }
 
 /// An agent as it stands, deleted ones included.
@@ -285,6 +291,7 @@ impl CompanyDb {
             moved.push(read_agent(&tx, &report)?);
         }
 
+        let routines = pause_agent_routines(&tx, id, &because, now)?;
         insert_activity(
             &tx,
             &Actor::User,
@@ -308,6 +315,7 @@ impl CompanyDb {
             comments,
             moved,
             approvals,
+            routines,
         })
     }
 
@@ -391,6 +399,7 @@ impl CompanyDb {
              WHERE agent_id = ?1 AND status = 'pending'",
             params![id.as_str(), now],
         )?;
+        let routines = pause_agent_routines(&tx, id, &format!("{} was deleted.", agent.name), now)?;
         insert_activity(
             &tx,
             actor,
@@ -405,6 +414,7 @@ impl CompanyDb {
         Ok(Deleted {
             agent,
             grants: grants.into_iter().map(ConnectorId::from).collect(),
+            routines,
         })
     }
 

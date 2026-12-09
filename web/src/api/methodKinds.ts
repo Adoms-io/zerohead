@@ -76,6 +76,12 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "triggers.create",
   "triggers.update",
   "triggers.delete",
+  "routines.create",
+  "routines.update",
+  "routines.pause",
+  "routines.resume",
+  "routines.delete",
+  "routines.run_now",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -134,6 +140,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "triggers.list",
   "triggers.types",
   "triggers.events",
+  "routines.list",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

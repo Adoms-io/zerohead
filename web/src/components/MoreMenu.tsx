@@ -9,18 +9,21 @@ import {
   Monitor,
   Plug,
   Plus,
+  Repeat,
   Settings,
   Wallet,
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasRemotes } from "../api/serverInfo";
+import { hasRemotes, hasRoutines } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
 /** What More holds (plan/07 §3), in this order. */
 export const MORE_ITEMS = [
+  // Only on a computer that keeps routines (`ROUTINES_API_LEVEL`).
+  { to: "/routines", label: "Routines", icon: Repeat, match: ["/routines"] },
   { to: "/projects", label: "Projects", icon: FolderGit2, match: ["/projects"] },
   { to: "/budgets", label: "Spending", icon: Wallet, match: ["/budgets", "/usage"] },
   { to: "/connectors", label: "Connectors", icon: Plug, match: ["/connectors"] },
@@ -52,7 +55,8 @@ export function MoreMenu({
 }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { hosted, localConnection, remotes, activeRemoteId, selectComputer } = useApi();
+  const { hosted, connection, localConnection, remotes, activeRemoteId, selectComputer } = useApi();
+  const routinesOn = hasRoutines(connection.server);
   const { confirmLeave } = useUnsavedGuard();
   const current = isMorePath(pathname);
 
@@ -93,7 +97,7 @@ export function MoreMenu({
           sideOffset={8}
           collisionPadding={8}
         >
-          {MORE_ITEMS.map(({ to, label, icon: Icon, match }) => {
+          {MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines").map(({ to, label, icon: Icon, match }) => {
             const here = match.some((m) => pathname === m || pathname.startsWith(`${m}/`));
             return (
               <DropdownMenu.Item key={to} asChild>

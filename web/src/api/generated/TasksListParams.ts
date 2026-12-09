@@ -2,6 +2,11 @@
 import type { AgentId } from "./AgentId";
 import type { CompanyId } from "./CompanyId";
 import type { ProjectId } from "./ProjectId";
+import type { RoutineId } from "./RoutineId";
 import type { TaskStatus } from "./TaskStatus";
 
-export type TasksListParams = { company_id: CompanyId, status?: TaskStatus, assignee_agent_id?: AgentId, project_id?: ProjectId, };
+export type TasksListParams = { company_id: CompanyId, status?: TaskStatus, assignee_agent_id?: AgentId, project_id?: ProjectId, 
+/**
+ * Only the tasks this routine made (API level 17).
+ */
+routine_id?: RoutineId, };

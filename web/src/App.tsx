@@ -40,6 +40,12 @@ const RunDetailPage = lazy(() =>
 const ProjectsPage = lazy(() =>
   import("./pages/ProjectsPage").then((m) => ({ default: m.ProjectsPage })),
 );
+const RoutinesPage = lazy(() =>
+  import("./pages/RoutinesPage").then((m) => ({ default: m.RoutinesPage })),
+);
+const RoutineDetailPage = lazy(() =>
+  import("./pages/RoutineDetailPage").then((m) => ({ default: m.RoutineDetailPage })),
+);
 const ActivityPage = lazy(() =>
   import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
 );
@@ -401,6 +407,22 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <ProjectsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "routines",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RoutinesPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "routines/:routineId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RoutineDetailPage />
           </Suspense>
         ),
       },
