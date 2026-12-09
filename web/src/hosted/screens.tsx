@@ -7,6 +7,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Pencil,
   RefreshCw,
   Smartphone,
   Trash2,
@@ -23,6 +24,7 @@ import {
   DeviceRequestError,
   listDevices,
   removeDevice,
+  renameComputer,
   signIn,
   signUp,
   type AccountInfo,
@@ -511,6 +513,91 @@ export function DeviceScreen({
 // ---------------------------------------------------------------------------------------------
 // Computers
 
+/** A computer's name in the list, with Rename: the new name is saved on the service, once per press. */
+function ComputerName({
+  computer,
+  onRenamed,
+}: {
+  computer: ComputerRecord;
+  onRenamed: (computer: ComputerRecord) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (busy || draft === null) return;
+    const name = draft.trim();
+    if (!name || name === computer.name) {
+      setDraft(null);
+      setError(null);
+      return;
+    }
+    setBusy(true);
+    try {
+      onRenamed(await renameComputer(computer.id, name));
+      setDraft(null);
+      setError(null);
+    } catch (err) {
+      setError(accountErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (draft === null) {
+    return (
+      <p className="flex items-center gap-2 text-sm font-medium break-words text-[var(--text)]">
+        <Laptop className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+        {computer.name}
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={`Rename ${computer.name}`}
+          onClick={() => setDraft(computer.name)}
+        >
+          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+        </Button>
+      </p>
+    );
+  }
+  return (
+    <form className="space-y-2" onSubmit={(event) => void save(event)}>
+      <Input
+        aria-label="Computer name"
+        value={draft}
+        maxLength={100}
+        autoFocus
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            setDraft(null);
+            setError(null);
+          }
+        }}
+      />
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      <span className="flex gap-2">
+        <Button size="sm" variant="primary" type="submit" disabled={busy}>
+          Save
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          type="button"
+          onClick={() => {
+            setDraft(null);
+            setError(null);
+          }}
+        >
+          Cancel
+        </Button>
+      </span>
+    </form>
+  );
+}
+
 export function ComputersScreen({
   account,
   deviceClient,
@@ -597,10 +684,14 @@ export function ComputersScreen({
               <li key={computer.id} className="px-4 py-3.5">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="flex items-center gap-2 text-sm font-medium break-words text-[var(--text)]">
-                      <Laptop className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-                      {computer.name}
-                    </p>
+                    <ComputerName
+                      computer={computer}
+                      onRenamed={(renamed) =>
+                        setComputers((list) =>
+                          list ? list.map((one) => (one.id === renamed.id ? { ...one, name: renamed.name } : one)) : list,
+                        )
+                      }
+                    />
                     <p
                       className={`mt-0.5 flex items-center gap-1.5 text-xs ${
                         computer.online ? "text-[var(--success)]" : "text-[var(--text-muted)]"

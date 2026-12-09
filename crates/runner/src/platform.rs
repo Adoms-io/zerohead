@@ -52,6 +52,25 @@ impl ProcessStartedAt {
     }
 }
 
+/// The name this computer gives itself on zerohead Connect when it links: `ZEROHEAD_COMPUTER_NAME`
+/// when set, else the system's host name (a Mac's `.local` left off), else "zerohead computer".
+/// The service never sets `HOSTNAME`, so the system is asked, not the environment.
+pub fn computer_name() -> String {
+    let set = std::env::var("ZEROHEAD_COMPUTER_NAME").ok();
+    let host = sysinfo::System::host_name().ok();
+    pick_computer_name(set.as_deref(), host.as_deref())
+}
+
+fn pick_computer_name(set: Option<&str>, host: Option<&str>) -> String {
+    let host = host.map(|name| name.trim().trim_end_matches(".local"));
+    let name = [set.map(str::trim), host]
+        .into_iter()
+        .flatten()
+        .find(|name| !name.is_empty())
+        .unwrap_or("zerohead computer");
+    name.chars().take(100).collect()
+}
+
 /// This process's user id: on Linux who owns `/proc/self`, on macOS what `id -u` says (macOS has
 /// no `/proc`). launchd's `gui/<uid>` domain and the updater's ownership check need it.
 #[cfg(unix)]
@@ -577,6 +596,20 @@ fn sysinfo_one(pid: u32) -> io::Result<Option<Proc>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_computer_is_named_by_its_setting_then_its_host_name() {
+        use super::pick_computer_name as pick;
+        assert_eq!(pick(Some(" Studio "), Some("box")), "Studio");
+        assert_eq!(
+            pick(Some("  "), Some("Jawads-MacBook-Pro.local")),
+            "Jawads-MacBook-Pro"
+        );
+        assert_eq!(pick(None, Some("DESKTOP-7Q2")), "DESKTOP-7Q2");
+        assert_eq!(pick(None, Some("")), "zerohead computer");
+        assert_eq!(pick(None, None), "zerohead computer");
+        assert_eq!(pick(Some(&"x".repeat(150)), None).len(), 100);
+    }
+
     #[test]
     fn a_verbatim_drive_path_is_given_its_plain_form_and_nothing_else_changes() {
         for (verbatim, plain) in [
