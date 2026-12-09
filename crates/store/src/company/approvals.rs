@@ -658,7 +658,17 @@ impl CompanyDb {
                             "Deleted on {}'s request.",
                             name_or_id(&tx, &current.agent_id)
                         );
-                        Some(archive_in(&tx, &target.id, &Actor::User, Some(&why), now)?)
+                        // A working agent cannot be archived. Said as `invalid`, not `conflict`,
+                        // which the apps read as "already decided": the request still waits.
+                        let archived = archive_in(&tx, &target.id, &Actor::User, Some(&why), now)
+                            .map_err(|error| match error {
+                            StoreError::Conflict(words) => StoreError::Invalid(format!(
+                                "{} Then approve again.",
+                                words.replace(", then archive it.", ".")
+                            )),
+                            other => other,
+                        })?;
+                        Some(archived)
                     } else {
                         None
                     };

@@ -224,6 +224,12 @@ impl FirstCompanyForm {
     }
 }
 
+/// One line for a request to delete an agent (`plan/23`): "Wants Tim, Toolsmith, deleted for
+/// good." Its asker and reason are the approval's agent and details.
+pub fn delete_words(gone: &zerohead_core::DeleteRequest) -> String {
+    format!("Wants {}, {}, deleted for good.", gone.name, gone.title)
+}
+
 // ---- Approve confirmation --------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1452,6 +1458,10 @@ mod tests {
             name: "Tim".into(),
             title: "Toolsmith".into(),
         }));
+        assert_eq!(
+            super::delete_words(gone.delete.as_ref().unwrap()),
+            "Wants Tim, Toolsmith, deleted for good."
+        );
         gone.status = ApprovalStatus::Approved;
         assert_eq!(
             dialog.decided_message(&gone),

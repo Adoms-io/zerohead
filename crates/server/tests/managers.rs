@@ -96,6 +96,7 @@ struct Org {
     backend: Value,
     lab: Value,
     zteam: Value,
+    specs: tokio::sync::mpsc::UnboundedReceiver<zerohead_runner::RunSpec>,
 }
 
 impl Org {
@@ -178,6 +179,7 @@ impl Org {
             backend,
             lab,
             zteam,
+            specs,
         }
     }
 
@@ -616,4 +618,87 @@ async fn the_fake_agent_moves_an_agent_two_layers_down() {
     assert_eq!(tim["team_id"], lab["id"]);
     assert_eq!(tim["reports_to"], fay["id"]);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn approving_the_delete_of_a_working_agent_leaves_the_request_waiting() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+    o.call(
+        "delete_agent",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    let asked = pending(&mut o.client, &c).await.remove(0);
+    o.client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": c, "agent_id": o.dee["id"]}),
+        )
+        .await;
+    next_run(&mut o.specs).await;
+    let error = o
+        .client
+        .call(
+            "approvals.decide",
+            json!({"company_id": c, "approval_id": asked["id"], "decision": "approved"}),
+        )
+        .await
+        .expect_err("refused while Dee works");
+    assert_eq!(
+        zerohead_core::enum_str(&error.code),
+        "invalid",
+        "not read as decided"
+    );
+    assert!(
+        error.message.starts_with("Dee is working."),
+        "{}",
+        error.message
+    );
+    let still = pending(&mut o.client, &c).await;
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0]["id"], asked["id"]);
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert!(
+        dee["archived_at"].is_null() && dee["deleted_at"].is_null(),
+        "{dee}"
+    );
+    o.server.stop().await;
+}
+
+#[tokio::test]
+async fn approving_the_delete_of_an_archived_agent_only_deletes_it() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    o.call(
+        "delete_agent",
+        json!({"agent_id": o.dee["id"], "reason": "Gone for good."}),
+    )
+    .await
+    .unwrap();
+    let asked = pending(&mut o.client, &c).await.remove(0);
+    let approved = decide(&mut o.client, &c, &asked, "approved").await;
+    assert_eq!(approved["status"], "approved", "{approved}");
+    assert!(get(&mut o.client, &c, &o.dee.clone()).await["deleted_at"].is_i64());
+    // A manager's move that would make a loop is refused and changes nothing.
+    let refused = o
+        .call(
+            "move_to_team",
+            json!({"agent_id": o.fay["id"], "team_id": o.lab["id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("report"), "{refused}");
+    assert_eq!(
+        get(&mut o.client, &c, &o.fay.clone()).await["reports_to"],
+        o.cora["id"]
+    );
+    o.server.stop().await;
 }

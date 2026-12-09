@@ -962,7 +962,7 @@ fn push_need_card(
                     crate::team::adapter_label(hire.adapter)
                 )
             } else if let Some(gone) = &approval.delete {
-                format!("Wants {}, {}, deleted for good. ", gone.name, gone.title)
+                format!("{} ", crate::actions::delete_words(gone))
             } else if let Some(task) = approval
                 .task_id
                 .as_ref()
@@ -1564,6 +1564,14 @@ fn render_approve_dialog(
             Style::default().fg(palette.text),
         );
     } else {
+        if let Some(gone) = &dialog.approval.delete {
+            push_text(
+                &mut body,
+                &crate::actions::delete_words(gone),
+                padded.width,
+                Style::default().fg(palette.text),
+            );
+        }
         let details = dialog.approval.details.trim();
         if details.is_empty() {
             body.push(Line::from(Span::styled(
