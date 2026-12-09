@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams } from "react-router";
-import { AlertTriangle, ArrowLeft, CornerDownLeft, Save } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CornerDownLeft, GitPullRequest, Link2, Save } from "lucide-react";
 import {
   useAddTaskComment,
   useAgents,
@@ -51,6 +51,7 @@ import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
+import { taskLinks } from "../lib/taskLinks";
 import { taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
@@ -204,6 +205,18 @@ export function TaskDetailPage() {
     });
     // The logs themselves are read through `logStamp`.
   }, [task, commentsQuery.data, runsQuery.data, logStamp, taskApprovals, agentsById, connectorsQuery.data, pageList, project?.path]);
+
+  // Links the agents wrote (a pull request above all), kept to one side so they are found at once.
+  const links = useMemo(
+    () =>
+      taskLinks({
+        comments: commentsQuery.data ?? [],
+        logs: logs.map((l) => l.data),
+        answers: runs.map((r) => ({ text: r.result_text ?? null, at: r.finished_at ?? r.created_at })),
+      }),
+    // The logs themselves are read through `logStamp`.
+    [commentsQuery.data, runsQuery.data, logStamp],
+  );
 
   if (taskQuery.isLoading) {
     return (
@@ -444,6 +457,28 @@ export function TaskDetailPage() {
             {runNotice ? <InlineAlert tone="success" className="mt-3">{runNotice}</InlineAlert> : null}
             {saveError ? <InlineAlert className="mt-3">{saveError}</InlineAlert> : null}
           </header>
+
+          {links.length > 0 ? (
+            <aside className="task-links" aria-labelledby="task-links">
+              <h2 className="label" id="task-links">
+                Links
+              </h2>
+              <ul>
+                {links.map((link) => (
+                  <li key={link.url}>
+                    <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
+                      {link.pullRequest ? (
+                        <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </aside>
+          ) : null}
 
           {pending.length > 0 ? (
             <section aria-label="Waiting on you">
