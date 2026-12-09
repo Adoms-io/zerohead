@@ -300,6 +300,37 @@ svg.i {
 .hero-install {
   margin-top: 8px;
 }
+.other-systems {
+  margin-top: 16px;
+}
+.other-systems summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text-muted);
+  list-style: none;
+}
+.other-systems summary::-webkit-details-marker {
+  display: none;
+}
+.other-systems summary .i {
+  width: 16px;
+  height: 16px;
+  transition: transform var(--motion-fast);
+}
+.other-systems[open] summary .i {
+  transform: rotate(90deg);
+}
+.other-systems summary:hover,
+.other-systems[open] summary {
+  color: var(--text-secondary);
+}
+.other-systems .code-label {
+  margin-top: 8px;
+}
 .status {
   margin: 22px 0 0;
   font-size: 14px;

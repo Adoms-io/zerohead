@@ -17,6 +17,24 @@ const start = computed(() => install.value!.start)
 const commands = computed(() => start.value.commands ?? (start.value.code ? [{ label: '', code: start.value.code }] : []))
 const hasCommand = computed(() => commands.value.length > 0)
 
+// The command for this visitor's system leads; the rest wait in a fold. The built page leads with
+// the first command (no script has run yet); after loading, the browser's system picks the lead.
+const system = ref<'linux' | 'macos' | 'windows' | null>(null)
+onMounted(() => {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const name = `${nav.userAgentData?.platform ?? ''} ${navigator.userAgent}`.toLowerCase()
+  if (/iphone|ipad|android/.test(name)) return
+  if (/win/.test(name)) system.value = 'windows'
+  else if (/mac/.test(name)) system.value = 'macos'
+  else if (/linux|x11|cros/.test(name)) system.value = 'linux'
+})
+const leadIndex = computed(() => {
+  const found = commands.value.findIndex(c => system.value && c.systems?.includes(system.value))
+  return found < 0 ? 0 : found
+})
+const lead = computed(() => commands.value[leadIndex.value])
+const others = computed(() => commands.value.filter((_, i) => i !== leadIndex.value))
+
 useSeoMeta({
   title: () => home.value!.title,
   ogTitle: () => home.value!.title,
@@ -33,10 +51,15 @@ useSeoMeta({
         <h1>{{ home.headline }}</h1>
         <p class="lede">{{ home.lede }}</p>
         <div v-if="hasCommand" class="hero-install">
-          <template v-for="command in commands" :key="command.label">
-            <p v-if="command.label" class="code-label">{{ command.label }}</p>
-            <pre class="code">{{ command.code }}</pre>
-          </template>
+          <p v-if="lead!.label" class="code-label">{{ lead!.label }}</p>
+          <pre class="code">{{ lead!.code }}</pre>
+          <details v-if="others.length" class="other-systems">
+            <summary><UIcon name="i-lucide-chevron-right" class="i" />{{ start.others ?? 'Other systems' }}</summary>
+            <template v-for="command in others" :key="command.label">
+              <p v-if="command.label" class="code-label">{{ command.label }}</p>
+              <pre class="code">{{ command.code }}</pre>
+            </template>
+          </details>
         </div>
         <div v-else class="acts">
           <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>

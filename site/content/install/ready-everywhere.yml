@@ -4,8 +4,11 @@ start:
   commands:
     - label: Linux and macOS, in a terminal
       code: curl -fsSL https://zerohead.app/install.sh | sh
+      systems: [linux, macos]
     - label: Windows, in PowerShell
       code: irm https://zerohead.app/install.ps1 | iex
+      systems: [windows]
+  others: Other systems
   text: This installs zerohead for your user, starts it in the background, and prints a link to pair your browser.
   note: On Linux x86_64, Macs with Apple Silicon, and Windows x64.
   link:

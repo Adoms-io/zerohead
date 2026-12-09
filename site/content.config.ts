@@ -58,7 +58,9 @@ export default defineContentConfig({
           title: z.string(),
           code: z.string().optional(),
           // Commands with a line naming where each runs, in place of `code`.
-          commands: z.array(z.object({ label: z.string(), code: z.string() })).optional(),
+          commands: z.array(z.object({ label: z.string(), code: z.string(), systems: z.array(z.enum(['linux', 'macos', 'windows'])).optional() })).optional(),
+          // The words of the fold that holds the other systems' commands.
+          others: z.string().optional(),
           text: z.string(),
           note: z.string().optional(),
           link: z.object({ label: z.string(), to: z.string() })
