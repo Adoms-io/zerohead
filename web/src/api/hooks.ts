@@ -16,6 +16,7 @@ import {
   hasComposio,
   hasHarnesses,
   hasOpenRouter,
+  hasRoutines,
   hasSeenMark,
   hasTaskCosts,
   hasTriggers,
@@ -25,6 +26,12 @@ import { isApiError } from "./types";
 import { scopeParams } from "../lib/memoryScope";
 import { knownAgents } from "../lib/team";
 import type {
+  Routine,
+  RoutineParams,
+  RoutineRunNowResult,
+  RoutinesCreateParams,
+  RoutinesUpdateParams,
+  RoutineId,
   Trigger,
   TriggerEvent,
   TriggerResult,
@@ -566,11 +573,13 @@ export function useTasks(
     status?: TaskStatus;
     assignee_agent_id?: AgentId;
     project_id?: ProjectId;
+    routine_id?: RoutineId;
   },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   const cleanFilter = {
+    ...(filter?.routine_id ? { routine_id: filter.routine_id } : {}),
     ...(filter?.status ? { status: filter.status } : {}),
     ...(filter?.assignee_agent_id
       ? { assignee_agent_id: filter.assignee_agent_id }
@@ -2056,6 +2065,68 @@ export function useDeleteTrigger() {
     onSuccess: (_res, params) => {
       queryClient.setQueryData<Trigger[]>(queryKeys.triggers(params.company_id), (prev) =>
         prev?.filter((t) => t.id !== params.trigger_id),
+      );
+    },
+  });
+}
+
+// Routines (`plan/20`)
+
+/** The company's routines, kept current by `routine.updated` and `routine.deleted`. */
+export function useRoutines(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Routine[]>({
+    queryKey: companyId ? queryKeys.routines(companyId) : ["routines", "none"],
+    queryFn: async () =>
+      (await client.rpc("routines.list", { company_id: companyId! })).routines,
+    enabled: connected && hasRoutines(connection.server) && Boolean(companyId),
+  });
+}
+
+function upsertRoutine(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+  routine: Routine,
+) {
+  queryClient.setQueryData<Routine[]>(queryKeys.routines(companyId), (prev) => {
+    if (!prev) return prev;
+    return prev.some((r) => r.id === routine.id)
+      ? prev.map((r) => (r.id === routine.id ? routine : r))
+      : [...prev, routine];
+  });
+}
+
+function useRoutineMutation<P extends { company_id: CompanyId }, R extends { routine: Routine }>(
+  call: (client: ReturnType<typeof useApi>["client"], params: P) => Promise<R>,
+) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<R, unknown, P>({
+    mutationFn: async (params) => await call(client, params),
+    onSuccess: (res, params) => upsertRoutine(queryClient, params.company_id, res.routine),
+  });
+}
+
+export const useCreateRoutine = () =>
+  useRoutineMutation((c, p: RoutinesCreateParams) => c.rpc("routines.create", p));
+export const useUpdateRoutine = () =>
+  useRoutineMutation((c, p: RoutinesUpdateParams) => c.rpc("routines.update", p));
+export const usePauseRoutine = () =>
+  useRoutineMutation((c, p: RoutineParams) => c.rpc("routines.pause", p));
+export const useResumeRoutine = () =>
+  useRoutineMutation((c, p: RoutineParams) => c.rpc("routines.resume", p));
+export const useRunRoutineNow = () =>
+  useRoutineMutation<RoutineParams, RoutineRunNowResult>((c, p) => c.rpc("routines.run_now", p));
+
+export function useDeleteRoutine() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<unknown, unknown, RoutineParams>({
+    mutationFn: async (params) => await client.rpc("routines.delete", params),
+    onSuccess: (_res, params) => {
+      queryClient.setQueryData<Routine[]>(queryKeys.routines(params.company_id), (prev) =>
+        prev?.filter((r) => r.id !== params.routine_id),
       );
     },
   });
