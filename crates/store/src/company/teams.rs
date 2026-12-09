@@ -28,6 +28,8 @@ pub struct TeamsChanged {
     /// Every task that changed with it: a deleted team's tasks, and a team's task whose asked
     /// agent can no longer pick (`plan/22` milestone 3).
     pub tasks: Vec<Task>,
+    /// After a delete: the team as it was, and the id of the budget that went with it.
+    pub deleted: Option<(Team, Option<zerohead_core::ids::BudgetId>)>,
 }
 
 /// What [`settle`] changed besides the change itself.
@@ -423,6 +425,134 @@ fn teams_led_by(teams: &[Team], agent: &AgentId) -> Vec<Team> {
         .collect()
 }
 
+/// What a managing agent reaches (`plan/23` §2): `below(A)`, the live agents whose chain of
+/// `reports_to` reaches A (never A), and `teams_below(A)`, every team whose agent above is A or
+/// one of them (the teams inside such a team have the same agent above).
+pub(super) struct Reach {
+    pub caller: Agent,
+    pub agents: Vec<Agent>,
+    pub teams: Vec<Team>,
+}
+
+impl Reach {
+    pub fn has_agent(&self, id: &AgentId) -> bool {
+        self.agents.iter().any(|a| &a.id == id)
+    }
+
+    pub fn has_team(&self, id: &TeamId) -> bool {
+        self.teams.iter().any(|t| &t.id == id)
+    }
+
+    /// "The agents below you: Bo (…), Dee (…)." or "Nobody is below you."
+    pub fn agent_words(&self) -> String {
+        if self.agents.is_empty() {
+            return "Nobody is below you.".to_owned();
+        }
+        let list: Vec<String> = self
+            .agents
+            .iter()
+            .map(|a| format!("{} ({})", a.name, a.id))
+            .collect();
+        format!("The agents below you: {}.", list.join(", "))
+    }
+
+    /// "The teams below you: Design (…)." or "No team is below you."
+    pub fn team_words(&self) -> String {
+        if self.teams.is_empty() {
+            return "No team is below you.".to_owned();
+        }
+        let list: Vec<String> = self
+            .teams
+            .iter()
+            .map(|t| format!("{} ({})", t.name, t.id))
+            .collect();
+        format!("The teams below you: {}.", list.join(", "))
+    }
+
+    /// Whether `agent`, live or archived, is the caller's to act on: a live one must be below
+    /// it, an archived one must have kept a manager that is the caller or below it. A deleted
+    /// one never is.
+    pub fn covers(&self, agent: &Agent) -> bool {
+        if agent.deleted_at.is_some() || agent.id == self.caller.id {
+            return false;
+        }
+        if agent.archived_at.is_none() {
+            return self.has_agent(&agent.id);
+        }
+        agent
+            .reports_to
+            .as_ref()
+            .is_some_and(|boss| boss == &self.caller.id || self.has_agent(boss))
+    }
+
+    /// Refuses a place outside the reach. `None` is the caller itself.
+    pub fn check_place(&self, place: &TeamPlace) -> Result<()> {
+        match (&place.agent_id, &place.team_id) {
+            (None, None) => Err(invalid(
+                "A team you make sits under you, under an agent below you, or inside a team \
+                 below you, never at the top.",
+            )),
+            (Some(agent), None) if agent != &self.caller.id && !self.has_agent(agent) => Err(
+                invalid(format!("{agent} is not below you. {}", self.agent_words())),
+            ),
+            (None, Some(team)) if !self.has_team(team) => Err(invalid(format!(
+                "{team} is not a team below you. {}",
+                self.team_words()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The caller's reach, read in the caller's transaction. An archived or deleted caller acts on
+/// nothing.
+pub(super) fn reach(conn: &Connection, caller: &AgentId) -> Result<Reach> {
+    let me = read_agent(conn, caller)?;
+    if me.archived_at.is_some() || me.deleted_at.is_some() {
+        let state = if me.deleted_at.is_some() {
+            "deleted"
+        } else {
+            "archived"
+        };
+        return Err(StoreError::Conflict(format!(
+            "{} is {state}, so it acts on nobody.",
+            me.name
+        )));
+    }
+    let live = live_agents(conn)?;
+    let mut found: HashSet<AgentId> = HashSet::from([caller.clone()]);
+    // ponytail: rescans every agent per layer; index by manager if companies get big.
+    loop {
+        let before = found.len();
+        for agent in &live {
+            if agent.reports_to.as_ref().is_some_and(|b| found.contains(b)) {
+                found.insert(agent.id.clone());
+            }
+        }
+        if found.len() == before {
+            break;
+        }
+    }
+    let teams = load_teams(conn)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    let teams_below = teams
+        .iter()
+        .filter(|t| {
+            agent_above(&by_id, &t.id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| found.contains(&a))
+        })
+        .cloned()
+        .collect();
+    found.remove(caller);
+    Ok(Reach {
+        agents: live.into_iter().filter(|a| found.contains(&a.id)).collect(),
+        teams: teams_below,
+        caller: me,
+    })
+}
+
 impl CompanyDb {
     pub fn list_teams(&self) -> Result<Vec<Team>> {
         load_teams(&self.conn())
@@ -474,11 +604,44 @@ impl CompanyDb {
         Ok(teams_led_by(&load_teams(&self.conn())?, agent))
     }
 
+    /// `below(A)` (`plan/23` §2), oldest id first.
+    pub fn agents_below(&self, agent: &AgentId) -> Result<Vec<Agent>> {
+        Ok(reach(&self.conn(), agent)?.agents)
+    }
+
+    /// `teams_below(A)` (`plan/23` §2), oldest first.
+    pub fn teams_below(&self, agent: &AgentId) -> Result<Vec<Team>> {
+        Ok(reach(&self.conn(), agent)?.teams)
+    }
+
     pub fn create_team(&self, name: &str, place: &TeamPlace) -> Result<Team> {
+        self.create_team_as(None, name, place)
+    }
+
+    /// `team_create` (`plan/23` §3): a team under the caller (when `place` is `None`), under an
+    /// agent below it, or inside a team below it.
+    pub fn create_team_by(
+        &self,
+        caller: &AgentId,
+        name: &str,
+        place: Option<&TeamPlace>,
+    ) -> Result<Team> {
+        let mine = TeamPlace {
+            agent_id: Some(caller.clone()),
+            team_id: None,
+        };
+        self.create_team_as(Some(caller), name, place.unwrap_or(&mine))
+    }
+
+    fn create_team_as(&self, by: Option<&AgentId>, name: &str, place: &TeamPlace) -> Result<Team> {
         let name = check_name(name)?;
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(caller) = by {
+            reach(&tx, caller)?.check_place(place)?;
+        }
+        let actor = actor_of(by);
         let (agent, team) = resolve_place(&tx, place)?;
         check_sibling(
             &load_teams(&tx)?,
@@ -501,7 +664,7 @@ impl CompanyDb {
         )?;
         insert_activity(
             &tx,
-            &Actor::User,
+            &actor,
             "team.created",
             "team",
             id.as_str(),
@@ -521,9 +684,43 @@ impl CompanyDb {
         name: Option<&str>,
         place: Option<&TeamPlace>,
     ) -> Result<TeamsChanged> {
+        self.update_team_as(None, id, name, place)
+    }
+
+    /// `team_update` (`plan/23` §3): a team below the caller, renamed or moved to a place in
+    /// its reach.
+    pub fn update_team_by(
+        &self,
+        caller: &AgentId,
+        id: &TeamId,
+        name: Option<&str>,
+        place: Option<&TeamPlace>,
+    ) -> Result<TeamsChanged> {
+        self.update_team_as(Some(caller), id, name, place)
+    }
+
+    fn update_team_as(
+        &self,
+        by: Option<&AgentId>,
+        id: &TeamId,
+        name: Option<&str>,
+        place: Option<&TeamPlace>,
+    ) -> Result<TeamsChanged> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(caller) = by {
+            let reach = reach(&tx, caller)?;
+            if !reach.has_team(id) {
+                return Err(invalid(format!(
+                    "{id} is not a team below you. {}",
+                    reach.team_words()
+                )));
+            }
+            if let Some(place) = place {
+                reach.check_place(place)?;
+            }
+        }
         let before = read_team(&tx, id)?;
         let teams = load_teams(&tx)?;
         let name = match name {
@@ -578,7 +775,7 @@ impl CompanyDb {
         )?;
         insert_activity(
             &tx,
-            &Actor::User,
+            &actor_of(by),
             "team.updated",
             "team",
             id.as_str(),
@@ -593,15 +790,34 @@ impl CompanyDb {
             teams: Vec::new(),
             agents,
             tasks,
+            deleted: None,
         })
     }
 
     /// Deletes a team: its members leave it and keep their managers, its sub-teams move to its
     /// place.
     pub fn delete_team(&self, id: &TeamId) -> Result<TeamsChanged> {
+        self.delete_team_as(None, id)
+    }
+
+    /// `team_delete` (`plan/23` §3): a team below the caller, by the owner's rules.
+    pub fn delete_team_by(&self, caller: &AgentId, id: &TeamId) -> Result<TeamsChanged> {
+        self.delete_team_as(Some(caller), id)
+    }
+
+    fn delete_team_as(&self, by: Option<&AgentId>, id: &TeamId) -> Result<TeamsChanged> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(caller) = by {
+            let reach = reach(&tx, caller)?;
+            if !reach.has_team(id) {
+                return Err(invalid(format!(
+                    "{id} is not a team below you. {}",
+                    reach.team_words()
+                )));
+            }
+        }
         let team = read_team(&tx, id)?;
         let members: Vec<AgentId> = {
             let mut statement =
@@ -645,6 +861,13 @@ impl CompanyDb {
             params![id.as_str(), now],
         )?;
         // Its budget goes with it (`plan/22` §6), and the budget's incidents with that.
+        let budget = tx
+            .query_row(
+                "SELECT id FROM budgets WHERE scope = 'team' AND team_id = ?1",
+                [id.as_str()],
+                |row| get_id(row, "id"),
+            )
+            .optional()?;
         tx.execute(
             "DELETE FROM budgets WHERE scope = 'team' AND team_id = ?1",
             [id.as_str()],
@@ -652,7 +875,7 @@ impl CompanyDb {
         tx.execute("DELETE FROM teams WHERE id = ?1", [id.as_str()])?;
         insert_activity(
             &tx,
-            &Actor::User,
+            &actor_of(by),
             "team.deleted",
             "team",
             id.as_str(),
@@ -673,6 +896,7 @@ impl CompanyDb {
             teams,
             agents,
             tasks,
+            deleted: Some((team, budget)),
         })
     }
 
@@ -705,9 +929,9 @@ impl CompanyDb {
         ))
     }
 
-    /// `move_to_team` (`plan/22` §3): `caller` moves `agent_id` between the teams it is the
-    /// agent above of, or out of them (`None`). Returns every agent that changed (the moved one
-    /// first) and every task whose ask was spent. Wakes nobody.
+    /// `move_to_team` (`plan/23` §3): `caller` moves an agent below it into a team below it, or
+    /// out of its team (`None`). Returns every agent that changed (the moved one first) and every
+    /// task whose ask was spent. Wakes nobody.
     pub fn move_agent_by(
         &self,
         caller: &AgentId,
@@ -720,39 +944,23 @@ impl CompanyDb {
         if agent_id == caller {
             return Err(invalid("You cannot move yourself."));
         }
-        let led = teams_led_by(&load_teams(&tx)?, caller);
-        let names = || {
-            if led.is_empty() {
-                "No team sits under you.".to_owned()
-            } else {
-                let list: Vec<String> = led
-                    .iter()
-                    .map(|t| format!("{} ({})", t.name, t.id))
-                    .collect();
-                format!("The teams under you: {}.", list.join(", "))
-            }
-        };
-        let agent = read_agent(&tx, agent_id)
-            .ok()
-            .filter(|a| a.deleted_at.is_none() && a.archived_at.is_none())
-            .ok_or_else(|| invalid(format!("There is no agent {agent_id} in your teams.")))?;
-        if !agent
-            .team_id
-            .as_ref()
-            .is_some_and(|t| led.iter().any(|l| &l.id == t))
-        {
+        let reach = reach(&tx, caller)?;
+        if !reach.has_agent(agent_id) {
+            let name = read_agent(&tx, agent_id)
+                .ok()
+                .filter(|a| a.deleted_at.is_none())
+                .map_or_else(|| agent_id.to_string(), |a| a.name);
             return Err(invalid(format!(
-                "{} is not in a team under you. {}",
-                agent.name,
-                names()
+                "{name} is not below you. {}",
+                reach.agent_words()
             )));
         }
         if let Some(team) = team
-            && !led.iter().any(|l| &l.id == team)
+            && !reach.has_team(team)
         {
             return Err(invalid(format!(
-                "{team} is not a team under you. {}",
-                names()
+                "{team} is not a team below you. {}",
+                reach.team_words()
             )));
         }
         set_team(&tx, &Actor::Agent(caller.clone()), agent_id, team, now)?;
@@ -764,6 +972,10 @@ impl CompanyDb {
             ..TeamsChanged::default()
         })
     }
+}
+
+fn actor_of(by: Option<&AgentId>) -> Actor {
+    by.map_or(Actor::User, |id| Actor::Agent(id.clone()))
 }
 
 /// Puts the agent in `team` (or out of any) and records it. Checked by [`settle`] afterwards.
@@ -1134,46 +1346,115 @@ mod tests {
         assert_eq!(boss_of(&db, &dee), None);
     }
 
-    #[test]
-    fn the_agent_above_moves_only_its_own_people_between_its_own_teams() {
-        let (_dir, db) = company_db();
-        let o = org(&db);
+    /// Three layers: Cora above Developers (Frontend inside), Fay in Frontend above Tools, Tim
+    /// in Tools above Lab. Dee reports to Tim with no team.
+    struct Deep {
+        o: Org,
+        fay: AgentId,
+        tim: AgentId,
+        dee: AgentId,
+        tools: TeamId,
+        lab: TeamId,
+    }
+
+    fn deep(db: &CompanyDb) -> Deep {
+        let o = org(db);
         let fay = db.create_agent(new_agent("Fay", None)).unwrap().id;
-        let dee = db.create_agent(new_agent("Dee", None)).unwrap().id;
-        join(&db, &fay, Some(&o.frontend)).unwrap();
-        join(&db, &dee, Some(&o.design)).unwrap();
-        // Fay leads a team of her own; its people are hers, not Cora's.
+        join(db, &fay, Some(&o.frontend)).unwrap();
         let tools = db.create_team("Tools", &place_agent(&fay)).unwrap().id;
         let tim = db.create_agent(new_agent("Tim", None)).unwrap().id;
-        join(&db, &tim, Some(&tools)).unwrap();
+        join(db, &tim, Some(&tools)).unwrap();
+        let lab = db.create_team("Lab", &place_agent(&tim)).unwrap().id;
+        let dee = db.create_agent(new_agent("Dee", Some(&tim))).unwrap().id;
+        Deep {
+            o,
+            fay,
+            tim,
+            dee,
+            tools,
+            lab,
+        }
+    }
 
-        let led: Vec<_> = db
-            .teams_led_by(&o.cora)
+    fn names(agents: Vec<Agent>) -> Vec<String> {
+        let mut names: Vec<_> = agents.into_iter().map(|a| a.name).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn below_reaches_every_layer_and_never_the_agent_itself() {
+        let (_dir, db) = company_db();
+        let d = deep(&db);
+        assert_eq!(
+            names(db.agents_below(&d.o.cora).unwrap()),
+            ["Dee", "Fay", "Tim"]
+        );
+        assert_eq!(names(db.agents_below(&d.fay).unwrap()), ["Dee", "Tim"]);
+        assert_eq!(
+            names(db.agents_below(&d.dee).unwrap()),
+            Vec::<String>::new()
+        );
+        let teams: Vec<_> = db
+            .teams_below(&d.o.cora)
             .unwrap()
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(led, ["Design", "Developers", "Frontend", "Backend"]);
-
-        let moved = db.move_agent_by(&o.cora, &fay, Some(&o.backend)).unwrap();
-        assert_eq!(moved.agents[0].team_id.as_ref(), Some(&o.backend));
-        db.move_agent_by(&o.cora, &dee, None).unwrap();
-        let dee_now = db.get_agent(&dee).unwrap();
         assert_eq!(
-            (dee_now.team_id, dee_now.reports_to.as_ref()),
-            (None, Some(&o.cora))
+            teams,
+            [
+                "Design",
+                "Developers",
+                "Frontend",
+                "Backend",
+                "Tools",
+                "Lab"
+            ]
         );
+        let teams: Vec<_> = db
+            .teams_below(&d.fay)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(teams, ["Tools", "Lab"]);
 
-        invalid_words(db.move_agent_by(&o.cora, &o.cora, None));
-        // Dee is no longer in a team under Cora; Tim is in Fay's team.
-        invalid_words(db.move_agent_by(&o.cora, &dee, Some(&o.design)));
-        invalid_words(db.move_agent_by(&o.cora, &tim, Some(&o.design)));
-        // Not into a team that is not Cora's.
-        let words = invalid_words(db.move_agent_by(&o.cora, &fay, Some(&tools)));
-        assert!(words.contains("The teams under you: Design ("), "{words}");
-        invalid_words(db.move_agent_by(&fay, &tim, Some(&o.design)));
-        // Fay may move Tim out of her own team.
-        db.move_agent_by(&fay, &tim, None).unwrap();
+        // An archived agent is below nobody, and what was below it moves up to its place.
+        db.archive_agent(&d.dee).unwrap();
+        assert_eq!(names(db.agents_below(&d.o.cora).unwrap()), ["Fay", "Tim"]);
+
+        // A loop through teams is refused and changes nothing: Tools cannot sit under Tim.
+        invalid_words(db.update_team(&d.tools, None, Some(&place_agent(&d.tim))));
+        assert_eq!(names(db.agents_below(&d.fay).unwrap()), ["Tim"]);
+    }
+
+    #[test]
+    fn a_manager_moves_anyone_below_it_into_any_team_below_it() {
+        let (_dir, db) = company_db();
+        let d = deep(&db);
+        let o = &d.o;
+        // Three layers down: Tim, in Fay's Tools, into Cora's Backend.
+        let moved = db.move_agent_by(&o.cora, &d.tim, Some(&o.backend)).unwrap();
+        assert_eq!(moved.agents[0].team_id.as_ref(), Some(&o.backend));
+        assert_eq!(boss_of(&db, &d.tim).as_ref(), Some(&o.cora));
+        // Dee (no team, reports to Tim) into Fay's Tools.
+        db.move_agent_by(&o.cora, &d.dee, Some(&d.tools)).unwrap();
+        assert_eq!(boss_of(&db, &d.dee).as_ref(), Some(&d.fay));
+        // Out of a team: keeps the agent above it as its manager.
+        db.move_agent_by(&o.cora, &d.dee, None).unwrap();
+        assert_eq!(boss_of(&db, &d.dee).as_ref(), Some(&d.fay));
+
+        assert_eq!(
+            invalid_words(db.move_agent_by(&o.cora, &o.cora, None)),
+            "You cannot move yourself."
+        );
+        // One step outside: Fay cannot move Cora, nor into Cora's Design.
+        let words = invalid_words(db.move_agent_by(&d.fay, &o.cora, Some(&d.tools)));
+        assert!(words.starts_with("Cora is not below you."), "{words}");
+        assert!(words.contains("The agents below you: Dee ("), "{words}");
+        let words = invalid_words(db.move_agent_by(&d.fay, &d.dee, Some(&o.design)));
+        assert!(words.contains("The teams below you: Tools ("), "{words}");
 
         let logged = db.list_activity(100).unwrap();
         assert!(
@@ -1181,5 +1462,61 @@ mod tests {
                 |a| a.action == "agent.team_changed" && a.actor == Actor::Agent(o.cora.clone())
             )
         );
+    }
+
+    #[test]
+    fn a_manager_makes_renames_moves_and_deletes_the_teams_below_it() {
+        let (_dir, db) = company_db();
+        let d = deep(&db);
+        let o = &d.o;
+        // Under itself by default, under an agent below it, inside a team below it.
+        let ops = db.create_team_by(&d.fay, "Ops", None).unwrap();
+        assert_eq!(ops.parent_agent_id.as_ref(), Some(&d.fay));
+        let qa = db
+            .create_team_by(&o.cora, "QA", Some(&place_agent(&d.tim)))
+            .unwrap();
+        assert_eq!(qa.parent_agent_id.as_ref(), Some(&d.tim));
+        let inner = db
+            .create_team_by(&o.cora, "Inner", Some(&place_team(&d.lab)))
+            .unwrap();
+        // Never at the top, never outside its reach, and sibling names are checked.
+        let words = invalid_words(db.create_team_by(&d.fay, "Top", Some(&TeamPlace::default())));
+        assert!(words.contains("never at the top"), "{words}");
+        let words = invalid_words(db.create_team_by(&d.fay, "X", Some(&place_team(&o.design))));
+        assert!(words.contains("The teams below you: Tools ("), "{words}");
+        invalid_words(db.create_team_by(&d.fay, "X", Some(&place_agent(&o.cora))));
+        invalid_words(db.create_team_by(&d.fay, "ops", None));
+
+        // Rename and move, inside the reach only.
+        let changed = db
+            .update_team_by(
+                &o.cora,
+                &qa.id,
+                Some("Quality"),
+                Some(&place_team(&o.design)),
+            )
+            .unwrap();
+        assert_eq!(changed.team.unwrap().name, "Quality");
+        invalid_words(db.update_team_by(&d.fay, &qa.id, Some("Q"), None));
+        invalid_words(db.update_team_by(&d.fay, &ops.id, None, Some(&place_team(&o.design))));
+        db.update_team_by(&d.fay, &ops.id, Some("Operations"), None)
+            .unwrap();
+
+        // Delete: its teams move up, as for the owner.
+        invalid_words(db.delete_team_by(&d.fay, &o.design));
+        db.delete_team_by(&d.fay, &d.lab).unwrap();
+        assert_eq!(
+            db.get_team(&inner.id).unwrap().parent_agent_id.as_ref(),
+            Some(&d.tim)
+        );
+        let logged = db.list_activity(200).unwrap();
+        for action in ["team.created", "team.updated", "team.deleted"] {
+            assert!(
+                logged
+                    .iter()
+                    .any(|a| a.action == action && a.actor == Actor::Agent(d.fay.clone())),
+                "{action}"
+            );
+        }
     }
 }

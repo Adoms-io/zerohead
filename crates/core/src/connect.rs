@@ -58,7 +58,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// written with the memory tools only by the team's people and the agent above it.
 /// 23: the events `budget.updated` and `budget.deleted`, for a budget set, changed or removed
 /// in any scope (also a team's or an agent's budget removed with it).
-pub const API_LEVEL: u32 = 23;
+/// 24: managers (`plan/23`): the agents' tools `team_create`, `team_update`, `team_delete`,
+/// `agent_archive`, `agent_restore` and `delete_agent`, a wider `move_to_team`, approvals of kind
+/// `delete_agent` with `delete`, and `agent:<id>` as the actor on team and archive activity.
+pub const API_LEVEL: u32 = 24;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

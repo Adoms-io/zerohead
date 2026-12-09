@@ -17,7 +17,7 @@ mod usage;
 
 pub use company::{
     ApprovalRequest, Archived, BudgetPosition, CompanyDb, ComposioConnectorPatch, ConnectorPatch,
-    Deleted, ExternalRequest, HireDecision, HireLimits, NewAgent, NewComposioConnector,
+    Decided, Deleted, ExternalRequest, HireDecision, HireLimits, NewAgent, NewComposioConnector,
     NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewTask, RecordedProcess,
     RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, StoredConnector, TaskFilter,
     TaskPatch, TeamsChanged,

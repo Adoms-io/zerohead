@@ -20,6 +20,7 @@ import { useApi } from "../api/provider";
 import type { Actor } from "../api/types";
 import { ApprovalDecision } from "../components/ApprovalDecision";
 import { ExternalActionCard } from "../components/connectors/ExternalActionCard";
+import { DeleteCard } from "../components/DeleteCard";
 import { HireCard } from "../components/HireCard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
@@ -173,7 +174,7 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
           Asked {formatTimestamp(approval.created_at)}
         </p>
 
-        {approval.external || approval.hire ? null : (
+        {approval.external || approval.hire || approval.delete ? null : (
           <div className="border-t border-[var(--border)] pt-3">
             <h2 className="mb-1 text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
               Details written by the agent
@@ -189,6 +190,9 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
 
       {approval.external ? <ExternalActionCard approval={approval} /> : null}
       {approval.hire ? <HireCard hire={approval.hire} askedBy={agentName} /> : null}
+      {approval.delete ? (
+        <DeleteCard request={approval.delete} askedBy={agentName} why={approval.details} />
+      ) : null}
 
       {approval.status === "pending" ? (
         <ApprovalDecision

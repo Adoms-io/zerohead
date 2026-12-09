@@ -16,6 +16,16 @@ impl Engine {
     pub fn archive_agent(&self, company_id: &CompanyId, agent_id: &AgentId) -> Result<Agent> {
         let db = self.inner.store.company(company_id)?;
         let archived = db.archive_agent(agent_id)?;
+        Ok(self.announce_archived(company_id, &db, archived))
+    }
+
+    /// Announces everything archiving changed and returns the archived agent.
+    pub(crate) fn announce_archived(
+        &self,
+        company_id: &CompanyId,
+        db: &zerohead_store::CompanyDb,
+        archived: zerohead_store::Archived,
+    ) -> Agent {
         self.publish(
             company_id,
             Event::AgentUpdated {
@@ -25,7 +35,6 @@ impl Engine {
         for agent in archived.moved {
             self.publish(company_id, Event::AgentUpdated { agent });
         }
-        let moved_teams = !archived.teams.is_empty();
         for team in archived.teams {
             self.publish(company_id, Event::TeamUpdated { team });
         }
@@ -38,11 +47,11 @@ impl Engine {
         for approval in archived.approvals {
             self.publish(company_id, Event::ApprovalDecided { approval });
         }
-        self.announce_routines(company_id, &db, &archived.routines);
-        if moved_teams {
-            self.refresh_team_holds(company_id);
-        }
-        Ok(archived.agent)
+        self.announce_routines(company_id, db, &archived.routines);
+        // The agent left its team, so a team budget may count less now: work the holds out
+        // again, whether or not any team moved with it.
+        self.refresh_team_holds(company_id);
+        archived.agent
     }
 
     /// Takes the agent out of the archive, paused. Wakes nothing.
@@ -73,24 +82,29 @@ impl Engine {
         actor: &Actor,
     ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
-        // Its budget goes with it: said to every device too (API level 23).
-        let budget = db
-            .list_budgets()?
-            .into_iter()
-            .find(|b| b.agent_id.as_ref() == Some(agent_id));
+        let budget = agent_budget(&db, agent_id)?;
         let deleted = db.delete_agent_as(agent_id, actor)?;
-        if let Some(budget) = budget {
-            self.publish(
-                company_id,
-                Event::BudgetDeleted {
-                    budget_id: budget.id,
-                },
-            );
+        self.announce_deleted(company_id, &db, deleted, budget);
+        Ok(())
+    }
+
+    /// Announces a deletion and removes the agent's own folder. `budget` is the agent's budget
+    /// as it was before, which went with it.
+    pub(crate) fn announce_deleted(
+        &self,
+        company_id: &CompanyId,
+        db: &zerohead_store::CompanyDb,
+        deleted: zerohead_store::Deleted,
+        budget: Option<zerohead_core::BudgetId>,
+    ) {
+        // Its budget goes with it: said to every device too (API level 23).
+        if let Some(budget_id) = budget {
+            self.publish(company_id, Event::BudgetDeleted { budget_id });
         }
         // Its own memory (`plan/14`) is in that folder: forgotten first, then removed with it.
         self.forget_agent_memory(company_id, &deleted.agent.id);
         remove_agent_folder(&self.inner.store.company_dir(company_id), &deleted.agent.id);
-        self.announce_routines(company_id, &db, &deleted.routines);
+        self.announce_routines(company_id, db, &deleted.routines);
         for connector_id in deleted.grants {
             self.publish(
                 company_id,
@@ -106,7 +120,6 @@ impl Engine {
                 agent_id: deleted.agent.id,
             },
         );
-        Ok(())
     }
 
     /// Deletes every agent archived [`ARCHIVE_KEEP_MS`] or longer before `now`, in every
@@ -173,6 +186,18 @@ impl Engine {
             tracing::error!(%error, "could not refresh budget holds after a change of teams");
         }
     }
+}
+
+/// The id of the agent's own budget, if it has one.
+pub(crate) fn agent_budget(
+    db: &zerohead_store::CompanyDb,
+    agent_id: &AgentId,
+) -> Result<Option<zerohead_core::BudgetId>> {
+    Ok(db
+        .list_budgets()?
+        .into_iter()
+        .find(|b| b.agent_id.as_ref() == Some(agent_id))
+        .map(|b| b.id))
 }
 
 /// Removes `<company dir>/agents/<agent id>/`, the agent's own folder, and nothing else. A folder

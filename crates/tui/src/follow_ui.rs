@@ -346,6 +346,12 @@ fn render_approval(
         ));
         lines.push(text_line(external.arguments_summary.clone(), palette));
         lines.push(text_line(EXTERNAL_ONCE_ONLY, palette));
+    } else if let Some(gone) = &approval.delete {
+        lines.push(text_line(crate::actions::delete_words(gone), palette));
+        lines.push(text_line(
+            format!("Why: {}", approval.details.trim()),
+            palette,
+        ));
     } else if approval.details.trim().is_empty() {
         lines.push(muted_line("The agent gave no details.", palette));
     } else {

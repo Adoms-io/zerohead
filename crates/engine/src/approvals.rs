@@ -3,7 +3,7 @@
 
 use zerohead_core::{
     Actor, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus, CompanyId,
-    EXTERNAL_ACTION_KIND, Event, HIRE_AGENT_KIND, RunId, TaskId, enum_str,
+    DELETE_AGENT_KIND, EXTERNAL_ACTION_KIND, Event, HIRE_AGENT_KIND, RunId, TaskId, enum_str,
 };
 use zerohead_store::{ApprovalRequest, CompanyDb, ExternalRequest, HireDecision};
 
@@ -96,6 +96,12 @@ impl Engine {
             return Err(EngineError::Invalid(format!(
                 "the kind `{HIRE_AGENT_KIND}` is reserved for the tool hire_agent; use that tool \
                  to ask for a hire"
+            )));
+        }
+        if request.kind.eq_ignore_ascii_case(DELETE_AGENT_KIND) {
+            return Err(EngineError::Invalid(format!(
+                "the kind `{DELETE_AGENT_KIND}` is reserved for the tool delete_agent; use that \
+                 tool to ask for a deletion"
             )));
         }
         let db = self.inner.store.company(company_id)?;
@@ -222,14 +228,28 @@ impl Engine {
             }),
             _ => None,
         };
-        let (approval, hired) = db.decide_approval(
+        // The agent a delete would remove may have a budget, which goes with it.
+        let budget = match &pending.delete {
+            Some(request) if decision == ApprovalDecision::Approved => {
+                crate::archive::agent_budget(&db, &request.agent_id)?
+            }
+            _ => None,
+        };
+        let decided = db.decide_approval(
             id,
             decision,
             reason,
             &Actor::User.to_string(),
             rules.as_ref(),
         )?;
-        if let Some((agent, task)) = hired {
+        let approval = decided.approval;
+        if let Some((archived, deleted)) = decided.deleted {
+            if let Some(archived) = archived {
+                self.announce_archived(company_id, &db, archived);
+            }
+            self.announce_deleted(company_id, &db, deleted, budget);
+        }
+        if let Some((agent, task)) = decided.hired {
             self.publish(company_id, Event::AgentCreated { agent });
             self.publish(company_id, Event::TaskCreated { task });
         }
@@ -390,6 +410,7 @@ mod tests {
             reason: Some("Too expensive.".into()),
             external: None,
             hire: None,
+            delete: None,
             created_at: 0,
             updated_at: 0,
         };

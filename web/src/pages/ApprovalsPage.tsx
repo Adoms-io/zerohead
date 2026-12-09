@@ -15,7 +15,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
 import { findApprovalDecisionPath } from "../lib/approvals";
 import { capOutsideText } from "../lib/connectors";
-import { hireSummary } from "../lib/hiring";
+import { deleteSummary, hireSummary } from "../lib/hiring";
 import { memoryPageHref } from "../lib/memory";
 
 function agentName(agents: Map<AgentId, Agent>, id: AgentId): string {
@@ -150,6 +150,10 @@ export function ApprovalsPage() {
                   ) : approval.hire ? (
                     <p data-testid="hire-line" className="text-xs break-words text-[var(--text-secondary)]">
                       {hireSummary(approval.hire)}
+                    </p>
+                  ) : approval.delete ? (
+                    <p data-testid="delete-line" className="text-xs break-words text-[var(--text-secondary)]">
+                      {deleteSummary(approval.delete)}
                     </p>
                   ) : null}
                   <div className="text-xs">

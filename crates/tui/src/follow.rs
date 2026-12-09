@@ -886,6 +886,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 1,
             updated_at: 1,
         });
@@ -964,6 +965,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 1,
             updated_at: 1,
         });
@@ -1003,6 +1005,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 1,
             updated_at: 1,
         });

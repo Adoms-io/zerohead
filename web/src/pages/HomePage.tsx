@@ -49,7 +49,7 @@ import { utcMonthStart } from "../lib/governance";
 import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
-import { hireSummary } from "../lib/hiring";
+import { deleteSummary, hireSummary } from "../lib/hiring";
 import { holdSentence } from "../lib/updates";
 import { errorWords, latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
@@ -212,6 +212,8 @@ export function HomePage() {
           ? `Calls ${approval.external.tool} on ${approval.external.connector_name}. `
           : approval.hire
             ? `${hireSummary(approval.hire)} `
+            : approval.delete
+            ? `${deleteSummary(approval.delete)} `
             : task
             ? `${taskLabel(task)}. `
             : "";

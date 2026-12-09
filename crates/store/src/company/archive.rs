@@ -10,7 +10,7 @@ use zerohead_core::{
 use super::approvals::approval_from_row;
 use super::routines::pause_agent_routines;
 use super::tasks::{get_task, insert_activity};
-use super::teams::{move_teams_up_from, settle};
+use super::teams::{Reach, move_teams_up_from, reach, settle};
 use super::{CompanyDb, agent_from_row};
 use crate::{Result, StoreError};
 
@@ -118,329 +118,447 @@ impl CompanyDb {
     /// its manager, its pending wakeups are dropped and its pending approvals retired. Refused
     /// while a run of it is queued or running; nothing changes then.
     pub fn archive_agent(&self, id: &AgentId) -> Result<Archived> {
-        let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent = read_kept_agent(&tx, id)?;
-        let name = agent.name.clone();
-        if agent.archived_at.is_some() {
-            return Err(StoreError::Conflict(format!("{name} is already archived.")));
+        let archived = archive_in(&tx, id, &Actor::User, None, now_ms())?;
+        tx.commit()?;
+        Ok(archived)
+    }
+
+    /// `agent_archive` (`plan/23` §3): `caller` archives an agent below it, with its reason in
+    /// the activity log. Refused, changing nothing, for itself or anyone outside its reach.
+    pub fn archive_agent_by(
+        &self,
+        caller: &AgentId,
+        id: &AgentId,
+        reason: &str,
+    ) -> Result<Archived> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if id == caller {
+            return Err(StoreError::Invalid("You cannot archive yourself.".into()));
         }
-        let running: bool = tx.query_row(
+        let reach = reach(&tx, caller)?;
+        if !reach.has_agent(id) {
+            return Err(StoreError::Invalid(format!(
+                "{} is not below you. {}",
+                name_or_id(&tx, id),
+                reach.agent_words()
+            )));
+        }
+        let archived = archive_in(
+            &tx,
+            id,
+            &Actor::Agent(caller.clone()),
+            Some(reason),
+            now_ms(),
+        )?;
+        tx.commit()?;
+        Ok(archived)
+    }
+}
+
+/// An agent's name when it exists and is not deleted, else its id: refusals say the same
+/// whether or not it exists.
+pub(super) fn name_or_id(tx: &Transaction<'_>, id: &AgentId) -> String {
+    read_agent(tx, id)
+        .ok()
+        .filter(|a| a.deleted_at.is_none())
+        .map_or_else(|| id.to_string(), |a| a.name)
+}
+
+/// Archives the agent inside `tx` (see [`CompanyDb::archive_agent`]). `reason` is recorded with
+/// it when given.
+pub(super) fn archive_in(
+    tx: &Transaction<'_>,
+    id: &AgentId,
+    actor: &Actor,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<Archived> {
+    let agent = read_kept_agent(tx, id)?;
+    let name = agent.name.clone();
+    if agent.archived_at.is_some() {
+        return Err(StoreError::Conflict(format!("{name} is already archived.")));
+    }
+    let running: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM runs WHERE agent_id = ?1 AND status IN ('queued', 'running'))",
             [id.as_str()],
             |row| row.get(0),
         )?;
-        if running {
-            return Err(StoreError::Conflict(format!(
-                "{name} is working. Cancel its run or wait for it to end, then archive it."
-            )));
-        }
-        let because = format!("{name} was archived.");
-        tx.execute(
-            "UPDATE agents SET archived_at = ?2, updated_at = ?2 WHERE id = ?1",
-            params![id.as_str(), now],
+    if running {
+        return Err(StoreError::Conflict(format!(
+            "{name} is working. Cancel its run or wait for it to end, then archive it."
+        )));
+    }
+    let because = format!("{name} was archived.");
+    tx.execute(
+        "UPDATE agents SET archived_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![id.as_str(), now],
+    )?;
+
+    // Its pending wakeups: dropped, each said in the activity log.
+    let wakeups: Vec<(String, Option<String>)> = {
+        let mut statement = tx.prepare(
+            "SELECT id, task_id FROM wakeups WHERE agent_id = ?1 AND status = 'pending'",
         )?;
-
-        // Its pending wakeups: dropped, each said in the activity log.
-        let wakeups: Vec<(String, Option<String>)> = {
-            let mut statement = tx.prepare(
-                "SELECT id, task_id FROM wakeups WHERE agent_id = ?1 AND status = 'pending'",
-            )?;
-            let rows = statement.query_map([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for (wakeup, task_id) in &wakeups {
-            tx.execute(
-                "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
-                params![wakeup, now],
-            )?;
-            insert_activity(
-                &tx,
-                &Actor::System,
-                "wakeup.dropped",
-                "agent",
-                id.as_str(),
-                json!({"reason": because, "task_id": task_id, "wakeup_id": WakeupId::from(wakeup.clone())}),
-                now,
-            )?;
-        }
-
-        // Its pending approvals: retired as rejected by zerohead, which wakes nobody. A task
-        // one of them blocked goes back to `todo`, as a decision would have put it.
-        let pending: Vec<Approval> = {
-            let mut statement = tx.prepare(
-                "SELECT * FROM approvals WHERE agent_id = ?1 AND status = 'pending' ORDER BY id",
-            )?;
-            let rows = statement.query_map([id.as_str()], approval_from_row)?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut unblocked: Vec<TaskId> = Vec::new();
-        for approval in &pending {
-            tx.execute(
-                "UPDATE approvals SET status = 'rejected', decided_by = ?2, decided_at = ?3,
-                     reason = ?4, updated_at = ?3
-                 WHERE id = ?1 AND status = 'pending'",
-                params![
-                    approval.id.as_str(),
-                    Actor::System.to_string(),
-                    now,
-                    because
-                ],
-            )?;
-            if approval.blocked_task
-                && let Some(task_id) = &approval.task_id
-            {
-                let changed = tx.execute(
-                    "UPDATE tasks SET status = 'todo',
-                         status_version = status_version + 1, updated_at = ?2
-                     WHERE id = ?1 AND status = 'blocked'",
-                    params![task_id.as_str(), now],
-                )?;
-                if changed > 0 && !unblocked.contains(task_id) {
-                    unblocked.push(task_id.clone());
-                }
-            }
-            insert_activity(
-                &tx,
-                &Actor::System,
-                "approval.decided",
-                "approval",
-                approval.id.as_str(),
-                json!({
-                    "decision": "rejected",
-                    "reason": because,
-                    "agent_id": approval.agent_id,
-                    "task_id": approval.task_id,
-                }),
-                now,
-            )?;
-        }
-        let mut approvals = Vec::with_capacity(pending.len());
-        for approval in pending {
-            approvals.push(tx.query_row(
-                "SELECT * FROM approvals WHERE id = ?1",
-                [approval.id.as_str()],
-                approval_from_row,
-            )?);
-        }
-
-        // Its open tasks: unassigned, each with a `system` comment (which wakes nobody).
-        let open: Vec<String> = {
-            let mut statement = tx.prepare(
-                "SELECT id FROM tasks
-                 WHERE assignee_agent_id = ?1 AND status NOT IN ('done', 'cancelled')
-                 ORDER BY number",
-            )?;
-            let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut tasks = Vec::with_capacity(open.len());
-        let mut comments = Vec::with_capacity(open.len());
-        for task_id in open {
-            let task_id = TaskId::from(task_id);
-            tx.execute(
-                "UPDATE tasks SET assignee_agent_id = NULL, updated_at = ?2 WHERE id = ?1",
-                params![task_id.as_str(), now],
-            )?;
-            let comment = TaskComment {
-                id: zerohead_core::CommentId::new(),
-                task_id: task_id.clone(),
-                author: Actor::System,
-                body: format!("Unassigned: {because}"),
-                created_at: now,
-            };
-            tx.execute(
-                "INSERT INTO task_comments (id, task_id, author, body, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    comment.id.as_str(),
-                    task_id.as_str(),
-                    comment.author.to_string(),
-                    comment.body,
-                    now
-                ],
-            )?;
-            tasks.push(get_task(&tx, &task_id)?);
-            comments.push(comment);
-        }
-        // A task a retired approval unblocked that is not one of the above (given to another
-        // agent, or to no one, since the approval was asked): it changed too, so it is said.
-        for task_id in unblocked {
-            if !tasks.iter().any(|t| t.id == task_id) {
-                tasks.push(get_task(&tx, &task_id)?);
-            }
-        }
-
-        // Its reports: now under its manager, or at the top.
-        let reports: Vec<String> = {
-            let mut statement = tx.prepare(
-                "SELECT id FROM agents WHERE reports_to = ?1 AND deleted_at IS NULL ORDER BY id",
-            )?;
-            let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut moved = Vec::with_capacity(reports.len());
-        for report in reports {
-            let report = AgentId::from(report);
-            tx.execute(
-                "UPDATE agents SET reports_to = ?2, updated_at = ?3 WHERE id = ?1",
-                params![
-                    report.as_str(),
-                    agent.reports_to.as_ref().map(AgentId::as_str),
-                    now
-                ],
-            )?;
-            moved.push(read_agent(&tx, &report)?);
-        }
-        // Its teams: now in its place, and their people's managers worked out again.
-        let teams = move_teams_up_from(&tx, &agent, now)?;
-        let settled = settle(&tx, now, &[])?;
-        for changed in settled.agents {
-            match moved.iter_mut().find(|m| m.id == changed.id) {
-                Some(slot) => *slot = changed,
-                None => moved.push(changed),
-            }
-        }
-
-        let routines = pause_agent_routines(&tx, id, &because, now)?;
+        let rows = statement.query_map([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (wakeup, task_id) in &wakeups {
+        tx.execute(
+            "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            params![wakeup, now],
+        )?;
         insert_activity(
-            &tx,
-            &Actor::User,
-            "agent.archived",
+            tx,
+            &Actor::System,
+            "wakeup.dropped",
             "agent",
             id.as_str(),
+            json!({"reason": because, "task_id": task_id, "wakeup_id": WakeupId::from(wakeup.clone())}),
+            now,
+        )?;
+    }
+
+    // Its pending approvals: retired as rejected by zerohead, which wakes nobody. A task
+    // one of them blocked goes back to `todo`, as a decision would have put it.
+    let pending: Vec<Approval> = {
+        let mut statement = tx.prepare(
+            "SELECT * FROM approvals WHERE agent_id = ?1 AND status = 'pending' ORDER BY id",
+        )?;
+        let rows = statement.query_map([id.as_str()], approval_from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut unblocked: Vec<TaskId> = Vec::new();
+    for approval in &pending {
+        tx.execute(
+            "UPDATE approvals SET status = 'rejected', decided_by = ?2, decided_at = ?3,
+                     reason = ?4, updated_at = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+            params![
+                approval.id.as_str(),
+                Actor::System.to_string(),
+                now,
+                because
+            ],
+        )?;
+        if approval.blocked_task
+            && let Some(task_id) = &approval.task_id
+        {
+            let changed = tx.execute(
+                "UPDATE tasks SET status = 'todo',
+                         status_version = status_version + 1, updated_at = ?2
+                     WHERE id = ?1 AND status = 'blocked'",
+                params![task_id.as_str(), now],
+            )?;
+            if changed > 0 && !unblocked.contains(task_id) {
+                unblocked.push(task_id.clone());
+            }
+        }
+        insert_activity(
+            tx,
+            &Actor::System,
+            "approval.decided",
+            "approval",
+            approval.id.as_str(),
             json!({
-                "name": name,
-                "tasks": tasks.iter().map(|task| &task.id).collect::<Vec<_>>(),
-                "moved": moved.iter().map(|agent| &agent.id).collect::<Vec<_>>(),
-                "wakeups": wakeups.len(),
-                "approvals": approvals.iter().map(|approval| &approval.id).collect::<Vec<_>>(),
+                "decision": "rejected",
+                "reason": because,
+                "agent_id": approval.agent_id,
+                "task_id": approval.task_id,
             }),
             now,
         )?;
-        // A team's task asked of it: the ask is spent, so the owner is asked (`plan/22`).
-        for task in settled.tasks {
-            if !tasks.iter().any(|t| t.id == task.id) {
-                tasks.push(task);
-            }
-        }
-        let agent = read_agent(&tx, id)?;
-        tx.commit()?;
-        Ok(Archived {
-            agent,
-            tasks,
-            comments,
-            moved,
-            approvals,
-            routines,
-            teams,
-        })
+    }
+    let mut approvals = Vec::with_capacity(pending.len());
+    for approval in pending {
+        approvals.push(tx.query_row(
+            "SELECT * FROM approvals WHERE id = ?1",
+            [approval.id.as_str()],
+            approval_from_row,
+        )?);
     }
 
+    // Its open tasks: unassigned, each with a `system` comment (which wakes nobody).
+    let open: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT id FROM tasks
+                 WHERE assignee_agent_id = ?1 AND status NOT IN ('done', 'cancelled')
+                 ORDER BY number",
+        )?;
+        let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut tasks = Vec::with_capacity(open.len());
+    let mut comments = Vec::with_capacity(open.len());
+    for task_id in open {
+        let task_id = TaskId::from(task_id);
+        tx.execute(
+            "UPDATE tasks SET assignee_agent_id = NULL, updated_at = ?2 WHERE id = ?1",
+            params![task_id.as_str(), now],
+        )?;
+        let comment = TaskComment {
+            id: zerohead_core::CommentId::new(),
+            task_id: task_id.clone(),
+            author: Actor::System,
+            body: format!("Unassigned: {because}"),
+            created_at: now,
+        };
+        tx.execute(
+            "INSERT INTO task_comments (id, task_id, author, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                comment.id.as_str(),
+                task_id.as_str(),
+                comment.author.to_string(),
+                comment.body,
+                now
+            ],
+        )?;
+        tasks.push(get_task(tx, &task_id)?);
+        comments.push(comment);
+    }
+    // A task a retired approval unblocked that is not one of the above (given to another
+    // agent, or to no one, since the approval was asked): it changed too, so it is said.
+    for task_id in unblocked {
+        if !tasks.iter().any(|t| t.id == task_id) {
+            tasks.push(get_task(tx, &task_id)?);
+        }
+    }
+
+    // Its reports: now under its manager, or at the top.
+    let reports: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT id FROM agents WHERE reports_to = ?1 AND deleted_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut moved = Vec::with_capacity(reports.len());
+    for report in reports {
+        let report = AgentId::from(report);
+        tx.execute(
+            "UPDATE agents SET reports_to = ?2, updated_at = ?3 WHERE id = ?1",
+            params![
+                report.as_str(),
+                agent.reports_to.as_ref().map(AgentId::as_str),
+                now
+            ],
+        )?;
+        moved.push(read_agent(tx, &report)?);
+    }
+    // Its teams: now in its place, and their people's managers worked out again.
+    let teams = move_teams_up_from(tx, &agent, now)?;
+    let settled = settle(tx, now, &[])?;
+    for changed in settled.agents {
+        match moved.iter_mut().find(|m| m.id == changed.id) {
+            Some(slot) => *slot = changed,
+            None => moved.push(changed),
+        }
+    }
+
+    let routines = pause_agent_routines(tx, id, &because, now)?;
+    insert_activity(
+        tx,
+        actor,
+        "agent.archived",
+        "agent",
+        id.as_str(),
+        json!({
+            "name": name,
+            "reason": reason,
+            "tasks": tasks.iter().map(|task| &task.id).collect::<Vec<_>>(),
+            "moved": moved.iter().map(|agent| &agent.id).collect::<Vec<_>>(),
+            "wakeups": wakeups.len(),
+            "approvals": approvals.iter().map(|approval| &approval.id).collect::<Vec<_>>(),
+        }),
+        now,
+    )?;
+    // A team's task asked of it: the ask is spent, so the owner is asked (`plan/22`).
+    for task in settled.tasks {
+        if !tasks.iter().any(|t| t.id == task.id) {
+            tasks.push(task);
+        }
+    }
+    let agent = read_agent(tx, id)?;
+    Ok(Archived {
+        agent,
+        tasks,
+        comments,
+        moved,
+        approvals,
+        routines,
+        teams,
+    })
+}
+
+impl CompanyDb {
     /// Takes the agent out of the archive, paused. Its tasks and reports are not given back, and
     /// nothing is woken. It keeps its manager only when that manager is active or paused and does
     /// not work on its own (`plan/14`: nobody reports to one that does).
     pub fn restore_agent(&self, id: &AgentId) -> Result<Agent> {
-        let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent = read_kept_agent(&tx, id)?;
-        if agent.archived_at.is_none() {
-            return Err(StoreError::Conflict(format!(
-                "{} is not archived.",
-                agent.name
+        let agent = restore_in(&tx, id, &Actor::User, now_ms())?;
+        tx.commit()?;
+        Ok(agent)
+    }
+
+    /// `agent_restore` (`plan/23` §3): `caller` restores an archived agent whose kept manager is
+    /// the caller or an agent below it. It comes back paused; nothing is woken.
+    pub fn restore_agent_by(&self, caller: &AgentId, id: &AgentId) -> Result<Agent> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reach = reach(&tx, caller)?;
+        let target = read_agent(&tx, id).ok().filter(|a| a.archived_at.is_some());
+        if !target.as_ref().is_some_and(|a| reach.covers(a)) {
+            let archived: Vec<String> = archived_in_reach(&tx, &reach)?
+                .iter()
+                .map(|a| format!("{} ({})", a.name, a.id))
+                .collect();
+            let can = if archived.is_empty() {
+                "No archived agent reported to you or to an agent below you.".to_owned()
+            } else {
+                format!(
+                    "The archived agents you can restore: {}.",
+                    archived.join(", ")
+                )
+            };
+            return Err(StoreError::Invalid(format!(
+                "{} is not an archived agent of yours. {can}",
+                name_or_id(&tx, id)
             )));
         }
-        tx.execute(
-            "UPDATE agents SET archived_at = NULL, status = 'paused', updated_at = ?2,
+        let agent = restore_in(&tx, id, &Actor::Agent(caller.clone()), now_ms())?;
+        tx.commit()?;
+        Ok(agent)
+    }
+}
+
+/// Archived agents (not deleted) the caller may restore or ask to delete.
+fn archived_in_reach(tx: &Transaction<'_>, reach: &Reach) -> Result<Vec<Agent>> {
+    let mut statement = tx.prepare(
+        "SELECT * FROM agents WHERE archived_at IS NOT NULL AND deleted_at IS NULL
+         ORDER BY archived_at, id",
+    )?;
+    let agents = statement.query_map([], agent_from_row)?;
+    let agents: Vec<Agent> = agents.collect::<rusqlite::Result<_>>()?;
+    Ok(agents.into_iter().filter(|a| reach.covers(a)).collect())
+}
+
+/// Restores the agent inside `tx` (see [`CompanyDb::restore_agent`]).
+pub(super) fn restore_in(
+    tx: &Transaction<'_>,
+    id: &AgentId,
+    actor: &Actor,
+    now: i64,
+) -> Result<Agent> {
+    let agent = read_kept_agent(tx, id)?;
+    if agent.archived_at.is_none() {
+        return Err(StoreError::Conflict(format!(
+            "{} is not archived.",
+            agent.name
+        )));
+    }
+    tx.execute(
+        "UPDATE agents SET archived_at = NULL, status = 'paused', updated_at = ?2,
                  reports_to = (SELECT boss.id FROM agents AS boss
                                WHERE boss.id = agents.reports_to
                                  AND boss.archived_at IS NULL AND boss.deleted_at IS NULL
                                  AND boss.independent = 0)
              WHERE id = ?1",
-            params![id.as_str(), now],
-        )?;
-        insert_activity(
-            &tx,
-            &Actor::User,
-            "agent.restored",
-            "agent",
-            id.as_str(),
-            json!({"name": agent.name}),
-            now,
-        )?;
-        let agent = read_agent(&tx, id)?;
-        tx.commit()?;
-        Ok(agent)
-    }
+        params![id.as_str(), now],
+    )?;
+    insert_activity(
+        tx,
+        actor,
+        "agent.restored",
+        "agent",
+        id.as_str(),
+        json!({"name": agent.name}),
+        now,
+    )?;
+    read_agent(tx, id)
+}
 
+impl CompanyDb {
     /// Deletes an archived agent for good: its settings (secrets included), instructions,
     /// heartbeat, connector grants and agent budget go. The row stays, with its name, so past
     /// runs, costs and activity keep their agent. `actor` is the owner, or zerohead for the
     /// 30-day sweep. Removing the agent's own folder is the caller's.
     pub fn delete_agent_as(&self, id: &AgentId, actor: &Actor) -> Result<Deleted> {
-        let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent = read_kept_agent(&tx, id)?;
-        if agent.archived_at.is_none() {
-            return Err(StoreError::Conflict(format!(
-                "Archive {} first.",
-                agent.name
-            )));
-        }
-        tx.execute(
-            "UPDATE agents SET deleted_at = ?2, updated_at = ?2, instructions = '',
-                 instructions_author = NULL, instructions_updated_at = NULL,
-                 adapter_config = '{}', heartbeat_interval_s = NULL, holds = '[]',
-                 budget_blocked = 0, hold_reason = NULL
-             WHERE id = ?1",
-            params![id.as_str(), now],
-        )?;
-        let grants: Vec<String> = {
-            let mut statement = tx.prepare(
-                "SELECT connector_id FROM connector_grants WHERE agent_id = ?1 ORDER BY connector_id",
-            )?;
-            let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        tx.execute(
-            "DELETE FROM connector_grants WHERE agent_id = ?1",
-            [id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM budgets WHERE scope = 'agent' AND agent_id = ?1",
-            [id.as_str()],
-        )?;
-        tx.execute(
-            "UPDATE wakeups SET status = 'done', updated_at = ?2
-             WHERE agent_id = ?1 AND status = 'pending'",
-            params![id.as_str(), now],
-        )?;
-        let routines = pause_agent_routines(&tx, id, &format!("{} was deleted.", agent.name), now)?;
-        insert_activity(
-            &tx,
-            actor,
-            "agent.deleted",
-            "agent",
-            id.as_str(),
-            json!({"name": agent.name}),
-            now,
-        )?;
-        let agent = read_agent(&tx, id)?;
+        let deleted = delete_in(&tx, id, actor, now_ms())?;
         tx.commit()?;
-        Ok(Deleted {
-            agent,
-            grants: grants.into_iter().map(ConnectorId::from).collect(),
-            routines,
-        })
+        Ok(deleted)
     }
 
     /// [`CompanyDb::delete_agent_as`] by the owner.
     pub fn delete_agent(&self, id: &AgentId) -> Result<Deleted> {
         self.delete_agent_as(id, &Actor::User)
     }
+}
+
+/// Deletes an archived agent inside `tx` (see [`CompanyDb::delete_agent_as`]).
+pub(super) fn delete_in(
+    tx: &Transaction<'_>,
+    id: &AgentId,
+    actor: &Actor,
+    now: i64,
+) -> Result<Deleted> {
+    let agent = read_kept_agent(tx, id)?;
+    if agent.archived_at.is_none() {
+        return Err(StoreError::Conflict(format!(
+            "Archive {} first.",
+            agent.name
+        )));
+    }
+    tx.execute(
+        "UPDATE agents SET deleted_at = ?2, updated_at = ?2, instructions = '',
+                 instructions_author = NULL, instructions_updated_at = NULL,
+                 adapter_config = '{}', heartbeat_interval_s = NULL, holds = '[]',
+                 budget_blocked = 0, hold_reason = NULL
+             WHERE id = ?1",
+        params![id.as_str(), now],
+    )?;
+    let grants: Vec<String> = {
+        let mut statement = tx.prepare(
+            "SELECT connector_id FROM connector_grants WHERE agent_id = ?1 ORDER BY connector_id",
+        )?;
+        let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    tx.execute(
+        "DELETE FROM connector_grants WHERE agent_id = ?1",
+        [id.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM budgets WHERE scope = 'agent' AND agent_id = ?1",
+        [id.as_str()],
+    )?;
+    tx.execute(
+        "UPDATE wakeups SET status = 'done', updated_at = ?2
+             WHERE agent_id = ?1 AND status = 'pending'",
+        params![id.as_str(), now],
+    )?;
+    let routines = pause_agent_routines(tx, id, &format!("{} was deleted.", agent.name), now)?;
+    insert_activity(
+        tx,
+        actor,
+        "agent.deleted",
+        "agent",
+        id.as_str(),
+        json!({"name": agent.name}),
+        now,
+    )?;
+    let agent = read_agent(tx, id)?;
+    Ok(Deleted {
+        agent,
+        grants: grants.into_iter().map(ConnectorId::from).collect(),
+        routines,
+    })
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ Example: CTO Cora at the top; Design under Cora; Developers under Cora with Fron
 
 **The owner** creates, renames, places and deletes teams, and moves agents in and out, from the Team page and the agent's page (`teams.*`, `agents.update {team_id}`), and from the terminal UI (move an agent).
 
-**The agent above** moves agents with the zerohead tool `move_to_team {agent_id, team_id | null}`:
+**The agent above** moves agents with the zerohead tool `move_to_team {agent_id, team_id | null}`. Since `plan/23` (build 116) its reach is every agent and team below it at any depth, and it also makes, renames, moves and deletes teams; what follows is the first rule:
 
 - "The teams under it" are the teams whose agent above is the caller (§1): those that sit under it directly, and those nested inside them without another agent between. A team under one of its members' own teams belongs to that member.
 - Only agents in those teams, only into those teams, or `null` (out of the team, which leaves the agent reporting to the caller).
@@ -100,7 +100,7 @@ The owner answered 1–3 on 2026-12-09 as recommended (as they are now; waits on
 1. Derived reporting is stored in `reports_to`, recomputed in the transaction of every change (§1), so nothing that reads the org tree had to learn about teams.
 2. The cycle check is made on the result, not on the request: apply, recompute, check the team tree and the reporting tree, roll back on a loop.
 3. Sibling names are checked only on the owner's create, rename and place. An automatic move (archive, team delete) may leave two teams of the same name in one place; nothing is renamed by itself.
-4. "The teams under" an agent are the teams whose agent above it is (§3), so a team under a member's own team is that member's to move.
+4. "The teams under" an agent are the teams whose agent above it is (§3), so a team under a member's own team is that member's to move. Widened by `plan/23`: the tools reach every team below the agent; team memory keeps this rule.
 5. `save_agent` never writes `team_id`, and never changes `reports_to` of an agent in a team, so an older read cannot undo a derived manager.
 6. A team row in the app is drawn at its own depth in the outline; depth is still capped at 4 in CSS (`data-depth`).
 7. The sidebar and Tasks name a nested team by its path ("Developers › Frontend"), since a team with no people of its own has no heading there.

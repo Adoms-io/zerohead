@@ -165,6 +165,7 @@ describe("tools, in words", () => {
 
   it("a hire is said in words (`plan/21`)", () => {
     expect(said([call("mcp__zerohead__hire_agent", "{}")])).toEqual(["Asked you to hire an agent."]);
+    expect(said([call("mcp__zerohead__delete_agent", "{}")])).toEqual(["Asked you to delete an agent."]);
   });
 
   it("a connector with no known name is said by its short name", () => {
