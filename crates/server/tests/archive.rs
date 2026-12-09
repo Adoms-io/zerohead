@@ -94,10 +94,23 @@ async fn archive_restore_and_delete_over_the_protocol() {
     let task = client
         .ok(
             "tasks.create",
-            json!({"company_id": company_id, "title": "Write the page", "assignee_agent_id": bo}),
+            json!({"company_id": company_id, "title": "Write the page"}),
         )
         .await;
     let task_id = task["task"]["id"].as_str().unwrap().to_owned();
+    // An open subtask keeps the task open after its run (`plan/05` §7), so archiving hands it back.
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "A part of it", "parent_task_id": task_id}),
+        )
+        .await;
+    client
+        .ok(
+            "tasks.update",
+            json!({"company_id": company_id, "task_id": task_id, "assignee_agent_id": bo}),
+        )
+        .await;
     wait_for_its_run_to_end(&mut client, &company_id, &bo).await;
     while !client.no_event_within(Duration::from_millis(200)).await {
         client.event().await;

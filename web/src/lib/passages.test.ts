@@ -437,6 +437,21 @@ describe("a task's history, in passages", () => {
     expect(heads(passages)).toContain("Moved to review.");
   });
 
+  it("says the engine's note when it marked the task done after the run, after the run's ending", () => {
+    const comments: TaskComment[] = [
+      {
+        id: "s1",
+        task_id: "task-1",
+        author: "system",
+        body: "Marked done: the run finished and nothing was left to do.",
+        created_at: RUN.finished_at! + SEC,
+      },
+    ];
+    const { passages } = history({ comments, runs: [input(RUN, [finished("succeeded")])] });
+    expect(heads(passages).at(-1)).toBe("Marked done: the run finished and nothing was left to do.");
+    expect(passages.at(-1)!.tone).toBe("soft");
+  });
+
   it("says the answer of a run that sent no message, when the answer is not the lead", () => {
     const run = input({ ...RUN, result_text: "Refund sent to Marta." }, [finished("succeeded")]);
     // The request is the lead: the answer is in the list, before the request.
