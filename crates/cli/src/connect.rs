@@ -28,15 +28,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 fn default_name() -> String {
-    let name = ["ZEROHEAD_COMPUTER_NAME", "COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .unwrap_or_else(|| "zerohead computer".to_owned());
-    name.trim().chars().take(100).collect()
+    zerohead_runner::platform::computer_name()
 }
 
 /// `zerohead connect [--url <address>] [--relink] [--name <name>]`

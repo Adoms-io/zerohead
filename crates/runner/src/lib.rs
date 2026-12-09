@@ -2,6 +2,7 @@
 //!
 //! The runner knows nothing about tasks or companies.
 
+mod agent_session;
 mod claude_code;
 pub mod claude_stream;
 mod codex;
@@ -29,6 +30,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+pub use agent_session::{BIN_VAR, SESSION_VAR};
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
 pub use cursor::{Cursor, model_problem as cursor_model_problem};

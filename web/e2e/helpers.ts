@@ -115,6 +115,15 @@ export async function openSection(page: Page, isPhone: boolean, name: string): P
     await nav.getByRole("link", { name: new RegExp(`^${label}`) }).click();
     return;
   }
+  if (label === "Runs") {
+    // Runs is in no menu (a run is reached from its task or its agent); its list still answers
+    // its address. The router follows it without reloading the page.
+    await page.evaluate(() => {
+      window.history.pushState({}, "", "/runs");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    return;
+  }
   await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
   await page.getByRole("menuitem", { name: label, exact: true }).click();
 }
@@ -404,4 +413,18 @@ export async function openNewTaskForm(page: Page, title = ""): Promise<void> {
   await box.fill(title);
   await box.press("Enter");
   await expect(page.getByRole("dialog", { name: "New task" })).toBeVisible();
+}
+
+/**
+ * Opens an agent's "Instructions and settings" fold on every page of this context, for specs
+ * that work on the lines inside it. `team.spec.ts` opens it by hand.
+ */
+export async function keepAgentSettingsOpen(context: import("@playwright/test").BrowserContext) {
+  await context.addInitScript(() => {
+    try {
+      window.localStorage.setItem("zerohead.agent_settings_open", "1");
+    } catch {
+      /* no storage: the fold stays closed */
+    }
+  });
 }

@@ -4,6 +4,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { WEB_DIR, startZeroheadServer, type RunningServer } from "./server";
 import {
+  keepAgentSettingsOpen,
   DARK_PAGES,
   LIGHT_PAGES,
   VIEWPORTS,
@@ -45,6 +46,7 @@ for (const vp of VIEWPORTS) {
       viewport: { width: vp.width, height: vp.height },
       colorScheme: "light",
     });
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     try {
@@ -363,6 +365,7 @@ test("records a short desktop video of the full-screen New agent flow", async ({
     reducedMotion: "no-preference",
     recordVideo: { dir: videoTmpDir, size: { width: 1280, height: 800 } },
   });
+  await keepAgentSettingsOpen(context);
   const page = await context.newPage();
   const watch = watchPage(page);
   let contextClosed = false;
@@ -459,6 +462,7 @@ test("the plus beside Agents in the sidebar opens the New agent flow from any sc
   ensureScreenshotDirs();
   let server: RunningServer | null = null;
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+  await keepAgentSettingsOpen(context);
   const page = await context.newPage();
   const watch = watchPage(page);
   try {

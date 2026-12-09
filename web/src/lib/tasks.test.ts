@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Agent, AgentHold, Run, Task } from "../api/types";
 import {
   applyExtraFilters,
   filterTasks,
+  groupTasks,
+  keepTaskGrouping,
+  readTaskGrouping,
+  TASK_GROUPING_KEY,
   finishedTodayCount,
   isOpenTask,
   latestRunsByTask,
@@ -297,5 +301,55 @@ describe("the sentence that titles the list", () => {
       task("t3", { status: "todo", updated_at: start.getTime() + 1 }),
     ];
     expect(finishedTodayCount(list, NOW)).toBe(1);
+  });
+});
+
+describe("groupTasks", () => {
+  const ids = (groups: ReturnType<typeof groupTasks>) =>
+    groups.map((g) => [g.kind === "agent" ? g.agentId : g.kind, g.tasks.map((t) => t.id)]);
+
+  it("puts what waits first, then agents in the Team's order, a retired one after, then nobody's", () => {
+    const list = [
+      task("t1", { assignee_agent_id: "gone" }),
+      task("t2", { assignee_agent_id: "b" }),
+      task("t3", { assignee_agent_id: "a" }),
+      task("t4", { assignee_agent_id: null }),
+      task("t5", { assignee_agent_id: "a" }),
+    ];
+    expect(ids(groupTasks(list, new Set(["t5"]), ["a", "b"]))).toEqual([
+      ["waiting", ["t5"]],
+      ["a", ["t3"]],
+      ["b", ["t2"]],
+      ["gone", ["t1"]],
+      ["unassigned", ["t4"]],
+    ]);
+  });
+
+  it("splits nothing off in one section, and leaves empty sections out", () => {
+    const list = [task("t1", { assignee_agent_id: "a" }), task("t2", { assignee_agent_id: "a" })];
+    expect(ids(groupTasks(list, new Set(["t2"]), ["a", "b"], true))).toEqual([["a", ["t1", "t2"]]]);
+    expect(groupTasks([], new Set(), ["a"])).toEqual([]);
+  });
+});
+
+describe("the Tasks list's grouping on this device", () => {
+  it("is By agent unless All together was kept, and works when storage throws", () => {
+    localStorage.removeItem(TASK_GROUPING_KEY);
+    expect(readTaskGrouping()).toBe("agent");
+    keepTaskGrouping("flat");
+    expect(readTaskGrouping()).toBe("flat");
+    localStorage.setItem(TASK_GROUPING_KEY, "nonsense");
+    expect(readTaskGrouping()).toBe("agent");
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    expect(readTaskGrouping()).toBe("agent");
+    expect(() => keepTaskGrouping("flat")).not.toThrow();
+    get.mockRestore();
+    set.mockRestore();
+    localStorage.removeItem(TASK_GROUPING_KEY);
   });
 });

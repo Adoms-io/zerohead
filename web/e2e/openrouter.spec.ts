@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { REPO_ROOT, ZEROHEAD_BIN, startZeroheadServer, type RunningServer } from "./server";
 import {
+  keepAgentSettingsOpen,
   VIEWPORTS,
   assertScreenLayout,
   blockPushSubscribe,
@@ -92,6 +93,7 @@ for (const { vp, scheme } of CASES) {
       serviceWorkers: "allow",
     });
     await blockPushSubscribe(context);
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     const received: string[] = [];
