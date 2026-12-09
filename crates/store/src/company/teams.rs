@@ -327,6 +327,30 @@ pub(super) fn move_teams_up_from(
     Ok(moved)
 }
 
+/// The agent to ask about a task given to `team` (`plan/22` milestone 3): the agent above it,
+/// when it is active. `None` (a team at the top, or an agent above that is paused) means the
+/// task waits for the owner.
+pub(super) fn agent_to_ask(conn: &Connection, team: &TeamId) -> Result<Option<AgentId>> {
+    read_team(conn, team)?;
+    let teams = load_teams(conn)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    let Some(above) = agent_above(&by_id, team).unwrap_or(None) else {
+        return Ok(None);
+    };
+    let agent = read_agent(conn, &above)?;
+    let active = agent.status == zerohead_core::AgentStatus::Active
+        && agent.archived_at.is_none()
+        && agent.deleted_at.is_none();
+    Ok(active.then_some(agent.id))
+}
+
+/// The agent above `team` as the teams are now (`None`: the owner).
+pub(super) fn agent_above_now(conn: &Connection, team: &TeamId) -> Result<Option<AgentId>> {
+    let teams = load_teams(conn)?;
+    let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
+    Ok(agent_above(&by_id, team).unwrap_or(None))
+}
+
 /// The teams whose agent above is `agent`: the ones an agent may move its people between.
 fn teams_led_by(teams: &[Team], agent: &AgentId) -> Vec<Team> {
     let by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (&t.id, t)).collect();
@@ -376,6 +400,11 @@ impl CompanyDb {
             chain.push(parent);
         }
         Ok(chain)
+    }
+
+    /// The agent above `team` now (`None`: the owner).
+    pub fn agent_above_team(&self, team: &TeamId) -> Result<Option<AgentId>> {
+        agent_above_now(&self.conn(), team)
     }
 
     /// The teams `agent` is the agent above of, oldest first (`plan/22` §3).
@@ -538,6 +567,13 @@ impl CompanyDb {
                 team.parent_team_id.as_ref().map(TeamId::as_str),
                 now
             ],
+        )?;
+        // Its tasks are left with nobody (`plan/22` milestone 3); a wakeup of the agent that was
+        // asked about one is dropped by the scheduler, since the task is no longer the team's.
+        tx.execute(
+            "UPDATE tasks SET assignee_team_id = NULL, asked_agent_id = NULL, updated_at = ?2
+             WHERE assignee_team_id = ?1",
+            params![id.as_str(), now],
         )?;
         // Its budget goes with it (`plan/22` §6), and the budget's incidents with that.
         tx.execute(

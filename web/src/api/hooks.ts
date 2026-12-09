@@ -18,7 +18,7 @@ import {
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
-  hasTeams,
+  hasTeams, hasTeamTasks,
   hasSeenMark,
   hasTaskCosts,
   hasTriggers,
@@ -2177,6 +2177,16 @@ export function useTeams(companyId: CompanyId | null) {
     enabled,
   });
   return { ...query, enabled };
+}
+
+/**
+ * The teams a task can be given to (plan/22 milestone 3): `undefined` below level 21, so the
+ * assignee menus offer no team and send no team field to an older computer.
+ */
+export function useTaskTeams(companyId: CompanyId | null): Team[] | undefined {
+  const { connection } = useApi();
+  const teams = useTeams(companyId);
+  return hasTeamTasks(connection.server) ? (teams.data ?? []) : undefined;
 }
 
 function upsertTeam(queryClient: ReturnType<typeof useQueryClient>, companyId: CompanyId, team: Team) {

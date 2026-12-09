@@ -1,4 +1,4 @@
-import type { Agent, Team } from "../api/types";
+import type { Agent, Task, Team } from "../api/types";
 import { countWord } from "./agentsState";
 
 /**
@@ -293,4 +293,51 @@ export function teamAndInside(teamId: string, teams: readonly Team[]): Set<strin
 export function teamPeople<A extends Pick<Agent, "team_id">>(teamId: string, agents: readonly A[], teams: readonly Team[]): A[] {
   const inside = teamAndInside(teamId, teams);
   return agents.filter((a) => a.team_id != null && inside.has(a.team_id));
+}
+
+/**
+ * The tasks given to a team that wait on the owner (plan/22 milestone 3): open, given to a team,
+ * and no agent to pick for it: the team is at the top, or the agent asked is no longer the agent
+ * above, is paused, archived or deleted (not among `agents`, the live list), or let it go without
+ * picking (`asked_agent_id` cleared). Each comes with its team, for "Pick an agent in Design".
+ * A team still loading counts as none: its tasks are not said until it is known.
+ */
+export function teamTasksWaiting(
+  tasks: readonly Task[],
+  agents: readonly Pick<Agent, "id" | "status">[],
+  teams: readonly Team[],
+): { task: Task; team: Team }[] {
+  const waiting: { task: Task; team: Team }[] = [];
+  for (const task of tasks) {
+    if (!task.assignee_team_id || task.status === "done" || task.status === "cancelled") continue;
+    const team = teams.find((t) => t.id === task.assignee_team_id);
+    if (!team) continue;
+    const above = agentAboveTeam(team.id, teams);
+    const asked = task.asked_agent_id ?? null;
+    const agent = asked ? agents.find((a) => a.id === asked) : undefined;
+    if (!above || asked !== above || !agent || agent.status !== "active") waiting.push({ task, team });
+  }
+  return waiting;
+}
+
+/** A team's value in a task's assignee menu: agents are their id, teams `team:<id>`. */
+export const TEAM_ASSIGNEE = "team:";
+
+/** The assignee menu's value for a task: its agent, else its team, else nobody (""). */
+export function assigneeValue(task: Pick<Task, "assignee_agent_id" | "assignee_team_id">): string {
+  if (task.assignee_agent_id) return task.assignee_agent_id;
+  return task.assignee_team_id ? `${TEAM_ASSIGNEE}${task.assignee_team_id}` : "";
+}
+
+/**
+ * What a choice in the assignee menu sends: an agent or a team (the computer clears the other),
+ * or nobody. `withTeams` is off on a computer below level 21, which knows no `assignee_team_id`.
+ */
+export function assigneeFields(
+  value: string,
+  withTeams: boolean,
+): { assignee_agent_id?: string | null; assignee_team_id?: string | null } {
+  if (value.startsWith(TEAM_ASSIGNEE)) return { assignee_team_id: value.slice(TEAM_ASSIGNEE.length) };
+  if (value) return { assignee_agent_id: value };
+  return withTeams ? { assignee_agent_id: null, assignee_team_id: null } : { assignee_agent_id: null };
 }

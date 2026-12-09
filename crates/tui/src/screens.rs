@@ -598,7 +598,25 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
         &mut focus_end,
         "Assignee",
         // A finished task may still name its archived or deleted agent.
-        &browse::assignee_label(draft.assignee_id.as_ref(), &app.company_data.known_agents()),
+        &match (&draft.assignee_id, &draft.team_id) {
+            (None, Some(team_id)) => app
+                .company_data
+                .teams
+                .iter()
+                .find(|team| &team.id == team_id)
+                .map_or_else(
+                    || "A team".to_owned(),
+                    |team| {
+                        format!(
+                            "{} (team)",
+                            crate::teams::team_path(team, &app.company_data.teams)
+                        )
+                    },
+                ),
+            _ => {
+                browse::assignee_label(draft.assignee_id.as_ref(), &app.company_data.known_agents())
+            }
+        },
         draft.focus == DetailsFocus::Assignee,
         width_cols,
         palette,

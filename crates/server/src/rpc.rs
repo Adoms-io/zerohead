@@ -908,6 +908,7 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         priority: p.priority.unwrap_or(TaskPriority::Medium),
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         created_by: Actor::User,
         blocked_by: p.blocked_by.unwrap_or_default(),
@@ -925,6 +926,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         priority: p.priority,
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
     };

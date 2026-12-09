@@ -72,6 +72,8 @@ pub(crate) enum TaskAction {
     Comment { task_id: String, text: String },
     /// Change a task's status (`task_set_status`).
     Status { task_id: String, status: String },
+    /// Give a task that was given to a team under you to one of its people (`task_assign`).
+    Assign { task_id: String, agent_id: String },
     /// Create a task (`task_create`).
     Create {
         #[arg(long)]
@@ -198,6 +200,10 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             TaskAction::Status { task_id, status } => (
                 "task_set_status".into(),
                 json!({"task_id": task_id, "status": status}),
+            ),
+            TaskAction::Assign { task_id, agent_id } => (
+                "task_assign".into(),
+                json!({"task_id": task_id, "agent_id": agent_id}),
             ),
             TaskAction::Create {
                 title,

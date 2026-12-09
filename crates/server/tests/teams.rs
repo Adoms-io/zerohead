@@ -226,6 +226,10 @@ async fn the_owner_builds_teams_and_reporting_follows_them() {
 }
 
 async fn mcp_call(url: &str, token: &str, arguments: Value) -> Result<String, String> {
+    tool_call(url, token, "move_to_team", arguments).await
+}
+
+async fn tool_call(url: &str, token: &str, name: &str, arguments: Value) -> Result<String, String> {
     let (status, body) = post(
         url,
         Some(token),
@@ -233,7 +237,7 @@ async fn mcp_call(url: &str, token: &str, arguments: Value) -> Result<String, St
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "move_to_team", "arguments": arguments},
+            "params": {"name": name, "arguments": arguments},
         }),
     )
     .await;
@@ -427,5 +431,175 @@ async fn a_team_has_a_budget_that_goes_with_it() {
         .await;
     let listed = client.ok("budgets.list", json!({"company_id": c})).await["budgets"].clone();
     assert!(listed.as_array().unwrap().is_empty(), "{listed}");
+    server.stop().await;
+}
+
+/// `plan/22` milestone 3 over the protocol: a task given to a team wakes the agent above once,
+/// which may give it only to the team's people with `task_assign`.
+#[tokio::test]
+async fn a_task_given_to_a_team_goes_to_one_of_its_people_through_the_agent_above() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(HoldingAdapter::install(config));
+        config.engine.max_runs = 4;
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let fay = agent(&mut client, &c, "Fay").await;
+    let tim = agent(&mut client, &c, "Tim").await;
+    let developers = team(
+        &mut client,
+        &c,
+        "Developers",
+        json!({"agent_id": cora["id"]}),
+    )
+    .await;
+    let frontend = team(
+        &mut client,
+        &c,
+        "Frontend",
+        json!({"team_id": developers["id"]}),
+    )
+    .await;
+    join(&mut client, &c, &fay, &frontend["id"]).await;
+
+    let (code, message) = refusal(
+        &mut client,
+        "tasks.create",
+        json!({"company_id": c, "title": "Both", "assignee_agent_id": fay["id"], "assignee_team_id": developers["id"]}),
+    )
+    .await;
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("invalid", "A task goes to an agent or to a team, not both.")
+    );
+
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Fix the login page", "assignee_team_id": developers["id"]}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(task["assignee_team_id"], developers["id"]);
+    assert_eq!(task["asked_agent_id"], cora["id"]);
+    assert!(task["assignee_agent_id"].is_null(), "{task}");
+    let other = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Tim's", "assignee_agent_id": tim["id"]}),
+        )
+        .await["task"]
+        .clone();
+
+    // Cora is woken for the team's task, and Tim for his own.
+    let mut cora_spec = None;
+    for _ in 0..2 {
+        let spec = next_run(&mut specs).await;
+        if spec.prompt.contains("## Given to your team") {
+            cora_spec = Some(spec);
+        }
+    }
+    let spec = cora_spec.expect("Cora was asked");
+    assert!(
+        spec.prompt
+            .contains(&format!("Fay ({})", fay["id"].as_str().unwrap())),
+        "{}",
+        spec.prompt
+    );
+    let token = spec.mcp.unwrap().token;
+    let url = server.url("/mcp");
+
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": task["id"], "agent_id": cora["id"]}),
+    )
+    .await;
+    assert_eq!(
+        refused,
+        Err("pick someone in the team, not yourself".into())
+    );
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": task["id"], "agent_id": tim["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("is not in Developers or a team inside it"),
+        "{refused}"
+    );
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": other["id"], "agent_id": fay["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("is not given to a team"), "{refused}");
+    // Cora can read the team's task before it picks.
+    let read = tool_call(&url, &token, "task_get", json!({"task_id": task["id"]})).await;
+    assert!(read.is_ok(), "{read:?}");
+
+    let said = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": task["id"], "agent_id": fay["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(said, format!("Task #{} is now Fay's.", task["number"]));
+    let now = client
+        .ok("tasks.get", json!({"company_id": c, "task_id": task["id"]}))
+        .await["task"]
+        .clone();
+    assert_eq!(now["assignee_agent_id"], fay["id"]);
+    assert!(now.get("assignee_team_id").is_none(), "{now}");
+    // Fay is woken once for it when Cora's run lets go of the task; a second pick is refused,
+    // since the task is no longer the team's.
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": task["id"], "agent_id": fay["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("is not given to a team"), "{refused}");
+    let runs = client
+        .ok(
+            "runs.list",
+            json!({"company_id": c, "agent_id": cora["id"]}),
+        )
+        .await["runs"]
+        .clone();
+    client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": c, "run_id": runs[0]["id"]}),
+        )
+        .await;
+    let spec = next_run(&mut specs).await;
+    assert!(
+        spec.prompt.contains("Fix the login page"),
+        "{}",
+        spec.prompt
+    );
+    assert!(
+        !spec.prompt.contains("## Given to your team"),
+        "{}",
+        spec.prompt
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(specs.try_recv().is_err(), "no other run started");
     server.stop().await;
 }

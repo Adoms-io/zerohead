@@ -11,6 +11,7 @@ import type {
   TaskPriority,
   TaskStatus,
   TasksCreateParams,
+  Team,
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import {
@@ -22,11 +23,15 @@ import {
   TASK_STATUS_ORDER,
 } from "../lib/format";
 import { ChevronRight } from "lucide-react";
+import { TEAM_ASSIGNEE } from "../lib/teams";
+import { AssigneeOptions } from "./task/TaskMetadataCard";
 import { Button, Field, Input, Select, Textarea } from "./ui";
 
 export interface TaskCreateFormProps {
   companyId: CompanyId;
   agents: Agent[];
+  /** The teams a task can be given to; left out below level 21 (plan/22 milestone 3). */
+  teams?: Team[] | undefined;
   projects: Project[];
   tasks: Task[];
   defaultParentTaskId?: TaskId;
@@ -41,6 +46,7 @@ export interface TaskCreateFormProps {
 export function TaskCreateForm({
   companyId,
   agents,
+  teams,
   projects,
   tasks,
   defaultParentTaskId,
@@ -84,7 +90,11 @@ export function TaskCreateForm({
       priority,
       kind,
       ...(description.trim() ? { description } : {}),
-      ...(assigneeId ? { assignee_agent_id: assigneeId } : {}),
+      ...(assigneeId.startsWith(TEAM_ASSIGNEE)
+        ? { assignee_team_id: assigneeId.slice(TEAM_ASSIGNEE.length) }
+        : assigneeId
+          ? { assignee_agent_id: assigneeId }
+          : {}),
       ...(projectId ? { project_id: projectId } : {}),
       ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
@@ -133,12 +143,7 @@ export function TaskCreateForm({
           disabled={submitting}
         >
           <option value="">Unassigned</option>
-          {agents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name} — {agent.title}
-              {agent.status === "paused" ? " (paused)" : ""}
-            </option>
-          ))}
+          <AssigneeOptions agents={agents} teams={teams} />
         </Select>
       </Field>
 

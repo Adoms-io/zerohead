@@ -12,6 +12,7 @@ import type {
   Trigger,
   SpendFault,
   Task,
+  Team,
 } from "../api/types";
 import { unconnectedTools } from "./harness";
 import { needsInstallKey } from "./openrouter";
@@ -46,6 +47,7 @@ export type NeedItem =
       runs: Record<string, number>;
     }
   | { kind: "approval"; key: string; approval: Approval }
+  | { kind: "team_task"; key: string; task: Task; team: Team }
   | { kind: "composio_expired"; key: string; connector: Connector }
   | { kind: "trigger_held"; key: string; trigger: Trigger; appName: string }
   | { kind: "held_agent"; key: string; agent: Agent }
@@ -75,6 +77,8 @@ export interface AgentsStateInput {
   connectors?: readonly Connector[] | undefined;
   /** The company's Composio triggers (API level 12), for the ones held at their cap. */
   triggers?: readonly Trigger[] | undefined;
+  /** Tasks given to a team that wait for the owner to pick an agent (`teamTasksWaiting`, level 21). */
+  teamTasks?: readonly { task: Task; team: Team }[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -158,6 +162,9 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     .sort((a, b) => a.created_at - b.created_at);
   for (const approval of approvals) {
     needs.push({ kind: "approval", key: `approval:${approval.id}`, approval });
+  }
+  for (const { task, team } of input.teamTasks ?? []) {
+    needs.push({ kind: "team_task", key: `team_task:${task.id}`, task, team });
   }
   const expiredComposio = (input.connectors ?? [])
     .filter(

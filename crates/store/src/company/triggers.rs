@@ -397,6 +397,7 @@ impl CompanyDb {
                         priority: TaskPriority::Medium,
                         project_id: None,
                         assignee_agent_id: Some(agent_id),
+                        assignee_team_id: None,
                         parent_task_id: None,
                         created_by: Actor::System,
                         blocked_by: Vec::new(),

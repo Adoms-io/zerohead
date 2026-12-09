@@ -110,6 +110,11 @@ pub enum NeedItem {
     HeldAgent {
         agent: Agent,
     },
+    /// A task given to a team with nobody above it to pick an agent (plan/22 milestone 3).
+    TeamTask {
+        task: Task,
+        team: zerohead_core::Team,
+    },
     Proposal {
         proposal: MemoryProposal,
     },
@@ -132,6 +137,9 @@ pub struct AgentsStateInput<'a> {
     pub openrouter_waiting: Option<&'a [OpenRouterWaiting]>,
     pub connectors: &'a [zerohead_core::connectors::Connector],
     pub triggers: &'a [zerohead_core::triggers::Trigger],
+    /// The tasks and teams, for the team tasks that wait on the owner (empty below level 21).
+    pub tasks: &'a [Task],
+    pub teams: &'a [zerohead_core::Team],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -817,6 +825,13 @@ pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
                 app_name,
             });
         }
+    }
+
+    for (task, team) in crate::teams::team_tasks_waiting(input.tasks, input.agents, input.teams) {
+        needs.push(NeedItem::TeamTask {
+            task: task.clone(),
+            team: team.clone(),
+        });
     }
 
     for agent in agents {
@@ -2380,6 +2395,7 @@ impl AppState {
             projects: &self.company_data.projects,
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
+            teams: task_teams(self.api_level, &self.company_data),
         }
     }
 
@@ -2401,6 +2417,7 @@ impl AppState {
             projects: &self.company_data.projects,
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
+            teams: task_teams(self.api_level, &self.company_data),
         };
         browse::reload_open(&mut self.browse, &view)
     }
@@ -2459,6 +2476,12 @@ impl AppState {
             openrouter_waiting: Some(&self.company_data.openrouter_waiting),
             connectors: &self.company_data.connectors,
             triggers: &self.company_data.triggers,
+            tasks: &self.company_data.tasks,
+            teams: if self.api_level >= crate::teams::TEAM_TASKS_API_LEVEL {
+                &self.company_data.teams
+            } else {
+                &[]
+            },
         }))
     }
 
@@ -3005,6 +3028,7 @@ impl AppState {
                 projects: &self.company_data.projects,
                 projects_known: self.company_data.projects_known,
                 run_logs: &self.company_data.run_logs,
+                teams: task_teams(self.api_level, &self.company_data),
             };
             browse::on_key(&mut self.browse, key, &view)?
         };
@@ -3091,6 +3115,32 @@ impl AppState {
             }
             NeedItem::ComposioExpired { connector } => self.open_connector_page(connector.id),
             NeedItem::TriggerHeld { trigger, .. } => self.open_connector_page(trigger.connector_id),
+            NeedItem::TeamTask { task, .. } => {
+                self.screen = Screen::Tasks;
+                self.scroll = 0;
+                self.status_notice = None;
+                let Some(company_id) = self.active_company_id.clone() else {
+                    return KeyAction::None;
+                };
+                let calls = {
+                    let view = browse::View {
+                        company_id: &company_id,
+                        api_level: self.api_level,
+                        connected: matches!(self.connection, ConnectionStatus::Connected),
+                        tasks: &self.company_data.tasks,
+                        runs: &self.company_data.runs,
+                        unseen_failed: &self.company_data.unseen_failed,
+                        approvals: &self.company_data.approvals,
+                        agents: &self.company_data.agents,
+                        projects: &self.company_data.projects,
+                        projects_known: self.company_data.projects_known,
+                        run_logs: &self.company_data.run_logs,
+                        teams: task_teams(self.api_level, &self.company_data),
+                    };
+                    browse::open_task(&mut self.browse, &view, &task.id)
+                };
+                calls_action(calls)
+            }
             NeedItem::Proposal { proposal } => {
                 self.memory.open_proposals_tab(Some(&proposal.id));
                 self.screen = Screen::Memory;
@@ -4158,6 +4208,15 @@ fn update_unseen_failed(unseen: &mut Vec<Run>, run: &Run) {
     }
 }
 
+/// The teams a task can be given to: none below `TEAM_TASKS_API_LEVEL` (plan/22 milestone 3).
+fn task_teams(api_level: u32, data: &CompanyData) -> &[zerohead_core::Team] {
+    if api_level >= crate::teams::TEAM_TASKS_API_LEVEL {
+        &data.teams
+    } else {
+        &[]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4301,6 +4360,54 @@ mod tests {
     }
 
     #[test]
+    fn a_team_task_nobody_can_pick_for_needs_the_owner() {
+        let ada = make_agent("a1", "Ada", vec![]);
+        let budgets = BudgetsListResult {
+            budgets: vec![],
+            fault: None,
+        };
+        let ops: zerohead_core::Team = serde_json::from_value(serde_json::json!({
+            "id": "ops", "name": "Ops", "created_at": 1, "updated_at": 1
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "number": 4, "title": "Rotate the keys", "description": "",
+            "kind": "work", "status": "todo", "priority": "medium",
+            "assignee_agent_id": null, "assignee_team_id": "ops", "project_id": null,
+            "parent_task_id": null, "checkout_run_id": null, "created_by": "user",
+            "status_version": 0, "blocked_by": [], "created_at": 1, "updated_at": 1
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let tasks = [task];
+        let teams = [ops];
+        let input = |teams| AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: &[],
+            proposals: &[],
+            budgets: &budgets,
+            unseen_failed: &[],
+            runs: &[],
+            harnesses: None,
+            harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
+            tasks: &tasks,
+            teams,
+        };
+        let state = compute_agents_state(&input(&teams));
+        assert_eq!(state.state, AgentsState::Needs);
+        assert!(
+            matches!(&state.needs[..], [NeedItem::TeamTask { team, .. }] if team.name == "Ops"),
+            "{:?}",
+            state.needs
+        );
+        // Below level 21 the teams are left out, and nothing is said.
+        assert!(compute_agents_state(&input(&[])).needs.is_empty());
+    }
+
+    #[test]
     fn agents_state_precedence_is_stopped_needs_working_quiet() {
         let ada = make_agent("a1", "Ada", vec![]);
         let budgets = BudgetsListResult {
@@ -4322,6 +4429,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(quiet.state, AgentsState::Quiet);
 
@@ -4340,6 +4449,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(working.state, AgentsState::Working);
         assert_eq!(working.running.len(), 1);
@@ -4359,6 +4470,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(needs.state, AgentsState::Needs);
         assert_eq!(needs.needs.len(), 1);
@@ -4385,6 +4498,8 @@ mod tests {
             openrouter_waiting: None,
             connectors: &[],
             triggers: &[],
+            tasks: &[],
+            teams: &[],
         });
         assert_eq!(stopped.state, AgentsState::Stopped);
         assert_eq!(stopped.stopped_by, Some(StoppedBy::SpendFault));
@@ -6794,6 +6909,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             checkout_run_id: None,

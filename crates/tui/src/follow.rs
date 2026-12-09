@@ -689,6 +689,8 @@ mod tests {
                 priority: zerohead_core::TaskPriority::High,
                 project_id: None,
                 assignee_agent_id: Some(AgentId::from("ada")),
+                assignee_team_id: None,
+                asked_agent_id: None,
                 checkout_run_id: None,
                 parent_task_id: None,
                 blocked_by: vec![],

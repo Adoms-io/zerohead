@@ -42,6 +42,8 @@ export interface WaitingFacts {
   approvals: readonly Pick<Approval, "task_id" | "status">[];
   /** The failed runs the owner has not opened (`runs.list {unseen_failed}`). Empty on a computer without the seen mark. */
   unseenFailed: readonly Pick<Run, "task_id" | "status" | "seen_at">[];
+  /** Tasks given to a team that wait for the owner to pick an agent (plan/22 milestone 3). */
+  teamTasks?: readonly { task: Pick<Task, "id"> }[];
 }
 
 /**
@@ -58,6 +60,7 @@ export function waitingTaskIds(facts: WaitingFacts): Set<string> {
   for (const run of facts.unseenFailed) {
     if (run.status === "failed" && run.seen_at == null && run.task_id) ids.add(run.task_id);
   }
+  for (const { task } of facts.teamTasks ?? []) ids.add(task.id);
   return ids;
 }
 
@@ -130,6 +133,8 @@ export interface TaskStateFacts {
   /** The task's runs from the company's latest, newest first. */
   runs: readonly Run[];
   now: number;
+  /** Given to a team, it waits for the owner to pick an agent (`teamTasksWaiting`). */
+  pickAgent?: boolean;
 }
 
 /** The newest run of each task among `runs` (the company's latest, newest first). */
@@ -154,6 +159,7 @@ export function taskState(task: Task, facts: TaskStateFacts): TaskState {
   const plain = (text: string): TaskState => ({ text, tone: "plain", ring: null });
   if (facts.approval) return you("Waiting on you");
   if (facts.failedUnseen) return you("Failed");
+  if (facts.pickAgent && isOpenTask(task)) return you("Pick an agent");
   if (!isOpenTask(task)) {
     return plain(
       task.status === "cancelled" ? "Cancelled" : `Finished ${agoWords(task.updated_at, facts.now)}`,
@@ -186,9 +192,9 @@ export function taskState(task: Task, facts: TaskStateFacts): TaskState {
     case "in_progress":
       return plain("In progress");
     case "backlog":
-      return plain(task.assignee_agent_id ? "Backlog" : "Needs an agent");
+      return plain(task.assignee_agent_id ? "Backlog" : task.assignee_team_id ? "With its team" : "Needs an agent");
     default:
-      return plain(task.assignee_agent_id ? "Next up" : "Needs an agent");
+      return plain(task.assignee_agent_id ? "Next up" : task.assignee_team_id ? "With its team" : "Needs an agent");
   }
 }
 
@@ -334,8 +340,10 @@ export function groupTasks(
   const byAgent = new Map<string, Task[]>();
   const nobody: Task[] = [];
   for (const task of rest) {
-    if (!task.assignee_agent_id) nobody.push(task);
-    else byAgent.set(task.assignee_agent_id, [...(byAgent.get(task.assignee_agent_id) ?? []), task]);
+    // A team's task the agent above is asked about sits with that agent until it picks.
+    const owner = task.assignee_agent_id ?? task.asked_agent_id ?? null;
+    if (!owner) nobody.push(task);
+    else byAgent.set(owner, [...(byAgent.get(owner) ?? []), task]);
   }
   const order = [
     ...agentOrder.filter((id) => byAgent.has(id)),

@@ -11,6 +11,7 @@ import {
   useRunLog,
   useTasks,
   useUpdateStatus,
+  useTaskTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
@@ -71,6 +72,7 @@ export function HomePage() {
   const state = useAgentsState(companyId);
   const { result } = state;
   const tasksQuery = useTasks(companyId);
+  const taskTeams = useTaskTeams(companyId);
   const projectsQuery = useProjects(companyId);
   const monthRange = useThisMonth();
   const costsQuery = useCostsSummary(companyId, monthRange, "agent");
@@ -224,6 +226,23 @@ export function HomePage() {
             </button>
             <Link to={task ? `/tasks/${task.id}` : `/approvals/${approval.id}`} className="btn btn-plain">
               Look first
+            </Link>
+          </Slip>
+        );
+      }
+      case "team_task": {
+        const { task, team } = item;
+        return (
+          <Slip
+            say={
+              <>
+                Pick an agent in <b>{team.name}</b>.
+              </>
+            }
+            meta={`${taskLabel(task)} was given to the team, and nobody above it can pick who does it.`}
+          >
+            <Link to={`/tasks/${task.id}`} className={main}>
+              Pick an agent
             </Link>
           </Slip>
         );
@@ -528,6 +547,7 @@ export function HomePage() {
           <TaskCreateForm
             companyId={companyId}
             agents={state.agents}
+            teams={taskTeams}
             projects={projectsQuery.data ?? []}
             tasks={tasksQuery.data ?? []}
             defaultTitle={dialog.title}

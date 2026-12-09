@@ -1039,6 +1039,25 @@ fn push_need_card(
                 Span::styled("It waits for your review before agents can read it.", meta),
             ]));
         }
+        NeedItem::TeamTask { task, team } => {
+            action_hint = "[Enter] Open the task";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled("Pick an agent in ", body),
+                Span::styled(team.name.clone(), strong),
+                Span::styled(".", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(
+                    format!(
+                        "Task {}, {} was given to the team, and nobody above it can pick who does it.",
+                        task.number, task.title
+                    ),
+                    meta,
+                ),
+            ]));
+        }
         NeedItem::FailedRun { run } => {
             action_hint = "[Enter] Open Runs";
             let task_part = run
@@ -2598,6 +2617,8 @@ mod tests {
             priority: TaskPriority::High,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -2904,6 +2925,8 @@ mod tests {
             priority: TaskPriority::High,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -2977,6 +3000,7 @@ mod tests {
             status: TaskStatus::InProgress,
             priority: TaskPriority::High,
             assignee_id: Some(AgentId::from("a1")),
+            team_id: None,
             project_id: None,
             parent_id: None,
             blocked_by: vec![],
@@ -3026,6 +3050,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -3175,6 +3201,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -3231,6 +3259,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a1")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -3343,6 +3373,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: None,
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -3360,6 +3392,7 @@ mod tests {
             status: TaskStatus::Todo,
             priority: TaskPriority::Medium,
             assignee_id: None,
+            team_id: None,
             project_id: None,
             parent_id: None,
             blocked_by: vec![],
@@ -6258,6 +6291,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(AgentId::from("a2")),
+            assignee_team_id: None,
+            asked_agent_id: None,
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
@@ -6274,6 +6309,7 @@ mod tests {
             status: TaskStatus::Done,
             priority: TaskPriority::Medium,
             assignee_id: Some(AgentId::from("a2")),
+            team_id: None,
             project_id: None,
             parent_id: None,
             blocked_by: vec![],

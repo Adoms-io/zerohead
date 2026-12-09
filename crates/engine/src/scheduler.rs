@@ -314,8 +314,11 @@ impl Engine {
             }
             if let Some(task) = &task
                 && task.assignee_agent_id.as_ref() != Some(&agent.id)
+                && !asked_about_team_task(db, task, &agent.id)?
             {
-                // The task went to someone else before the agent got to it.
+                // The task went to someone else before the agent got to it. A team's task runs
+                // only for the agent asked about it, while it is still the agent above
+                // (`plan/22` milestone 3); nobody else up the chain is woken in its place.
                 db.drop_wakeup(&wakeup.id)?;
                 continue;
             }
@@ -474,6 +477,7 @@ impl Engine {
             Some(task) => Some(TaskBrief {
                 comments: db.list_comments(&task.id)?,
                 blockers: db.blockers_of(&task.id)?,
+                team: team_task_brief(db, &task, &agent.id)?,
                 task,
             }),
             None => None,
@@ -819,6 +823,13 @@ impl Engine {
             tracing::error!(run = %context.run_id, %error, "could not refresh budget holds after finishing run");
         }
         self.write_handoff(&context.company_id, db, &run);
+        // The asked agent's run on a team's task has ended, however it ended: it is not asked
+        // again, and the task waits for the owner if it is still the team's (`plan/22`).
+        if let Some(task_id) = &run.task_id
+            && let Err(error) = db.release_ask(task_id, &run.agent_id)
+        {
+            tracing::error!(run = %run.id, %error, "could not record that a team's task was looked at");
+        }
         self.after_run(&context.company_id, db, &run)?;
         if run.status == RunStatus::Succeeded {
             self.auto_done(&context.company_id, db, &run);
@@ -905,6 +916,43 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
         .unwrap_or(agent.created_at)
         .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+/// For the agent asked about a team's task: the team and the people it may give it to.
+fn team_task_brief(
+    db: &zerohead_store::CompanyDb,
+    task: &Task,
+    agent: &zerohead_core::AgentId,
+) -> zerohead_store::Result<Option<prompt::TeamTaskBrief>> {
+    let Some(team_id) = &task.assignee_team_id else {
+        return Ok(None);
+    };
+    if task.asked_agent_id.as_ref() != Some(agent) {
+        return Ok(None);
+    }
+    let team = db.get_team(team_id)?;
+    let ids = db.team_people(team_id)?;
+    let people = db
+        .list_agents()?
+        .into_iter()
+        .filter(|a| ids.contains(&a.id))
+        .collect();
+    Ok(Some(prompt::TeamTaskBrief { team, people }))
+}
+
+/// Whether `agent` was asked about this team's task and is still the agent above its team.
+fn asked_about_team_task(
+    db: &zerohead_store::CompanyDb,
+    task: &Task,
+    agent: &zerohead_core::AgentId,
+) -> zerohead_store::Result<bool> {
+    let Some(team) = &task.assignee_team_id else {
+        return Ok(false);
+    };
+    if task.asked_agent_id.as_ref() != Some(agent) {
+        return Ok(false);
+    }
+    Ok(db.agent_above_team(team)?.as_ref() == Some(agent))
 }
 
 /// The teams `agent` is the agent above of, with their members, for its prompt.

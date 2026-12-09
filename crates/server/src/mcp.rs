@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -264,6 +264,14 @@ const TOOLS: [Tool; 14] = [
         properties: r#"{"agent_id": {"type": "string"}, "team_id": {"type": "string"}}"#,
         required: &["agent_id"],
     },
+    Tool {
+        name: "task_assign",
+        description: "Give a task that was given to a team under you to one of its people (or \
+                      to someone in a team inside it). Only a task you were asked about, and \
+                      never to yourself. The agent you pick is woken once.",
+        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}}"#,
+        required: &["task_id", "agent_id"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -318,6 +326,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
         "move_to_team" => parse(arguments).and_then(|args| caller.move_to_team(args)),
+        "task_assign" => parse(arguments).and_then(|args| caller.task_assign(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -343,6 +352,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "set_my_instructions"
                 | "hire_agent"
                 | "move_to_team"
+                | "task_assign"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -438,6 +448,12 @@ struct HireAgentArgs {
     model: Option<String>,
     instructions: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct TaskAssignArgs {
+    task_id: TaskId,
+    agent_id: AgentId,
 }
 
 #[derive(Deserialize)]
@@ -589,7 +605,7 @@ impl Caller<'_> {
             .map_err(|error| error.to_string())?;
         let allowed = match &task.assignee_agent_id {
             Some(assignee) => self.scope()?.contains(assignee),
-            None => false,
+            None => self.asked_about(&task)?,
         };
         if !allowed {
             return Err(format!(
@@ -597,6 +613,74 @@ impl Caller<'_> {
             ));
         }
         Ok(task)
+    }
+
+    /// Whether the caller is the agent asked to pick someone for this team task, and
+    /// still the agent above that team.
+    fn asked_about(&self, task: &Task) -> Result<bool, String> {
+        let (Some(team), Some(asked)) = (&task.assignee_team_id, &task.asked_agent_id) else {
+            return Ok(false);
+        };
+        if *asked != self.context.agent_id {
+            return Ok(false);
+        }
+        let above = self
+            .db
+            .agent_above_team(team)
+            .map_err(|error| error.to_string())?;
+        Ok(above.as_ref() == Some(asked))
+    }
+
+    fn task_assign(&self, args: TaskAssignArgs) -> ToolOutcome {
+        let task = self
+            .db
+            .get_task(&args.task_id)
+            .map_err(|error| error.to_string())?;
+        let Some(team_id) = task.assignee_team_id.clone() else {
+            return Err(format!("task #{} is not given to a team", task.number));
+        };
+        if !self.asked_about(&task)? {
+            return Err(format!(
+                "task #{} was not given to a team under you",
+                task.number
+            ));
+        }
+        if args.agent_id == self.context.agent_id {
+            return Err("pick someone in the team, not yourself".into());
+        }
+        let people = self
+            .db
+            .team_people(&team_id)
+            .map_err(|error| error.to_string())?;
+        if !people.contains(&args.agent_id) {
+            let team = self
+                .db
+                .get_team(&team_id)
+                .map_err(|error| error.to_string())?;
+            return Err(format!(
+                "{} is not in {} or a team inside it",
+                args.agent_id, team.name
+            ));
+        }
+        let agent = self
+            .db
+            .get_agent(&args.agent_id)
+            .map_err(|error| error.to_string())?;
+        let patch = TaskPatch {
+            assignee_agent_id: Some(Some(args.agent_id.clone())),
+            ..TaskPatch::default()
+        };
+        self.state
+            .engine
+            .update_task_for_tool(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Task #{} is now {}'s.", task.number, agent.name))
     }
 
     fn task_get(&self, args: TaskGet) -> ToolOutcome {
@@ -720,6 +804,7 @@ impl Caller<'_> {
             priority,
             project_id: None,
             assignee_agent_id: Some(assignee),
+            assignee_team_id: None,
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
             blocked_by: Vec::new(),
@@ -1005,6 +1090,7 @@ mod tests {
                 "set_my_instructions",
                 "hire_agent",
                 "move_to_team",
+                "task_assign",
             ]
         );
         for tool in &tools {

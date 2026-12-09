@@ -1178,6 +1178,7 @@ impl TaskCreateDialog {
             priority: Some(self.priority),
             project_id,
             assignee_agent_id,
+            assignee_team_id: None,
             parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
         })
@@ -1611,6 +1612,7 @@ mod tests {
                 priority: Some(TaskPriority::High),
                 project_id: Some(ProjectId::from("p1")),
                 assignee_agent_id: Some(AgentId::from("a1")),
+                assignee_team_id: None,
                 parent_task_id: None,
                 blocked_by: None,
             })

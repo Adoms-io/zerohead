@@ -624,6 +624,9 @@ pub struct TasksCreateParams {
     pub project_id: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_agent_id: Option<AgentId>,
+    /// Gives the task to a team instead of an agent (API level 21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_team_id: Option<TeamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +661,15 @@ pub struct TasksUpdateParams {
     )]
     #[ts(optional)]
     pub assignee_agent_id: Option<Option<AgentId>>,
+    /// Gives the task to a team (API level 21); `null` takes it from its team. An agent
+    /// assignee and a team are never both set: setting one clears the other.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub assignee_team_id: Option<Option<TeamId>>,
     #[serde(
         default,
         deserialize_with = "patch",

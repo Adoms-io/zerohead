@@ -21,6 +21,7 @@ import {
   useTaskCosts,
   useTasks,
   useUpdateTask,
+  useTaskTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Agent, Approval, Run, TaskId } from "../api/types";
@@ -167,6 +168,7 @@ export function TaskDetailPage() {
   );
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
+  const taskTeams = useTaskTeams(activeCompanyId);
   const taskApprovals = useMemo(() => {
     const byId = new Map<string, Approval>();
     for (const a of approvalsAll.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
@@ -660,6 +662,7 @@ export function TaskDetailPage() {
               <TaskMetadataCard
                 task={task}
                 agents={agents}
+                teams={taskTeams}
                 projects={projects}
                 parentCandidates={parentCandidates}
                 assignee={assignee}
@@ -769,6 +772,7 @@ export function TaskDetailPage() {
         <TaskCreateForm
           companyId={companyId}
           agents={agents}
+          teams={taskTeams}
           projects={projects}
           tasks={allTasks}
           defaultParentTaskId={task.id}

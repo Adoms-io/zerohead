@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
 import { AlertTriangle } from "lucide-react";
-import { useKnownAgents, useProjects, useTaskCosts, useTasks } from "../api/hooks";
+import { useKnownAgents, useProjects, useTaskCosts, useTasks, useTeams } from "../api/hooks";
 import type { CompanyId, Task } from "../api/types";
 import { AgentFace } from "./AgentFace";
 import { LiveStep } from "./run/LiveStep";
@@ -17,6 +17,8 @@ import { useNow } from "../lib/useNow";
 export function useTaskRowFacts(companyId: CompanyId | null) {
   const tasksQuery = useTasks(companyId);
   const projects = useProjects(companyId).data;
+  const teams = useTeams(companyId).data;
+  const teamsById = useMemo(() => new Map((teams ?? []).map((t) => [t.id, t])), [teams]);
   const costs = useTaskCosts(companyId).data;
   const state = useAgentsState(companyId);
   const now = useNow(true, 30_000);
@@ -30,8 +32,9 @@ export function useTaskRowFacts(companyId: CompanyId | null) {
   const costsByTask = useMemo(() => new Map((costs ?? []).map((row) => [row.task_id, row])), [costs]);
   const runsByTask = useMemo(() => latestRunsByTask(state.runs), [state.runs]);
   const waiting = useMemo(
-    () => waitingTaskIds({ approvals: state.approvals, unseenFailed: state.unseenFailed }),
-    [state.approvals, state.unseenFailed],
+    () =>
+      waitingTaskIds({ approvals: state.approvals, unseenFailed: state.unseenFailed, teamTasks: state.teamTasks }),
+    [state.approvals, state.unseenFailed, state.teamTasks],
   );
   const runningIds = useMemo(() => {
     const ids = new Set<string>();
@@ -53,6 +56,7 @@ export function useTaskRowFacts(companyId: CompanyId | null) {
     now,
     agentsById,
     projectsById,
+    teamsById,
     costsByTask,
     runsByTask,
     waiting,
@@ -81,7 +85,11 @@ export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: 
     ),
     runs,
     now,
+    pickAgent: state.teamTasks.some((w) => w.task.id === task.id),
   });
+  const teamName = task.assignee_team_id
+    ? (state.teamTasks.find((w) => w.task.id === task.id)?.team.name ?? facts.teamsById.get(task.assignee_team_id)?.name)
+    : undefined;
   const cost = taskCostWords(costsByTask.get(task.id));
   const blockers = task.blocked_by.length;
   const children = subtasks.get(task.id) ?? 0;
@@ -92,7 +100,9 @@ export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: 
     showAgent
       ? agent
         ? `${agent.name}${project ? `, in ${project.name}` : ""}.`
-        : `Nobody yet${project ? `, in ${project.name}` : ""}.`
+        : teamName
+          ? `Given to ${teamName}${project ? `, in ${project.name}` : ""}.`
+          : `Nobody yet${project ? `, in ${project.name}` : ""}.`
       : where,
     blockers > 0 ? `Blocked by ${blockers}.` : null,
     children > 0 ? `${children} ${children === 1 ? "sub-task" : "sub-tasks"}.` : null,

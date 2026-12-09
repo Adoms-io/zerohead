@@ -213,6 +213,18 @@ export function hasTeamBudgets(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TEAM_BUDGET_API_LEVEL;
 }
 
+/**
+ * From this level a task can be given to a team (`assignee_team_id` on tasks and on
+ * `tasks.create`/`tasks.update`, `asked_agent_id` on tasks; plan/22 milestone 3). Below it the
+ * app offers no team in a task's assignee and says no team task needs the owner.
+ */
+export const TEAM_TASKS_API_LEVEL = 21;
+
+/** Whether the computer can give a task to a team. */
+export function hasTeamTasks(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_TASKS_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

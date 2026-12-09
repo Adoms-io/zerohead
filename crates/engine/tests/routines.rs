@@ -650,6 +650,7 @@ async fn a_routine_never_makes_more_than_its_day_allows() {
                     priority: zerohead_core::TaskPriority::Medium,
                     project_id: None,
                     assignee_agent_id: None,
+                    assignee_team_id: None,
                     parent_task_id: None,
                     created_by: zerohead_core::Actor::User,
                     blocked_by: Vec::new(),

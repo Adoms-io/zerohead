@@ -15,7 +15,7 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::{
     Agent, AgentId, AgentStatus, Approval, ApprovalId, CompanyId, Project, ProjectId, Run, RunId,
-    RunLogEntry, RunStatus, Task, TaskComment, TaskId, TaskPriority, TaskStatus,
+    RunLogEntry, RunStatus, Task, TaskComment, TaskId, TaskPriority, TaskStatus, Team, TeamId,
 };
 
 use crate::tasks_model::{
@@ -94,6 +94,8 @@ pub struct DetailsDraft {
     pub status: TaskStatus,
     pub priority: TaskPriority,
     pub assignee_id: Option<AgentId>,
+    /// The team it is given to, when no agent has it (plan/22 milestone 3).
+    pub team_id: Option<TeamId>,
     pub project_id: Option<ProjectId>,
     pub parent_id: Option<TaskId>,
     pub blocked_by: Vec<TaskId>,
@@ -163,6 +165,8 @@ pub struct View<'a> {
     pub projects: &'a [Project],
     pub projects_known: bool,
     pub run_logs: &'a HashMap<RunId, Vec<RunLogEntry>>,
+    /// The teams a task can be given to: empty below `TEAM_TASKS_API_LEVEL` (plan/22).
+    pub teams: &'a [Team],
 }
 
 #[derive(Debug)]
@@ -445,12 +449,34 @@ pub fn run_now_finished(browse: &mut Browse, ok: bool, message: String) {
     }
 }
 
-pub fn assignee_choices(agents: &[Agent]) -> Vec<(Option<AgentId>, String)> {
+/// Who a task is given to: an agent, or a team whose agent above picks one (plan/22).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Assignee {
+    Agent(AgentId),
+    Team(TeamId),
+}
+
+/// The Details editor's assignee choices: nobody, the agents, then the teams by their path.
+pub fn assignee_choices(agents: &[Agent], teams: &[Team]) -> Vec<(Option<Assignee>, String)> {
     let mut out = vec![(None, "Unassigned".to_owned())];
     for agent in agents {
-        out.push((Some(agent.id.clone()), agent.name.clone()));
+        out.push((Some(Assignee::Agent(agent.id.clone())), agent.name.clone()));
+    }
+    for team in teams {
+        out.push((
+            Some(Assignee::Team(team.id.clone())),
+            format!("{} (team)", crate::teams::team_path(team, teams)),
+        ));
     }
     out
+}
+
+fn draft_assignee(draft: &DetailsDraft) -> Option<Assignee> {
+    match (&draft.assignee_id, &draft.team_id) {
+        (Some(agent), _) => Some(Assignee::Agent(agent.clone())),
+        (None, Some(team)) => Some(Assignee::Team(team.clone())),
+        (None, None) => None,
+    }
 }
 
 pub fn project_choices(projects: &[Project], known: bool) -> Vec<(Option<ProjectId>, String)> {
@@ -640,6 +666,12 @@ fn open_selected(browse: &mut Browse, view: &View<'_>) -> Effect {
     let task_id = task.id.clone();
     browse.open_id = Some(task_id.to_string());
     Effect::Calls(loads_for_open(browse, view, &task_id))
+}
+
+/// Open one task by its id (Home's "Pick an agent in Design" opens its task).
+pub fn open_task(browse: &mut Browse, view: &View<'_>, task_id: &TaskId) -> Vec<Call> {
+    browse.open_id = Some(task_id.to_string());
+    loads_for_open(browse, view, task_id)
 }
 
 fn open_approval(browse: &Browse, view: &View<'_>) -> Effect {
@@ -990,6 +1022,7 @@ fn draft_from(task: &Task, _view: &View<'_>) -> DetailsDraft {
         status: task.status,
         priority: task.priority,
         assignee_id: task.assignee_agent_id.clone(),
+        team_id: task.assignee_team_id.clone(),
         project_id: task.project_id.clone(),
         parent_id: task.parent_task_id.clone(),
         blocked_by: task.blocked_by.clone(),
@@ -1067,6 +1100,7 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
         priority: None,
         project_id: None,
         assignee_agent_id: None,
+        assignee_team_id: None,
         parent_task_id: None,
         blocked_by: None,
     };
@@ -1083,8 +1117,17 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
     if draft.priority != task.priority {
         params.priority = Some(draft.priority);
     }
-    if draft.assignee_id != task.assignee_agent_id {
-        params.assignee_agent_id = Some(draft.assignee_id.clone());
+    if draft.assignee_id != task.assignee_agent_id || draft.team_id != task.assignee_team_id {
+        // One of them: the computer clears the other.
+        match (&draft.assignee_id, &draft.team_id) {
+            (None, Some(team)) => params.assignee_team_id = Some(Some(team.clone())),
+            (agent, _) => {
+                params.assignee_agent_id = Some(agent.clone());
+                if agent.is_none() && task.assignee_team_id.is_some() {
+                    params.assignee_team_id = Some(None);
+                }
+            }
+        }
     }
     if view.projects_known && draft.project_id != task.project_id {
         params.project_id = Some(draft.project_id.clone());
@@ -1105,6 +1148,7 @@ fn update_changes(params: &TasksUpdateParams) -> bool {
         || params.priority.is_some()
         || params.project_id.is_some()
         || params.assignee_agent_id.is_some()
+        || params.assignee_team_id.is_some()
         || params.parent_task_id.is_some()
         || params.blocked_by.is_some()
 }
@@ -1124,8 +1168,16 @@ fn adjust(draft: &mut DetailsDraft, view: &View<'_>, forward: bool) {
             draft.priority = cycle_array(&PRIORITIES, draft.priority, forward);
         }
         DetailsFocus::Assignee => {
-            let choices = assignee_choices(view.agents);
-            draft.assignee_id = cycle_choice(&choices, draft.assignee_id.as_ref(), forward);
+            let choices = assignee_choices(view.agents, view.teams);
+            let current = draft_assignee(draft);
+            let next = cycle_choice(&choices, current.as_ref(), forward);
+            draft.assignee_id = None;
+            draft.team_id = None;
+            match next {
+                Some(Assignee::Agent(agent)) => draft.assignee_id = Some(agent),
+                Some(Assignee::Team(team)) => draft.team_id = Some(team),
+                None => {}
+            }
         }
         DetailsFocus::Project if view.projects_known => {
             let choices = project_choices(view.projects, true);
@@ -1390,6 +1442,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: None,
+            assignee_team_id: None,
+            asked_agent_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             checkout_run_id: None,
@@ -1474,6 +1528,7 @@ mod tests {
                 projects: &[],
                 projects_known: true,
                 run_logs: &self.logs,
+                teams: &[],
             }
         }
     }
@@ -1877,6 +1932,64 @@ mod tests {
                 assert_eq!(params.parent_task_id, Some(Some(TaskId::from("t3"))));
             }
             other => panic!("expected UpdateTask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn details_gives_a_task_to_a_team_and_back_to_nobody() {
+        let t1 = task("t1", 1, "Target", 20);
+        let world_a = world(vec![t1.clone()], vec![], vec![agent("ada", "Ada")]);
+        let design = Team {
+            id: TeamId::from("design"),
+            name: "Design".into(),
+            parent_agent_id: Some(AgentId::from("ada")),
+            parent_team_id: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let teams = vec![design];
+        let mut view = world_a.view(21);
+        view.teams = &teams;
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 4, &view);
+        // Unassigned, Ada, then Design.
+        press(&mut browse, KeyCode::Right, &view);
+        press(&mut browse, KeyCode::Right, &view);
+        assert_eq!(details(&browse).team_id, Some(TeamId::from("design")));
+        assert_eq!(details(&browse).assignee_id, None);
+        tab(&mut browse, 4, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        let calls = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        match &calls[..] {
+            [Call::UpdateTask(params)] => {
+                assert_eq!(params.assignee_team_id, Some(Some(TeamId::from("design"))));
+                assert_eq!(params.assignee_agent_id, None);
+            }
+            other => panic!("expected one UpdateTask, got {other:?}"),
+        }
+
+        // A task given to Design: Unassigned sends both empty.
+        let mut given = t1;
+        given.assignee_team_id = Some(TeamId::from("design"));
+        let world_b = world(vec![given], vec![], vec![agent("ada", "Ada")]);
+        let mut view = world_b.view(21);
+        view.teams = &teams;
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 4, &view);
+        press(&mut browse, KeyCode::Right, &view);
+        assert_eq!(details(&browse).team_id, None);
+        tab(&mut browse, 4, &view);
+        let calls = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        match &calls[..] {
+            [Call::UpdateTask(params)] => {
+                assert_eq!(params.assignee_agent_id, Some(None));
+                assert_eq!(params.assignee_team_id, Some(None));
+            }
+            other => panic!("expected one UpdateTask, got {other:?}"),
         }
     }
 

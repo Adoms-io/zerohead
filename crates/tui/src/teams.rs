@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use zerohead_core::rpc::AgentsUpdateParams;
-use zerohead_core::{Agent, CompanyId, Team, TeamId};
+use zerohead_core::{Agent, AgentStatus, CompanyId, Task, TaskStatus, Team, TeamId};
 
 use crate::browse::Call;
 use crate::confirm::{Confirm, ConfirmKey};
@@ -14,6 +14,35 @@ use crate::team::OrgRow;
 
 /// The computer has teams (`teams.*`, `Agent.team_id`).
 pub const TEAMS_API_LEVEL: u32 = 19;
+
+/// A task can be given to a team (`assignee_team_id`, `asked_agent_id`; plan/22 milestone 3).
+pub const TEAM_TASKS_API_LEVEL: u32 = 21;
+
+/// The tasks given to a team that wait on the owner, as the app's `teamTasksWaiting`: open,
+/// given to a known team, and no agent to pick for it (the team at the top, or the agent asked
+/// is no longer the agent above, is paused, archived or deleted, or let it go). `agents` is
+/// the live list.
+pub fn team_tasks_waiting<'a>(
+    tasks: &'a [Task],
+    agents: &[Agent],
+    teams: &'a [Team],
+) -> Vec<(&'a Task, &'a Team)> {
+    tasks
+        .iter()
+        .filter(|task| !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
+        .filter_map(|task| {
+            let team = teams
+                .iter()
+                .find(|t| Some(&t.id) == task.assignee_team_id.as_ref())?;
+            let above = agent_above(team, teams, agents);
+            let picks = above.is_some_and(|agent| {
+                agent.status == AgentStatus::Active
+                    && task.asked_agent_id.as_ref() == Some(&agent.id)
+            });
+            (!picks).then_some((task, team))
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub enum TreeRow<'a> {
@@ -378,6 +407,49 @@ mod tests {
         .unwrap_or_else(|e| panic!("agent json: {e}"));
         a.team_id = team.map(TeamId::from);
         a
+    }
+
+    #[test]
+    fn a_team_task_waits_on_the_owner_when_nobody_above_can_pick() {
+        let mut cora = agent("cora", "Cora", None, None);
+        let agents = vec![
+            cora.clone(),
+            agent("dee", "Dee", Some("cora"), Some("design")),
+        ];
+        let teams = vec![
+            team("design", "Design", Some("cora"), None, 1),
+            team("ops", "Ops", None, None, 2),
+        ];
+        let task = |id: &str, team: &str, asked: Option<&str>, status: &str| -> Task {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "number": 1, "title": id, "description": "", "kind": "work",
+                "status": status, "priority": "medium", "assignee_agent_id": null,
+                "assignee_team_id": team, "asked_agent_id": asked, "project_id": null,
+                "parent_task_id": null, "checkout_run_id": null, "created_by": "user",
+                "status_version": 0, "blocked_by": [], "created_at": 1, "updated_at": 1
+            }))
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let tasks = vec![
+            task("asked", "design", Some("cora"), "todo"),
+            task("let go", "design", None, "todo"),
+            task("top", "ops", None, "todo"),
+            task("done", "design", None, "done"),
+        ];
+        let ids = |agents: &[Agent]| -> Vec<String> {
+            team_tasks_waiting(&tasks, agents, &teams)
+                .iter()
+                .map(|(t, team)| format!("{} {}", t.id, team.name))
+                .collect()
+        };
+        assert_eq!(ids(&agents), ["let go Design", "top Ops"]);
+        cora.status = AgentStatus::Paused;
+        assert_eq!(ids(&[cora]), ["asked Design", "let go Design", "top Ops"]);
+        // Cora archived: not among the live agents.
+        assert_eq!(
+            ids(&agents[1..]),
+            ["asked Design", "let go Design", "top Ops"]
+        );
     }
 
     fn team(id: &str, name: &str, agent: Option<&str>, inside: Option<&str>, at: i64) -> Team {
