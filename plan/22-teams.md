@@ -59,7 +59,7 @@ Example: CTO Cora at the top; Design under Cora; Developers under Cora with Fron
 
 - `Team {id, name, parent_agent_id?, parent_team_id?, created_at, updated_at}`.
 - `teams.list {company_id}` → `{teams}`.
-- `teams.create {company_id, name, parent_agent_id?, parent_team_id?}` → `{team}`.
+- `teams.create {company_id, name, place?}` → `{team}`; `place` as for `teams.update` (left out: the top).
 - `teams.update {company_id, team_id, name?, place?}` → `{team}`; `place` is `{"agent_id": …}`, `{"team_id": …}` or `{}` (the top).
 - `teams.delete {company_id, team_id}` → `{}`.
 - `agents.update {team_id}`: a team, or `null` for none.
@@ -73,7 +73,7 @@ The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (
 
 - **Team.** The outline shows each team as a group under the agent it sits under (or at the top, under You), its sub-teams inside it, its members inside it. A team's row says its name and its members ("Design. 2 agents, under Cora."). The page has **New team** beside **New agent**. A team's row opens its sheet: Name, Sits under (an agent, a team, or You), Delete (through `ConfirmSheet`: "Delete Design? Its 2 agents stay, reporting to Cora. Its teams move up.").
 - **One agent.** The **Reports to** line of an agent in a team is plain text and says why: "Reports to Cora, through Design". A **Team** line (a menu of the teams, and No team) moves it, one `agents.update {team_id}` per save.
-- **Sidebar.** Agents grouped by team, with the team's name above its agents; agents in no team first.
+- **Sidebar.** Agents grouped by team, with the team's path above its agents ("Developers › Frontend"); agents in no team first.
 - **Tasks**, By agent: sections grouped by team (its name as a heading), then agent.
 - **Terminal UI.** Teams in the Team tree; on an agent, `m` moves it to a team (a list of the teams and No team, confirmed).
 
@@ -101,3 +101,6 @@ The app and the terminal UI call `teams.*` and send `team_id` only at level 19 (
 4. "The teams under" an agent are the teams whose agent above it is (§3), so a team under a member's own team is that member's to move.
 5. `save_agent` never writes `team_id`, and never changes `reports_to` of an agent in a team, so an older read cannot undo a derived manager.
 6. A team row in the app is drawn at its own depth in the outline; depth is still capped at 4 in CSS (`data-depth`).
+7. The sidebar and Tasks name a nested team by its path ("Developers › Frontend"), since a team with no people of its own has no heading there.
+8. The terminal UI shows teams and moves an agent (`m`, through `confirm.rs`); making, renaming and deleting teams is the app's. A team's line there says "One agent, under Cora."
+9. The agent's page in the app hides **Works on its own** while it is in a team, and its **Team** line is not drawn for an agent on its own.
