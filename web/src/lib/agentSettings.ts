@@ -223,6 +223,11 @@ const CLAUDE_TOOLS = [
   { name: "mcp__zerohead", words: "zerohead's own tools: tasks, memory, approvals" },
 ] as const;
 
+/** What Tools blocked offers: never zerohead's own tools, and a checklist is only a checklist here. */
+const CLAUDE_BLOCKABLE = CLAUDE_TOOLS.filter((tool) => tool.name !== "mcp__zerohead").map((tool) =>
+  tool.name === "TodoWrite" ? { ...tool, words: "Keeps a checklist" } : tool,
+);
+
 /**
  * Pi's built-in tools, from "Built-in Tool Names" in its captured help
  * (crates/runner/tests/fixtures/pi/help/help.txt, Pi 1.7.0): the four it has by default, then the
@@ -274,7 +279,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         label: "Tools blocked",
         hint: "Tools Claude Code may not use in a run. Every other tool stays available.",
         input: "ticks",
-        options: CLAUDE_TOOLS,
+        options: CLAUDE_BLOCKABLE,
         separator: " ",
         none: "None ticked: every tool is allowed.",
         add: "Add a rule…",
@@ -286,7 +291,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         // a limit on which tools exist. Shown only where it does something (see `shownFields`).
         key: "allowed_tools",
         label: "Tools allowed without asking",
-        hint: "Tools Claude Code may use without asking for permission. This does not limit which tools it has. In this permission mode a run has nobody to ask, and a tool that would ask is refused unless it is ticked here.",
+        hint: "Tools Claude Code may use without asking for permission. This does not limit which tools it has. In the default permission mode (`bypassPermissions`) nothing asks, so it allows nothing more. In a stricter mode a run has nobody to ask, and a tool that would ask is refused unless it is ticked here.",
         input: "ticks",
         options: CLAUDE_TOOLS,
         separator: " ",

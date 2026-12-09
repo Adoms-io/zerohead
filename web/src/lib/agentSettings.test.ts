@@ -200,4 +200,12 @@ describe("shownFields: the Claude Code lines an agent's page draws", () => {
     expect(keys({}, false)).not.toContain("disallowed_tools");
     for (const key of RETIRED_SETTINGS) expect(keys({ [key]: true })).not.toContain(key);
   });
+
+  it("Tools blocked never offers zerohead's own tools", () => {
+    const blocked = KIND_SPECS.claude_code.fields.find((field) => field.key === "disallowed_tools");
+    if (blocked?.input !== "ticks") throw new Error("Tools blocked is a tick menu");
+    const names = blocked.options.map((tool) => tool.name);
+    expect(names).toContain("Bash");
+    expect(names).not.toContain("mcp__zerohead");
+  });
 });

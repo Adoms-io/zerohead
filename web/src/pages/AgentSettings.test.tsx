@@ -452,6 +452,7 @@ describe("each kind of line", () => {
     });
     await user.click(await findLine("Model"));
     expect(screen.queryByRole("button", { name: /^Tools blocked/ })).toBeNull();
+    expect(screen.queryByText(/Each run loads your own Claude Code settings/)).toBeNull();
     await user.selectOptions(screen.getByLabelText("Model"), "opus");
     await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(1));
@@ -691,7 +692,7 @@ describe("pickers for the tool's settings", () => {
       await user.click(line(TOOLS));
       expect(screen.getByText(/may use without asking for permission/)).toBeInTheDocument();
       expect(screen.getByText(/does not limit which tools it has/)).toBeInTheDocument();
-      expect(screen.getByText(/In this permission mode a run has nobody to ask/)).toBeInTheDocument();
+      expect(screen.getByText(/In the default permission mode/)).toBeInTheDocument();
       // None ticked, in words.
       expect(
         screen.getByText("None ticked: nothing is allowed ahead of time, and the permission mode alone decides."),

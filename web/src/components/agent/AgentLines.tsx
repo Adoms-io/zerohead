@@ -709,6 +709,8 @@ export function AgentLines({
 
   const spec = specFor(agent.adapter);
   const config = getAdapterConfigRecord(agent.adapter_config);
+  // Claude Code's note says what a newer computer does; an older one still has its switches.
+  const notes = !spec || (agent.adapter === "claude_code" && !canBlockTools) ? [] : spec.notes;
   const toolName = ADAPTER_LABELS[agent.adapter];
   const trust = trustWords(agent.trust);
   const line = {
@@ -1332,11 +1334,11 @@ export function AgentLines({
             <UnavailableSettings config={config} />
           </>
         )}
-        {spec && spec.notes.length > 0 ? (
+        {notes.length > 0 ? (
           <details className="task-details lines-about">
             <summary>How {toolName} runs</summary>
             <div className="lines-notes" data-testid="adapter-notes">
-              {spec.notes.map((text) => (
+              {notes.map((text) => (
                 <p key={text}>
                   <Ticked text={text} />
                 </p>

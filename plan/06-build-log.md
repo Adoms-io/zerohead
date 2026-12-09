@@ -195,7 +195,7 @@ The findings are closed in GitGuardian's dashboard, not in the code: mark these 
 None of these block the build; each has a default in place.
 
 1. **Permission mode for local agents** (decision 15). Is running without permission prompts the right default, or should new agents start in a stricter mode and be loosened by hand?
-2. **Claude Code settings** (decision 16). Should agents see your personal Claude Code plugins, hooks and skills by default, or stay isolated as they are now?
+2. **Claude Code settings** (decision 16). Answered on 2026-12-09 (decision 84): agents always load your own settings, plugins, hooks and MCP servers.
 3. **Cursor SDK terms** (decision 22). Settled by decision 70: zerohead no longer uses Cursor's SDK.
 4. **Licences of build tools.** Three dependencies are not MIT, Apache or BSD: `lightningcss` (MPL-2.0) and `caniuse-lite` (CC-BY-4.0), both pulled in by Tailwind and Vite at build time, and `unicode-ident` (Unicode-3.0) in Rust. None of their code is copied into this repository. Acceptable?
 5. **CI cost.** Every push to a pull request runs the tests on three systems, and GitHub bills Windows and macOS minutes at a multiple on private repositories. Keep all three on every push, or run Windows and macOS only before merging?
