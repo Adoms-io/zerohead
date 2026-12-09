@@ -784,6 +784,20 @@ impl RpcClient {
             }
         }
 
+        // Teams (plan/22), only on a computer that has them. A failure leaves the tree without them.
+        if api_level >= crate::teams::TEAMS_API_LEVEL
+            && let Ok(res) = self
+                .call::<_, zerohead_core::TeamsListResult>(
+                    "teams.list",
+                    &zerohead_core::TeamsListParams {
+                        company_id: company_id.clone(),
+                    },
+                )
+                .await
+        {
+            data.teams = res.teams;
+        }
+
         // The archive, only on a computer that has one. A failure leaves it empty.
         if api_level >= crate::team::ARCHIVE_API_LEVEL
             && let Ok(res) = self

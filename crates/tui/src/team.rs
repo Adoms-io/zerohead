@@ -1309,6 +1309,8 @@ pub enum TeamOverlay {
     ProjectForm(ProjectFormDialog),
     /// Archive, Restore or Delete now, through the shared confirmation that starts on Go back.
     Lifecycle(Confirm<LifecycleAsk>),
+    /// `m`: move the agent into a team or out of one (plan/22).
+    Move(Box<crate::teams::MoveDialog>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1341,6 +1343,8 @@ pub struct TeamView<'a> {
     pub archived: &'a [Agent],
     /// Every task, to count an agent's open tasks in the archive question.
     pub tasks: &'a [Task],
+    /// The company's teams (`teams.list`), empty below `TEAMS_API_LEVEL` (plan/22).
+    pub teams: &'a [zerohead_core::Team],
     /// The device's zone for the "deleted for good on" day. `None` is UTC.
     pub zone: Option<&'a TimeZone>,
 }
@@ -1423,7 +1427,8 @@ pub fn on_projects_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> O
 }
 
 fn agent_list_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
-    let rows = org_tree_rows(view.agents);
+    let tree = crate::teams::team_tree(view.agents, view.teams);
+    let rows = crate::teams::tree_agents(&tree);
     // The archive's rows follow the tree's.
     let total = rows.len() + view.archived.len();
     clamp_index(&mut team.agent_index, total);
@@ -1501,6 +1506,25 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
         }
         KeyCode::Char('R') => Some(begin_run_now(team, agent, view.harnesses)),
         KeyCode::Char('n') => Some(TeamEffect::OpenCreateTaskFor(agent.id.clone())),
+        KeyCode::Char('m') if view.api_level >= crate::teams::TEAMS_API_LEVEL => {
+            if agent.independent {
+                return Some(TeamEffect::Notice(format!(
+                    "{} works on its own, so it is in no team.",
+                    agent.name
+                )));
+            }
+            if view.teams.is_empty() {
+                return Some(TeamEffect::Notice(
+                    "There are no teams yet. Make one in the app, under Team.".into(),
+                ));
+            }
+            team.overlay = Some(TeamOverlay::Move(Box::new(crate::teams::MoveDialog::new(
+                agent,
+                view.teams,
+                view.agents,
+            ))));
+            Some(TeamEffect::Handled)
+        }
         KeyCode::Char('a') if view.api_level >= ARCHIVE_API_LEVEL => {
             let (title, body) = archive_question(agent, view, zerohead_core::now_ms());
             team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
@@ -1775,6 +1799,19 @@ fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffec
         TeamOverlay::Pause(confirm) => pause_key(team, confirm, key, view),
         TeamOverlay::ProjectForm(form) => project_form_key(team, form, key),
         TeamOverlay::Lifecycle(confirm) => lifecycle_key(team, confirm, key, view),
+        TeamOverlay::Move(mut dialog) => {
+            match crate::teams::move_key(&mut dialog, key, view.company_id) {
+                crate::teams::MoveKey::Close => TeamEffect::Handled,
+                crate::teams::MoveKey::Stay => {
+                    team.overlay = Some(TeamOverlay::Move(dialog));
+                    TeamEffect::Handled
+                }
+                crate::teams::MoveKey::Send(call) => {
+                    team.overlay = Some(TeamOverlay::Move(dialog));
+                    TeamEffect::Calls(vec![*call])
+                }
+            }
+        }
     }
 }
 
@@ -2724,6 +2761,7 @@ pub fn update_agent_finished(team: &mut Team, result: Result<Agent, String>) -> 
                 Some(format!("{verb} {}.", agent.name))
             }
             Some(TeamOverlay::AgentForm(_)) => Some(format!("Saved changes to {}.", agent.name)),
+            Some(TeamOverlay::Move(d)) => d.confirm.map(|c| crate::teams::moved_words(&c.kind)),
             other => {
                 team.overlay = other;
                 None
@@ -2740,6 +2778,11 @@ pub fn update_agent_finished(team: &mut Team, result: Result<Agent, String>) -> 
                     });
                 }
                 Some(TeamOverlay::AgentForm(f)) => f.fail(message),
+                Some(TeamOverlay::Move(d)) => {
+                    if let Some(c) = d.confirm.as_mut() {
+                        c.fail(&message);
+                    }
+                }
                 _ => {}
             }
             None
@@ -2969,6 +3012,7 @@ mod tests {
             projects: &[],
             harnesses: Some(&harnesses),
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3038,6 +3082,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3069,6 +3114,7 @@ mod tests {
             projects: &[],
             harnesses: Some(&disconnected),
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3096,6 +3142,7 @@ mod tests {
             projects: &[],
             harnesses: Some(&connected),
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3150,6 +3197,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3226,6 +3274,7 @@ mod tests {
                 projects: &[],
                 harnesses: None,
                 archived: &[],
+                teams: &[],
                 tasks: &[],
                 zone: None,
             };
@@ -3343,6 +3392,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3394,6 +3444,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3506,6 +3557,7 @@ mod tests {
             projects: std::slice::from_ref(&proj),
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3578,6 +3630,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3651,6 +3704,7 @@ mod tests {
             projects: &[],
             harnesses: Some(&harnesses),
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3723,6 +3777,7 @@ mod tests {
                 projects: &[],
                 harnesses: Some(harnesses),
                 archived: &[],
+                teams: &[],
                 tasks: &[],
                 zone: None,
             };
@@ -3773,6 +3828,7 @@ mod tests {
             projects: std::slice::from_ref(&proj),
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3813,6 +3869,7 @@ mod tests {
             projects: std::slice::from_ref(&proj),
             harnesses: Some(&connected),
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3893,6 +3950,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -3953,6 +4011,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -4111,6 +4170,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &archived,
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -4148,6 +4208,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &tasks,
             zone: None,
         };
@@ -4207,6 +4268,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &[],
+            teams: &[],
             tasks: &[],
             zone: None,
         };
@@ -4230,6 +4292,7 @@ mod tests {
             projects: &[],
             harnesses: None,
             archived: &archived,
+            teams: &[],
             tasks: &[],
             zone: None,
         };

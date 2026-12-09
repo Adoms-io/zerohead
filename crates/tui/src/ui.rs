@@ -3505,6 +3505,7 @@ mod tests {
                 projects: &[],
                 harnesses: None,
                 archived: &app.company_data.archived_agents,
+                teams: &app.company_data.teams,
                 tasks: &app.company_data.tasks,
                 zone: None,
             };
