@@ -128,6 +128,9 @@
   border-bottom: 1px solid var(--line);
   color: inherit;
 }
+.task-centre {
+  min-width: 0;
+}
 .task-row:hover {
   background: var(--hover);
 }
@@ -781,7 +784,8 @@ details[open] > summary > .fold-icon {
 .answer .answer-md + .by {
   margin-top: 18px;
 }
-.answer-request {
+.answer-request,
+.answer-request :is(p, li, ul, ol) {
   color: var(--text-secondary);
 }
 .round-fold {
@@ -797,7 +801,7 @@ details[open] > summary > .fold-icon {
     max-width: calc(var(--column-width) + 340px);
   }
   .task-head,
-  .task-main {
+  .task-centre {
     grid-column: 1;
   }
   /* Sticky, and never taller than the screen: a long history scrolls inside it. */

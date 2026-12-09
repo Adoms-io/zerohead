@@ -329,7 +329,7 @@ export function TaskDetailPage() {
   const pageState: { text: string; tone: "plain" | "you" | "alive" | "done"; alert?: boolean } =
     stateOf.tone === "alive" && going
       ? { text: `${nameOf(going.agent_id)} is working`, tone: "alive" }
-      : stateOf.tone !== "you" && !stateOf.alert && task.status === "in_review"
+      : stateOf.tone !== "you" && !stateOf.alert && task.status === "in_review" && !runs.some((r) => r.status === "queued")
         ? { text: "In review, waiting on you", tone: "you" }
         : task.status === "done"
           ? { text: "Done", tone: "done" }
@@ -449,13 +449,13 @@ export function TaskDetailPage() {
   // The answer in the middle: the shown round's, else (while the newest round runs, or when nothing
   // ran in it) the last one given. A newest round that has not run yet shows what the owner asked.
   const lastAnswer =
-    onNewest && shown && !shown.output && (shown.state === "running" || shown.state === "quiet")
+    onNewest && shown && !shown.output && (shown.state === "running" || shown.state === "starting" || shown.state === "quiet")
       ? ([...allRounds].reverse().find((r) => r.output)?.output ?? null)
       : null;
   const output = shown?.output ?? lastAnswer;
   const outputText = output && onNewest && asks && output === newestRound?.output ? asks.rest : output?.text;
   const showRequest =
-    shown !== null && (!onNewest || (!shown.output && (shown.state !== "running" || !lastAnswer)));
+    shown !== null && (!onNewest || (!shown.output && ((shown.state !== "running" && shown.state !== "starting") || !lastAnswer)));
 
   // The totals: every run's time, added up, and the task's cost as the list says it.
   const totalTime = runs.reduce((sum, r) => {
@@ -620,7 +620,7 @@ export function TaskDetailPage() {
             ) : null}
           </div>
 
-          <div className="task-main">
+          <div className="task-centre">
             {!onNewest && shown ? (
               <p className="round-back">
                 <span>

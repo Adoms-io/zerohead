@@ -1493,8 +1493,9 @@ function group(input: WhatHappenedInput, described: RoundRun[]): Round[] {
     const writer = [...described]
       .reverse()
       .find((r) => {
-        const from = r.input.run.started_at ?? r.input.run.created_at;
-        return from <= c.created_at && c.created_at <= (r.input.run.finished_at ?? Infinity);
+        // A queued run has not started, so it wrote nothing yet.
+        const from = r.input.run.started_at;
+        return from != null && from <= c.created_at && c.created_at <= (r.input.run.finished_at ?? Infinity);
       });
     (writer ? roundOfRun.get(writer.input.run.id)! : roundAt(c.created_at)).comments.push(c);
   }
@@ -1660,7 +1661,7 @@ export function needsFromYou(text: string): { asks: string[]; rest: string } | n
         else break;
       } else break;
     }
-    if (asks.length === 0) return null;
+    if (asks.length === 0) continue;
     const rest = [...lines.slice(0, i), ...lines.slice(j)].join("\n").replace(/\n{3,}/g, "\n\n").trim();
     return { asks, rest };
   }

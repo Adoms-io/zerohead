@@ -286,4 +286,9 @@ describe("what the agent needs from you (plan/24 §3)", () => {
     expect(needsFromYou("### Tasks created\n- #5\n- #6")).toBeNull();
     expect(needsFromYou("## Background\n- a")).toBeNull();
   });
+
+  it("looks past a heading with no list to a later one that has it", () => {
+    const text = "## To do\nNothing here.\n\n## What I need from you\n- Say yes.";
+    expect(needsFromYou(text)?.asks).toEqual(["Say yes."]);
+  });
 });
