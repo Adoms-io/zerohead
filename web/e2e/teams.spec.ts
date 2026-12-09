@@ -173,7 +173,8 @@ for (const size of SIZES) {
       await expect(page.getByRole("dialog", { name: "Raise Design's budget" })).toBeVisible();
       await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
       await rpc(page, "budgets.delete", { company_id, budget_id: designBudget });
-      await expect(held).not.toContainText("Design has used up its budget");
+      // With nothing else waiting, the whole region goes.
+      await expect(main(page).getByText("Design has used up its budget")).toHaveCount(0);
 
       // ---- Milestone 3: a task given to Design, whose agent above is paused, waits on the owner ----
       const given = (
