@@ -30,6 +30,9 @@
 //!   comment; run again after the owner decides, and the prompt carries `Approval ID: <id>`, it
 //!   runs the approved call with the tool `approval_run`. With no connector tool
 //!   listed it says so on the task and ends.
+//! - `use_cli`: run `"$ZEROHEAD_BIN" agent task comment <id> <text>` as a child process for the
+//!   task named in the prompt (`Task ID: <id>`), the way an agent uses the zerohead CLI, print
+//!   what it said and end: a failure when the command failed. Claude Code's stream only.
 //! - `busy_log`: print a busy log: `ZEROHEAD_FAKE_LINES` lines of text (default 2,500), quickly
 //!   (a pause of 1 ms every 10 lines, so hundreds of lines a second, as a chatty agent), then
 //!   succeed. With `ZEROHEAD_FAKE_LINES_PER_SECOND` set, a steady stream at that rate instead.
@@ -155,6 +158,7 @@ fn main() -> ExitCode {
         "spend" => spend(format),
         "ask_approval" => ask_approval(format, &args, &prompt),
         "use_connector" => use_connector(format, &args, &prompt),
+        "use_cli" => use_cli(&prompt),
         "busy_log" => busy_log(),
         "fail" => fail(format),
         "hang" => hang(format),
@@ -233,6 +237,43 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn use_cli(prompt: &str) -> ExitCode {
+    claude_noise();
+    init();
+    let outcome = (|| {
+        let task_id = prompt
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Task ID: "))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or("the prompt names no task (`Task ID: <id>`)")?;
+        let bin = std::env::var_os("ZEROHEAD_BIN").ok_or("ZEROHEAD_BIN is not set")?;
+        let output = Command::new(bin)
+            .args(["agent", "task", "comment", task_id])
+            .arg("Commented through the zerohead CLI.")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run zerohead: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if output.status.success() {
+            Ok(stdout)
+        } else {
+            Err(format!("zerohead agent failed: {stderr}"))
+        }
+    })();
+    match outcome {
+        Ok(text) => {
+            result(false, &text);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            result(true, &error);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
@@ -1300,7 +1341,25 @@ fn write_report(args: &[String], format: Format) {
         names.sort();
         Some(names)
     });
+    // The zerohead CLI's session file and program (`ZEROHEAD_AGENT_SESSION`, `ZEROHEAD_BIN`).
+    let session = std::env::var_os("ZEROHEAD_AGENT_SESSION").map(std::path::PathBuf::from);
+    let session_has_token = session.as_ref().is_some_and(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|text| !token.is_empty() && text.contains(&token))
+    });
+    let mut env_with_token: Vec<String> = std::env::vars_os()
+        .filter(|(_, value)| !token.is_empty() && value.to_string_lossy().contains(&token))
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    env_with_token.sort();
     let body = json!({
+        "session_path": session,
+        "session_mode": session.as_deref().and_then(file_mode),
+        "session_dir_mode": session.as_deref().and_then(std::path::Path::parent).and_then(file_mode),
+        "session_has_token": session_has_token,
+        "bin": std::env::var("ZEROHEAD_BIN").ok(),
+        "env_with_token": env_with_token,
         "argv_has_token": argv_has_token,
         "dir_entries": dir_entries,
         "mcp_config_path": mcp_path,

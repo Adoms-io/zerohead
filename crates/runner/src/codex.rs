@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::codex_stream::Parser;
 use crate::platform;
 use crate::redact::for_run;
-use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, process};
+use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, agent_session, process};
 
 const HINT: &str = "Install the Codex CLI so `codex` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
@@ -62,13 +62,14 @@ impl AgentAdapter for Codex {
         }
         let prompt = prompt_text(&spec);
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         process::start(
             command,
             prompt,
             spec.timeout,
             Parser::default(),
             secrets,
-            None,
+            session.into_iter().collect(),
         )
     }
 }

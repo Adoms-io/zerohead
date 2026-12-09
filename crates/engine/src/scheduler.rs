@@ -642,6 +642,12 @@ impl Engine {
                     .or_insert_with(|| serde_json::Value::String(program));
             }
         }
+        if let Some(program) = &config.zerohead_bin {
+            env.push((
+                zerohead_runner::BIN_VAR.to_owned(),
+                program.to_string_lossy().into_owned(),
+            ));
+        }
         let run_config_for_errors = run_config.clone();
         let spec = RunSpec {
             run_id: run_id.to_string(),

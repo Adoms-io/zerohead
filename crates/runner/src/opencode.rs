@@ -11,8 +11,8 @@ use crate::codex::prompt_text;
 use crate::opencode_stream::Parser;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, platform,
-    process,
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session,
+    mcp_file, platform, process,
 };
 
 const HINT: &str = "Install OpenCode so `opencode` is on PATH, or set `command` in the adapter \
@@ -90,6 +90,7 @@ impl AgentAdapter for Opencode {
             }
         }
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         // The prompt is passed as the positional message argument; stdin is closed immediately.
         process::start(
             command,
@@ -97,7 +98,7 @@ impl AgentAdapter for Opencode {
             spec.timeout,
             Parser::default(),
             secrets,
-            mcp_dir,
+            mcp_dir.into_iter().chain(session).collect(),
         )
     }
 }
