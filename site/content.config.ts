@@ -61,6 +61,8 @@ export default defineContentConfig({
           commands: z.array(z.object({ label: z.string(), code: z.string() })).optional(),
           text: z.string(),
           note: z.string().optional(),
+          // A line about using zerohead from a phone, with a link to the hosted app.
+          phone: z.object({ text: z.string(), link: z.object({ label: z.string(), href: z.string() }) }).optional(),
           link: z.object({ label: z.string(), to: z.string() })
         })
       })

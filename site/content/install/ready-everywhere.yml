@@ -11,3 +11,8 @@ start:
   link:
     label: Read how to install
     to: /docs/get-started/install
+  phone:
+    text: "On your phone, open zerohead Connect, sign in or type the pairing code your computer shows, then add it to your home screen:"
+    link:
+      label: connect.zerohead.app
+      href: https://connect.zerohead.app
