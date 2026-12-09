@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { startZeroheadServer, type RunningServer } from "./server";
 import {
+  keepAgentSettingsOpen,
   DARK_PAGES,
   LIGHT_PAGES,
   assertScreenLayout,
@@ -44,6 +45,7 @@ for (const size of SIZES) {
       viewport: { width: size.width, height: size.height },
       colorScheme: "light",
     });
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     try {

@@ -76,8 +76,9 @@ describe("TaskCreateForm", () => {
     // Fill out fields
     await user.type(screen.getByLabelText("Title"), "  Ship PWA  ");
     await user.type(screen.getByLabelText("Description"), "Works offline.");
-    await user.selectOptions(screen.getByLabelText("Priority"), "high");
     await user.selectOptions(screen.getByLabelText("Assignee"), "agent-1");
+    await user.click(screen.getByText("More options"));
+    await user.selectOptions(screen.getByLabelText("Priority"), "high");
     await user.selectOptions(screen.getByLabelText("Project"), "proj-1");
     await user.selectOptions(screen.getByLabelText("Parent task"), "task-1");
     await user.click(screen.getByLabelText(/Design schema/));
@@ -96,6 +97,34 @@ describe("TaskCreateForm", () => {
       project_id: "proj-1",
       parent_task_id: "task-1",
       blocked_by: ["task-1"],
+    });
+  });
+
+  it("asks for a title and an assignee; the rest waits under More options with its defaults", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TaskCreateForm
+        companyId="comp-1"
+        agents={AGENTS}
+        projects={PROJECTS}
+        tasks={EXISTING_TASKS}
+        defaultAssigneeId="agent-1"
+        onSubmit={onSubmit}
+      />,
+    );
+    for (const hidden of ["Status", "Priority", "Kind", "Project", "Parent task"]) {
+      expect(screen.getByLabelText(hidden)).not.toBeVisible();
+    }
+    expect(screen.getByLabelText("Assignee")).toHaveValue("agent-1");
+    await user.type(screen.getByLabelText("Title"), "Ship it{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith({
+      company_id: "comp-1",
+      title: "Ship it",
+      status: "todo",
+      priority: "medium",
+      kind: "work",
+      assignee_agent_id: "agent-1",
     });
   });
 });

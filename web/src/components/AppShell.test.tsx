@@ -165,8 +165,8 @@ describe("the app shell", () => {
     more.focus();
     await user.keyboard("{Enter}");
     const menu = await screen.findByRole("menu");
+    // Runs is not here: a run is reached from its task or its agent.
     expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
-      "Runs",
       "Projects",
       "Spending",
       "Connectors",
@@ -174,8 +174,8 @@ describe("the app shell", () => {
       "Approvals",
       "Settings",
     ]);
-    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Runs" })).toHaveFocus());
-    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
+    await waitFor(() => expect(within(menu).getByRole("menuitem", { name: "Projects" })).toHaveFocus());
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
     expect(within(menu).getByRole("menuitem", { name: "Approvals" })).toHaveFocus();
     await user.keyboard("{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/approvals"));
