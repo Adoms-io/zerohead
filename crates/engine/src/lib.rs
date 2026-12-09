@@ -69,6 +69,9 @@ pub struct EngineConfig {
     pub adapters: AdapterSource,
     /// The install's OpenRouter key. The default has none, so an agent that needs it waits.
     pub openrouter_key: OpenRouterKeySource,
+    /// The zerohead program a run is given as `ZEROHEAD_BIN`, for the zerohead CLI. `None` (the
+    /// default) is the running program; a test names the built `zerohead`.
+    pub zerohead_bin: Option<std::path::PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -82,6 +85,7 @@ impl Default for EngineConfig {
             require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
             openrouter_key: Arc::new(|| Ok(None)),
+            zerohead_bin: None,
         }
     }
 }

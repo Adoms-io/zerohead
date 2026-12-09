@@ -4571,10 +4571,12 @@ name = "zerohead"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "clap",
  "etcetera",
  "flate2",
+ "futures-util",
  "ring",
  "rusqlite",
  "semver",
@@ -4583,6 +4585,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "tracing-subscriber",
  "ureq",

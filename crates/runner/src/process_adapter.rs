@@ -11,8 +11,8 @@ use crate::codex::prompt_text;
 use crate::process::StreamParser;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, RunEvent, RunHandle, RunSpec, RunnerError, mcp_file, platform,
-    process,
+    AdapterKind, AgentAdapter, RunEvent, RunHandle, RunSpec, RunnerError, agent_session, mcp_file,
+    platform, process,
 };
 
 const HINT: &str = "Set `command` in the adapter config to an executable on PATH or its full path";
@@ -120,13 +120,14 @@ impl AgentAdapter for Process {
         }
         let prompt = prompt_text(&spec);
         let secrets = for_run(&spec, &config.secrets);
+        let session = agent_session::add(&mut command, &spec)?;
         process::start(
             command,
             prompt,
             spec.timeout,
             PlainParser::default(),
             secrets,
-            token_file,
+            token_file.into_iter().chain(session).collect(),
         )
     }
 }
