@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Approval, Run, RunLogEntry } from "../api/types";
-import { ADA, type RpcHandlers, renderInShell } from "../test/harness";
+import { ADA, RpcFailure, type RpcHandlers, renderInShell } from "../test/harness";
 import { RunDetailPage } from "./RunDetailPage";
 
 const MIN = 60_000;
@@ -105,10 +105,11 @@ describe("one run", () => {
     // The tests are the call going on: it has no answer yet.
     const { calls } = await open(run("running"), { "runs.log": () => ({ entries: LOG.slice(0, 8) }) });
 
-    // Where it is: Runs, then the day and time it started.
-    const crumb = main().querySelector(".crumb")!;
-    expect(within(crumb as HTMLElement).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
-    expect(crumb.textContent).toMatch(/^Runs \/ \d+ \w+, \d\d:\d\d$/);
+    // Where it lives: Tasks, its task's number, then the day and time it started.
+    const crumb = main().querySelector<HTMLElement>(".crumb")!;
+    expect(within(crumb).getByRole("link", { name: "Tasks" })).toHaveAttribute("href", "/tasks");
+    await waitFor(() => expect(within(crumb).getByRole("link", { name: "4" })).toHaveAttribute("href", "/tasks/task-1"));
+    expect(crumb.textContent).toMatch(/^Tasks \/ 4 \/ \d+ \w+, \d\d:\d\d$/);
 
     // The lead is the step going on now, with the water dot; the facts say for how long.
     await waitFor(() => expect(lead()).toHaveTextContent("Running the tests."));
@@ -306,5 +307,23 @@ describe("one run", () => {
     });
     await screen.findByRole("heading", { level: 1, name: "Ada's run" });
     expect(within(facts()).queryByRole("link", { name: "Open the task" })).toBeNull();
+    // A run with no task lives under its agent: Team, the agent, then when.
+    const crumb = main().querySelector<HTMLElement>(".crumb")!;
+    expect(within(crumb).getByRole("link", { name: "Team" })).toHaveAttribute("href", "/agents");
+    expect(within(crumb).getByRole("link", { name: "Ada" })).toHaveAttribute("href", `/agents/${ADA.id}`);
+    expect(crumb.textContent).toMatch(/^Team \/ Ada \/ \d+ \w+, \d\d:\d\d$/);
+  });
+
+  it("goes back to Tasks when the run cannot be loaded", async () => {
+    await renderInShell({
+      entry: "/runs/run-x",
+      routes: ROUTES,
+      handlers: {
+        "runs.get": () => {
+          throw new RpcFailure("not_found", "no such run");
+        },
+      },
+    });
+    expect(await within(main()).findByRole("link", { name: "Back to tasks" })).toHaveAttribute("href", "/tasks");
   });
 });

@@ -25,10 +25,10 @@ import { useApi } from "../api/provider";
 import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
-import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
+import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
@@ -52,6 +52,7 @@ import {
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 import { agentMemoryBase } from "../lib/memoryScope";
+import { agentTaskList } from "../lib/tasks";
 
 /**
  * One agent: who it is and what it does now, what needs the owner (a hold, an approval), its
@@ -98,6 +99,7 @@ export function AgentDetailPage() {
   const month = useThisMonth();
   const costsQuery = useCostsSummary(activeCompanyId, month, "agent");
   const { state, rows, now } = useAgentLines(activeCompanyId);
+  const rowFacts = useTaskRowFacts(activeCompanyId);
   // Its own memory (`plan/14`): kept when it stops working on its own, so asked for either way;
   // never for a deleted agent, whose memory went with its folder (`plan/12` §5).
   const ownMemoryLevel =
@@ -186,6 +188,7 @@ export function AgentDetailPage() {
   const manager = agent.reports_to ? (known.find((a) => a.id === agent.reports_to) ?? null) : null;
   const directReports = agents.filter((a) => a.reports_to === agent.id);
   const runs = runsQuery.data ?? [];
+  const itsTasks = agentTaskList(tasksQuery.data ?? [], rowFacts.waiting, rowFacts.runningIds);
   const pending = pendingApprovalsQuery.data ?? [];
   const holds = agentHolds(agent, now, pendingByAgent(pending).get(agent.id) ?? 0);
   const firstNeedsYou = holds.find((h) => h.tone !== "info")?.key;
@@ -437,7 +440,31 @@ export function AgentDetailPage() {
             </ul>
           ) : null}
 
-          {/* What it did comes first: the owner opens an agent to see its work. */}
+          {/* Its work comes first: the owner opens an agent to see what it has and what it did. */}
+          <section aria-labelledby="agent-tasks-title">
+            <h2 className="label" id="agent-tasks-title">
+              Its tasks
+            </h2>
+            {tasksQuery.isLoading ? (
+              <p className="home-note">Loading its tasks.</p>
+            ) : itsTasks.shown.length === 0 ? (
+              <p className="home-note">{agent.name} has no tasks.</p>
+            ) : (
+              <ul className="task-list" aria-label="Its tasks">
+                {itsTasks.shown.map((task) => (
+                  <TaskRow key={task.id} task={task} facts={rowFacts} showAgent={false} />
+                ))}
+              </ul>
+            )}
+            {itsTasks.more ? (
+              <p className="home-note">
+                <Link to={`/tasks?show=all&agent=${agent.id}`} className="inline-link">
+                  All its tasks
+                </Link>
+              </p>
+            ) : null}
+          </section>
+
           <section aria-labelledby="agent-runs-title">
             <h2 className="label" id="agent-runs-title">
               Recent runs
@@ -571,12 +598,6 @@ export function AgentDetailPage() {
           <details className="task-details">
             <summary>Details</summary>
             <div className="agent-more">
-              <AgentTasksCard
-                agentName={agent.name}
-                tasks={tasksQuery.data ?? []}
-                loading={tasksQuery.isLoading}
-                onAssignTask={retired ? undefined : () => setTaskTitle("")}
-              />
               {directReports.length > 0 ? (
                 <section>
                   <h2 className="label">Direct reports</h2>

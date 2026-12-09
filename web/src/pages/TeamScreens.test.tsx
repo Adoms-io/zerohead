@@ -1,7 +1,7 @@
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
-import type { Agent, Run } from "../api/types";
+import { describe, expect, it, vi } from "vitest";
+import type { Agent, Approval, Run, Task } from "../api/types";
 import { ADA, NEVER_ANSWERED, renderInShell } from "../test/harness";
 import { AgentDetailPage } from "./AgentDetailPage";
 import { AgentsPage } from "./AgentsPage";
@@ -76,7 +76,97 @@ describe("Team", () => {
   });
 });
 
+function task(number: number, extra: Partial<Task> = {}): Task {
+  return {
+    id: `task-${number}`,
+    number,
+    title: `Task about ${number}`,
+    description: "",
+    status: "todo",
+    kind: "work",
+    priority: "medium",
+    project_id: null,
+    assignee_agent_id: ADA.id,
+    parent_task_id: null,
+    created_by: "user",
+    checkout_run_id: null,
+    blocked_by: [],
+    status_version: 1,
+    created_at: 1,
+    updated_at: 1000 + number,
+    ...extra,
+  };
+}
+
 describe("One agent", () => {
+  it("shows its tasks above its runs: what waits on you, then what runs, then the rest, then a few done", async () => {
+    const asked: Approval = {
+      id: "ap-1",
+      kind: "risky_step",
+      title: "Run the migration",
+      details: "",
+      agent_id: ADA.id,
+      run_id: "run-0",
+      task_id: "task-3",
+      blocked_task: false,
+      status: "pending",
+      decided_by: null,
+      decided_at: null,
+      reason: null,
+      created_at: 1,
+      updated_at: 1,
+    };
+    const tasks = [
+      ...Array.from({ length: 6 }, (_, i) => task(i + 1)),
+      task(20, { status: "done", updated_at: 5000 }),
+      task(21, { status: "done", updated_at: 6000 }),
+      task(22, { status: "done", updated_at: 100 }),
+      task(23, { status: "done", updated_at: 50 }),
+    ];
+    await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.get": () => ({ agent: ADA }),
+        "tasks.list": () => ({ tasks }),
+        "approvals.list": (p) => ({ approvals: p.status === "pending" ? [asked] : [] }),
+        "runs.list": () => ({ runs: [{ ...RUNNING, task_id: "task-1" }] }),
+      },
+    });
+    const list = await screen.findByRole("list", { name: "Its tasks" });
+    const titles = () => within(list).getAllByRole("link").map((l) => l.textContent ?? "");
+    // Six open, then two of the four done (the newest), eight in all; the rest under All its tasks.
+    await vi.waitFor(() => expect(titles()[0]).toContain("Task about 3"));
+    expect(titles()[1]).toContain("Task about 1");
+    expect(titles()).toHaveLength(8);
+    expect(titles()[6]).toContain("Task about 21");
+    expect(titles()[7]).toContain("Task about 20");
+    // Each row opens its task, and does not name the agent whose page this is.
+    expect(within(list).getAllByRole("link")[0]).toHaveAttribute("href", "/tasks/task-3");
+    expect(within(list).getAllByRole("link")[2]).not.toHaveTextContent("Ada.");
+    expect(main().getByRole("link", { name: "All its tasks" })).toHaveAttribute(
+      "href",
+      "/tasks?show=all&agent=agent-1",
+    );
+    const runs = main().getByRole("list", { name: "Recent runs" });
+    expect(list.compareDocumentPosition(runs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("says when it has no tasks, with no link to more", async () => {
+    await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: ADA }),
+        "tasks.list": () => ({ tasks: [] }),
+      },
+    });
+    expect(await main().findByText("Ada has no tasks.")).toBeInTheDocument();
+    expect(main().queryByRole("link", { name: "All its tasks" })).toBeNull();
+  });
+
   it("puts its runs first, above its settings, the newest five with a link to the rest", async () => {
     const many = Array.from({ length: 7 }, (_, i) => ({ ...RUNNING, id: `run-${i}` }));
     await renderInShell({

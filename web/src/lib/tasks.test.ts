@@ -3,6 +3,7 @@ import type { Agent, AgentHold, Run, Task } from "../api/types";
 import {
   applyExtraFilters,
   filterTasks,
+  groupTasks,
   finishedTodayCount,
   isOpenTask,
   latestRunsByTask,
@@ -297,5 +298,33 @@ describe("the sentence that titles the list", () => {
       task("t3", { status: "todo", updated_at: start.getTime() + 1 }),
     ];
     expect(finishedTodayCount(list, NOW)).toBe(1);
+  });
+});
+
+describe("groupTasks", () => {
+  const ids = (groups: ReturnType<typeof groupTasks>) =>
+    groups.map((g) => [g.kind === "agent" ? g.agentId : g.kind, g.tasks.map((t) => t.id)]);
+
+  it("puts what waits first, then agents in the Team's order, a retired one after, then nobody's", () => {
+    const list = [
+      task("t1", { assignee_agent_id: "gone" }),
+      task("t2", { assignee_agent_id: "b" }),
+      task("t3", { assignee_agent_id: "a" }),
+      task("t4", { assignee_agent_id: null }),
+      task("t5", { assignee_agent_id: "a" }),
+    ];
+    expect(ids(groupTasks(list, new Set(["t5"]), ["a", "b"]))).toEqual([
+      ["waiting", ["t5"]],
+      ["a", ["t3"]],
+      ["b", ["t2"]],
+      ["gone", ["t1"]],
+      ["unassigned", ["t4"]],
+    ]);
+  });
+
+  it("splits nothing off in one section, and leaves empty sections out", () => {
+    const list = [task("t1", { assignee_agent_id: "a" }), task("t2", { assignee_agent_id: "a" })];
+    expect(ids(groupTasks(list, new Set(["t2"]), ["a", "b"], true))).toEqual([["a", ["t1", "t2"]]]);
+    expect(groupTasks([], new Set(), ["a"])).toEqual([]);
   });
 });

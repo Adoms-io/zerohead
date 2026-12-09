@@ -1,15 +1,14 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { AlertTriangle, CornerDownLeft } from "lucide-react";
-import { useCreateTask, useKnownAgents, useProjects, useTaskCosts, useTasks } from "../api/hooks";
+import { CornerDownLeft } from "lucide-react";
+import { useCreateTask } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Task, TaskStatus } from "../api/types";
+import type { TaskStatus } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
-import { LiveStep } from "../components/run/LiveStep";
+import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ErrorState, OfflineState } from "../components/ui";
-import { asSentence } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
 import { TASK_STATUS_LABELS, TASK_STATUS_ORDER } from "../lib/format";
 import {
@@ -19,19 +18,15 @@ import {
   applyExtraFilters,
   filterTasks,
   finishedTodayCount,
+  groupTasks,
   isOpenTask,
-  latestRunsByTask,
   parseTaskFilter,
   sortTasks,
-  taskCostWords,
-  taskState,
   tasksSentence,
-  waitingTaskIds,
   type ExtraFilters,
   type TaskFilter,
+  type TaskGroup,
 } from "../lib/tasks";
-import { useAgentsState } from "../lib/useAgentsState";
-import { useNow } from "../lib/useNow";
 
 const EMPTY_WORDS: Record<TaskFilter, string> = {
   open: "Nothing is open.",
@@ -59,50 +54,18 @@ export function TasksPage() {
   };
   const hasExtra = Boolean(extra.status || extra.agent || extra.project);
 
-  const tasksQuery = useTasks(companyId);
-  const projectsQuery = useProjects(companyId);
-  const costsQuery = useTaskCosts(companyId);
-  const state = useAgentsState(companyId);
+  const facts = useTaskRowFacts(companyId);
+  const { tasksQuery, projects, state, now, agentsById, waiting, runningIds } = facts;
   const createTask = useCreateTask();
-  const now = useNow(true, 30_000);
   const [createTitle, setCreateTitle] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
 
   const allTasks = tasksQuery.data;
-  const projects = projectsQuery.data ?? [];
-  // A finished task keeps its agent's name after it is archived or deleted; the filter stays live.
-  const known = useKnownAgents(companyId).data;
-  const agentsById = useMemo(
-    () => new Map((known ?? state.agents).map((a) => [a.id, a])),
-    [known, state.agents],
-  );
-  const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
-  const costsByTask = useMemo(
-    () => new Map((costsQuery.data ?? []).map((row) => [row.task_id, row])),
-    [costsQuery.data],
-  );
-  const runsByTask = useMemo(() => latestRunsByTask(state.runs), [state.runs]);
-  const waiting = useMemo(
-    () => waitingTaskIds({ approvals: state.approvals, unseenFailed: state.unseenFailed }),
-    [state.approvals, state.unseenFailed],
-  );
-  const subtasks = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const t of allTasks ?? []) {
-      if (t.parent_task_id) counts.set(t.parent_task_id, (counts.get(t.parent_task_id) ?? 0) + 1);
-    }
-    return counts;
-  }, [allTasks]);
 
   const narrowed = useMemo(
     () => (allTasks ? applyExtraFilters(allTasks, extra) : []),
     [allTasks, extra.status, extra.agent, extra.project],
   );
-  const runningIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const [taskId, runs] of runsByTask) if (runs.some((r) => r.status === "running")) ids.add(taskId);
-    return ids;
-  }, [runsByTask]);
   const counts = {
     total: narrowed.length,
     open: narrowed.filter(isOpenTask).length,
@@ -113,6 +76,11 @@ export function TasksPage() {
   const shown = useMemo(
     () => sortTasks(filterTasks(narrowed, filter, waiting), waiting, runningIds),
     [narrowed, filter, waiting, runningIds],
+  );
+  // Sections: what waits on the owner, then each agent's in the Team order, then nobody's.
+  const groups = useMemo(
+    () => groupTasks(shown, waiting, state.agents.map((a) => a.id), Boolean(extra.agent)),
+    [shown, waiting, state.agents, extra.agent],
   );
 
   const offline = allTasks === undefined && !tasksQuery.isError && connection.state !== "connected";
@@ -149,82 +117,17 @@ export function TasksPage() {
     "Tasks"
   );
 
-  function row(task: Task) {
-    const agent = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
-    const project = task.project_id ? (projectsById.get(task.project_id) ?? null) : null;
-    const runs = runsByTask.get(task.id) ?? [];
-    const stateOf = taskState(task, {
-      agent,
-      approval: state.approvals.some((a) => a.task_id === task.id && a.status === "pending"),
-      failedUnseen: state.unseenFailed.some(
-        (r) => r.task_id === task.id && r.status === "failed" && r.seen_at == null,
-      ),
-      runs,
-      now,
-    });
-    const cost = taskCostWords(costsByTask.get(task.id));
-    const blockers = task.blocked_by.length;
-    const children = subtasks.get(task.id) ?? 0;
-    const urgent = task.priority === "high" || task.priority === "urgent";
-    const line = [
-      `Task ${task.number}${urgent ? `, ${task.priority} priority` : ""}.`,
-      agent
-        ? `${agent.name}${project ? `, in ${project.name}` : ""}.`
-        : `Nobody yet${project ? `, in ${project.name}` : ""}.`,
-      blockers > 0 ? `Blocked by ${blockers}.` : null,
-      children > 0 ? `${children} ${children === 1 ? "sub-task" : "sub-tasks"}.` : null,
-    ]
-      .filter(Boolean)
-      .join(" ");
-    // What matters now takes the second line (plan/17 §4): the question that waits, else the
-    // live step of the run that is going. The face says who, the title's hover the rest.
-    const asked = state.approvals.find((a) => a.task_id === task.id && a.status === "pending");
-    const going = asked ? undefined : runs.find((r) => r.status === "running");
+  function groupHeading(group: TaskGroup) {
+    if (group.kind === "waiting") return "Waiting on you";
+    if (group.kind === "unassigned") return "Unassigned";
+    const agent = agentsById.get(group.agentId);
+    // Known agents already say "Bo, deleted".
+    const name = agent?.name ?? "An agent";
     return (
-      <li key={task.id}>
-        <Link to={`/tasks/${task.id}`} className="task-row">
-          <AgentFace name={agent?.name ?? "?"} ring={stateOf.ring} />
-          <span className="task-main">
-            <span className="task-title">{task.title}</span>
-            {asked ? (
-              <span className="task-sub" data-now="true" title={line}>
-                {agentsById.get(asked.agent_id)?.name ?? "An agent"} asks: {asSentence(asked.title)}
-              </span>
-            ) : going && companyId ? (
-              <LiveStep
-                companyId={companyId}
-                runId={going.id}
-                adapter={agentsById.get(going.agent_id)?.adapter ?? null}
-                projectPath={project?.path ?? null}
-                title={line}
-              />
-            ) : (
-              <span className="task-sub" title={line}>
-                {line}
-              </span>
-            )}
-          </span>
-          <span className="task-state" data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}>
-            {stateOf.alert ? (
-              <AlertTriangle className="alert-icon" aria-hidden="true" />
-            ) : (
-              <span
-                className="dot"
-                data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
-                aria-hidden="true"
-              />
-            )}
-            {stateOf.text}
-          </span>
-          {/* Always there, so the states line up whether or not a cost is known. */}
-          <span
-            className="task-cost"
-            {...(cost ? { title: cost.long, "aria-label": cost.long } : { "aria-hidden": true })}
-          >
-            {cost?.short}
-          </span>
-        </Link>
-      </li>
+      <Link to={`/agents/${group.agentId}`} className="who">
+        <AgentFace name={agent?.name ?? "?"} small />
+        {name}
+      </Link>
     );
   }
 
@@ -343,7 +246,21 @@ export function TasksPage() {
                 : EMPTY_WORDS[filter]}
             </p>
           ) : (
-            <ul className="task-list">{shown.map(row)}</ul>
+            groups.map((group) => {
+              const key = group.kind === "agent" ? group.agentId : group.kind;
+              return (
+                <section key={key} className="task-group" aria-labelledby={`tasks-${key}`}>
+                  <h2 className="label" id={`tasks-${key}`}>
+                    {groupHeading(group)}
+                  </h2>
+                  <ul className="task-list">
+                    {group.tasks.map((task) => (
+                      <TaskRow key={task.id} task={task} facts={facts} showAgent={group.kind === "waiting"} />
+                    ))}
+                  </ul>
+                </section>
+              );
+            })
           )}
         </div>
       </div>
