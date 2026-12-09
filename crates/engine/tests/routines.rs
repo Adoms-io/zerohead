@@ -731,6 +731,11 @@ async fn bad_settings_are_refused_in_plain_words() {
         create(daily("09:00"), "Mars/Olympus", "Check"),
         "zerohead does not know the time zone \"Mars/Olympus\". Use a name such as Europe/London."
     );
+    // A name in the time-zone database that is no place, and that browsers do not know.
+    assert_eq!(
+        create(daily("09:00"), "Factory", "Check"),
+        "zerohead does not know the time zone \"Factory\". Use a name such as Europe/London."
+    );
     assert_eq!(
         create(daily("9am"), "UTC", "Check"),
         "\"9am\" is not a time like 09:00."
@@ -865,5 +870,58 @@ async fn an_agent_at_its_tools_usage_limit_gets_nothing_and_the_routine_says_why
     assert_eq!(
         after.last_note.as_deref(),
         Some("Skipped: Ada's tool is at its usage limit.")
+    );
+}
+
+#[tokio::test]
+async fn run_now_counts_a_usage_limit_reported_since_the_last_pass() {
+    let rig = rig();
+    let routine = rig.routine(daily("09:00"), "UTC", at("2026-12-09T08:00:00Z"));
+    // A pass at 08:00 found the tool free.
+    rig.pass(at("2026-12-09T08:00:00Z")).await;
+    // A run then reported its 5-hour window full; no pass has run since.
+    rig.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "5-hour",
+            100.0,
+            Some(at("2026-12-09T13:00:00Z")),
+            at("2026-12-09T08:10:00Z"),
+        )
+        .unwrap();
+    let refused = rig
+        .engine
+        .run_routine_now(&rig.company.id, &routine.id, at("2026-12-09T08:11:00Z"))
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "Ada's tool is at its usage limit.");
+    assert!(rig.all_tasks().is_empty());
+    assert!(rig.db.pending_wakeups().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_start_gives_a_running_routine_with_no_due_time_its_next_one() {
+    let rig = rig();
+    let routine = rig.routine(daily("09:00"), "UTC", at("2026-12-09T08:00:00Z"));
+    // Left running with no due time (an older build, or a database edited by hand).
+    let conn = rusqlite::Connection::open(
+        rig.dir
+            .path()
+            .join("companies")
+            .join(rig.company.id.as_str())
+            .join("company.sqlite"),
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE routines SET next_due_at = NULL WHERE id = ?1",
+        [routine.id.as_str()],
+    )
+    .unwrap();
+    assert_eq!(rig.get(&routine).next_due_at, None);
+    rig.engine
+        .routines_after_start(at("2026-12-10T10:00:00Z"))
+        .unwrap();
+    assert_eq!(
+        rig.get(&routine).next_due_at,
+        Some(at("2026-12-11T09:00:00Z"))
     );
 }

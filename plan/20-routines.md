@@ -47,6 +47,12 @@ They sit beside the triggers exception in AGENTS.md "Spending safety" and in `pl
 15. The routine pages say "This computer runs a zerohead without routines" on a computer below level 16 and ask it nothing (a switch to an older remembered computer can land on `/routines`).
 16. Activity shows routine entries by their action names (`routine.skipped`, `routine.task_created`, …), as it shows every other action.
 
+17. After the review (2026-12-09): the store reads the agent again inside the transaction that decides a due time (paused, budget or usage hold, spend fault, archived, deleted), and decides nothing when the routine's agent, title or zone changed since the engine read it (the next pass decides on what is stored then; Run now says "The routine changed while it was being run. Try again."). The checks only the engine can make (its tool connected, the OpenRouter key, a fault or usage window held in memory) are made again right after the commit; when they now block, the task is cancelled and its wakeup dropped in one transaction (`withdraw_routine_task`), and the routine says why. Owner actions on those settings take neither the scheduler's lock nor the run gate, so this is the only way to keep "never a task for an agent that cannot run" for them.
+18. Create, update, pause and resume read the routine, check the agent and work out the next due time in one `IMMEDIATE` transaction (the engine hands the store its rule for the next due time, which reads nothing). A paused routine never has a due time, a running one always has one (unless its zone is unknown), and at start a running routine with none gets its next.
+19. Run now syncs the usage windows before it decides, so a window a run reported full since the last pass counts at once.
+20. `Factory` is refused on save: it is in the time-zone database but names no place, and browsers do not know it. A zone the browser does not know is said in UTC, with "UTC" after the time, instead of failing the page.
+21. A routine deleted while a pass is under way is left alone and the pass goes on; a clock time is two ASCII digits, a colon and two ASCII digits (no signs).
+
 ## 4. Not verified live
 
 Only the fake agent has run a routine's task. No routine has fired across a real night, a real change of the clocks, or a real sleep of the computer; the tests use a fixed clock.

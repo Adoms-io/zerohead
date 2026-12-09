@@ -51,6 +51,8 @@ describe("Routines (plan/20)", () => {
       ).toBeInTheDocument();
       expect(within(main).queryByRole("button", { name: "New routine" })).toBeNull();
       expect(calls.filter((c) => c.method.startsWith("routines."))).toEqual([]);
+      // Nor its tasks: a computer that knows no `routine_id` would answer with every task.
+      expect(calls.filter((c) => c.method === "tasks.list" && "routine_id" in c.params)).toEqual([]);
       cleanup();
     }
   });

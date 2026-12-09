@@ -410,7 +410,11 @@ pub(super) fn insert_task_bundle(
     Ok(id)
 }
 
-fn update_task_inner(tx: &Transaction<'_>, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {
+pub(super) fn update_task_inner(
+    tx: &Transaction<'_>,
+    id: &TaskId,
+    patch: TaskPatch,
+) -> Result<(Task, Task)> {
     let now = now_ms();
     let before = get_task(tx, id)?;
     let mut after = before.clone();

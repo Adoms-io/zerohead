@@ -62,7 +62,8 @@ pub enum RoutineSchedule {
 /// `HH:MM` as minutes after midnight; `None` when it is not a clock time.
 pub fn parse_clock(text: &str) -> Option<u32> {
     let (hours, minutes) = text.split_once(':')?;
-    if hours.len() != 2 || minutes.len() != 2 {
+    let digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(hours) || !digits(minutes) {
         return None;
     }
     let hours: u32 = hours.parse().ok()?;
@@ -194,7 +195,9 @@ mod tests {
         assert_eq!(parse_clock("09:00"), Some(540));
         assert_eq!(parse_clock("00:00"), Some(0));
         assert_eq!(parse_clock("23:59"), Some(1439));
-        for bad in ["24:00", "9:00", "09:60", "0900", "09:0a", "", "-1:00"] {
+        for bad in [
+            "24:00", "9:00", "09:60", "0900", "09:0a", "", "-1:00", "+9:+0", "+9:00", "09:+0",
+        ] {
             assert_eq!(parse_clock(bad), None, "{bad}");
         }
         assert_eq!(format_clock(540), "09:00");

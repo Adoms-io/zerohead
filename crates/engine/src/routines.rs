@@ -16,6 +16,16 @@ use zerohead_core::{
 };
 use zerohead_store::{CompanyDb, NewRoutine, RoutineFire, RoutineFired, RoutinePatch, StoreError};
 
+/// `next_due` for the store, which calls it inside its transaction: `None` for a zone this build
+/// does not know.
+fn due_after(now: i64) -> impl Fn(&RoutineSchedule, &str, i64) -> Option<i64> {
+    move |schedule, zone, anchor| {
+        TimeZone::get(zone)
+            .ok()
+            .map(|zone| next_due(schedule, &zone, anchor, now))
+    }
+}
+
 use crate::{Engine, EngineError, Result};
 
 const MINUTE_MS: i64 = 60_000;
@@ -72,6 +82,18 @@ pub fn zone_of(name: &str) -> Result<TimeZone> {
             "zerohead does not know the time zone \"{name}\". Use a name such as Europe/London."
         ))
     })
+}
+
+/// A zone a routine may be saved with: one `jiff` knows, except `Factory`, a placeholder in the
+/// time-zone database that names no place and that browsers do not know.
+fn check_zone(name: &str) -> Result<()> {
+    zone_of(name)?;
+    if name == "Factory" {
+        return Err(EngineError::Invalid(format!(
+            "zerohead does not know the time zone \"{name}\". Use a name such as Europe/London."
+        )));
+    }
+    Ok(())
 }
 
 /// `<routine title> — <date>`, the date as it is in the routine's time zone at `at`.
@@ -142,22 +164,19 @@ impl Engine {
         let title = check_title(&p.title)?;
         check_instructions(&p.instructions)?;
         check_schedule(&p.schedule)?;
-        let zone = zone_of(&p.time_zone)?;
-        db.get_working_agent(&p.agent_id)?;
-        let paused = p.paused.unwrap_or(false);
-        let anchor = minute_of(now);
+        check_zone(&p.time_zone)?;
         let routine = db.create_routine(
             NewRoutine {
                 title,
                 instructions: p.instructions,
                 agent_id: p.agent_id,
-                next_due_at: (!paused).then(|| next_due(&p.schedule, &zone, anchor, now)),
                 schedule: p.schedule,
                 time_zone: p.time_zone,
-                paused,
-                anchor_at: anchor,
+                paused: p.paused.unwrap_or(false),
+                anchor_at: minute_of(now),
             },
             now,
+            &due_after(now),
         )?;
         self.announce(&p.company_id, &routine);
         Ok(routine)
@@ -176,10 +195,10 @@ impl Engine {
     }
 
     /// Changes the lines given. A new schedule or time zone counts from now: nothing that would
-    /// have been due before is made up.
+    /// have been due before is made up. The store reads the routine, checks the agent and works
+    /// out the due time in one transaction.
     pub fn update_routine(&self, p: RoutinesUpdateParams, now: i64) -> Result<Routine> {
         let db = self.inner.store.company(&p.company_id)?;
-        let before = db.get_routine(&p.routine_id)?;
         let title = p.title.as_deref().map(check_title).transpose()?;
         if let Some(text) = &p.instructions {
             check_instructions(text)?;
@@ -187,30 +206,24 @@ impl Engine {
         if let Some(schedule) = &p.schedule {
             check_schedule(schedule)?;
         }
-        let zone = zone_of(p.time_zone.as_deref().unwrap_or(&before.time_zone))?;
-        if let Some(agent_id) = &p.agent_id
-            && *agent_id != before.agent_id
-        {
-            db.get_working_agent(agent_id)?;
+        if let Some(zone) = &p.time_zone {
+            check_zone(zone)?;
         }
-        let mut patch = RoutinePatch {
+        let patch = RoutinePatch {
             title,
             instructions: p.instructions,
             agent_id: p.agent_id,
-            ..RoutinePatch::default()
+            schedule: p.schedule,
+            time_zone: p.time_zone,
+            paused: None,
         };
-        let timing = p.schedule.as_ref().is_some_and(|s| *s != before.schedule)
-            || p.time_zone.as_ref().is_some_and(|z| *z != before.time_zone);
-        if timing {
-            let anchor = minute_of(now);
-            let schedule = p.schedule.clone().unwrap_or(before.schedule);
-            patch.anchor_at = Some(anchor);
-            patch.next_due_at =
-                Some((!before.paused).then(|| next_due(&schedule, &zone, anchor, now)));
-        }
-        patch.schedule = p.schedule;
-        patch.time_zone = p.time_zone;
-        let routine = db.update_routine(&p.routine_id, patch, "routine.updated", now)?;
+        let routine = db.update_routine(
+            &p.routine_id,
+            patch,
+            "routine.updated",
+            now,
+            &due_after(now),
+        )?;
         self.announce(&p.company_id, &routine);
         Ok(routine)
     }
@@ -221,15 +234,7 @@ impl Engine {
         id: &RoutineId,
         now: i64,
     ) -> Result<Routine> {
-        let db = self.inner.store.company(company_id)?;
-        let patch = RoutinePatch {
-            paused: Some(true),
-            next_due_at: Some(None),
-            ..RoutinePatch::default()
-        };
-        let routine = db.update_routine(id, patch, "routine.paused", now)?;
-        self.announce(company_id, &routine);
-        Ok(routine)
+        self.set_routine_paused(company_id, id, true, now)
     }
 
     /// Resumes it from now: the next due time after now, never one that passed while paused.
@@ -239,17 +244,27 @@ impl Engine {
         id: &RoutineId,
         now: i64,
     ) -> Result<Routine> {
+        self.set_routine_paused(company_id, id, false, now)
+    }
+
+    fn set_routine_paused(
+        &self,
+        company_id: &CompanyId,
+        id: &RoutineId,
+        paused: bool,
+        now: i64,
+    ) -> Result<Routine> {
         let db = self.inner.store.company(company_id)?;
-        let before = db.get_routine(id)?;
-        db.get_working_agent(&before.agent_id)?;
-        let zone = zone_of(&before.time_zone)?;
-        let anchor = db.routine_anchor(id)?;
         let patch = RoutinePatch {
-            paused: Some(false),
-            next_due_at: Some(Some(next_due(&before.schedule, &zone, anchor, now))),
+            paused: Some(paused),
             ..RoutinePatch::default()
         };
-        let routine = db.update_routine(id, patch, "routine.resumed", now)?;
+        let action = if paused {
+            "routine.paused"
+        } else {
+            "routine.resumed"
+        };
+        let routine = db.update_routine(id, patch, action, now, &due_after(now))?;
         self.announce(company_id, &routine);
         Ok(routine)
     }
@@ -280,6 +295,10 @@ impl Engine {
         // Held for the whole request, as `agents.run_now` does: an update cannot start its hold
         // between this check and the task's wakeup.
         let _not_held = self.run_gate()?;
+        // A usage window a run reported since the last pass counts now, not at the next pass.
+        // When it cannot be read, nothing is made.
+        let transitions = self.sync_usage_limits(now)?;
+        self.publish_usage_transitions(&transitions)?;
         let db = self.inner.store.company(company_id)?;
         let routine = db.get_routine(id)?;
         let zone = zone_of(&routine.time_zone)?;
@@ -288,14 +307,22 @@ impl Engine {
             due_at: None,
             next_due_at: None,
             slot_at: now,
+            agent_id: routine.agent_id.clone(),
+            routine_title: routine.title.clone(),
+            time_zone: routine.time_zone.clone(),
             block,
             title: task_title(&routine.title, &zone, now),
             now,
         };
+        let refused = |why: &str| EngineError::Conflict(capital(why));
         let (routine, task) = db.run_routine_now(id, &fire).map_err(|error| match error {
-            StoreError::Conflict(why) => EngineError::Conflict(capital(&why)),
+            StoreError::Conflict(why) => refused(&why),
             other => other.into(),
         })?;
+        if let Some(why) = self.withdraw_if_blocked(company_id, &db, &routine, &task, now) {
+            return Err(refused(&why));
+        }
+        // Nothing withdrawn: the task and the routine are announced here.
         self.publish(company_id, Event::TaskCreated { task: task.clone() });
         self.announce(company_id, &routine);
         Ok((routine, task))
@@ -317,19 +344,14 @@ impl Engine {
 
     fn company_routines_after_start(&self, company_id: &CompanyId, now: i64) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
-        for routine in db.running_routines()? {
-            // A zone this build does not know leaves the routine not due until it is changed.
-            let next = match zone_of(&routine.time_zone) {
-                Ok(zone) => {
-                    let anchor = db.routine_anchor(&routine.id)?;
-                    Some(next_due(&routine.schedule, &zone, anchor, now))
-                }
-                Err(_) => None,
-            };
+        for (routine, anchor) in db.running_routines()? {
+            // A zone this build does not know leaves the routine not due until it is changed. A
+            // running routine left with no due time gets one here.
+            let next = due_after(now)(&routine.schedule, &routine.time_zone, anchor);
             if next != routine.next_due_at
-                && db.move_routine_due(&routine.id, routine.next_due_at, next)?
+                && let Some(moved) = db.move_routine_due(&routine.id, routine.next_due_at, next)?
             {
-                self.announce(company_id, &db.get_routine(&routine.id)?);
+                self.announce(company_id, &moved);
             }
         }
         Ok(())
@@ -365,24 +387,20 @@ impl Engine {
         now: i64,
         held: bool,
     ) -> Result<()> {
-        for routine in db.due_routines(now)? {
+        // A routine deleted or changed after this list was read is left alone: the store finds
+        // it gone or changed and writes nothing, and the pass goes on to the next one.
+        for (routine, anchor) in db.due_routines(now)? {
             let Some(due_at) = routine.next_due_at else {
                 continue;
             };
             let zone = zone_of(&routine.time_zone).ok();
-            let next = match &zone {
-                Some(zone) => Some(next_due(
-                    &routine.schedule,
-                    zone,
-                    db.routine_anchor(&routine.id)?,
-                    now,
-                )),
-                None => None,
-            };
+            let next = zone
+                .as_ref()
+                .map(|zone| next_due(&routine.schedule, zone, anchor, now));
             // Missed while the computer was off or asleep: not made up.
             if now - due_at > ROUTINE_LATE_MS {
-                if db.move_routine_due(&routine.id, Some(due_at), next)? {
-                    self.announce(company_id, &db.get_routine(&routine.id)?);
+                if let Some(moved) = db.move_routine_due(&routine.id, Some(due_at), next)? {
+                    self.announce(company_id, &moved);
                 }
                 continue;
             }
@@ -406,6 +424,9 @@ impl Engine {
                 due_at: Some(due_at),
                 next_due_at: next,
                 slot_at: due_at,
+                agent_id: routine.agent_id.clone(),
+                routine_title: routine.title.clone(),
+                time_zone: routine.time_zone.clone(),
                 block,
                 title: match &zone {
                     Some(zone) => task_title(&routine.title, zone, due_at),
@@ -416,8 +437,13 @@ impl Engine {
             match db.fire_routine(&routine.id, &fire)? {
                 RoutineFired::Stale => {}
                 RoutineFired::Created { routine, task } => {
-                    self.publish(company_id, Event::TaskCreated { task: *task });
-                    self.announce(company_id, &routine);
+                    if self
+                        .withdraw_if_blocked(company_id, db, &routine, &task, now)
+                        .is_none()
+                    {
+                        self.publish(company_id, Event::TaskCreated { task: *task });
+                        self.announce(company_id, &routine);
+                    }
                 }
                 RoutineFired::Skipped { routine, .. } | RoutineFired::Paused { routine } => {
                     self.announce(company_id, &routine);
@@ -472,6 +498,42 @@ impl Engine {
             return Ok(Some(words));
         }
         Ok(None)
+    }
+
+    /// The checks only the engine can make (its tool connected, the OpenRouter key, a fault or
+    /// usage window held in memory) were made before the store's transaction, and the owner can
+    /// change them meanwhile. They are made again once the task is in: when the agent cannot run
+    /// after all, or the check cannot be made, the task is cancelled and its wakeup dropped
+    /// before any pass can claim it. Returns why, after announcing the task and the routine.
+    fn withdraw_if_blocked(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        routine: &Routine,
+        task: &Task,
+        now: i64,
+    ) -> Option<String> {
+        let why = match self.routine_block(company_id, db, routine, now) {
+            Ok(None) => return None,
+            Ok(Some(why)) => why,
+            Err(error) => {
+                tracing::error!(%error, routine = %routine.id, "could not check a routine's agent");
+                "zerohead could not check whether its agent can run.".to_owned()
+            }
+        };
+        // The task is new to every client either way: it is announced once, as it now is.
+        let task = match db.withdraw_routine_task(&routine.id, &task.id, &why, now) {
+            Ok(task) => task,
+            Err(error) => {
+                tracing::error!(%error, task = %task.id, "could not withdraw a routine's task");
+                task.clone()
+            }
+        };
+        self.publish(company_id, Event::TaskCreated { task });
+        if let Ok(routine) = db.get_routine(&routine.id) {
+            self.announce(company_id, &routine);
+        }
+        Some(why)
     }
 
     fn announce(&self, company_id: &CompanyId, routine: &Routine) {

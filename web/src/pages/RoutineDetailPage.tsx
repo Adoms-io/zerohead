@@ -45,7 +45,10 @@ export function RoutineDetailPage() {
   const routines = useRoutines(activeCompanyId);
   const agents = useAgents(activeCompanyId);
   const known = useKnownAgents(activeCompanyId);
-  const tasks = useTasks(activeCompanyId, routineId ? { routine_id: routineId } : undefined);
+  // Only a computer that keeps routines knows `routine_id`; an older one would list every task.
+  const tasks = useTasks(hasRoutines(connection.server) && routineId ? activeCompanyId : null, {
+    routine_id: routineId,
+  });
   const update = useUpdateRoutine();
   const pause = usePauseRoutine();
   const resume = useResumeRoutine();

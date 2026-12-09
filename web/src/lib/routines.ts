@@ -40,9 +40,8 @@ export function scheduleWords(schedule: RoutineSchedule): string {
   }
 }
 
-function parts(ms: number, zone: string) {
-  const out: Record<string, string> = {};
-  for (const p of new Intl.DateTimeFormat("en-GB", {
+function format(zone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-GB", {
     timeZone: zone,
     weekday: "short",
     day: "numeric",
@@ -50,17 +49,34 @@ function parts(ms: number, zone: string) {
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-  }).formatToParts(ms)) {
-    out[p.type] = p.value;
-  }
-  return out;
+  });
 }
 
-/** "Mon 09:00" in the routine's zone, or "9 Dec 09:00" when it is a week or more away. */
+/** The parts of the time in `zone`, or in UTC (`utc`) when this browser does not know `zone`. */
+function parts(ms: number, zone: string) {
+  let formatter: Intl.DateTimeFormat;
+  let utc = false;
+  try {
+    formatter = format(zone);
+  } catch {
+    formatter = format("UTC");
+    utc = true;
+  }
+  const out: Record<string, string> = {};
+  for (const p of formatter.formatToParts(ms)) {
+    out[p.type] = p.value;
+  }
+  return { part: (type: string) => out[type] ?? "", utc };
+}
+
+/**
+ * "Mon 09:00" in the routine's zone, or "9 Dec 09:00" when it is a week or more away. A zone this
+ * browser does not know is said in UTC, and says so: "Mon 09:00 UTC".
+ */
 export function dueWords(ms: number, zone: string, now: number): string {
   const p = parts(ms, zone);
-  const when = ms - now >= 6 * 86_400_000 ? `${p.day} ${p.month}` : p.weekday;
-  return `${when} ${p.hour}:${p.minute}`;
+  const when = ms - now >= 6 * 86_400_000 ? `${p.part("day")} ${p.part("month")}` : p.part("weekday");
+  return `${when} ${p.part("hour")}:${p.part("minute")}${p.utc ? " UTC" : ""}`;
 }
 
 /** What is next for it: "next Mon 09:00", or "paused". */

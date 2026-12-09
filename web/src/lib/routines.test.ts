@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Routine } from "../api/types";
-import { draftOf, nextWords, routineLine, scheduleOf, scheduleProblem, scheduleWords } from "./routines";
+import { draftOf, dueWords, nextWords, routineLine, scheduleOf, scheduleProblem, scheduleWords } from "./routines";
 
 const routine = (over: Partial<Routine> = {}): Routine => ({
   id: "r1",
@@ -61,5 +61,15 @@ describe("routines in words", () => {
       at: "09:00",
     });
     expect(scheduleOf({ ...draft, kind: "every_hours", hours: " 3 " })).toEqual({ kind: "every_hours", hours: 3 });
+  });
+
+  it("says a time in UTC, and names UTC, for a zone this browser does not know", () => {
+    // 9 Dec 2026 is a Wednesday; 09:00 UTC.
+    const at = Date.UTC(2026, 11, 9, 9, 0);
+    expect(() => new Intl.DateTimeFormat("en-GB", { timeZone: "Nowhere/Here" })).toThrow();
+    expect(dueWords(at, "Nowhere/Here", at - 3_600_000)).toBe("Wed 09:00 UTC");
+    expect(nextWords(routine({ time_zone: "Nowhere/Here", next_due_at: at }), at - 3_600_000)).toBe(
+      "next Wed 09:00 UTC",
+    );
   });
 });
