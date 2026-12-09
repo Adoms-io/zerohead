@@ -792,3 +792,78 @@ async fn bad_settings_are_refused_in_plain_words() {
     // 08:00 in Paris on the 9th (07:00 UTC) has passed: the next is the 10th.
     assert_eq!(moved.next_due_at, Some(at("2026-12-10T07:00:00Z")));
 }
+
+/// What a held agent's routine did at 09:00: nothing made, nothing woken, and the reason said.
+async fn held_at_nine(rig: &Rig, routine: &Routine) -> Routine {
+    rig.pass(at("2026-12-09T09:00:00Z")).await;
+    assert!(rig.all_tasks().is_empty(), "a held agent got a task");
+    assert_eq!(rig.db.pending_wakeups().unwrap().len(), 0);
+    let after = rig.get(routine);
+    assert_eq!(after.last_outcome, Some(RoutineOutcome::Skipped));
+    assert!(!after.paused);
+    assert_eq!(after.next_due_at, Some(at("2026-12-10T09:00:00Z")));
+    after
+}
+
+#[tokio::test]
+async fn an_agent_held_by_a_budget_gets_nothing_and_the_routine_says_why() {
+    let rig = rig();
+    let routine = rig.routine(daily("09:00"), "UTC", at("2026-12-09T08:00:00Z"));
+    // A budget of nothing that stops runs: Ada is held by it from the first pass.
+    rig.engine
+        .set_budget(
+            &rig.company.id,
+            zerohead_core::BudgetsSetParams {
+                company_id: rig.company.id.clone(),
+                scope: zerohead_core::BudgetScope::Agent,
+                agent_id: Some(rig.agent.id.clone()),
+                limit_e7: 0,
+                warn_percent: None,
+                hard_stop: Some(true),
+                reservation_e7: None,
+            },
+        )
+        .unwrap();
+    let after = held_at_nine(&rig, &routine).await;
+    let note = after.last_note.unwrap();
+    assert!(note.starts_with("Skipped: Ada is held"), "{note}");
+}
+
+#[tokio::test]
+async fn while_spend_cannot_be_recorded_the_routine_makes_nothing() {
+    let rig = rig();
+    let routine = rig.routine(daily("09:00"), "UTC", at("2026-12-09T08:00:00Z"));
+    rig.db
+        .raise_spend_fault(&zerohead_core::SpendFault {
+            raised_at: at("2026-12-09T08:30:00Z"),
+            run_id: None,
+            detail: "the cost record could not be written".into(),
+        })
+        .unwrap();
+    let after = held_at_nine(&rig, &routine).await;
+    assert_eq!(
+        after.last_note.as_deref(),
+        Some("Skipped: spend could not be recorded, so no run can start until it is acknowledged.")
+    );
+}
+
+#[tokio::test]
+async fn an_agent_at_its_tools_usage_limit_gets_nothing_and_the_routine_says_why() {
+    let rig = rig();
+    let routine = rig.routine(daily("09:00"), "UTC", at("2026-12-09T08:00:00Z"));
+    // A run reported its 5-hour window full until 13:00; the pass works the hold out from it.
+    rig.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "5-hour",
+            100.0,
+            Some(at("2026-12-09T13:00:00Z")),
+            at("2026-12-09T08:30:00Z"),
+        )
+        .unwrap();
+    let after = held_at_nine(&rig, &routine).await;
+    assert_eq!(
+        after.last_note.as_deref(),
+        Some("Skipped: Ada's tool is at its usage limit.")
+    );
+}

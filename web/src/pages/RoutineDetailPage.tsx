@@ -12,6 +12,7 @@ import {
   useUpdateRoutine,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasRoutines } from "../api/serverInfo";
 import type { RoutinesUpdateParams } from "../api/types";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { Line, Pick, useLineEditor } from "../components/agent/AgentLines";
@@ -29,7 +30,7 @@ import {
   scheduleWords,
   type ScheduleDraft,
 } from "../lib/routines";
-import { agentNameOf } from "./RoutinesPage";
+import { NoRoutinesHere, agentNameOf } from "./RoutinesPage";
 
 const sameDraft = (a: ScheduleDraft, b: ScheduleDraft) => JSON.stringify(scheduleOf(a)) === JSON.stringify(scheduleOf(b));
 
@@ -65,6 +66,7 @@ export function RoutineDetailPage() {
     </p>
   );
 
+  if (connection.server && !hasRoutines(connection.server)) return <NoRoutinesHere />;
   if (!routine || !activeCompanyId) {
     const offline = routines.data === undefined && connection.state !== "connected";
     return (

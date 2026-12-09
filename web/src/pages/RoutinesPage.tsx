@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAgents, useCreateRoutine, useKnownAgents, useRoutines } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasRoutines } from "../api/serverInfo";
 import type { Agent, Routine } from "../api/types";
 import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
 import { ErrorState, OfflineState } from "../components/ui";
@@ -37,6 +38,7 @@ export function RoutinesPage() {
   const now = Date.now();
 
   if (!activeCompanyId) return null;
+  if (connection.server && !hasRoutines(connection.server)) return <NoRoutinesHere />;
   const list = routines.data ?? null;
   const offline = list === null && connection.state !== "connected";
 
@@ -100,6 +102,20 @@ export function RoutinesPage() {
           void navigate(`/routines/${routine.id}`);
         }}
       />
+    </div>
+  );
+}
+
+/** A computer older than routines (`ROUTINES_API_LEVEL`): said once, and nothing is asked of it. */
+export function NoRoutinesHere() {
+  return (
+    <div className="home">
+      <div className="home-body">
+        <div className="col">
+          <h1 className="say">Routines</h1>
+          <p className="sub">This computer runs a zerohead without routines. Update it to use them.</p>
+        </div>
+      </div>
     </div>
   );
 }

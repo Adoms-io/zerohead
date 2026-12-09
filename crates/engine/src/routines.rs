@@ -305,20 +305,31 @@ impl Engine {
     /// that passed while the computer was off is not made up.
     pub fn routines_after_start(&self, now: i64) -> Result<()> {
         for company in self.inner.store.list_companies()? {
-            let db = self.inner.store.company(&company.id)?;
-            for routine in db.running_routines()? {
-                let next = match zone_of(&routine.time_zone) {
-                    Ok(zone) => {
-                        let anchor = db.routine_anchor(&routine.id)?;
-                        Some(next_due(&routine.schedule, &zone, anchor, now))
-                    }
-                    Err(_) => None,
-                };
-                if next != routine.next_due_at
-                    && db.move_routine_due(&routine.id, routine.next_due_at, next)?
-                {
-                    self.announce(&company.id, &db.get_routine(&routine.id)?);
+            // One company's routines that cannot be read never keep zerohead from starting. Their
+            // stored due times are then left as they were: one passed more than
+            // `ROUTINE_LATE_MS` ago is still moved on, not made, at its first pass.
+            if let Err(error) = self.company_routines_after_start(&company.id, now) {
+                tracing::error!(company = %company.id, %error, "could not move routines on at start");
+            }
+        }
+        Ok(())
+    }
+
+    fn company_routines_after_start(&self, company_id: &CompanyId, now: i64) -> Result<()> {
+        let db = self.inner.store.company(company_id)?;
+        for routine in db.running_routines()? {
+            // A zone this build does not know leaves the routine not due until it is changed.
+            let next = match zone_of(&routine.time_zone) {
+                Ok(zone) => {
+                    let anchor = db.routine_anchor(&routine.id)?;
+                    Some(next_due(&routine.schedule, &zone, anchor, now))
                 }
+                Err(_) => None,
+            };
+            if next != routine.next_due_at
+                && db.move_routine_due(&routine.id, routine.next_due_at, next)?
+            {
+                self.announce(company_id, &db.get_routine(&routine.id)?);
             }
         }
         Ok(())
@@ -433,6 +444,9 @@ impl Engine {
         if agent.archived_at.is_some() || agent.deleted_at.is_some() {
             return Ok(None);
         }
+        // The hold columns are written when a run is considered, so they can be stale here: work
+        // them out now, as the scheduler does before a start (budgets, spend fault, usage window).
+        let agent = self.apply_holds(company_id, db, &agent, now)?;
         let name = &agent.name;
         if agent.status == AgentStatus::Paused {
             return Ok(Some(format!("{name} is paused.")));
