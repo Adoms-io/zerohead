@@ -434,6 +434,93 @@ async fn a_team_has_a_budget_that_goes_with_it() {
     server.stop().await;
 }
 
+fn held_by_team(agent: &Value) -> bool {
+    agent["budget_blocked"] == true
+        && agent["holds"].as_array().is_some_and(|h| {
+            h.iter()
+                .any(|h| h["type"] == "budget_reached" && h["scope"] == "team")
+        })
+}
+
+/// Who a team budget holds changes with the team at once, not at the next tick: joining a team,
+/// moving a team inside it, and deleting it.
+#[tokio::test]
+async fn a_team_change_refreshes_who_its_budget_holds() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let bo = agent(&mut client, &c, "Bo").await;
+    let dee = agent(&mut client, &c, "Dee").await;
+    let design = team(&mut client, &c, "Design", json!({"agent_id": cora["id"]})).await;
+    let web = team(&mut client, &c, "Web", json!({"agent_id": cora["id"]})).await;
+    join(&mut client, &c, &dee, &web["id"]).await;
+    client
+        .ok(
+            "budgets.set",
+            json!({"company_id": c, "scope": "team", "team_id": design["id"], "limit_e7": 0}),
+        )
+        .await;
+    assert!(!held_by_team(&get(&mut client, &c, &bo).await));
+
+    join(&mut client, &c, &bo, &design["id"]).await;
+    assert!(held_by_team(&get(&mut client, &c, &bo).await), "joining");
+
+    client
+        .ok(
+            "teams.update",
+            json!({"company_id": c, "team_id": web["id"], "place": {"team_id": design["id"]}}),
+        )
+        .await;
+    assert!(
+        held_by_team(&get(&mut client, &c, &dee).await),
+        "a team moved inside"
+    );
+
+    client
+        .ok(
+            "teams.delete",
+            json!({"company_id": c, "team_id": design["id"]}),
+        )
+        .await;
+    assert!(!held_by_team(&get(&mut client, &c, &bo).await), "deleted");
+    assert!(!held_by_team(&get(&mut client, &c, &dee).await), "deleted");
+    server.stop().await;
+}
+
+/// Deleting a team takes its tasks back to nobody, and says so to every device.
+#[tokio::test]
+async fn deleting_a_team_announces_its_tasks() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let ops = team(&mut client, &c, "Ops", json!({})).await;
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Count the chairs", "assignee_team_id": ops["id"]}),
+        )
+        .await["task"]
+        .clone();
+    drain(&mut client).await;
+    client
+        .ok(
+            "teams.delete",
+            json!({"company_id": c, "team_id": ops["id"]}),
+        )
+        .await;
+    let events = drain(&mut client).await;
+    let updated = events
+        .iter()
+        .find(|e| e["event"] == "task.updated" && e["data"]["task"]["id"] == task["id"])
+        .unwrap_or_else(|| panic!("no task.updated in {events:?}"));
+    assert!(
+        updated["data"]["task"]["assignee_team_id"].is_null(),
+        "{updated}"
+    );
+    server.stop().await;
+}
+
 /// `plan/22` milestone 3 over the protocol: a task given to a team wakes the agent above once,
 /// which may give it only to the team's people with `task_assign`.
 #[tokio::test]
@@ -545,6 +632,27 @@ async fn a_task_given_to_a_team_goes_to_one_of_its_people_through_the_agent_abov
     .await
     .unwrap_err();
     assert!(refused.contains("is not given to a team"), "{refused}");
+    // An archived agent is in no team, so it cannot be picked.
+    let gus = agent(&mut client, &c, "Gus").await;
+    join(&mut client, &c, &gus, &frontend["id"]).await;
+    client
+        .ok(
+            "agents.archive",
+            json!({"company_id": c, "agent_id": gus["id"]}),
+        )
+        .await;
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_assign",
+        json!({"task_id": task["id"], "agent_id": gus["id"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("is not in Developers or a team inside it"),
+        "{refused}"
+    );
     // Cora can read the team's task before it picks.
     let read = tool_call(&url, &token, "task_get", json!({"task_id": task["id"]})).await;
     assert!(read.is_ok(), "{read:?}");
@@ -635,6 +743,13 @@ async fn a_teams_memory_is_its_peoples_and_the_agent_aboves_only() {
     let ben = agent(&mut client, &c, "Ben").await;
     let fay = agent(&mut client, &c, "Fay").await;
     let max = agent(&mut client, &c, "Max").await;
+    let lou = agent(&mut client, &c, "Lou").await;
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": lou["id"], "trust": "low"}),
+        )
+        .await;
     client
         .ok(
             "agents.update",
@@ -657,6 +772,7 @@ async fn a_teams_memory_is_its_peoples_and_the_agent_aboves_only() {
     .await;
     join(&mut client, &c, &ben, &developers["id"]).await;
     join(&mut client, &c, &fay, &frontend["id"]).await;
+    join(&mut client, &c, &lou, &developers["id"]).await;
     let dev = developers["id"].as_str().unwrap().to_owned();
     let front = frontend["id"].as_str().unwrap().to_owned();
     // The owner writes in both folders, and sees every team's pages.
@@ -679,7 +795,7 @@ async fn a_teams_memory_is_its_peoples_and_the_agent_aboves_only() {
     }
 
     let mut tokens = std::collections::HashMap::new();
-    for who in [&boss, &cora, &ben, &fay, &max] {
+    for who in [&boss, &cora, &ben, &fay, &max, &lou] {
         client
             .ok(
                 "agents.run_now",
@@ -798,6 +914,30 @@ async fn a_teams_memory_is_its_peoples_and_the_agent_aboves_only() {
         write(&cora, "Teams/no-such-team/note.md".into())
             .await
             .is_err()
+    );
+    // A low-trust member proposes in its team's folder, under the same trust rules, and is
+    // refused outside it as anyone is.
+    let proposed = write(&lou, format!("teams/{dev}/idea.md")).await.unwrap();
+    assert!(proposed.contains("pending_approval"), "{proposed}");
+    let pending = client
+        .ok("memory.proposals", json!({"company_id": c}))
+        .await;
+    assert!(
+        pending
+            .to_string()
+            .contains(&format!("teams/{dev}/idea.md")),
+        "{pending}"
+    );
+    let refused = write(&lou, format!("teams/{front}/idea.md"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not in"), "{refused}");
+    let pending = client
+        .ok("memory.proposals", json!({"company_id": c}))
+        .await;
+    assert!(
+        !pending.to_string().contains(&format!("teams/{front}/")),
+        "{pending}"
     );
     server.stop().await;
 }

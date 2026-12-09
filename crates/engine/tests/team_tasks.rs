@@ -302,18 +302,76 @@ async fn the_asked_agent_runs_only_while_it_is_still_the_agent_above() {
     assert!(h.runs_of(&cora).is_empty());
     assert!(h.runs_of(&bo).is_empty());
     assert!(h.db.pending_wakeups().unwrap().is_empty());
-    assert_eq!(h.task(&task).asked_agent_id.as_ref(), Some(&cora.id));
+    // Cora is no longer the one who can pick, so the ask is gone and the owner is asked; moving
+    // the team back under Cora does not make it look handled again.
+    assert_eq!(h.task(&task).asked_agent_id, None);
+    h.db.update_team(
+        &design.id,
+        None,
+        Some(&TeamPlace {
+            agent_id: Some(cora.id.clone()),
+            team_id: None,
+        }),
+    )
+    .unwrap();
+    h.settle().await;
+    assert_eq!(h.task(&task).asked_agent_id, None);
+    assert!(h.runs_of(&cora).is_empty());
 
     // Archiving the agent above moves its team to its manager, who is not woken either.
     let ops = h.team("Ops", Some(&cora));
-    h.give("Order paper", &ops);
+    let paper = h.give("Order paper", &ops);
+    assert_eq!(paper.asked_agent_id.as_ref(), Some(&cora.id));
     h.engine.archive_agent(&h.company.id, &cora.id).unwrap();
     assert_eq!(
         h.db.get_team(&ops.id).unwrap().parent_agent_id.as_ref(),
         Some(&mia.id)
     );
+    assert_eq!(h.task(&paper).asked_agent_id, None, "the owner is asked");
     h.settle().await;
     assert!(h.runs_of(&mia).is_empty(), "nobody up the chain is woken");
+
+    // Restored and placed above the team again, Cora is still not asked.
+    h.engine.restore_agent(&h.company.id, &cora.id).unwrap();
+    h.db.set_agent_status(&cora.id, AgentStatus::Active)
+        .unwrap();
+    h.db.update_team(
+        &ops.id,
+        None,
+        Some(&TeamPlace {
+            agent_id: Some(cora.id.clone()),
+            team_id: None,
+        }),
+    )
+    .unwrap();
+    h.settle().await;
+    assert_eq!(h.task(&paper).asked_agent_id, None);
+    assert!(h.runs_of(&cora).is_empty());
+}
+
+#[tokio::test]
+async fn a_run_cut_short_by_a_restart_spends_the_ask() {
+    let h = harness();
+    let cora = h.agent("Cora", None);
+    let design = h.team("Design", Some(&cora));
+    let task = h.give("Draw the logo", &design);
+    // The wakeup is claimed and its run started, then the server stops before it ends.
+    let wakeup =
+        h.db.pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.agent_id == cora.id)
+            .unwrap();
+    h.db.claim_wakeup(&wakeup).unwrap().expect("a queued run");
+    let orphans = h.db.fail_orphaned_runs().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(h.task(&task).asked_agent_id, None, "the owner is asked");
+    h.settle().await;
+    assert!(
+        h.runs_of(&cora)
+            .iter()
+            .all(|r| r.error.as_deref() == Some("orphaned"))
+    );
 }
 
 #[tokio::test]

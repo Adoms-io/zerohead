@@ -25,6 +25,7 @@ impl Engine {
         for agent in archived.moved {
             self.publish(company_id, Event::AgentUpdated { agent });
         }
+        let moved_teams = !archived.teams.is_empty();
         for team in archived.teams {
             self.publish(company_id, Event::TeamUpdated { team });
         }
@@ -38,6 +39,9 @@ impl Engine {
             self.publish(company_id, Event::ApprovalDecided { approval });
         }
         self.announce_routines(company_id, &db, &archived.routines);
+        if moved_teams {
+            self.refresh_team_holds(company_id);
+        }
         Ok(archived.agent)
     }
 
@@ -135,6 +139,25 @@ impl Engine {
         }
         for agent in changed.agents {
             self.publish(company_id, Event::AgentUpdated { agent });
+        }
+        for task in changed.tasks {
+            self.publish(company_id, Event::TaskUpdated { task });
+        }
+        // A team budget holds the team's people as they are now (`plan/22` §6): who is held may
+        // have changed. Only reporting; the scheduler checks again before any run.
+        self.refresh_team_holds(company_id);
+    }
+
+    /// Works out every agent's budget holds again, after a change of teams.
+    pub(crate) fn refresh_team_holds(&self, company_id: &CompanyId) {
+        let refreshed = self
+            .inner
+            .store
+            .company(company_id)
+            .map_err(crate::EngineError::from)
+            .and_then(|db| self.refresh_holds(company_id, &db, zerohead_core::now_ms()));
+        if let Err(error) = refreshed {
+            tracing::error!(%error, "could not refresh budget holds after a change of teams");
         }
     }
 }

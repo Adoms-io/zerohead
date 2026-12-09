@@ -576,7 +576,7 @@ impl Caller<'_> {
                 args.team_id.as_ref(),
             )
             .map_err(|error| error.to_string())?;
-        let moved = changed[0].name.clone();
+        let moved = changed.agents[0].name.clone();
         let answer = match &args.team_id {
             Some(team) => {
                 let team = self.db.get_team(team).map_err(|error| error.to_string())?;
@@ -584,11 +584,9 @@ impl Caller<'_> {
             }
             None => format!("{moved} is in no team now, and still reports to you."),
         };
-        for agent in changed {
-            self.state
-                .engine
-                .publish(&self.context.company_id, Event::AgentUpdated { agent });
-        }
+        self.state
+            .engine
+            .announce_teams(&self.context.company_id, changed);
         Ok(answer)
     }
 

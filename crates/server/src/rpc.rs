@@ -707,11 +707,8 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     let (agent, others) = db.save_agent_and_team(&agent, p.team_id.as_ref().map(Option::as_ref))?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;
-    for other in others {
-        state
-            .engine
-            .publish(&p.company_id, Event::AgentUpdated { agent: other });
-    }
+    // Its other agents and tasks that changed with it, and who a team budget holds now.
+    state.engine.announce_teams(&p.company_id, others);
     Ok(AgentResult {
         agent: agent_config::mask_agent(agent),
     })
