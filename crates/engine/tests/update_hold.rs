@@ -149,6 +149,7 @@ impl Fixture {
                     priority: TaskPriority::Medium,
                     project_id: None,
                     assignee_agent_id: Some(assignee.id.clone()),
+                    assignee_team_id: None,
                     parent_task_id: None,
                     created_by: Actor::User,
                     blocked_by: Vec::new(),

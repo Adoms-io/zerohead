@@ -9,18 +9,21 @@ use std::sync::{Arc, Mutex};
 use zerohead_core::{
     Actor, Agent, AgentId, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
     MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemoryProposalResolution,
-    MemorySearchHit, MemorySnippetPart, Task,
+    MemorySearchHit, MemorySnippetPart, Task, Team, TeamId,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryRepo, Page, PageInfo, PathAction, Proposal, SearchHit,
     SnippetPart,
 };
+use zerohead_store::CompanyDb;
 
 use crate::prompt::MemoryBrief;
 use crate::{Engine, Result, lock};
 
 /// Character cap for the `summary_for` block included in a run's prompt.
 pub(crate) const PROMPT_SUMMARY_MAX_CHARS: usize = 4_000;
+/// How many of a team's pages a run's prompt names.
+pub(crate) const PROMPT_TEAM_PAGES_MAX: usize = 30;
 
 #[derive(Default)]
 pub(crate) struct MemorySlotState {
@@ -87,6 +90,57 @@ impl MemoryScope {
             agent_id: self.agent_id().cloned(),
         }
     }
+}
+
+/// The team folders (`teams/<team id>/`) of company memory an agent reaches (`plan/22` §6), the
+/// one rule every memory tool and the prompt go through: the team it is in and each team that
+/// team sits inside, and every team whose agent above it is (directly or through nested teams).
+/// An agent that works on its own, or one archived or deleted, reaches none. Every other path is
+/// left to the usual rules.
+#[derive(Debug, Clone, Default)]
+pub struct TeamMemory {
+    pub teams: Vec<Team>,
+}
+
+impl TeamMemory {
+    /// Read as the agent and the teams are now. An error is the caller's to refuse on.
+    pub fn for_agent(db: &CompanyDb, agent: &Agent) -> Result<Self> {
+        if agent.independent || agent.archived_at.is_some() || agent.deleted_at.is_some() {
+            return Ok(Self::default());
+        }
+        let mut ids: Vec<TeamId> = db.teams_of(agent)?;
+        for team in db.teams_led_by(&agent.id)? {
+            if !ids.contains(&team.id) {
+                ids.push(team.id);
+            }
+        }
+        let teams = db
+            .list_teams()?
+            .into_iter()
+            .filter(|team| ids.contains(&team.id))
+            .collect();
+        Ok(Self { teams })
+    }
+
+    /// Whether the agent may read or write `path`: any path outside `teams/`, and inside it only
+    /// the folders of the teams it reaches (a team that does not exist is reached by nobody).
+    pub fn reaches(&self, path: &str) -> bool {
+        match team_folder_of(path) {
+            None => true,
+            Some(id) => self.teams.iter().any(|team| team.id.as_str() == id),
+        }
+    }
+}
+
+/// The team id of a path in `teams/` (the first folder matched in any letter case, as the
+/// handoffs guard does), `Some("")` for a path with no team folder; `None` outside `teams/`.
+pub fn team_folder_of(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("teams") {
+        return None;
+    }
+    Some(parts.next().unwrap_or(""))
 }
 
 /// The folder an agent's own memory is opened on: its own folder, `agents/<id>` in the company's
@@ -182,6 +236,7 @@ impl Engine {
         company_id: &CompanyId,
         agent: &Agent,
         task: Option<&Task>,
+        team_memory: Option<&TeamMemory>,
     ) -> Option<MemoryBrief> {
         let scope = MemoryScope::for_agent(agent);
         let repo = match self.memory_in(company_id, &scope) {
@@ -203,7 +258,12 @@ impl Engine {
             Some(task) => task.title.clone(),
             None => String::new(),
         };
-        let summary = match repo.summary_for(&query, PROMPT_SUMMARY_MAX_CHARS) {
+        // A team's pages only for those who reach it; none when the teams could not be read.
+        let shown = |path: &str| match team_memory {
+            Some(team_memory) => team_memory.reaches(path),
+            None => team_folder_of(path).is_none(),
+        };
+        let summary = match repo.summary_for_paths(&query, PROMPT_SUMMARY_MAX_CHARS, &shown) {
             Ok(summary) => summary,
             Err(error) => {
                 tracing::warn!(
@@ -215,7 +275,37 @@ impl Engine {
                 String::new()
             }
         };
-        (!summary.trim().is_empty()).then_some(MemoryBrief { summary })
+        let team_pages = match (team_memory, &scope) {
+            (Some(team_memory), MemoryScope::Company) if !team_memory.teams.is_empty() => {
+                let listed = repo.list(Some("teams")).unwrap_or_else(|error| {
+                    tracing::warn!(company = %company_id, %error, "could not list team memory");
+                    Vec::new()
+                });
+                team_memory
+                    .teams
+                    .iter()
+                    .map(|team| {
+                        let folder = format!("teams/{}/", team.id);
+                        let pages = listed
+                            .iter()
+                            .filter(|page| page.path.starts_with(&folder))
+                            .take(PROMPT_TEAM_PAGES_MAX)
+                            .map(|page| page.path.clone())
+                            .collect();
+                        (team.name.clone(), team.id.to_string(), pages)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        if summary.trim().is_empty() && team_pages.is_empty() {
+            None
+        } else {
+            Some(MemoryBrief {
+                summary,
+                team_pages,
+            })
+        }
     }
 }
 

@@ -228,12 +228,12 @@ describe("one run", () => {
     expect(lead()).toHaveTextContent("Fixed. The cookie is cleared now.");
     expect(facts().textContent).toMatch(/Finished \d\d:\d\d, after 4 min/);
     expect(facts()).toHaveTextContent("48.2k tokens in, 3.1k out");
-    expect(facts()).toHaveTextContent("$0.3812");
+    expect(facts()).toHaveTextContent("$0.39");
     expect(within(facts()).queryByRole("button", { name: "Stop" })).toBeNull();
     // The answer is said once: the lead, not again in the list, which ends on how it ended.
     const words = within(main()).getByRole("region", { name: "What happened" });
     expect(words).not.toHaveTextContent("Fixed. The cookie is cleared now.");
-    expect(words).toHaveTextContent("Finished after 4 min. Cost $0.3812.");
+    expect(words).toHaveTextContent("Finished after 4 min. Cost $0.39.");
     expect(main().querySelector("details.tech")).toHaveTextContent("pid 849, exit 0");
   });
 

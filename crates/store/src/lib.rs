@@ -20,7 +20,7 @@ pub use company::{
     Deleted, ExternalRequest, HireDecision, HireLimits, NewAgent, NewComposioConnector,
     NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewTask, RecordedProcess,
     RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, StoredConnector, TaskFilter,
-    TaskPatch,
+    TaskPatch, TeamsChanged,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
@@ -43,6 +43,9 @@ pub enum StoreError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A change the rules refuse, said in plain words (`plan/22`).
+    #[error("{0}")]
+    Invalid(String),
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("file error: {0}")]

@@ -12,14 +12,17 @@ import {
   useAgentsMemoryProposals,
   useMemoryProposals,
   useRuns,
+  useTasks,
+  useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio, hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import { hasComposio, hasIndependentAgents, hasSeenMark, hasTeamBudgets, hasTeamTasks } from "../api/serverInfo";
 import type { AgentId, CompanyId, MemoryProposal } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
 import { needsInstallKey } from "./openrouter";
 import { agentMemoryBase } from "./memoryScope";
+import { teamTasksWaiting } from "./teams";
 
 /** The newest runs: the ones going now and the ones that ended today come from here. */
 export const RECENT_RUNS = { limit: 100 } as const;
@@ -83,6 +86,16 @@ export function useAgentsState(companyId: CompanyId | null) {
   const connectors = useConnectors(hasComposio(connection.server) ? companyId : null);
   // Triggers held at their cap (API level 12; `useTriggers` asks nothing below it).
   const triggers = useTriggers(companyId);
+  // Tasks given to a team that wait for the owner to pick an agent (level 21; asks nothing below
+  // it). Neither answer holds the rest of the state back.
+  const teamTasksOn = hasTeamTasks(connection.server);
+  // The teams also name a team held by its budget (level 20).
+  const teams = useTeams(hasTeamBudgets(connection.server) ? companyId : null);
+  const tasks = useTasks(teamTasksOn ? companyId : null);
+  const teamTasks = useMemo(
+    () => (teamTasksOn ? teamTasksWaiting(tasks.data ?? [], agents.data ?? [], teams.data ?? []) : []),
+    [teamTasksOn, tasks.data, agents.data, teams.data],
+  );
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
   // The combined answers match `ownIds` by position: not ready while the two differ in length.
@@ -107,6 +120,8 @@ export function useAgentsState(companyId: CompanyId | null) {
       openRouterWaiting: openRouterWaiting.data,
       connectors: connectors.data,
       triggers: triggers.data,
+      teamTasks,
+      teams: teams.data,
     });
   }, [
     companyId,
@@ -124,6 +139,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     openRouterWaiting.data,
     connectors.data,
     triggers.data,
+    teamTasks,
+    teams.data,
   ]);
 
   return {
@@ -135,6 +152,10 @@ export function useAgentsState(companyId: CompanyId | null) {
     unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
     budgets: budgets.data ?? { budgets: [] },
     runs: runs.data ?? [],
+    /** Tasks given to a team that wait for the owner to pick an agent (level 21). */
+    teamTasks,
+    /** The company's teams (level 20; empty below it). */
+    teams: teams.data ?? [],
     harnesses: harnesses.data,
     /** The agent whose own memory a proposal waits in; `null` for company memory. */
     proposalAgent: (id: string) => proposalAgent.get(id) ?? null,

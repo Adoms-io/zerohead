@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useDeleteBudget, useSetBudget } from "../../api/hooks";
-import type { AgentId, Budget, CompanyId } from "../../api/types";
+import type { AgentId, Budget, CompanyId, TeamId } from "../../api/types";
 import { formatErrorMessage } from "../../lib/errors";
 import { formatMoneyE7, formatPlainDollars, parseDollarsToE7 } from "../../lib/money";
 import { Button, Field, InlineAlert, Input } from "../ui";
@@ -19,13 +19,15 @@ export function BudgetForm({
   companyId,
   scope,
   agentId,
+  teamId,
   subject,
   budget,
   onDone,
 }: {
   companyId: CompanyId;
-  scope: "company" | "agent";
+  scope: "company" | "agent" | "team";
   agentId?: AgentId;
+  teamId?: TeamId;
   /** Who the budget is for, e.g. "the company" or "Ada". */
   subject: string;
   budget: Budget | undefined;
@@ -71,6 +73,7 @@ export function BudgetForm({
         company_id: companyId,
         scope,
         ...(scope === "agent" && agentId ? { agent_id: agentId } : {}),
+        ...(scope === "team" && teamId ? { team_id: teamId } : {}),
         limit_e7: parsedLimit.e7,
         warn_percent: warnPercent,
         hard_stop: hardStop,

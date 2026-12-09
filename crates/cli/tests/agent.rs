@@ -249,6 +249,13 @@ async fn each_short_form_calls_its_tool() {
     assert!(said.ok, "{}", said.err);
     let said = agent(session, &["task", "status", &task, "in_progress"], "").await;
     assert!(said.ok, "{}", said.err);
+    // `task assign` reaches `task_assign`, which refuses a task not given to a team.
+    let said = agent(session, &["task", "assign", &task, "nobody"], "").await;
+    assert!(
+        !said.ok && said.err.contains("is not given to a team"),
+        "{}",
+        said.err
+    );
     let said = agent(
         session,
         &[

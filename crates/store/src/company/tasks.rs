@@ -8,7 +8,7 @@ use rusqlite::{
 use serde_json::json;
 use zerohead_core::{
     ActivityId, Actor, AgentId, CommentId, ProjectId, Run, RunId, Task, TaskComment, TaskId,
-    TaskKind, TaskPriority, TaskStatus, WakeReason, WakeupId, enum_str, now_ms,
+    TaskKind, TaskPriority, TaskStatus, TeamId, WakeReason, WakeupId, enum_str, now_ms,
 };
 
 use super::{CompanyDb, get_actor};
@@ -29,6 +29,8 @@ pub struct NewTask {
     pub priority: TaskPriority,
     pub project_id: Option<ProjectId>,
     pub assignee_agent_id: Option<AgentId>,
+    /// A team instead of an agent (`plan/22` milestone 3); never both.
+    pub assignee_team_id: Option<TeamId>,
     pub parent_task_id: Option<TaskId>,
     pub created_by: Actor,
     pub blocked_by: Vec<TaskId>,
@@ -44,6 +46,9 @@ pub struct TaskPatch {
     pub priority: Option<TaskPriority>,
     pub project_id: Option<Option<ProjectId>>,
     pub assignee_agent_id: Option<Option<AgentId>>,
+    /// An agent and a team are never both: setting one clears the other. `Some(None)` takes the
+    /// task from its team.
+    pub assignee_team_id: Option<Option<TeamId>>,
     pub parent_task_id: Option<Option<TaskId>>,
     /// Replaces the whole list of blockers.
     pub blocked_by: Option<Vec<TaskId>>,
@@ -192,6 +197,12 @@ impl CompanyDb {
                 json!({"from": before.assignee_agent_id, "to": after.assignee_agent_id}),
             );
         }
+        if before.assignee_team_id != after.assignee_team_id {
+            changes.insert(
+                "assignee_team_id".into(),
+                json!({"from": before.assignee_team_id, "to": after.assignee_team_id}),
+            );
+        }
         let now = now_ms();
         insert_activity(
             &tx,
@@ -219,6 +230,11 @@ impl CompanyDb {
         {
             insert_wakeup(&tx, agent, Some(id), WakeReason::Assignment, now)?;
         }
+        if before.assignee_team_id != after.assignee_team_id
+            && let Some(agent) = &after.asked_agent_id
+        {
+            insert_wakeup(&tx, agent, Some(id), WakeReason::Assignment, now)?;
+        }
         if actor == &Actor::User
             && before.status.is_closed()
             && !after.status.is_closed()
@@ -228,6 +244,17 @@ impl CompanyDb {
         }
         tx.commit()?;
         Ok((before, after))
+    }
+
+    /// The asked agent's run on a team's task ended: the ask is spent, so the task waits for the
+    /// owner from now on (`plan/22` milestone 3). `true` when it changed.
+    pub fn release_ask(&self, task_id: &TaskId, agent_id: &AgentId) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?3
+             WHERE id = ?1 AND asked_agent_id = ?2 AND assignee_team_id IS NOT NULL",
+            params![task_id.as_str(), agent_id.as_str(), now_ms()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Marks a succeeded run's task done when nothing is pending (`plan/05` §7), in one
@@ -461,11 +488,21 @@ pub(super) fn insert_task_bundle(
     now: i64,
 ) -> Result<TaskId> {
     let id = TaskId::new();
+    if new.assignee_agent_id.is_some() && new.assignee_team_id.is_some() {
+        return Err(StoreError::Invalid(
+            "A task goes to an agent or to a team, not both.".into(),
+        ));
+    }
+    let asked = match &new.assignee_team_id {
+        Some(team) => super::teams::agent_to_ask(tx, team)?,
+        None => None,
+    };
     tx.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
+             assignee_team_id, asked_agent_id)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             ?7, ?8, ?9, ?10, ?11, ?11)",
+             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
         params![
             id.as_str(),
             new.title,
@@ -478,6 +515,8 @@ pub(super) fn insert_task_bundle(
             new.parent_task_id.as_ref().map(TaskId::as_str),
             new.created_by.to_string(),
             now,
+            new.assignee_team_id.as_ref().map(TeamId::as_str),
+            asked.as_ref().map(AgentId::as_str),
         ],
     )?;
     set_blockers(tx, &id, &new.blocked_by, now)?;
@@ -487,7 +526,8 @@ pub(super) fn insert_task_bundle(
         "task.created",
         "task",
         id.as_str(),
-        json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id}),
+        json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id,
+               "assignee_team_id": new.assignee_team_id}),
         now,
     )?;
     if let Some(run_id) = tool_run
@@ -506,6 +546,10 @@ pub(super) fn insert_task_bundle(
     if let Some(agent) = &new.assignee_agent_id
         && new.created_by.agent_id() != Some(agent)
     {
+        insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
+    }
+    // A team's task wakes the agent above once, to pick a member; nobody when there is none.
+    if let Some(agent) = &asked {
         insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
     }
     Ok(id)
@@ -534,8 +578,33 @@ pub(super) fn update_task_inner(
     if let Some(project_id) = patch.project_id {
         after.project_id = project_id;
     }
+    if matches!(
+        (&patch.assignee_agent_id, &patch.assignee_team_id),
+        (Some(Some(_)), Some(Some(_)))
+    ) {
+        return Err(StoreError::Invalid(
+            "A task goes to an agent or to a team, not both.".into(),
+        ));
+    }
     if let Some(assignee) = patch.assignee_agent_id {
+        if assignee.is_some() {
+            after.assignee_team_id = None;
+        }
         after.assignee_agent_id = assignee;
+    }
+    if let Some(team) = patch.assignee_team_id {
+        if team.is_some() {
+            after.assignee_agent_id = None;
+        }
+        after.assignee_team_id = team;
+    }
+    // A new team is a new assignment: its agent above is asked once. The same team again is
+    // not, and a task that leaves its team leaves its ask behind.
+    if after.assignee_team_id != before.assignee_team_id {
+        after.asked_agent_id = match &after.assignee_team_id {
+            Some(team) => super::teams::agent_to_ask(tx, team)?,
+            None => None,
+        };
     }
     if let Some(parent) = patch.parent_task_id {
         after.parent_task_id = parent;
@@ -543,6 +612,7 @@ pub(super) fn update_task_inner(
     tx.execute(
         "UPDATE tasks SET title = ?2, description = ?3, status = ?4, priority = ?5,
              project_id = ?6, assignee_agent_id = ?7, parent_task_id = ?8,
+             assignee_team_id = ?10, asked_agent_id = ?11,
              status_version = status_version + (status <> ?4), updated_at = ?9 WHERE id = ?1",
         params![
             id.as_str(),
@@ -554,6 +624,8 @@ pub(super) fn update_task_inner(
             after.assignee_agent_id.as_ref().map(AgentId::as_str),
             after.parent_task_id.as_ref().map(TaskId::as_str),
             now,
+            after.assignee_team_id.as_ref().map(TeamId::as_str),
+            after.asked_agent_id.as_ref().map(AgentId::as_str),
         ],
     )?;
     if let Some(blocked_by) = &patch.blocked_by {
@@ -687,6 +759,8 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         priority: get_enum(row, "priority")?,
         project_id: get_opt_id(row, "project_id")?,
         assignee_agent_id: get_opt_id(row, "assignee_agent_id")?,
+        assignee_team_id: get_opt_id(row, "assignee_team_id")?,
+        asked_agent_id: get_opt_id(row, "asked_agent_id")?,
         parent_task_id: get_opt_id(row, "parent_task_id")?,
         created_by: get_actor(row, "created_by")?,
         checkout_run_id: get_opt_id(row, "checkout_run_id")?,
@@ -723,6 +797,7 @@ pub(crate) mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: assignee.cloned(),
+            assignee_team_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             blocked_by: Vec::new(),

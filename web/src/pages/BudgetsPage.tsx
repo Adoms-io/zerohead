@@ -8,9 +8,11 @@ import {
   useBudgets,
   useCostsSummary,
   useKnownAgents,
+  useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { isApiError, type Agent, type SpendFault } from "../api/types";
+import { hasTeamBudgets } from "../api/serverInfo";
+import { isApiError, type Agent, type SpendFault, type Team } from "../api/types";
 import { BudgetBar } from "../components/governance/BudgetBar";
 import { HoldNotice } from "../components/governance/HoldNotice";
 import { BudgetForm } from "../components/spending/BudgetForm";
@@ -38,10 +40,12 @@ import {
   utcMonthStart,
 } from "../lib/governance";
 import { formatMoneyE7, sumE7 } from "../lib/money";
+import { teamPath, teamPeople, teamsInOrder } from "../lib/teams";
 
 type Editing =
   | { scope: "company" }
   | { scope: "agent"; agent: Agent }
+  | { scope: "team"; team: Team }
   | null;
 
 function monthLabel(ms: number): string {
@@ -178,6 +182,9 @@ export function BudgetsPage() {
   // Incidents are records: they name an archived or deleted agent too.
   const knownQuery = useKnownAgents(activeCompanyId);
   const incidentsQuery = useBudgetIncidents(activeCompanyId, 25);
+  const teamsQuery = useTeams(activeCompanyId);
+  const teamBudgets = hasTeamBudgets(connection.server);
+  const teams = teamBudgets ? (teamsQuery.data ?? []) : [];
 
   const [editing, setEditing] = useState<Editing>(null);
 
@@ -189,6 +196,10 @@ export function BudgetsPage() {
   const agentBudgets = new Map(
     budgets.filter((b) => b.scope === "agent").map((b) => [b.agent_id ?? "", b]),
   );
+  const teamBudgetsById = new Map(
+    budgets.filter((b) => b.scope === "team").map((b) => [b.team_id ?? "", b]),
+  );
+  const teamsById = new Map(teams.map((t) => [t.id, t]));
   const spentByAgent = new Map(rows.map((r) => [r.agent_id ?? "", r]));
   const totals = totalCosts(rows);
   const agentsById = new Map((knownQuery.data ?? agents).map((a) => [a.id, a]));
@@ -205,9 +216,13 @@ export function BudgetsPage() {
   const editingBudget =
     editing?.scope === "company"
       ? companyBudget
-      : editing
-        ? agentBudgets.get(editing.agent.id)
-        : undefined;
+      : editing?.scope === "team"
+        ? teamBudgetsById.get(editing.team.id)
+        : editing
+          ? agentBudgets.get(editing.agent.id)
+          : undefined;
+  const editingName =
+    editing?.scope === "team" ? editing.team.name : editing?.scope === "agent" ? editing.agent.name : "";
 
   if (budgetsQuery.isLoading || costsQuery.isLoading) {
     return <LoadingState label="Loading budgets…" />;
@@ -440,6 +455,66 @@ export function BudgetsPage() {
         )}
       </section>
 
+      {teams.length > 0 ? (
+        <section aria-labelledby="teams-spend-heading" className="space-y-2.5">
+          <h2 id="teams-spend-heading" className="text-sm font-semibold text-[var(--text)]">
+            By team
+          </h2>
+          <ul className="space-y-2.5">
+            {teamsInOrder(agents, teams).map(({ team }) => {
+              const people = teamPeople(team.id, agents, teams);
+              const budget = teamBudgetsById.get(team.id);
+              const counted = sumE7(
+                people.flatMap((a) => {
+                  const r = spentByAgent.get(a.id);
+                  return [r?.cost_e7 ?? 0, r?.estimated_cost_e7 ?? 0];
+                }),
+              );
+              const name = teamPath(team, teams);
+              return (
+                <li
+                  key={team.id}
+                  className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold break-words text-[var(--text)]">{name}</p>
+                      <p className="mt-0.5 text-sm text-[var(--text)] tabular-nums">
+                        {formatMoneyE7(counted)}{" "}
+                        <span className="text-xs text-[var(--text-muted)]">
+                          counted{budget ? ` of ${formatMoneyE7(budget.limit_e7)}` : ""} ·{" "}
+                          {people.length === 1 ? "1 agent" : `${people.length} agents`}, with its teams
+                        </span>
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={`${budget ? "Change" : "Set"} budget for ${team.name}`}
+                      onClick={() => setEditing({ scope: "team", team })}
+                    >
+                      {budget ? (
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {budget ? "Change budget" : "Set a budget"}
+                    </Button>
+                  </div>
+                  {budget ? (
+                    <BudgetBar budget={budget} spentE7={counted} label={`${team.name}'s budget`} />
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      No team budget. Its people's own budgets and the company's still apply.
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
+
       <section aria-labelledby="incidents-heading" className="space-y-2.5">
         <h2 id="incidents-heading" className="text-sm font-semibold text-[var(--text)]">
           Budget incidents
@@ -471,7 +546,7 @@ export function BudgetsPage() {
                     {incidentAmountsSummary(incident)}
                   </p>
                   <p className="mt-0.5 text-xs text-[var(--text-muted)] tabular-nums">
-                    {incidentBudgetLabel(incident, agentsById)} · {incident.month} ·{" "}
+                    {incidentBudgetLabel(incident, agentsById, teamsById)} · {incident.month} ·{" "}
                     {formatTimestamp(incident.created_at)}
                     {incident.kind === "blocked" && incident.agent_id
                       ? ` · ${agentsById.get(incident.agent_id)?.name ?? "an agent"} held`
@@ -503,15 +578,22 @@ export function BudgetsPage() {
             if (!open) setEditing(null);
           }}
           title={`${editingBudget ? "Change" : "Set"} budget: ${
-            editing.scope === "company" ? "company" : editing.agent.name
+            editing.scope === "company" ? "company" : editingName
           }`}
         >
           <BudgetForm
-            key={`${editing.scope}-${editing.scope === "agent" ? editing.agent.id : "company"}`}
+            key={`${editing.scope}-${editing.scope === "agent" ? editing.agent.id : editing.scope === "team" ? editing.team.id : "company"}`}
             companyId={activeCompanyId}
             scope={editing.scope}
             {...(editing.scope === "agent" ? { agentId: editing.agent.id } : {})}
-            subject={editing.scope === "company" ? "the whole company" : editing.agent.name}
+            {...(editing.scope === "team" ? { teamId: editing.team.id } : {})}
+            subject={
+              editing.scope === "company"
+                ? "the whole company"
+                : editing.scope === "team"
+                  ? `the people of ${editing.team.name} and its teams`
+                  : editing.agent.name
+            }
             budget={editingBudget}
             onDone={() => setEditing(null)}
           />

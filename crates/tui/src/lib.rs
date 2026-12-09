@@ -29,6 +29,7 @@ pub mod state;
 pub mod tasks_model;
 pub mod team;
 pub mod team_ui;
+pub mod teams;
 pub mod theme;
 pub mod triggers;
 pub mod ui;

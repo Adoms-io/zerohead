@@ -611,6 +611,7 @@ pub struct BudgetDialog {
     pub company_id: CompanyId,
     pub scope: BudgetScope,
     pub agent_id: Option<AgentId>,
+    pub team_id: Option<zerohead_core::TeamId>,
     pub subject: String,
     pub existing_limit_e7: Option<i64>,
     pub limit: String,
@@ -641,6 +642,7 @@ impl BudgetDialog {
             company_id,
             scope,
             agent_id,
+            team_id: None,
             subject,
             existing_limit_e7: existing.map(|b| b.limit_e7),
             limit: existing
@@ -663,10 +665,22 @@ impl BudgetDialog {
         }
     }
 
+    /// The budget of a team: the spend of its people and of its teams' people.
+    pub fn for_team(
+        company_id: CompanyId,
+        team: &zerohead_core::Team,
+        existing: Option<&Budget>,
+    ) -> Self {
+        let mut dialog = Self::new(company_id, BudgetScope::Team, None, existing);
+        dialog.team_id = Some(team.id.clone());
+        dialog.subject = team.name.clone();
+        dialog
+    }
+
     pub fn title(&self) -> String {
         match self.scope {
             BudgetScope::Company => "Raise the company budget".into(),
-            BudgetScope::Agent => format!("Raise {}'s budget", self.subject),
+            BudgetScope::Agent | BudgetScope::Team => format!("Raise {}'s budget", self.subject),
         }
     }
 
@@ -794,6 +808,7 @@ impl BudgetDialog {
             company_id: self.company_id.clone(),
             scope: self.scope,
             agent_id: self.agent_id.clone(),
+            team_id: self.team_id.clone(),
             limit_e7,
             warn_percent: Some(warn_percent),
             hard_stop: Some(self.hard_stop),
@@ -1163,6 +1178,7 @@ impl TaskCreateDialog {
             priority: Some(self.priority),
             project_id,
             assignee_agent_id,
+            assignee_team_id: None,
             parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
         })
@@ -1294,6 +1310,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            team_id: None,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -1485,6 +1502,7 @@ mod tests {
             id: BudgetId::from("b1"),
             scope: BudgetScope::Company,
             agent_id: None,
+            team_id: None,
             limit_e7: 500_000_000, // $50
             warn_percent: 80,
             hard_stop: true,
@@ -1527,6 +1545,7 @@ mod tests {
                 company_id: CompanyId::from("c1"),
                 scope: BudgetScope::Company,
                 agent_id: None,
+                team_id: None,
                 limit_e7: 752_500_000,
                 warn_percent: Some(85),
                 hard_stop: Some(true),
@@ -1593,6 +1612,7 @@ mod tests {
                 priority: Some(TaskPriority::High),
                 project_id: Some(ProjectId::from("p1")),
                 assignee_agent_id: Some(AgentId::from("a1")),
+                assignee_team_id: None,
                 parent_task_id: None,
                 blocked_by: None,
             })

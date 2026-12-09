@@ -150,8 +150,13 @@ export const INCIDENT_LABELS: Record<BudgetIncidentKind, string> = {
 export function incidentBudgetLabel(
   incident: BudgetIncident,
   agentsById: ReadonlyMap<string, { name: string }>,
+  teamsById: ReadonlyMap<string, { name: string }> = new Map(),
 ): string {
   if (incident.budget_scope === "company") return "Company budget";
+  if (incident.budget_scope === "team") {
+    const teamName = incident.budget_team_id ? teamsById.get(incident.budget_team_id)?.name : null;
+    return teamName ? `${teamName}'s budget` : "A team budget";
+  }
   const agentName = incident.budget_agent_id
     ? agentsById.get(incident.budget_agent_id)?.name
     : null;
@@ -286,7 +291,11 @@ function typedHoldToItem(
       return spendFaultHoldItem(`typed:spend_fault:${index}`);
     case "budget_reached": {
       const which =
-        hold.scope === "company" ? "the company monthly budget" : "this agent's monthly budget";
+        hold.scope === "company"
+          ? "the company monthly budget"
+          : hold.scope === "team"
+            ? "its team's monthly budget"
+            : "this agent's monthly budget";
       return {
         key: `typed:budget_reached:${hold.budget_id}`,
         rule: "budget",
@@ -299,7 +308,11 @@ function typedHoldToItem(
     }
     case "budget_reserved": {
       const which =
-        hold.scope === "company" ? "the company budget" : "this agent's budget";
+        hold.scope === "company"
+          ? "the company budget"
+          : hold.scope === "team"
+            ? "its team's budget"
+            : "this agent's budget";
       return {
         key: `typed:budget_reserved:${hold.budget_id}`,
         rule: "budget_reserved",

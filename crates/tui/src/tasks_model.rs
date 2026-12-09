@@ -9,7 +9,7 @@ use zerohead_core::{Agent, Run, RunStatus, Task, TaskStatus};
 
 use crate::state::{
     ago_words, count_word, format_money_e7, held_by_company_budget, held_by_own_budget,
-    held_by_spend_fault, local_day_start_ms, short_duration,
+    held_by_spend_fault, held_by_team_budget, local_day_start_ms, short_duration,
 };
 
 pub const UNASSIGNED: &str = "__unassigned__";
@@ -171,6 +171,8 @@ pub struct TaskStateFacts<'a> {
     pub agent: Option<&'a Agent>,
     pub approval: bool,
     pub failed_unseen: bool,
+    /// Given to a team, and nobody above it can pick (`team_tasks_waiting`, plan/22).
+    pub pick_agent: bool,
     pub runs: &'a [&'a Run],
     pub now: i64,
 }
@@ -197,6 +199,13 @@ pub fn task_state(task: &Task, facts: &TaskStateFacts<'_>) -> TaskStateWords {
     if facts.failed_unseen {
         return TaskStateWords {
             text: "Failed".into(),
+            tone: StateTone::You,
+            alert: false,
+        };
+    }
+    if facts.pick_agent && is_open_task(task) {
+        return TaskStateWords {
+            text: "Pick an agent".into(),
             tone: StateTone::You,
             alert: false,
         };
@@ -252,6 +261,13 @@ pub fn task_state(task: &Task, facts: &TaskStateFacts<'_>) -> TaskStateWords {
                 alert: false,
             };
         }
+        if held_by_team_budget(agent) {
+            return TaskStateWords {
+                text: "Held, team budget used up".into(),
+                tone: StateTone::You,
+                alert: false,
+            };
+        }
         if held_by_own_budget(agent) {
             return TaskStateWords {
                 text: "Held, budget used up".into(),
@@ -275,20 +291,10 @@ pub fn task_state(task: &Task, facts: &TaskStateFacts<'_>) -> TaskStateWords {
         TaskStatus::Blocked => "Blocked",
         TaskStatus::InReview => "In review",
         TaskStatus::InProgress => "In progress",
-        TaskStatus::Backlog => {
-            if task.assignee_agent_id.is_some() {
-                "Backlog"
-            } else {
-                "Needs an agent"
-            }
-        }
-        _ => {
-            if task.assignee_agent_id.is_some() {
-                "Next up"
-            } else {
-                "Needs an agent"
-            }
-        }
+        TaskStatus::Backlog if task.assignee_agent_id.is_some() => "Backlog",
+        _ if task.assignee_agent_id.is_some() => "Next up",
+        _ if task.assignee_team_id.is_some() => "With its team",
+        _ => "Needs an agent",
     };
     TaskStateWords {
         text: text.into(),
@@ -471,6 +477,8 @@ mod tests {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: None,
+            assignee_team_id: None,
+            asked_agent_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             checkout_run_id: None,
@@ -533,6 +541,54 @@ mod tests {
             std::slice::from_ref(&failed),
         );
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn a_teams_task_says_pick_an_agent_or_with_its_team_and_a_team_hold() {
+        let facts = |agent: Option<&Agent>, pick_agent: bool| -> TaskStateWords {
+            let mut given = task("t", TaskStatus::Todo, 1);
+            given.assignee_team_id = Some(zerohead_core::TeamId::from("team"));
+            task_state(
+                &given,
+                &TaskStateFacts {
+                    agent,
+                    approval: false,
+                    failed_unseen: false,
+                    pick_agent,
+                    runs: &[],
+                    now: 10,
+                },
+            )
+        };
+        let pick = facts(None, true);
+        assert_eq!(pick.text, "Pick an agent");
+        assert_eq!(pick.tone, StateTone::You);
+        assert_eq!(facts(None, false).text, "With its team");
+        let mut agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "Ada", "title": "", "reports_to": null, "adapter": "claude_code",
+            "adapter_config": {}, "status": "active", "trust": "trusted",
+            "heartbeat_interval_s": null, "instructions": "", "created_at": 1, "updated_at": 1
+        }))
+        .unwrap();
+        agent.holds = vec![zerohead_core::AgentHold::BudgetReached {
+            budget_id: zerohead_core::BudgetId::from("b"),
+            scope: zerohead_core::BudgetScope::Team,
+        }];
+        let mut held = task("h", TaskStatus::Todo, 1);
+        held.assignee_agent_id = Some(agent.id.clone());
+        let words = task_state(
+            &held,
+            &TaskStateFacts {
+                agent: Some(&agent),
+                approval: false,
+                failed_unseen: false,
+                pick_agent: false,
+                runs: &[],
+                now: 10,
+            },
+        );
+        assert_eq!(words.text, "Held, team budget used up");
+        assert_eq!(words.tone, StateTone::You);
     }
 
     #[test]

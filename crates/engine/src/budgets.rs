@@ -130,25 +130,42 @@ fn hold_reason(
     (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
-fn applicable<'a>(budgets: &'a [Budget], agent_id: &AgentId) -> impl Iterator<Item = &'a Budget> {
-    budgets.iter().filter(move |budget| match budget.scope {
-        BudgetScope::Company => true,
-        BudgetScope::Agent => budget.agent_id.as_ref() == Some(agent_id),
-    })
+/// The budgets that apply to an agent: the company's, its own, and those of the teams it is in
+/// now. A team budget's people are read from the database; when they cannot be read this is an
+/// error and the caller starts nothing.
+fn applicable(db: &CompanyDb, budgets: &[Budget], agent_id: &AgentId) -> Result<Vec<Budget>> {
+    let teams = if budgets.iter().any(|b| b.scope == BudgetScope::Team) {
+        db.teams_of(&db.get_agent(agent_id)?)?
+    } else {
+        Vec::new()
+    };
+    Ok(budgets
+        .iter()
+        .filter(|budget| match budget.scope {
+            BudgetScope::Company => true,
+            BudgetScope::Agent => budget.agent_id.as_ref() == Some(agent_id),
+            BudgetScope::Team => budget.team_id.as_ref().is_some_and(|t| teams.contains(t)),
+        })
+        .cloned()
+        .collect())
 }
 
-fn position_for(
-    db: &CompanyDb,
-    budget: &Budget,
-    agent_id: &AgentId,
-    from: i64,
-    to: i64,
-) -> Result<BudgetPosition> {
-    let agent = match budget.scope {
-        BudgetScope::Company => None,
-        BudgetScope::Agent => Some(agent_id),
-    };
-    Ok(db.budget_position(agent, from, to)?)
+/// Where a budget stands this month. A team budget counts the people in the team and in the
+/// teams inside it as they are now.
+fn position_of(db: &CompanyDb, budget: &Budget, from: i64, to: i64) -> Result<BudgetPosition> {
+    match (budget.scope, &budget.agent_id, &budget.team_id) {
+        (BudgetScope::Company, _, _) => Ok(db.budget_position(None, from, to)?),
+        (BudgetScope::Agent, Some(agent), _) => {
+            Ok(db.budget_position(Some(std::slice::from_ref(agent)), from, to)?)
+        }
+        (BudgetScope::Team, _, Some(team)) => {
+            Ok(db.budget_position(Some(&db.team_people(team)?), from, to)?)
+        }
+        _ => Err(EngineError::Invalid(format!(
+            "budget {} names nothing it covers",
+            budget.id
+        ))),
+    }
 }
 
 fn fault_message() -> String {
@@ -193,34 +210,53 @@ impl Engine {
             ));
         }
         let db = self.inner.store.company(company_id)?;
-        let agent_id = match params.scope {
-            BudgetScope::Company => {
-                if params.agent_id.is_some() {
-                    return Err(EngineError::Invalid("a company budget has no agent".into()));
-                }
-                None
+        let (agent_id, team_id) = match (params.scope, &params.agent_id, &params.team_id) {
+            (BudgetScope::Company, None, None) => (None, None),
+            (BudgetScope::Company, _, _) => {
+                return Err(EngineError::Invalid(
+                    "a company budget has no agent or team".into(),
+                ));
             }
-            BudgetScope::Agent => {
-                let agent_id = params
-                    .agent_id
-                    .as_ref()
-                    .ok_or_else(|| EngineError::Invalid("an agent budget needs an agent".into()))?;
+            (BudgetScope::Agent, Some(agent_id), None) => {
                 db.get_working_agent(agent_id)?;
-                Some(agent_id)
+                (Some(agent_id), None)
+            }
+            (BudgetScope::Agent, _, _) => {
+                return Err(EngineError::Invalid(
+                    "an agent budget needs an agent and no team".into(),
+                ));
+            }
+            (BudgetScope::Team, None, Some(team_id)) => {
+                db.get_team(team_id)?;
+                (None, Some(team_id))
+            }
+            (BudgetScope::Team, _, _) => {
+                return Err(EngineError::Invalid(
+                    "a team budget needs a team and no agent".into(),
+                ));
             }
         };
-        let before = db
-            .list_budgets()?
-            .into_iter()
-            .find(|budget| budget.scope == params.scope && budget.agent_id.as_ref() == agent_id);
+        let before = db.list_budgets()?.into_iter().find(|budget| {
+            budget.scope == params.scope
+                && budget.agent_id.as_ref() == agent_id
+                && budget.team_id.as_ref() == team_id
+        });
         let budget = db.upsert_budget(
             params.scope,
             agent_id,
+            team_id,
             params.limit_e7,
             warn_percent,
             hard_stop,
             reservation_e7,
         )?;
+        // Every device follows (API level 23).
+        self.publish(
+            company_id,
+            Event::BudgetUpdated {
+                budget: budget.clone(),
+            },
+        );
         // A new limit, warning point or hard-stop setting starts the month's notices over, so
         // crossing it is announced again.
         let now = zerohead_core::now_ms();
@@ -236,7 +272,7 @@ impl Engine {
         // Setting a hard-stop limit at or below what is already spent announces the stop at once,
         // not only when the next run is refused.
         if budget.hard_stop {
-            let position = db.budget_position(budget.agent_id.as_ref(), from, to)?;
+            let position = position_of(&db, &budget, from, to)?;
             if i128::from(position.spend_e7) >= i128::from(budget.limit_e7) {
                 self.record_incident(
                     company_id,
@@ -260,6 +296,12 @@ impl Engine {
     pub fn delete_budget(&self, company_id: &CompanyId, budget_id: &BudgetId) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
         db.delete_budget(budget_id)?;
+        self.publish(
+            company_id,
+            Event::BudgetDeleted {
+                budget_id: budget_id.clone(),
+            },
+        );
         if let Err(error) = self.refresh_holds(company_id, &db, zerohead_core::now_ms()) {
             tracing::error!(%error, "could not refresh budget holds after deleting a budget");
         }
@@ -299,9 +341,10 @@ impl Engine {
         let budgets = db.list_budgets()?;
         let (_, from, to) = month_bounds(now);
         let mut judged = Vec::new();
-        for budget in applicable(&budgets, agent_id) {
-            let position = position_for(db, budget, agent_id, from, to)?;
-            judged.push((budget.clone(), position, judge(budget, position)));
+        for budget in applicable(db, &budgets, agent_id)? {
+            let position = position_of(db, &budget, from, to)?;
+            let check = judge(&budget, position);
+            judged.push((budget, position, check));
         }
         Ok(judged)
     }
@@ -555,7 +598,8 @@ impl Engine {
         let written = (|| -> Result<Option<Agent>> {
             let agent = db.get_agent(agent_id)?;
             let budgets = db.list_budgets()?;
-            let Some(reservation) = applicable(&budgets, agent_id)
+            let Some(reservation) = applicable(db, &budgets, agent_id)?
+                .iter()
                 .map(|budget| budget.reservation_e7)
                 .max()
                 .filter(|reservation| *reservation > 0)
@@ -769,8 +813,8 @@ impl Engine {
         let now = zerohead_core::now_ms();
         let budgets = db.list_budgets()?;
         let (month, from, to) = month_bounds(now);
-        for budget in applicable(&budgets, &agent.id) {
-            let spend = position_for(db, budget, &agent.id, from, to)?.spend_e7;
+        for budget in &applicable(db, &budgets, &agent.id)? {
+            let spend = position_of(db, budget, from, to)?.spend_e7;
             // Crossing the limit says more than crossing the warning line, so it says only that.
             let (kind, reached) =
                 if budget.hard_stop && i128::from(spend) >= i128::from(budget.limit_e7) {

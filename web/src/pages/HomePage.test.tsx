@@ -387,6 +387,48 @@ describe("Home", () => {
     expect(within(dialog).getByLabelText("Monthly limit (dollars)")).toHaveValue("20");
   });
 
+  it("raises a team's budget from one line when the team is held by it", async () => {
+    const user = userEvent.setup();
+    const hold: AgentHold = { type: "budget_reached", budget_id: "b-design", scope: "team" };
+    const design = { id: "team-design", name: "Design", created_at: 1, updated_at: 1 };
+    const inTeam = (agent: Agent): Agent => ({ ...agent, team_id: design.id, budget_blocked: true, holds: [hold] });
+    const { calls } = await home(
+      {
+        "agents.list": () => ({ agents: [inTeam(ADA), inTeam(BO)] }),
+        "teams.list": () => ({ teams: [design] }),
+        "budgets.list": () => ({
+          budgets: [{ ...COMPANY_BUDGET, id: "b-design", scope: "team", team_id: design.id, limit_e7: 100_000_000 }],
+        }),
+        "costs.summary": () => ({
+          rows: [
+            { agent_id: ADA.id, cost_e7: 60_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
+            { agent_id: BO.id, cost_e7: 40_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
+          ],
+        }),
+        "budgets.set": () => ({ budget: COMPANY_BUDGET }),
+      },
+      23,
+    );
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    const card = screen.getByText(/has used up its budget/).closest(".slip") as HTMLElement;
+    expect(card).toHaveTextContent("Design has used up its budget, and its agents are held.");
+    expect(card).toHaveTextContent("$10.00 of $10.00 this month.");
+    await user.click(within(card).getByRole("button", { name: "Raise Design’s budget" }));
+    const dialog = await screen.findByRole("dialog", { name: "Raise Design's budget" });
+    const limit = within(dialog).getByLabelText("Monthly limit (dollars)");
+    expect(limit).toHaveValue("10");
+    await user.clear(limit);
+    await user.type(limit, "20");
+    await user.click(within(dialog).getByRole("button", { name: /save/i }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "budgets.set")?.params).toMatchObject({
+        scope: "team",
+        team_id: design.id,
+        limit_e7: 200_000_000,
+      }),
+    );
+  });
+
   it("is stopped by the company budget, with Raise budget as the way out", async () => {
     const user = userEvent.setup();
     const hold: AgentHold = { type: "budget_reached", budget_id: "b-company", scope: "company" };

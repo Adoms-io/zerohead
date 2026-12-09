@@ -20,7 +20,7 @@ An agent with no manager already reports to the owner. But every agent reads and
 **Its own memory.** A memory repository of its own at `<company dir>/agents/<agent id>/memory` (the memory crate, opened on the agent's folder: same git history, search, proposals and Undo). For this agent:
 - `memory_search`, `memory_list`, `memory_read` and `memory_write` use its own memory only; through them it cannot read company memory, and no other agent can read its memory (a property of zerohead's tools, not a file-system sandbox: §7);
 - the memory quoted in its prompt comes from its own memory, under the heading "Your memory";
-- the handoff page written when it finishes a task goes to its own memory (no longer: since build 115 no run writes a handoff page, `plan/06` decision 89);
+- the handoff page written when it finishes a task goes to its own memory (no longer: since build 115 no run writes a handoff page, `plan/06` decision 94);
 - the introduction task tells it to read its own memory (empty at first) and to ask the owner what it should know.
 
 **Its own framing.** Its prompt says it works directly for the owner through zerohead, not "at a company", and leaves out anything about the team.

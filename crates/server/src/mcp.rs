@@ -20,10 +20,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
-    TaskStatus, enum_str, parse_enum,
+    TaskStatus, TeamId, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
-    MemoryScope, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
+    MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
     to_core_page_info, to_core_proposal, to_core_search_hit,
 };
 use zerohead_engine::{EngineError, RunContext, tree};
@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -205,7 +205,7 @@ const TOOLS: [Tool; 13] = [
     Tool {
         name: "memory_list",
         description: "List memory pages, optionally restricted to one folder.",
-        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs"]}}"#,
+        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs", "teams"]}}"#,
         required: &[],
     },
     Tool {
@@ -216,8 +216,9 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "memory_write",
-        description: "Create or update a memory page under decisions/, skills/ or knowledge/. \
-                      Agents cannot write under handoffs/.",
+        description: "Create or update a memory page under decisions/, skills/ or knowledge/, \
+                      or in teams/<team id>/ for a team you are in or above. Agents cannot write \
+                      under handoffs/.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },
@@ -255,6 +256,22 @@ const TOOLS: [Tool; 13] = [
                       decides.",
         properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
+    },
+    Tool {
+        name: "move_to_team",
+        description: "Move an agent between the teams that sit under you, or leave team_id out \
+                      to take it out of them (it then still reports to you). Only agents in \
+                      those teams, only into those teams, and never yourself. It wakes nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "team_id": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "task_assign",
+        description: "Give a task that was given to a team under you to one of its people (or \
+                      to someone in a team inside it). Only a task you were asked about, and \
+                      never to yourself. The agent you pick is woken once.",
+        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}}"#,
+        required: &["task_id", "agent_id"],
     },
 ];
 
@@ -309,6 +326,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
+        "move_to_team" => parse(arguments).and_then(|args| caller.move_to_team(args)),
+        "task_assign" => parse(arguments).and_then(|args| caller.task_assign(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -333,6 +352,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "approval_request"
                 | "set_my_instructions"
                 | "hire_agent"
+                | "move_to_team"
+                | "task_assign"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -428,6 +449,18 @@ struct HireAgentArgs {
     model: Option<String>,
     instructions: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct TaskAssignArgs {
+    task_id: TaskId,
+    agent_id: AgentId,
+}
+
+#[derive(Deserialize)]
+struct MoveToTeamArgs {
+    agent_id: AgentId,
+    team_id: Option<TeamId>,
 }
 
 #[derive(Deserialize)]
@@ -532,6 +565,31 @@ impl Caller<'_> {
         Ok(zerohead_engine::Engine::hire_wait_message(&approval))
     }
 
+    /// Moves an agent between the teams the caller is the agent above of (`plan/22` §3). The
+    /// activity row is written with the move; nothing is woken.
+    fn move_to_team(&self, args: MoveToTeamArgs) -> ToolOutcome {
+        let changed = self
+            .db
+            .move_agent_by(
+                &self.context.agent_id,
+                &args.agent_id,
+                args.team_id.as_ref(),
+            )
+            .map_err(|error| error.to_string())?;
+        let moved = changed.agents[0].name.clone();
+        let answer = match &args.team_id {
+            Some(team) => {
+                let team = self.db.get_team(team).map_err(|error| error.to_string())?;
+                format!("{moved} is now in {}, and reports to you.", team.name)
+            }
+            None => format!("{moved} is in no team now, and still reports to you."),
+        };
+        self.state
+            .engine
+            .announce_teams(&self.context.company_id, changed);
+        Ok(answer)
+    }
+
     /// The caller and every agent below it in the tree.
     fn scope(&self) -> Result<HashSet<AgentId>, String> {
         let agents = self.db.list_agents().map_err(|error| error.to_string())?;
@@ -546,7 +604,7 @@ impl Caller<'_> {
             .map_err(|error| error.to_string())?;
         let allowed = match &task.assignee_agent_id {
             Some(assignee) => self.scope()?.contains(assignee),
-            None => false,
+            None => self.asked_about(&task)?,
         };
         if !allowed {
             return Err(format!(
@@ -554,6 +612,74 @@ impl Caller<'_> {
             ));
         }
         Ok(task)
+    }
+
+    /// Whether the caller is the agent asked to pick someone for this team task, and
+    /// still the agent above that team.
+    fn asked_about(&self, task: &Task) -> Result<bool, String> {
+        let (Some(team), Some(asked)) = (&task.assignee_team_id, &task.asked_agent_id) else {
+            return Ok(false);
+        };
+        if *asked != self.context.agent_id {
+            return Ok(false);
+        }
+        let above = self
+            .db
+            .agent_above_team(team)
+            .map_err(|error| error.to_string())?;
+        Ok(above.as_ref() == Some(asked))
+    }
+
+    fn task_assign(&self, args: TaskAssignArgs) -> ToolOutcome {
+        let task = self
+            .db
+            .get_task(&args.task_id)
+            .map_err(|error| error.to_string())?;
+        let Some(team_id) = task.assignee_team_id.clone() else {
+            return Err(format!("task #{} is not given to a team", task.number));
+        };
+        if !self.asked_about(&task)? {
+            return Err(format!(
+                "task #{} was not given to a team under you",
+                task.number
+            ));
+        }
+        if args.agent_id == self.context.agent_id {
+            return Err("pick someone in the team, not yourself".into());
+        }
+        let people = self
+            .db
+            .team_people(&team_id)
+            .map_err(|error| error.to_string())?;
+        if !people.contains(&args.agent_id) {
+            let team = self
+                .db
+                .get_team(&team_id)
+                .map_err(|error| error.to_string())?;
+            return Err(format!(
+                "{} is not in {} or a team inside it",
+                args.agent_id, team.name
+            ));
+        }
+        let agent = self
+            .db
+            .get_agent(&args.agent_id)
+            .map_err(|error| error.to_string())?;
+        let patch = TaskPatch {
+            assignee_agent_id: Some(Some(args.agent_id.clone())),
+            ..TaskPatch::default()
+        };
+        self.state
+            .engine
+            .update_task_for_tool(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Task #{} is now {}'s.", task.number, agent.name))
     }
 
     fn task_get(&self, args: TaskGet) -> ToolOutcome {
@@ -608,6 +734,14 @@ impl Caller<'_> {
     fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
         let status = parse_status(&args.status)?;
         let task = self.task_in_scope(&args.task_id)?;
+        // The agent asked about a team's task reads it and comments, and picks who does it; its
+        // status stays the owner's and the agent's who gets it.
+        if task.assignee_agent_id.is_none() {
+            return Err(format!(
+                "task #{} is its team's: give it to someone with task_assign",
+                task.number
+            ));
+        }
         if status == TaskStatus::Done {
             let blockers = self
                 .db
@@ -677,6 +811,7 @@ impl Caller<'_> {
             priority,
             project_id: None,
             assignee_agent_id: Some(assignee),
+            assignee_team_id: None,
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
             blocked_by: Vec::new(),
@@ -722,31 +857,56 @@ impl Caller<'_> {
         Ok((repo, scope, agent))
     }
 
+    /// The team folders the caller reaches (`plan/22` §6); when they cannot be read, no team page.
+    fn team_memory(&self, agent: &Agent) -> Result<TeamMemory, String> {
+        TeamMemory::for_agent(self.db, agent).map_err(|error| {
+            tracing::error!(%error, "could not read the teams of an agent's memory");
+            "memory is unavailable right now".to_owned()
+        })
+    }
+
+    /// Refuses a path in a team's folder the caller does not reach, in the same words whether or
+    /// not the page is there.
+    fn check_team_path(team_memory: &TeamMemory, path: &str) -> Result<(), String> {
+        if team_memory.reaches(path) {
+            Ok(())
+        } else {
+            Err("that page is in the memory of a team you are not in or above".into())
+        }
+    }
+
     fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
         let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        let team_memory = self.team_memory(&agent)?;
+        // Asked for more, so the pages left out do not take the places of those shown.
         let hits: Vec<_> = repo
-            .search(&args.query, limit)
+            .search(&args.query, limit * 4)
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
+            .filter(|hit| team_memory.reaches(&hit.path))
+            .take(limit)
             .map(to_core_search_hit)
             .collect();
         Ok(json!({"hits": hits}).to_string())
     }
 
     fn memory_list(&self, args: MemoryList) -> ToolOutcome {
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        let team_memory = self.team_memory(&agent)?;
         let pages: Vec<_> = repo
             .list(args.folder.as_deref())
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
+            .filter(|page| team_memory.reaches(&page.path))
             .map(to_core_page_info)
             .collect();
         Ok(json!({"pages": pages}).to_string())
     }
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        Self::check_team_path(&self.team_memory(&agent)?, &args.path)?;
         let page = to_core_page(repo.read(&args.path).map_err(|error| {
             crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
         })?);
@@ -775,6 +935,7 @@ impl Caller<'_> {
             return Err("message must not be empty".into());
         }
         let (repo, scope, agent) = self.memory()?;
+        Self::check_team_path(&self.team_memory(&agent)?, &path)?;
         let author = author_for_agent(&agent);
         match agent.trust {
             AgentTrust::Trusted => {
@@ -962,6 +1123,8 @@ mod tests {
                 "approval_run",
                 "set_my_instructions",
                 "hire_agent",
+                "move_to_team",
+                "task_assign",
             ]
         );
         for tool in &tools {

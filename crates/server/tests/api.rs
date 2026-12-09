@@ -604,7 +604,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 111);
+    assert_eq!(METHODS.len(), 115);
     server.stop().await;
 }
 
@@ -1526,6 +1526,7 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
             priority: TaskPriority::Medium,
             project_id: None,
             assignee_agent_id: Some(agent.id.clone()),
+            assignee_team_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             blocked_by: Vec::new(),

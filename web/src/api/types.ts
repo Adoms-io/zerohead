@@ -330,3 +330,12 @@ export type { OpenRouterTestKeyResult } from "./generated/OpenRouterTestKeyResul
 export type { OpenRouterWaiting } from "./generated/OpenRouterWaiting";
 export type { OpenRouterWaitingParams } from "./generated/OpenRouterWaitingParams";
 export type { OpenRouterWaitingResult } from "./generated/OpenRouterWaitingResult";
+export type { Team } from "./generated/Team";
+export type { TeamId } from "./generated/TeamId";
+export type { TeamParams } from "./generated/TeamParams";
+export type { TeamPlace } from "./generated/TeamPlace";
+export type { TeamResult } from "./generated/TeamResult";
+export type { TeamsCreateParams } from "./generated/TeamsCreateParams";
+export type { TeamsListParams } from "./generated/TeamsListParams";
+export type { TeamsListResult } from "./generated/TeamsListResult";
+export type { TeamsUpdateParams } from "./generated/TeamsUpdateParams";

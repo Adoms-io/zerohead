@@ -5,6 +5,7 @@ import type { AgentHold } from "./AgentHold";
 import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
+import type { TeamId } from "./TeamId";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type Agent = { id: AgentId, name: string, title: string, reports_to: AgentId | null, adapter: AdapterKind, 
@@ -53,6 +54,11 @@ independent?: boolean,
  * ([`CompanySettings::agents_edit_own_instructions`]).
  */
 can_edit_own_instructions?: boolean, 
+/**
+ * The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
+ * above that team, worked out by the computer. Left out when none.
+ */
+team_id?: TeamId, 
 /**
  * When the owner archived the agent (Unix ms). An archived agent starts nothing and is
  * deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.

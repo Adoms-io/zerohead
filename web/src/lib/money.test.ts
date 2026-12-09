@@ -8,27 +8,28 @@ import {
 } from "./money";
 import { formatCostE7 } from "./format";
 
-describe("formatMoneyE7 (exact, integer arithmetic)", () => {
-  it("shows whole cents normally and the smallest unit exactly", () => {
+describe("formatMoneyE7 (two decimals, rounded up, integer arithmetic)", () => {
+  it("shows cents, and rounds any part of a cent up so a cost is never shown as less", () => {
     expect(formatMoneyE7(0)).toBe("$0.00");
-    expect(formatMoneyE7(1)).toBe("$0.0000001");
+    expect(formatMoneyE7(1)).toBe("$0.01");
     expect(formatMoneyE7(10_000_000)).toBe("$1.00");
     expect(formatMoneyE7(5_000_000)).toBe("$0.50");
-    expect(formatMoneyE7(123_456_789)).toBe("$12.3456789");
-    expect(formatMoneyE7(99_999_999)).toBe("$9.9999999");
+    expect(formatMoneyE7(123_456_789)).toBe("$12.35");
+    expect(formatMoneyE7(99_999_999)).toBe("$10.00");
+    expect(formatMoneyE7(123_000)).toBe("$0.02");
+    expect(formatMoneyE7(-123_000)).toBe("-$0.02");
   });
 
-  it("never rounds, including amounts floating point gets wrong", () => {
+  it("is exact where floating point is not", () => {
     // 0.1 + 0.2 in dollars is 0.30000000000000004 as a float; in units it is exact.
     expect(formatMoneyE7(1_000_000 + 2_000_000)).toBe("$0.30");
     // 1.005 * 100 is 100.49999999999999 as a float: a naive toFixed(2) says $1.00.
-    expect(formatMoneyE7(10_050_000)).toBe("$1.005");
-    expect(formatMoneyE7(2_675_000)).toBe("$0.2675");
-    expect(formatMoneyE7(10_000_001)).toBe("$1.0000001");
+    expect(formatMoneyE7(10_050_000)).toBe("$1.01");
+    expect(formatMoneyE7(10_000_001)).toBe("$1.01");
   });
 
   it("handles very large amounts and groups thousands", () => {
-    expect(formatMoneyE7(Number.MAX_SAFE_INTEGER)).toBe("$900,719,925.4740991");
+    expect(formatMoneyE7(Number.MAX_SAFE_INTEGER)).toBe("$900,719,925.48");
     expect(formatMoneyE7(12_345_678_900_000)).toBe("$1,234,567.89");
   });
 
@@ -38,11 +39,11 @@ describe("formatMoneyE7 (exact, integer arithmetic)", () => {
     expect(formatMoneyE7(Number.POSITIVE_INFINITY)).toBe("—");
   });
 
-  it("the shared run-cost formatter is exact too and keeps unknown as null, never $0.00", () => {
+  it("the shared run-cost formatter rounds the same way and keeps unknown as null, never $0.00", () => {
     expect(formatCostE7(null)).toBeNull();
     expect(formatCostE7(undefined)).toBeNull();
     expect(formatCostE7(0)).toBe("$0.00");
-    expect(formatCostE7(10_050_000)).toBe("$1.005");
+    expect(formatCostE7(10_050_000)).toBe("$1.01");
   });
 });
 

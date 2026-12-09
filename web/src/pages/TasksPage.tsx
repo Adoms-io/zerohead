@@ -1,15 +1,16 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { CornerDownLeft } from "lucide-react";
-import { useCreateTask } from "../api/hooks";
+import { useCreateTask, useTaskTeams, useTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { TaskStatus } from "../api/types";
+import type { TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { ErrorState, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { agentsByTeam, teamPath } from "../lib/teams";
 import { TASK_STATUS_LABELS, TASK_STATUS_ORDER } from "../lib/format";
 import {
   NO_PROJECT,
@@ -87,13 +88,23 @@ export function TasksPage() {
   );
   // By agent: what waits on the owner, then each agent's in the Team order, then nobody's.
   // All together: one list with no heading, what waits still first, each row naming its agent.
-  const groups = useMemo<TaskGroup[] | null>(
-    () =>
-      grouping === "flat"
-        ? null
-        : groupTasks(shown, waiting, state.agents.map((a) => a.id), Boolean(extra.agent)),
-    [grouping, shown, waiting, state.agents, extra.agent],
-  );
+  // With teams (plan/22): agents in no team first, then each team's agents under its name.
+  const teams = useTeams(companyId).data;
+  const taskTeams = useTaskTeams(companyId);
+  const groups = useMemo<TaskGroup[] | null>(() => {
+    if (grouping === "flat") return null;
+    const sections = agentsByTeam(state.agents, teams ?? []);
+    const order = sections.flatMap((section) => section.agents.map((a) => a.id));
+    const teamOf =
+      teams && teams.length > 0
+        ? new Map(
+            sections.flatMap((section) =>
+              section.team ? section.agents.map((a) => [a.id, section.team] as [string, Team]) : [],
+            ),
+          )
+        : undefined;
+    return groupTasks(shown, waiting, order, Boolean(extra.agent), teamOf);
+  }, [grouping, shown, waiting, state.agents, teams, extra.agent]);
 
   const offline = allTasks === undefined && !tasksQuery.isError && connection.state !== "connected";
   const loading = allTasks === undefined && !tasksQuery.isError && !offline;
@@ -283,18 +294,34 @@ export function TasksPage() {
               ))}
             </ul>
           ) : (
-            groups.map((group) => {
-              const key = group.kind === "agent" ? group.agentId : group.kind;
+            teamBlocks(groups).map(({ team, groups: inBlock }) => {
+              const sections = inBlock.map((group) => {
+                const key = group.kind === "agent" ? group.agentId : group.kind;
+                const Heading = team ? "h3" : "h2";
+                return (
+                  <section key={key} className="task-group" aria-labelledby={`tasks-${key}`}>
+                    <Heading className="label" id={`tasks-${key}`}>
+                      {groupHeading(group)}
+                    </Heading>
+                    <ul className="task-list">
+                      {group.tasks.map((task) => (
+                        <TaskRow key={task.id} task={task} facts={facts} showAgent={group.kind === "waiting"} />
+                      ))}
+                    </ul>
+                  </section>
+                );
+              });
+              if (!team) return sections;
               return (
-                <section key={key} className="task-group" aria-labelledby={`tasks-${key}`}>
-                  <h2 className="label" id={`tasks-${key}`}>
-                    {groupHeading(group)}
+                <section
+                  key={`team-${team.id}`}
+                  className="task-team"
+                  aria-labelledby={`tasks-team-${team.id}`}
+                >
+                  <h2 className="team-label" id={`tasks-team-${team.id}`}>
+                    {teamPath(team, teams ?? [])}
                   </h2>
-                  <ul className="task-list">
-                    {group.tasks.map((task) => (
-                      <TaskRow key={task.id} task={task} facts={facts} showAgent={group.kind === "waiting"} />
-                    ))}
-                  </ul>
+                  {sections}
                 </section>
               );
             })
@@ -340,6 +367,7 @@ export function TasksPage() {
           <TaskCreateForm
             companyId={companyId}
             agents={state.agents}
+            teams={taskTeams}
             projects={projects}
             tasks={allTasks ?? []}
             defaultTitle={createTitle}
@@ -355,4 +383,16 @@ export function TasksPage() {
       ) : null}
     </div>
   );
+}
+
+/** The sections in runs of the same team, so each team's agents sit under its name. */
+function teamBlocks(groups: TaskGroup[]): { team: Team | null; groups: TaskGroup[] }[] {
+  const blocks: { team: Team | null; groups: TaskGroup[] }[] = [];
+  for (const group of groups) {
+    const team = group.kind === "agent" ? (group.team ?? null) : null;
+    const last = blocks[blocks.length - 1];
+    if (last && last.team?.id === team?.id) last.groups.push(group);
+    else blocks.push({ team, groups: [group] });
+  }
+  return blocks;
 }

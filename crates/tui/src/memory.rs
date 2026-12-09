@@ -276,6 +276,10 @@ pub struct MemoryEditor {
     pub company_id: CompanyId,
     pub creating: bool,
     pub folder_index: usize,
+    /// The teams' folders New page offers after the company's (`teams/<id>`, its label).
+    pub team_folders: Vec<(String, String)>,
+    /// How each team's folder is said (`teams/<id>` to `teams/Design`), for "Will be saved as".
+    pub team_words: Vec<(String, String)>,
     pub file_name: String,
     pub path: String,
     pub base_revision: String,
@@ -300,10 +304,32 @@ pub struct MemoryEditor {
 
 impl MemoryEditor {
     pub fn new_create(company_id: CompanyId) -> Self {
+        Self::new_create_with_teams(company_id, &[])
+    }
+
+    /// New page, offering each team's folder after the company's (plan/22).
+    pub fn new_create_with_teams(company_id: CompanyId, teams: &[zerohead_core::Team]) -> Self {
+        let mut team_folders: Vec<(String, String)> = teams
+            .iter()
+            .map(|team| {
+                let path = crate::teams::team_path(team, teams);
+                (
+                    format!("teams/{}", team.id),
+                    format!("teams/{}/ — {path}'s memory", team.name),
+                )
+            })
+            .collect();
+        team_folders.sort_by(|a, b| a.1.cmp(&b.1));
+        let team_words = teams
+            .iter()
+            .map(|team| (format!("teams/{}", team.id), format!("teams/{}", team.name)))
+            .collect();
         Self {
             company_id,
             creating: true,
             folder_index: 0,
+            team_folders,
+            team_words,
             file_name: String::new(),
             path: String::new(),
             base_revision: "absent".into(),
@@ -327,6 +353,8 @@ impl MemoryEditor {
             company_id,
             creating: false,
             folder_index: 0,
+            team_folders: Vec::new(),
+            team_words: Vec::new(),
             file_name: String::new(),
             path: page.path.clone(),
             base_revision: page.revision.clone(),
@@ -345,18 +373,40 @@ impl MemoryEditor {
         }
     }
 
-    pub fn folder_id(&self) -> &'static str {
+    fn folder(&self) -> (String, String) {
         WRITABLE_FOLDERS
             .get(self.folder_index)
-            .map(|(id, _)| *id)
-            .unwrap_or("decisions")
+            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .or_else(|| {
+                self.team_folders
+                    .get(self.folder_index - WRITABLE_FOLDERS.len())
+                    .cloned()
+            })
+            .unwrap_or_else(|| ("decisions".into(), "decisions/ — Decisions".into()))
     }
 
-    pub fn folder_label(&self) -> &'static str {
-        WRITABLE_FOLDERS
-            .get(self.folder_index)
-            .map(|(_, label)| *label)
-            .unwrap_or("decisions/ — Decisions")
+    pub fn folder_id(&self) -> String {
+        self.folder().0
+    }
+
+    pub fn folder_label(&self) -> String {
+        self.folder().1
+    }
+
+    /// A new page's path as the owner reads it: a team's folder by its team's name.
+    pub fn path_words(&self, path: &str) -> String {
+        for (id, words) in &self.team_words {
+            if let Some(rest) = path.strip_prefix(id.as_str())
+                && rest.starts_with('/')
+            {
+                return format!("{words}{rest}");
+            }
+        }
+        path.to_owned()
+    }
+
+    fn folder_count(&self) -> usize {
+        WRITABLE_FOLDERS.len() + self.team_folders.len()
     }
 
     /// Unsaved work: text changed, a note written, or a new page already named.
@@ -540,6 +590,8 @@ pub struct MemoryView<'a> {
     pub pages: &'a [MemoryPageInfo],
     pub proposals: &'a [MemoryProposal],
     pub agents: &'a [Agent],
+    /// The teams whose folders New page offers (plan/22): empty below `TEAM_MEMORY_API_LEVEL`.
+    pub teams: &'a [zerohead_core::Team],
 }
 
 #[derive(Debug, Clone)]
@@ -715,9 +767,9 @@ fn pages_list_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Opt
             }
         }
         KeyCode::Char('n') => {
-            mem.overlay = Some(MemoryOverlay::Editor(Box::new(MemoryEditor::new_create(
-                view.company_id.clone(),
-            ))));
+            mem.overlay = Some(MemoryOverlay::Editor(Box::new(
+                MemoryEditor::new_create_with_teams(view.company_id.clone(), view.teams),
+            )));
             Some(MemoryEffect::Handled)
         }
         KeyCode::Esc => Some(MemoryEffect::ClearNotice),
@@ -1144,11 +1196,11 @@ fn editor_key(mem: &mut Memory, mut ed: MemoryEditor, key: KeyEvent) -> MemoryEf
     match ed.focus {
         EditorFocus::Folder => match key.code {
             KeyCode::Left | KeyCode::Char('h') => {
-                ed.folder_index = cycle(ed.folder_index, WRITABLE_FOLDERS.len(), false);
+                ed.folder_index = cycle(ed.folder_index, ed.folder_count(), false);
                 ed.error = None;
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
-                ed.folder_index = cycle(ed.folder_index, WRITABLE_FOLDERS.len(), true);
+                ed.folder_index = cycle(ed.folder_index, ed.folder_count(), true);
                 ed.error = None;
             }
             KeyCode::Enter => {
@@ -1213,7 +1265,7 @@ fn editor_key(mem: &mut Memory, mut ed: MemoryEditor, key: KeyEvent) -> MemoryEf
 /// Sends `memory.write` once for this press. The editor stays open, locked, until the answer.
 fn submit_write(mem: &mut Memory, mut ed: MemoryEditor, base_revision: String) -> MemoryEffect {
     let target_path = if ed.creating {
-        match normalize_new_memory_path(ed.folder_id(), &ed.file_name) {
+        match normalize_new_memory_path(&ed.folder_id(), &ed.file_name) {
             Ok(p) => p,
             Err(err) => {
                 ed.error = Some(err);
@@ -1866,6 +1918,7 @@ mod tests {
             pages,
             proposals,
             agents: &[],
+            teams: &[],
         }
     }
 
@@ -1925,6 +1978,58 @@ mod tests {
         assert!(normalize_new_memory_path("decisions", ".hidden.md").is_err());
         assert!(normalize_new_memory_path("decisions", "a\\b.md").is_err());
         assert!(normalize_new_memory_path("decisions", "what?.md").is_err());
+    }
+
+    #[test]
+    fn the_owner_makes_a_page_in_a_teams_folder() {
+        let company = CompanyId::from("c1");
+        let teams = [zerohead_core::Team {
+            id: zerohead_core::TeamId::from("t1"),
+            name: "Design".into(),
+            parent_agent_id: None,
+            parent_team_id: None,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let v = MemoryView {
+            teams: &teams,
+            ..view(&company, &[], &[])
+        };
+        let mut mem = Memory::default();
+        press(&mut mem, &v, KeyCode::Char('n'));
+        press(&mut mem, &v, KeyCode::BackTab); // Folder
+        // decisions, skills, knowledge, then Design's folder.
+        for _ in 0..3 {
+            press(&mut mem, &v, KeyCode::Right);
+        }
+        let Some(MemoryOverlay::Editor(ed)) = &mem.overlay else {
+            panic!("no editor");
+        };
+        assert_eq!(ed.folder_id(), "teams/t1");
+        assert_eq!(ed.folder_label(), "teams/Design/ — Design's memory");
+        assert_eq!(ed.path_words("teams/t1/brand.md"), "teams/Design/brand.md");
+        press(&mut mem, &v, KeyCode::Enter); // FileName
+        type_text(&mut mem, &v, "brand");
+        press(&mut mem, &v, KeyCode::Enter); // Content
+        type_text(&mut mem, &v, "# Brand");
+        press(&mut mem, &v, KeyCode::Tab); // Note
+        press(&mut mem, &v, KeyCode::Tab); // Save
+        let calls = calls_of(press(&mut mem, &v, KeyCode::Enter));
+        let [Call::WriteMemoryPage(params)] = calls.as_slice() else {
+            panic!("expected one write, got {calls:?}");
+        };
+        assert_eq!(params.path, "teams/t1/brand.md");
+        // One more Right goes back to the first folder.
+        let mut mem = Memory::default();
+        press(&mut mem, &v, KeyCode::Char('n'));
+        press(&mut mem, &v, KeyCode::BackTab);
+        for _ in 0..4 {
+            press(&mut mem, &v, KeyCode::Right);
+        }
+        let Some(MemoryOverlay::Editor(ed)) = &mem.overlay else {
+            panic!("no editor");
+        };
+        assert_eq!(ed.folder_id(), "decisions");
     }
 
     #[test]

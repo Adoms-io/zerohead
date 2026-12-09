@@ -2,5 +2,10 @@
 import type { AgentId } from "./AgentId";
 import type { BudgetScope } from "./BudgetScope";
 import type { CompanyId } from "./CompanyId";
+import type { TeamId } from "./TeamId";
 
-export type BudgetsSetParams = { company_id: CompanyId, scope: BudgetScope, agent_id?: AgentId, limit_e7: number, warn_percent?: number, hard_stop?: boolean, reservation_e7?: number, };
+export type BudgetsSetParams = { company_id: CompanyId, scope: BudgetScope, agent_id?: AgentId, 
+/**
+ * The team of a `team` budget (API level 20).
+ */
+team_id?: TeamId, limit_e7: number, warn_percent?: number, hard_stop?: boolean, reservation_e7?: number, };

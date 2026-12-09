@@ -194,6 +194,49 @@ export function hasOwnInstructions(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= OWN_INSTRUCTIONS_API_LEVEL;
 }
 
+/**
+ * From this level the computer has teams (`teams.*`, `team.updated`, `team.deleted`, `team_id` on
+ * agents and `agents.update`; `plan/22`). Below it the app calls none of them and draws no team.
+ */
+export const TEAMS_API_LEVEL = 19;
+
+/** Whether the computer groups agents in teams. */
+export function hasTeams(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAMS_API_LEVEL;
+}
+
+/** From this level a budget can cover a team (`scope: "team"`, `team_id`; plan/22 milestone 2). */
+export const TEAM_BUDGET_API_LEVEL = 20;
+
+/** Whether the computer has team budgets. */
+export function hasTeamBudgets(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_BUDGET_API_LEVEL;
+}
+
+/**
+ * From this level a task can be given to a team (`assignee_team_id` on tasks and on
+ * `tasks.create`/`tasks.update`, `asked_agent_id` on tasks; plan/22 milestone 3). Below it the
+ * app offers no team in a task's assignee and says no team task needs the owner.
+ */
+export const TEAM_TASKS_API_LEVEL = 21;
+
+/** Whether the computer can give a task to a team. */
+export function hasTeamTasks(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_TASKS_API_LEVEL;
+}
+
+/**
+ * From this level company memory has a folder per team (`teams/<team id>/`, plan/22 milestone 4)
+ * that only the team's people and the agent above it reach. The memory screens name it by its
+ * team only from here.
+ */
+export const TEAM_MEMORY_API_LEVEL = 22;
+
+/** Whether the computer has team memory. */
+export function hasTeamMemory(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_MEMORY_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

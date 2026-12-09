@@ -962,3 +962,81 @@ describe("A run's cost", () => {
     await act(async () => undefined);
   });
 });
+
+describe("Team budgets (plan/22 milestone 2)", () => {
+  const DESIGN = { id: "team-design", name: "Design", parent_agent_id: "agent-1", created_at: 2, updated_at: 2 };
+  const KIT: Agent = { ...ADA, id: "agent-3", name: "Kit", title: "Designer", team_id: DESIGN.id, reports_to: "agent-1" };
+  const teamHandlers = (extra: RpcHandlers = {}) =>
+    handlers({
+      "agents.list": () => ({ agents: [ADA, BOB, KIT] }),
+      "teams.list": () => ({ teams: [DESIGN] }),
+      "costs.summary": () => ({
+        rows: [row({ agent_id: "agent-1", cost_e7: 30_000_000 }), row({ agent_id: "agent-3", cost_e7: 15_000_000 })],
+      }),
+      ...extra,
+    });
+
+  it("shows each team's spend, its people's, against its budget", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      serverApiLevel: 20,
+      handlers: teamHandlers({
+        "budgets.list": () => ({
+          budgets: [budget({ id: "b-design", scope: "team", agent_id: null, team_id: DESIGN.id, limit_e7: 20_000_000 })],
+        }),
+      }),
+    });
+    const team = await screen.findByRole("region", { name: "By team" });
+    expect(within(team).getByRole("progressbar", { name: /Design's budget: \$1\.50 of \$2\.00/ })).toBeInTheDocument();
+    expect(within(team).getByText(/1 agent/)).toBeInTheDocument();
+  });
+
+  it("sets a team's budget with the team's id", async () => {
+    const user = userEvent.setup();
+    const { calls } = await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      serverApiLevel: 20,
+      handlers: teamHandlers({
+        "budgets.list": () => ({ budgets: [] }),
+        "budgets.set": () => ({ budget: budget({ scope: "team", team_id: DESIGN.id }) }),
+      }),
+    });
+    await user.click(await screen.findByRole("button", { name: "Set budget for Design" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Monthly limit (dollars)"), "3");
+    await user.click(within(dialog).getByRole("button", { name: "Set budget" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const sets = calls.filter((c) => c.method === "budgets.set");
+    expect(sets).toHaveLength(1);
+    expect(sets[0]!.params).toMatchObject({ scope: "team", team_id: DESIGN.id, limit_e7: 30_000_000 });
+    expect(sets[0]!.params).not.toHaveProperty("agent_id");
+  });
+
+  it("offers no team budget below level 20", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      serverApiLevel: 19,
+      handlers: teamHandlers({ "budgets.list": () => ({ budgets: [] }) }),
+    });
+    await screen.findByRole("button", { name: "Set budget for Bob" });
+    expect(screen.queryByRole("region", { name: "By team" })).toBeNull();
+  });
+
+  it("names a team's budget in an incident", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      serverApiLevel: 20,
+      handlers: teamHandlers({
+        "budgets.list": () => ({ budgets: [] }),
+        "budgets.incidents": () => ({
+          incidents: [incident({ budget_scope: "team", budget_team_id: DESIGN.id, kind: "stop" })],
+        }),
+      }),
+    });
+    expect(await screen.findByText(/Design's budget · 2026-11/)).toBeInTheDocument();
+  });
+});

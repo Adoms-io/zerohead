@@ -23,7 +23,7 @@ use crate::team::{
     self, AdapterChangeConfirm, AgentFormDialog, AgentFormField, AgentOnboardDialog,
     AgentRunNowConfirm, OnboardFocus, OnboardStep, PauseConfirm, ProjectFormDialog,
     ProjectFormFocus, SecretEditField, SettingInputKind, TeamOverlay, adapter_label,
-    connect_first_notice, format_heartbeat, is_short_secret, org_tree_rows, spec_for, tool_line,
+    connect_first_notice, format_heartbeat, is_short_secret, spec_for, tool_line,
 };
 use crate::theme::Palette;
 
@@ -76,6 +76,10 @@ pub fn keybar(app: &AppState) -> String {
             }
             TeamOverlay::ProjectForm(_) => "Tab to Save  Enter Next field  Esc Cancel".into(),
             TeamOverlay::Lifecycle(_) => "Tab Move  Enter Confirm  Esc Go back".into(),
+            TeamOverlay::Move(d) if d.confirm.is_some() => {
+                "Tab Move  Enter Confirm  Esc Go back".into()
+            }
+            TeamOverlay::Move(_) => "j/k Pick  Enter Choose  Esc Close".into(),
         };
     }
     if app.screen == Screen::Projects {
@@ -88,6 +92,8 @@ pub fn keybar(app: &AppState) -> String {
             .any(|a| a.id.as_str() == id)
         {
             "u Restore  d Delete now  Esc Back".into()
+        } else if app.api_level >= crate::teams::TEAMS_API_LEVEL {
+            "e Edit  p Pause/Resume  R Run now  n New task  m Move  a Archive  Esc Back".into()
         } else if app.api_level >= team::ARCHIVE_API_LEVEL {
             "e Edit  p Pause/Resume  R Run now  n New task  a Archive  Esc Back".into()
         } else {
@@ -134,7 +140,8 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         return;
     }
 
-    let rows = org_tree_rows(&app.company_data.agents);
+    let tree = crate::teams::team_tree(&app.company_data.agents, &app.company_data.teams);
+    let rows = crate::teams::tree_agents(&tree);
     let n = rows.len();
     let unit = if n == 1 { "agent" } else { "agents" };
     lines.push(bold("Team", palette));
@@ -176,7 +183,41 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         .min((rows.len() + archived.len()).saturating_sub(1));
     let mut selected_at = 0usize;
 
-    for (idx, row) in rows.iter().enumerate() {
+    let mut next_agent = 0usize;
+    for tree_row in &tree {
+        let row = match tree_row {
+            crate::teams::TreeRow::Team {
+                team: t,
+                depth,
+                members,
+            } => {
+                let indent = "  ".repeat((*depth).min(4));
+                let branch = if *depth > 0 { "└ " } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{indent}{branch}"), muted_style(palette)),
+                    Span::styled(
+                        format!("Team {}", t.name),
+                        secondary_style(palette).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  {}",
+                            crate::teams::team_line(
+                                t,
+                                *members,
+                                &app.company_data.teams,
+                                &app.company_data.agents
+                            )
+                        ),
+                        muted_style(palette),
+                    ),
+                ]));
+                continue;
+            }
+            crate::teams::TreeRow::Agent(row) => row,
+        };
+        let idx = next_agent;
+        next_agent += 1;
         let agent = row.agent;
         let selected = idx == selected_index;
         if selected {
@@ -469,6 +510,11 @@ fn render_agent_detail(
     } else if held_by_company_budget(agent) {
         lines.push(Line::from(Span::styled(
             "Held: the company's monthly budget is spent.",
+            amber_style(palette),
+        )));
+    } else if crate::state::held_by_team_budget(agent) {
+        lines.push(Line::from(Span::styled(
+            "Held: its team's monthly budget is spent.",
             amber_style(palette),
         )));
     } else if held_by_own_budget(agent) {
@@ -823,7 +869,61 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &TeamOverlay, pale
         TeamOverlay::Pause(c) => render_pause(frame, c, palette),
         TeamOverlay::ProjectForm(f) => render_project_form(frame, f, palette),
         TeamOverlay::Lifecycle(c) => crate::confirm::render(frame, c, palette),
+        TeamOverlay::Move(d) => render_move(frame, d, palette),
     }
+}
+
+/// `m`: the teams to move an agent to, then the shared confirmation.
+fn render_move(frame: &mut Frame, d: &crate::teams::MoveDialog, palette: &Palette) {
+    if let Some(confirm) = d.confirm.as_ref() {
+        crate::confirm::render(frame, confirm, palette);
+        return;
+    }
+    let area = frame.area();
+    let w = area.width.saturating_sub(4).min(62);
+    let h = (d.choices.len() as u16 + 6).min(area.height);
+    let popup = centered(w, h, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(format!(" Move {} ", d.agent_name))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines = vec![
+        bold(&format!("Which team is {} in?", d.agent_name), palette),
+        muted_line("It reports to the agent above its team.", palette),
+        Line::raw(""),
+    ];
+    for (i, (id, path, above)) in d.choices.iter().enumerate() {
+        let mark = if id == &d.from { "  (now)" } else { "" };
+        let style = if i == d.index {
+            text_style(palette).add_modifier(Modifier::REVERSED)
+        } else {
+            text_style(palette)
+        };
+        let under = if id.is_some() {
+            format!("  under {above}")
+        } else {
+            String::new()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {path} "), style),
+            Span::styled(format!("{under}{mark}"), muted_style(palette)),
+        ]));
+    }
+    let at = 3 + d.index;
+    paint_on(
+        frame,
+        inner,
+        lines,
+        at.saturating_sub(inner.height as usize - 1) as u16,
+        palette.raised_bg,
+    );
 }
 
 fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) {

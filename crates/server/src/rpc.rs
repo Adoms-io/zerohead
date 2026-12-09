@@ -11,7 +11,8 @@ use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event,
     MemoryProposalResolution, RoutineParams, RoutineResult, RoutineRunNowResult,
     RoutinesCreateParams, RoutinesListParams, RoutinesListResult, RoutinesUpdateParams, RpcError,
-    TaskKind, TaskPriority, TaskStatus, now_ms,
+    TaskKind, TaskPriority, TaskStatus, TeamId, TeamParams, TeamResult, TeamsCreateParams,
+    TeamsListParams, TeamsListResult, TeamsUpdateParams, now_ms,
 };
 use zerohead_engine::memory::{
     MemoryScope, author_for_user, to_core_change, to_core_page, to_core_page_info,
@@ -37,6 +38,7 @@ impl From<StoreError> for Failure {
         Self(match error {
             StoreError::NotFound(_) => RpcError::not_found(error.to_string()),
             StoreError::Conflict(message) => RpcError::conflict(message),
+            StoreError::Invalid(message) => RpcError::invalid(message),
             other => {
                 // Details stay in the server's log.
                 tracing::error!(error = %other, "request failed");
@@ -237,6 +239,10 @@ pub(crate) fn dispatch(
         "routines.resume" => call(raw, |p| routines_resume(state, p)),
         "routines.delete" => call(raw, |p| routines_delete(state, p)),
         "routines.run_now" => call(raw, |p| routines_run_now(state, p)),
+        "teams.list" => call(raw, |p| teams_list(state, p)),
+        "teams.create" => call(raw, |p| teams_create(state, p)),
+        "teams.update" => call(raw, |p| teams_update(state, p)),
+        "teams.delete" => call(raw, |p| teams_delete(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -638,7 +644,15 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     if let Some(title) = &p.title {
         agent.title = check_agent_title(title)?;
     }
+    // Its team as it will be after this call (`plan/22`).
+    let team_after = match &p.team_id {
+        Some(team) => team.clone(),
+        None => agent.team_id.clone(),
+    };
     if let Some(reports_to) = p.reports_to {
+        if let Some(team_id) = &team_after {
+            return Err(in_team_refusal(&db, &agent, team_id)?.into());
+        }
         if let Some(boss) = &reports_to {
             check_boss(&db, Some(&agent.id), boss)?;
         }
@@ -681,12 +695,89 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     if let Some(independent) = p.independent {
         agent.independent = independent;
     }
-    check_on_its_own(&db, &agent, turning_on)?;
-    let agent = db.save_agent(&agent)?;
+    if agent.independent && team_after.is_some() {
+        return Err(RpcError::invalid(format!(
+            "{} works on its own, so it is in no team.",
+            agent.name
+        ))
+        .into());
+    }
+    if team_after.is_none() {
+        check_on_its_own(&db, &agent, turning_on)?;
+    }
+    let (agent, others) = db.save_agent_and_team(&agent, p.team_id.as_ref().map(Option::as_ref))?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;
+    // Its other agents and tasks that changed with it, and who a team budget holds now.
+    state.engine.announce_teams(&p.company_id, others);
     Ok(AgentResult {
         agent: agent_config::mask_agent(agent),
     })
+}
+
+/// "Bo is in Design, so it reports to Cora. Take it out of Design to choose its manager."
+fn in_team_refusal(db: &CompanyDb, agent: &Agent, team_id: &TeamId) -> Outcome<RpcError> {
+    let team = db.get_team(team_id)?;
+    let boss = match &agent.team_id {
+        Some(current) if current == team_id => match &agent.reports_to {
+            Some(boss) => db.get_agent(boss)?.name,
+            None => "you".to_owned(),
+        },
+        _ => "the agent above it".to_owned(),
+    };
+    Ok(RpcError::invalid(format!(
+        "{} is in {}, so it reports to {boss}. Take it out of {} to choose its manager.",
+        agent.name, team.name, team.name
+    )))
+}
+
+// Teams (`plan/22`)
+
+fn teams_list(state: &AppState, p: TeamsListParams) -> Outcome<TeamsListResult> {
+    let teams = state.store.company(&p.company_id)?.list_teams()?;
+    Ok(TeamsListResult { teams })
+}
+
+fn teams_create(state: &AppState, p: TeamsCreateParams) -> Outcome<TeamResult> {
+    let db = state.store.company(&p.company_id)?;
+    let team = db.create_team(&p.name, &p.place.unwrap_or_default())?;
+    state
+        .engine
+        .publish(&p.company_id, Event::TeamUpdated { team: team.clone() });
+    Ok(TeamResult { team })
+}
+
+fn teams_update(state: &AppState, p: TeamsUpdateParams) -> Outcome<TeamResult> {
+    let db = state.store.company(&p.company_id)?;
+    let changed = db.update_team(&p.team_id, p.name.as_deref(), p.place.as_ref())?;
+    let team = changed.team.clone().expect("an updated team");
+    state.engine.announce_teams(&p.company_id, changed);
+    Ok(TeamResult { team })
+}
+
+fn teams_delete(state: &AppState, p: TeamParams) -> Outcome<Empty> {
+    let db = state.store.company(&p.company_id)?;
+    // Its budget goes with it: said to every device too (API level 23).
+    let budget = db
+        .list_budgets()?
+        .into_iter()
+        .find(|b| b.team_id.as_ref() == Some(&p.team_id));
+    let changed = db.delete_team(&p.team_id)?;
+    if let Some(budget) = budget {
+        state.engine.publish(
+            &p.company_id,
+            Event::BudgetDeleted {
+                budget_id: budget.id,
+            },
+        );
+    }
+    state.engine.publish(
+        &p.company_id,
+        Event::TeamDeleted {
+            team_id: p.team_id.clone(),
+        },
+    );
+    state.engine.announce_teams(&p.company_id, changed);
+    Ok(Empty {})
 }
 
 fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
@@ -827,6 +918,7 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         priority: p.priority.unwrap_or(TaskPriority::Medium),
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         created_by: Actor::User,
         blocked_by: p.blocked_by.unwrap_or_default(),
@@ -844,6 +936,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         priority: p.priority,
         project_id: p.project_id,
         assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
     };

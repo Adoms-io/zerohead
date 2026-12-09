@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 111] = [
+pub const METHODS: [&str; 115] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -240,6 +240,10 @@ pub const METHODS: [&str; 111] = [
     "routines.resume",
     "routines.delete",
     "routines.run_now",
+    "teams.list",
+    "teams.create",
+    "teams.update",
+    "teams.delete",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -524,6 +528,14 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional, type = "boolean | null")]
     pub can_edit_own_instructions: Option<Option<bool>>,
+    /// Puts the agent in a team, or `null` takes it out (`plan/22`, API level 19).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<crate::ids::TeamId>")]
+    pub team_id: Option<Option<crate::ids::TeamId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -612,6 +624,9 @@ pub struct TasksCreateParams {
     pub project_id: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_agent_id: Option<AgentId>,
+    /// Gives the task to a team instead of an agent (API level 21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_team_id: Option<TeamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,6 +661,15 @@ pub struct TasksUpdateParams {
     )]
     #[ts(optional)]
     pub assignee_agent_id: Option<Option<AgentId>>,
+    /// Gives the task to a team (API level 21); `null` takes it from its team. An agent
+    /// assignee and a team are never both set: setting one clears the other.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub assignee_team_id: Option<Option<TeamId>>,
     #[serde(
         default,
         deserialize_with = "patch",
@@ -1424,6 +1448,14 @@ pub struct Methods {
     #[ts(rename = "routines.run_now")]
     pub routines_run_now:
         MethodDef<crate::routines::RoutineParams, crate::routines::RoutineRunNowResult>,
+    #[ts(rename = "teams.list")]
+    pub teams_list: MethodDef<crate::teams::TeamsListParams, crate::teams::TeamsListResult>,
+    #[ts(rename = "teams.create")]
+    pub teams_create: MethodDef<crate::teams::TeamsCreateParams, crate::teams::TeamResult>,
+    #[ts(rename = "teams.update")]
+    pub teams_update: MethodDef<crate::teams::TeamsUpdateParams, crate::teams::TeamResult>,
+    #[ts(rename = "teams.delete")]
+    pub teams_delete: MethodDef<crate::teams::TeamParams, Empty>,
     #[ts(rename = "openrouter.status")]
     pub openrouter_status: MethodDef<Empty, OpenRouterStatus>,
     #[ts(rename = "openrouter.set_key")]

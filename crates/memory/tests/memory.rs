@@ -1502,3 +1502,58 @@ fn a_broken_memory_directory_is_unavailable_not_bad_input() {
         ));
     }
 }
+
+/// `plan/22` §6: a team's pages live in `teams/<team id>/`, are searched and listed like the
+/// rest, and are left out of a summary for someone who may not see them.
+#[test]
+fn a_teams_pages_live_in_its_folder_and_a_summary_can_leave_them_out() {
+    let (dir, repo) = setup();
+    assert!(dir.path().join("memory/teams").is_dir());
+    for bad in ["teams/brief.md", "teams/.md"] {
+        assert!(
+            matches!(
+                repo.write(bad, "x", &ada(), "m"),
+                Err(MemoryError::InvalidPath(_))
+            ),
+            "{bad}"
+        );
+    }
+    repo.write(
+        "teams/t-design/brand.md",
+        "# Brand\n\nThe logo is teal.",
+        &ada(),
+        "brand",
+    )
+    .unwrap();
+    repo.write(
+        "knowledge/logo.md",
+        "# Logo\n\nThe logo file is in assets.",
+        &ada(),
+        "logo",
+    )
+    .unwrap();
+    let listed: Vec<_> = repo
+        .list(Some("teams"))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path)
+        .collect();
+    assert_eq!(listed, ["teams/t-design/brand.md"]);
+    let hits: Vec<_> = repo
+        .search("logo", 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.path)
+        .collect();
+    assert!(
+        hits.contains(&"teams/t-design/brand.md".to_owned()),
+        "{hits:?}"
+    );
+    let all = repo.summary_for("logo", 2000).unwrap();
+    assert!(all.contains("teams/t-design/brand.md"), "{all}");
+    let outside = repo
+        .summary_for_paths("logo", 2000, &|path| !path.starts_with("teams/"))
+        .unwrap();
+    assert!(!outside.contains("teams/"), "{outside}");
+    assert!(outside.contains("knowledge/logo.md"), "{outside}");
+}

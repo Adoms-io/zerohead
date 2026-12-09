@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useArchivedAgents, useCostsSummary, useCreateAgent, useHarnesses, useOpenRouterStatus } from "../api/hooks";
+import {
+  useArchivedAgents,
+  useCostsSummary,
+  useCreateAgent,
+  useCreateTeam,
+  useDeleteTeam,
+  useHarnesses,
+  useOpenRouterStatus,
+  useTeams,
+  useUpdateTeam,
+} from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
   hasAgentOnboarding,
@@ -8,9 +18,12 @@ import {
   hasIndependentAgents,
   hasOpenRouter,
   hasPausedCreate,
+  hasTeamBudgets,
+  hasTeams,
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { NewAgentDialog } from "../components/NewAgentDialog";
+import { TeamSheet } from "../components/TeamSheet";
 import { ErrorState, OfflineState } from "../components/ui";
 import { ADAPTER_LABELS } from "../lib/format";
 import {
@@ -22,11 +35,12 @@ import {
   spendWords,
   spentByAgent,
   teamCounts,
-  teamRows,
   teamSentence,
 } from "../lib/team";
+import { teamOutline, teamPeople, teamRowWords } from "../lib/teams";
+import { formatMoneyE7, sumE7 } from "../lib/money";
 import type { AgentLine } from "../lib/agentsState";
-import type { Agent } from "../api/types";
+import type { Agent, Budget, Team } from "../api/types";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 
@@ -49,6 +63,15 @@ export function AgentsPage() {
   const costs = useCostsSummary(companyId, month, "agent");
   const archived = useArchivedAgents(companyId).data ?? [];
 
+  const teamsQuery = useTeams(companyId);
+  const teams = useMemo(() => teamsQuery.data ?? [], [teamsQuery.data]);
+  const createTeam = useCreateTeam();
+  const updateTeam = useUpdateTeam();
+  const deleteTeam = useDeleteTeam();
+  const canTeam = hasTeams(connection.server);
+  // The team sheet: `null` closed, `"new"` New team, or the team being changed.
+  const [teamSheet, setTeamSheet] = useState<Team | "new" | null>(null);
+
   // New agent is always the steps (`plan/16`): there is no other way to make one.
   const [creating, setCreating] = useState(false);
 
@@ -64,7 +87,7 @@ export function AgentsPage() {
   // The first answer of the agents' state is what the title waits for.
   const loaded = state.result !== null;
   const offline = !loaded && !state.failed && connection.state !== "connected";
-  const outline = useMemo(() => teamRows(agents), [agents]);
+  const outline = useMemo(() => teamOutline(agents, teams), [agents, teams]);
   const own = useMemo(() => onTheirOwn(agents), [agents]);
   const lineOf = useMemo(() => new Map(rows.map((r) => [r.agent.id, r.line])), [rows]);
   const spent = useMemo(() => spentByAgent(costs.data ?? []), [costs.data]);
@@ -97,6 +120,11 @@ export function AgentsPage() {
               {sub ? <p className="sub">{sub}</p> : null}
             </div>
             <div className="top-acts">
+              {canTeam ? (
+                <button type="button" className="btn btn-plain" onClick={() => setTeamSheet("new")}>
+                  New team
+                </button>
+              ) : null}
               <button type="button" className="btn btn-main" onClick={() => setCreating(true)}>
                 New agent
               </button>
@@ -115,17 +143,41 @@ export function AgentsPage() {
                   <span className="tree-note">The owner. Approvals and budgets end with you.</span>
                 </div>
               </li>
-              {outline.map(({ agent, depth, manager, reports }) => (
-                <li key={agent.id}>
-                  <AgentRow
-                    agent={agent}
-                    depth={depth + 1}
-                    role={roleWords(agent.title, manager ? `Reports to ${manager.name}.` : null, leadsWords(reports))}
-                    line={lineOf.get(agent.id)}
-                    spend={spendWords(spent.get(agent.id), agentBudget(agent.id, state.budgets.budgets))}
-                  />
-                </li>
-              ))}
+              {outline.map((row) =>
+                row.kind === "team" ? (
+                  <li key={`team-${row.team.id}`}>
+                    <button
+                      type="button"
+                      className="tree-row team-row"
+                      data-depth={Math.min(row.depth + 1, 4)}
+                      aria-label={`Team ${row.team.name}: ${teamRowWords(row.members, row.underAgent, row.insideTeam)}`}
+                      onClick={() => setTeamSheet(row.team)}
+                    >
+                      <span className="team-mark" aria-hidden="true">
+                        {row.team.name.charAt(0).toUpperCase()}
+                      </span>
+                      <span className="tree-main">
+                        <b>{row.team.name}</b>
+                        <span className="role">{teamRowWords(row.members, row.underAgent, row.insideTeam)}</span>
+                      </span>
+                    </button>
+                  </li>
+                ) : (
+                  <li key={row.agent.id}>
+                    <AgentRow
+                      agent={row.agent}
+                      depth={row.depth + 1}
+                      role={roleWords(
+                        row.agent.title,
+                        row.manager ? `Reports to ${row.manager.name}.` : null,
+                        leadsWords(row.reports),
+                      )}
+                      line={lineOf.get(row.agent.id)}
+                      spend={spendWords(spent.get(row.agent.id), agentBudget(row.agent.id, state.budgets.budgets))}
+                    />
+                  </li>
+                ),
+              )}
             </ul>
           ) : null}
 
@@ -173,6 +225,24 @@ export function AgentsPage() {
           ) : null}
         </div>
       </div>
+
+      {canTeam ? (
+        <TeamSheet
+          open={teamSheet !== null}
+          team={teamSheet === "new" ? null : teamSheet}
+          agents={agents}
+          teams={teams}
+          onClose={() => setTeamSheet(null)}
+          onCreate={(name, place) => createTeam.mutateAsync({ company_id: companyId, name, place })}
+          onSave={(team, name, place) =>
+            updateTeam.mutateAsync({ company_id: companyId, team_id: team.id, name, place })
+          }
+          onDelete={(team) => deleteTeam.mutateAsync({ company_id: companyId, team_id: team.id })}
+          {...(hasTeamBudgets(connection.server) && teamSheet && teamSheet !== "new"
+            ? { budget: teamBudgetWords(teamSheet, agents, teams, spent, state.budgets.budgets) }
+            : {})}
+        />
+      ) : null}
 
       <NewAgentDialog
         open={creating}
@@ -233,4 +303,19 @@ function AgentRow({
       </span>
     </Link>
   );
+}
+
+/** "Budget: $0.50 of $2.00 this month", or "No budget. $0.50 this month." for a team's sheet. */
+function teamBudgetWords(
+  team: Team,
+  agents: readonly Agent[],
+  teams: readonly Team[],
+  spent: ReadonlyMap<string, number>,
+  budgets: readonly Budget[],
+): string {
+  const counted = sumE7(teamPeople(team.id, agents, teams).map((a) => spent.get(a.id) ?? 0));
+  const budget = budgets.find((b) => b.scope === "team" && b.team_id === team.id);
+  return budget
+    ? `Budget: ${formatMoneyE7(counted)} of ${formatMoneyE7(budget.limit_e7)} this month`
+    : `No budget. ${formatMoneyE7(counted)} this month.`;
 }

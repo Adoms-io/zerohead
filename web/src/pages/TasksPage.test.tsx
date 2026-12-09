@@ -243,7 +243,7 @@ describe("Tasks", () => {
     expect(running).toHaveTextContent("Running, 3 min");
     // A failed row stays as it was.
     expect(rowOf(/Answer the refund question/)).toHaveTextContent("Task 15. Ada.");
-    expect(within(running).getByLabelText("$0.038 so far, and some usage has no price")).toHaveTextContent("$0.038+");
+    expect(within(running).getByLabelText("$0.04 so far, and some usage has no price")).toHaveTextContent("$0.04+");
     // Under Unassigned, a row does not say "Nobody yet" a second time.
     expect(rowOf(/Write the December changelog/)).toHaveTextContent("Task 17.");
     expect(rowOf(/Write the December changelog/)).not.toHaveTextContent("Nobody yet.");

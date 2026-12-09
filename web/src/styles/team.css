@@ -44,8 +44,34 @@
   border-bottom: 1px solid var(--line);
   color: inherit;
 }
-a.tree-row:hover {
+a.tree-row:hover,
+button.tree-row:hover {
   background: var(--hover);
+}
+/* A team's row (plan/22): a button that opens its sheet, drawn like an agent's row. */
+button.tree-row {
+  width: 100%;
+  min-height: 44px;
+  border-width: 0 0 1px;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.team-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px dashed var(--field-line);
+  border-radius: var(--rounded-control);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.team-delete {
+  margin-left: auto;
 }
 .tree-row[data-depth="1"] {
   padding-left: 30px;

@@ -25,6 +25,10 @@ impl Engine {
         for agent in archived.moved {
             self.publish(company_id, Event::AgentUpdated { agent });
         }
+        let moved_teams = !archived.teams.is_empty();
+        for team in archived.teams {
+            self.publish(company_id, Event::TeamUpdated { team });
+        }
         for task in archived.tasks {
             self.publish(company_id, Event::TaskUpdated { task });
         }
@@ -35,6 +39,9 @@ impl Engine {
             self.publish(company_id, Event::ApprovalDecided { approval });
         }
         self.announce_routines(company_id, &db, &archived.routines);
+        if moved_teams {
+            self.refresh_team_holds(company_id);
+        }
         Ok(archived.agent)
     }
 
@@ -66,7 +73,20 @@ impl Engine {
         actor: &Actor,
     ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
+        // Its budget goes with it: said to every device too (API level 23).
+        let budget = db
+            .list_budgets()?
+            .into_iter()
+            .find(|b| b.agent_id.as_ref() == Some(agent_id));
         let deleted = db.delete_agent_as(agent_id, actor)?;
+        if let Some(budget) = budget {
+            self.publish(
+                company_id,
+                Event::BudgetDeleted {
+                    budget_id: budget.id,
+                },
+            );
+        }
         // Its own memory (`plan/14`) is in that folder: forgotten first, then removed with it.
         self.forget_agent_memory(company_id, &deleted.agent.id);
         remove_agent_folder(&self.inner.store.company_dir(company_id), &deleted.agent.id);
@@ -120,6 +140,38 @@ impl Engine {
             }
         }
         Ok(deleted)
+    }
+}
+
+impl Engine {
+    /// Announces what a team change did (`plan/22`): the team, the teams that moved and every
+    /// agent whose team or manager changed. Wakes nobody.
+    pub fn announce_teams(&self, company_id: &CompanyId, changed: zerohead_store::TeamsChanged) {
+        for team in changed.team.into_iter().chain(changed.teams) {
+            self.publish(company_id, Event::TeamUpdated { team });
+        }
+        for agent in changed.agents {
+            self.publish(company_id, Event::AgentUpdated { agent });
+        }
+        for task in changed.tasks {
+            self.publish(company_id, Event::TaskUpdated { task });
+        }
+        // A team budget holds the team's people as they are now (`plan/22` §6): who is held may
+        // have changed. Only reporting; the scheduler checks again before any run.
+        self.refresh_team_holds(company_id);
+    }
+
+    /// Works out every agent's budget holds again, after a change of teams.
+    pub(crate) fn refresh_team_holds(&self, company_id: &CompanyId) {
+        let refreshed = self
+            .inner
+            .store
+            .company(company_id)
+            .map_err(crate::EngineError::from)
+            .and_then(|db| self.refresh_holds(company_id, &db, zerohead_core::now_ms()));
+        if let Err(error) = refreshed {
+            tracing::error!(%error, "could not refresh budget holds after a change of teams");
+        }
     }
 }
 

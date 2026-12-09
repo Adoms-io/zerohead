@@ -4,6 +4,7 @@ import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
 import type { CompanyId } from "./CompanyId";
+import type { TeamId } from "./TeamId";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type AgentsUpdateParams = { company_id: CompanyId, agent_id: AgentId, name?: string, title?: string, 
@@ -22,4 +23,8 @@ independent?: boolean,
 /**
  * `true` or `false` for this agent; `null` follows the company's setting.
  */
-can_edit_own_instructions?: boolean | null, };
+can_edit_own_instructions?: boolean | null, 
+/**
+ * Puts the agent in a team, or `null` takes it out (`plan/22`, API level 19).
+ */
+team_id?: TeamId | null, };

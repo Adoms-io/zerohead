@@ -75,6 +75,12 @@ pub enum Event {
     },
     #[serde(rename = "budget.incident")]
     BudgetIncident { incident: BudgetIncident },
+    /// A budget was set or changed, in any scope (API level 23).
+    #[serde(rename = "budget.updated")]
+    BudgetUpdated { budget: crate::governance::Budget },
+    /// A budget was removed (API level 23). A team's budget removed with its team is said too.
+    #[serde(rename = "budget.deleted")]
+    BudgetDeleted { budget_id: crate::ids::BudgetId },
     #[serde(rename = "budget.fault_raised")]
     BudgetFaultRaised { fault: SpendFault },
     #[serde(rename = "budget.fault_cleared")]
@@ -127,6 +133,11 @@ pub enum Event {
     },
     #[serde(rename = "routine.deleted")]
     RoutineDeleted { routine_id: RoutineId },
+    /// A team was made, renamed or placed (API level 19, `plan/22`).
+    #[serde(rename = "team.updated")]
+    TeamUpdated { team: crate::teams::Team },
+    #[serde(rename = "team.deleted")]
+    TeamDeleted { team_id: crate::ids::TeamId },
 }
 
 impl Event {

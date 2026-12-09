@@ -42,6 +42,7 @@ import {
   isHandoffPath,
   withoutTitleHeading,
 } from "../lib/memory";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 interface EditConflict {
   kind: "updated" | "deleted";
@@ -51,6 +52,7 @@ interface EditConflict {
 }
 
 export function MemoryPageViewPage() {
+  const pathWords = useMemoryPathWords();
   const params = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -417,7 +419,7 @@ export function MemoryPageViewPage() {
   if (undoneAway) {
     return shell(
       <>
-        {crumbOf(crumbPath(pagePath))}
+        {crumbOf(crumbPath(pathWords(pagePath)))}
         <h1 className="say">That page is gone.</h1>
         <p className="sub">
           You undid the change that wrote it, so the undo removed this page. The change is in the{" "}
@@ -431,7 +433,7 @@ export function MemoryPageViewPage() {
   if (pageQuery.isLoading) {
     return shell(
       <>
-        {crumbOf(crumbPath(pagePath))}
+        {crumbOf(crumbPath(pathWords(pagePath)))}
         <h1 className="say">One moment.</h1>
         <p className="sub">Loading this page.</p>
       </>,
@@ -441,7 +443,7 @@ export function MemoryPageViewPage() {
   if (!page && !pageQuery.isError && connection.state !== "connected") {
     return shell(
       <>
-        {crumbOf(crumbPath(pagePath))}
+        {crumbOf(crumbPath(pathWords(pagePath)))}
         <OfflineState resource="this page" onReconnect={reconnectNow} />
       </>,
     );
@@ -450,7 +452,7 @@ export function MemoryPageViewPage() {
   if ((pageQuery.isError || !page) && !editing) {
     return shell(
       <>
-        {crumbOf(crumbPath(pagePath))}
+        {crumbOf(crumbPath(pathWords(pagePath)))}
         <ErrorState
           title="Could not load memory page"
           message={formatErrorMessage(pageQuery.error, "This page may have been deleted or moved.")}
@@ -481,7 +483,7 @@ export function MemoryPageViewPage() {
         <div className="col">
           <header className="top">
             <div className="top-text">
-              {crumbOf(crumbPath(pagePath))}
+              {crumbOf(crumbPath(pathWords(pagePath)))}
               <h1 className="say say-name">{page?.title ?? pagePath}</h1>
               <p className="meta-row">
                 {lastAuthor ? (
