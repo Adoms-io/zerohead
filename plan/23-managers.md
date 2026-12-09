@@ -1,6 +1,6 @@
 # 23. Managers manage their part of the tree
 
-Status: decided by the owner on 2026-12-09. Not built yet.
+> **Status (2026-12-09): built** on branch `feature/116-managers` (build 116). API level 24 and company migration `0020_delete_requests.sql`. §8 lists what was decided while building.
 
 The owner's words (2026-12-09): "a managing agent can also delete or archive the sub agent that it has control over and also add the tools for managing of the team for the main agent so they can move the agents around and stuff. So that means if someone is three layers above and someone from first layer can ask second layer and then they can forward it to the third layer that they want to move to another team for example and then they should be allowed to move things like that should work."
 
@@ -78,3 +78,20 @@ Nothing here starts a run.
 - The delete approval: approve, reject, re-check after a move, and the cap.
 - The fake agent's scenario that moves an agent two layers down.
 - A web test for the delete approval card.
+
+## 8. Decided while building
+
+1. **A migration after all.** Approvals had typed columns (`external`, `hire`), not a generic payload, so `0020_delete_requests.sql` adds `approvals.delete_agent`, JSON `{agent_id, name, title}` as the agent was when asked (`Approval.delete`, `DeleteRequest`). The kind `delete_agent` is reserved: `approval_request` refuses it, as it refuses `hire_agent`.
+2. **One reach, read in the change's transaction.** `Reach` in `crates/store/src/company/teams.rs` is `below(A)` (live agents whose `reports_to` chain reaches A) and `teams_below(A)` (teams whose agent above is A or one of them, which covers the teams inside them). Every tool's check reads it in the same `IMMEDIATE` transaction as its change. `teams_led_by` is unchanged and still decides team memory (`plan/22` §8.12) and nothing else here.
+3. **An archived agent is reached by its kept manager.** Archiving leaves an agent's own `reports_to` as it was, so `agent_restore` and `delete_agent` accept an archived agent whose kept manager is the caller or below it (`Reach::covers`).
+4. **`team_create` with no place** puts the team under the caller. `{}` (the top) is refused. `team_update` with no place only renames.
+5. **Approving a delete of a live agent** archives it and deletes it in one transaction (the owner's delete needs it archived), as the owner, with "Deleted on Cora's request." as the archive's reason. When it is working, the decision is refused as the archive refuses it ("Tim is working. …") and the approval stays pending, so the owner can approve again later. A failed re-check (the agent is already deleted, the asker is archived or deleted, or the agent is no longer below it) answers it rejected with "Not deleted: …", followed by the owner's own reason when given, and the asker is still woken once.
+6. **"The asker is still active"** is read as live: not archived and not deleted. A paused asker's request can still be approved; its wakeup waits for its resume, as every approval's does.
+7. **The cap** is 3 delete requests waiting per asker (`MAX_PENDING_DELETES`, `crates/engine/src/managers.rs`), and one waiting per agent across all askers. The general limit of 5 waiting approvals per agent still applies.
+8. **The delete approval's details are the reason itself**, and its title "Delete Tim"; it has no task, so it blocks none.
+9. **The owner's `teams.*` and the tools share one engine path** (`Engine::create_team`, `update_team`, `delete_team` with an optional caller), so both send the same events, a team's `budget.deleted` included.
+10. **The prompt's "## Your teams"** now lists every team below the agent, each with where it sits when not directly under it ("Lab, under Tim", "Frontend, inside Developers"), and one paragraph naming the tools. It is drawn only when a team is below the agent; an agent with plain reports and no team finds the tools in its tool list.
+11. **Refusals name the reach**: "Zed is not below you. The agents below you: …", "… is not a team below you. The teams below you: …", and for restore "The archived agents you can restore: …". An agent's name is said when it exists, its id otherwise.
+12. **A manager can lift a team-budget hold** by deleting the team or moving its people out: the plan gives it those tools without approval, so this follows. Every such change works out the holds again (`Engine::announce_teams`); nothing starts a run.
+13. **The fake agent's scenario `move_team`** calls `move_to_team` once with the agent and team from its environment (`crates/server/tests/managers.rs` moves an agent two layers down with it).
+14. **"What happened"** says a `delete_agent` call as "Asked you to delete an agent." in the app and the terminal UI. The other new tools are said as an unknown tool is, as `move_to_team` was.
