@@ -116,7 +116,11 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("heading", { level: 1, name: "Ada" })).toBeVisible();
       await expect(main(page).getByRole("list", { name: "Recent runs" })).toContainText("Running", { timeout: 60_000 });
       await expect(main(page).getByRole("button", { name: "Run now" })).toBeVisible();
+      await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeHidden();
       await shoot(page, size, "agent-running");
+      await main(page).getByText("Instructions and settings").click();
+      await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeVisible();
+      await shoot(page, size, "agent-settings-open");
 
       // ---- One agent, held by its budget (a limit at or below what it has spent) ----
       await expect

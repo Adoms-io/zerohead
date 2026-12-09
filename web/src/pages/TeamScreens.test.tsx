@@ -1,4 +1,5 @@
 import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, Run } from "../api/types";
 import { ADA, NEVER_ANSWERED, renderInShell } from "../test/harness";
@@ -92,6 +93,37 @@ describe("One agent", () => {
     expect(main().getByRole("link", { name: "All its runs" })).toHaveAttribute("href", "/runs?agent=agent-1");
     const name = main().getByRole("button", { name: /^Name/ });
     expect(list.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps its instructions and settings under one toggle, closed until opened, and remembers it", async () => {
+    localStorage.removeItem("zerohead.agent_settings_open");
+    const user = userEvent.setup();
+    const shell = { entry: "/agents/agent-1", routes: ROUTES, handlers: {
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "agents.get": () => ({ agent: ADA }),
+      "runs.list": () => ({ runs: [] }),
+    } };
+    await renderInShell(shell);
+    const fold = (await screen.findByText("Instructions and settings")).closest("details")!;
+    expect(fold).not.toHaveAttribute("open");
+    await user.click(screen.getByText("Instructions and settings"));
+    expect(fold).toHaveAttribute("open");
+    expect(localStorage.getItem("zerohead.agent_settings_open")).toBe("1");
+    await user.click(screen.getByText("Instructions and settings"));
+    expect(fold).not.toHaveAttribute("open");
+    expect(localStorage.getItem("zerohead.agent_settings_open")).toBe("0");
+    localStorage.removeItem("zerohead.agent_settings_open");
+  });
+
+  it("opens the toggle when it was left open", async () => {
+    localStorage.setItem("zerohead.agent_settings_open", "1");
+    await renderInShell({ entry: "/agents/agent-1", routes: ROUTES, handlers: {
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "agents.get": () => ({ agent: ADA }),
+      "runs.list": () => ({ runs: [] }),
+    } });
+    expect((await screen.findByText("Instructions and settings")).closest("details")).toHaveAttribute("open");
+    localStorage.removeItem("zerohead.agent_settings_open");
   });
 
   it("running: says what it does, its recent run, and keeps Run now and Pause; there is no Edit", async () => {

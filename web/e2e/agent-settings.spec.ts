@@ -4,6 +4,7 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { FAKE_AGENT_BIN, startZeroheadServer, type RunningServer } from "./server";
 import {
+  keepAgentSettingsOpen,
   DARK_PAGES,
   LIGHT_PAGES,
   VIEWPORTS,
@@ -95,6 +96,7 @@ for (const vp of VIEWPORTS) {
       colorScheme: "light",
       serviceWorkers: "allow",
     });
+    await keepAgentSettingsOpen(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     // Every message the server sends over the socket.
