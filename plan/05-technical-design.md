@@ -383,6 +383,17 @@ An agent uses OpenRouter when its settings say so (`crates/engine/src/openrouter
 - **Scope and audit.** The SQL update touches only `instructions`, `title` (when given), `instructions_author`, `instructions_updated_at` and `updated_at` for `context.agent_id`, and commits atomically with a `tool.set_my_instructions` activity row whose actor is `agent:<id>`. It can never change `adapter`, `adapter_config`, `trust`, `heartbeat_interval_s`, `status`, `reports_to`, budgets or another agent. On success the server publishes `agent.updated`.
 - **Attribution.** `Agent` carries optional `instructions_author` and `instructions_updated_at`. When the agent writes its instructions via `set_my_instructions`, the agent's page displays "Written by `<name>` on `<date>`" under the instructions, which are a line the owner changes in place (`plan/16`). When the owner edits `instructions` via `agents.update` (specifically when the new text differs from what was stored; editing another field alone keeps the author), `instructions_author` becomes `user` and the line disappears.
 
+### The zerohead CLI inside a run (build 112)
+
+Every adapter that starts a program and has a tool endpoint (`RunSpec.mcp`: `claude_code`, `codex`, `opencode`, `pi`, `cursor`, `process`) adds two variables just before the process starts (`crates/runner/src/agent_session.rs`):
+
+- `ZEROHEAD_AGENT_SESSION`: the path (`platform::plain_path`) of a file holding `{"url": <tool endpoint>, "token": <run token>}`, made like the MCP config (`mcp_file`: mode `0600` in a `0700` folder in the user's temporary folder on Unix, this user's access list on Windows), never in the run's working folder, and removed when the run ends, whether it succeeds, fails, times out, is cancelled or never starts.
+- `ZEROHEAD_BIN`: the zerohead program, `RunSpec.env`'s value when the engine sets one (`EngineConfig.zerohead_bin`, `None` by default and set only by tests), otherwise the running program (`current_exe`, `plain_path`). An agent's own `env` cannot change either.
+
+A run with no endpoint (and an `http` agent, which starts no program) gets neither, and an inherited value is cleared. The token is in neither variable nor any argument, and stays on the run's redaction list. The prompt says the CLI exists only to agents that are not `http`.
+
+`zerohead agent …` (`crates/cli/src/agent.rs`) reads the session file and sends JSON-RPC `tools/list` and `tools/call` to that endpoint with the token, and nothing else: no `/ws`, no database, no data folder. So it does what the run's tools do, as that agent, under the same checks, and its calls are in the activity log as the agent's tool calls. `agent tools` lists the tools; `agent call <tool> [--json <text> | --json-file <path> | -]` calls any tool, including one a newer server adds; the short forms (`tasks`, `task show|comment|status|create`, `memory search|list|read|write`, `approval request|run`, `instructions set`) each call one tool. A result prints the tool's text; a refusal prints the tool's words on stderr and exits 1; a session file that is missing, or whose run ended (`401`), says so and exits 1. There is no setting: it is on for every agent.
+
 ## 6. Agent tools (`/mcp`)
 
 Running agents reach zerohead through one MCP endpoint, `POST /mcp`, with a bearer token minted for that run and valid only while it runs. Agents never get the device token.
