@@ -17,8 +17,8 @@ function groupThousands(digits: string): string {
 }
 
 /**
- * "$12.50", "$0.0123", "$1,234,567.8901234". Shows at least two decimals and as many more as
- * the amount needs (up to seven), so a displayed amount is always exactly the stored amount.
+ * "$12.50", "$0.02", "$1,234,567.90": two decimals, rounded up to the next cent, so a cost is
+ * never shown as less than it was ($0.0001 is "$0.01", never "$0.00"). Exact integer arithmetic.
  * Returns "—" for something that is not a whole number of units.
  */
 export function formatMoneyE7(e7: number): string {
@@ -26,10 +26,10 @@ export function formatMoneyE7(e7: number): string {
   if (value === null) return "—";
   const negative = value < 0n;
   const abs = negative ? -value : value;
-  const dollars = abs / E7;
-  const fraction = (abs % E7).toString().padStart(MAX_DECIMALS, "0");
-  let decimals = fraction.replace(/0+$/, "");
-  if (decimals.length < 2) decimals = decimals.padEnd(2, "0");
+  const cent = E7 / 100n;
+  const cents = (abs + cent - 1n) / cent;
+  const dollars = cents / 100n;
+  const decimals = (cents % 100n).toString().padStart(2, "0");
   return `${negative ? "-" : ""}$${groupThousands(dollars.toString())}.${decimals}`;
 }
 

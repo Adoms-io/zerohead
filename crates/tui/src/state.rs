@@ -1146,22 +1146,18 @@ pub fn finished_today(runs: &[Run], now_ms: i64, max: usize, zone: &TimeZone) ->
     done
 }
 
-/// Exact integer formatting of `$0.0000001` units (`web/src/lib/money.ts`).
+/// `$0.0000001` units as dollars with two decimals, rounded up to the next cent, so a cost is
+/// never shown as less than it was (`web/src/lib/money.ts`).
 pub fn format_money_e7(e7: i64) -> String {
     let negative = e7 < 0;
     let abs = (e7 as i128).abs();
-    let dollars = abs / E7_PER_DOLLAR;
-    let fraction = format!("{:07}", abs % E7_PER_DOLLAR);
-    let trimmed = fraction.trim_end_matches('0');
-    let decimals = if trimmed.len() < 2 {
-        &fraction[..2]
-    } else {
-        trimmed
-    };
+    let cent = E7_PER_DOLLAR / 100;
+    let cents = (abs + cent - 1) / cent;
     let sign = if negative { "-" } else { "" };
     format!(
-        "{sign}${}.{decimals}",
-        group_thousands(&dollars.to_string())
+        "{sign}${}.{:02}",
+        group_thousands(&(cents / 100).to_string()),
+        cents % 100
     )
 }
 
@@ -4496,7 +4492,10 @@ mod tests {
     #[test]
     fn format_money_and_latest_step_behave_as_expected() {
         assert_eq!(format_money_e7(125_000_000), "$12.50");
-        assert_eq!(format_money_e7(123_000), "$0.0123");
+        assert_eq!(format_money_e7(123_000), "$0.02");
+        assert_eq!(format_money_e7(1), "$0.01");
+        assert_eq!(format_money_e7(10_050_000), "$1.01");
+        assert_eq!(format_money_e7(-123_000), "-$0.02");
         assert_eq!(format_money_e7(0), "$0.00");
 
         let entries = vec![
