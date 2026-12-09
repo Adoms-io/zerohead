@@ -2128,7 +2128,9 @@ mod tests {
             task_id: task.id.clone(),
             author: Actor::System,
             body: "Marked done: the run finished and nothing was left to do.".into(),
-            created_at: run.finished_at.unwrap_or(BASE) + 1_000,
+            // What the engine writes: one millisecond after the run's end. A note in the same
+            // millisecond would be said above "Finished.".
+            created_at: run.finished_at.unwrap_or(BASE) + 1,
         };
         let history = what_happened(&WhatHappenedInput {
             task: &task,

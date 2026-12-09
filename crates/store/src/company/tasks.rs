@@ -231,7 +231,9 @@ impl CompanyDb {
     /// `in_progress`), the owner did not set its status since the run was made, and it has no
     /// pending approval, open blocker, open child, pending or claimed wakeup of that agent, and
     /// is not an introduction whose agent has no instructions yet, nor has a trigger's note added
-    /// since the run was made (the agent has not read it). Writes `task.auto_done` and
+    /// since the run was made (the agent has not read it), nor has another run that was made at
+    /// or after this one or is still going (only the newest run closes its task). A tie on
+    /// `created_at` (`>=`) keeps the task open on purpose. Writes `task.auto_done` and
     /// the engine's note as a comment; wakes nobody. `None` when anything kept the task open.
     pub fn auto_done_task(&self, run: &Run) -> Result<Option<(Task, TaskComment)>> {
         let Some(task_id) = &run.task_id else {
@@ -261,12 +263,16 @@ impl CompanyDb {
                    AND NOT EXISTS (SELECT 1 FROM agents a
                        WHERE a.intro_task_id = t.id AND trim(a.instructions) = '')
                    AND NOT EXISTS (SELECT 1 FROM trigger_events
-                       WHERE task_id = t.id AND outcome = 'added_to_task' AND handled_at >= ?4)",
+                       WHERE task_id = t.id AND outcome = 'added_to_task' AND handled_at >= ?4)
+                   AND NOT EXISTS (SELECT 1 FROM runs r
+                       WHERE r.task_id = t.id AND r.id != ?5
+                         AND (r.created_at >= ?4 OR r.finished_at IS NULL))",
                 params![
                     task_id.as_str(),
                     run.agent_id.as_str(),
                     Actor::User.to_string(),
-                    run.created_at
+                    run.created_at,
+                    run.id.as_str()
                 ],
                 |_| Ok(()),
             )
@@ -280,7 +286,8 @@ impl CompanyDb {
             ..TaskPatch::default()
         };
         let (before, task) = update_task_inner(&tx, task_id, patch)?;
-        let now = now_ms();
+        // After the run's end, so "What happened" never puts the note above it.
+        let now = now_ms().max(run.finished_at.map_or(0, |finished| finished + 1));
         insert_activity(
             &tx,
             &Actor::System,

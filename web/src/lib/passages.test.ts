@@ -444,7 +444,9 @@ describe("a task's history, in passages", () => {
         task_id: "task-1",
         author: "system",
         body: "Marked done: the run finished and nothing was left to do.",
-        created_at: RUN.finished_at! + SEC,
+        // What the engine writes: one millisecond after the run's end. A note in the same
+        // millisecond would be said above the run's ending.
+        created_at: RUN.finished_at! + 1,
       },
     ];
     const { passages } = history({ comments, runs: [input(RUN, [finished("succeeded")])] });
