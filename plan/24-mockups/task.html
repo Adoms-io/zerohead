@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-agents-state="needs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zerohead: one task's page (plan 24 mockup)</title>
+<!-- Colours, fonts, corners and spacing come only from the design package. Open this file from
+     the repository so the two links resolve. Nothing is loaded from another address. -->
+<link rel="stylesheet" href="../../design/fonts.css">
+<link rel="stylesheet" href="../../design/tokens.css">
+<style>
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0}
+body{padding:16px;background:var(--side);color:var(--text);font-family:var(--font-body)}
+
+/* ---------- mockup controls (not part of the app) ---------- */
+.ctl{display:flex;flex-wrap:wrap;gap:8px 20px;margin:0 0 12px;font-size:13px;color:var(--text-muted)}
+.ctl-group{display:flex;align-items:center;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:var(--rounded-card);overflow:hidden}
+.seg button{appearance:none;border:0;background:transparent;color:var(--text-muted);font:inherit;padding:6px 11px;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button[aria-pressed="true"]{background:var(--current);color:var(--text)}
+
+/* ---------- the app ---------- */
+.screen{display:grid;grid-template-columns:var(--sidebar-width) minmax(0,1fr);min-height:860px;border-radius:var(--rounded-input);overflow:hidden;background:var(--page);font-size:14.5px;line-height:1.55}
+body[data-width="phone"] .screen{grid-template-columns:minmax(0,1fr);width:390px;min-height:844px}
+body[data-width="phone"] .side{display:none}
+.screen :focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:6px}
+:where(.screen p,.screen h1,.screen h2,.screen h3,.screen ul,.screen ol){margin:0;padding:0}
+.side{background:var(--side);border-right:1px solid var(--line);padding:16px 12px;color:var(--text-muted);font-size:13px}
+.side b{display:block;color:var(--text);font-weight:600;margin-bottom:14px}
+.side span{display:block;padding:6px 8px;border-radius:var(--rounded-control)}
+.side span.on{background:var(--current);color:var(--text)}
+
+.work{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:40px;padding:28px 40px 48px;align-items:start}
+body[data-width="phone"] .work{display:flex;flex-direction:column;padding:18px 16px 40px;gap:0}
+/* on a phone the history opens in place, right under its row */
+body[data-width="phone"] .main{display:contents}
+body[data-width="phone"] .main>*{order:2}
+body[data-width="phone"] .main>.crumb,body[data-width="phone"] .main>h1,body[data-width="phone"] .main>.state,body[data-width="phone"] .main>.hist-row{order:0}
+body[data-width="phone"] .rail{order:1}
+
+/* centre column */
+.main{max-width:var(--column-width);min-width:0}
+.crumb{font-size:13px;color:var(--text-muted)}
+h1{font-family:var(--font-title);font-weight:400;font-size:30px;line-height:1.2;margin:6px 0 10px !important}
+body[data-width="phone"] h1{font-size:25px}
+.state{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13.5px;color:var(--text-secondary)}
+.state .who{color:var(--text)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--text-muted);flex:none;display:inline-block}
+.dot.needs{background:var(--light)}
+.dot.run{background:var(--water);animation:pulse 1.6s ease-in-out infinite}
+.dot.done{background:transparent;border:1.5px solid var(--text-muted)}
+@keyframes pulse{50%{opacity:.35}}
+.facts{color:var(--text-muted)}
+.acts{display:flex;gap:8px;margin-left:auto}
+.btn{appearance:none;font:inherit;font-size:13.5px;min-height:36px;padding:0 14px;border-radius:var(--rounded-control);border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer}
+.btn.go{background:var(--action);border-color:var(--action);color:var(--action-text)}
+body[data-width="phone"] .btn{min-height:44px}
+
+/* history row (narrow widths only) */
+.hist-row{display:none}
+body[data-width="phone"] .hist-row{display:flex;align-items:center;justify-content:space-between;width:100%;min-height:44px;margin:16px 0 0;padding:0 12px;border:1px solid var(--line);border-radius:var(--rounded-card);background:transparent;color:var(--text-secondary);font:inherit;font-size:13.5px;cursor:pointer}
+body[data-width="phone"][data-hist="open"] .hist-row{border-bottom-left-radius:0;border-bottom-right-radius:0}
+body[data-width="phone"] .rail{display:none}
+body[data-width="phone"][data-hist="open"] .rail{display:block;position:static;border:1px solid var(--line);border-top:0;border-radius:0 0 var(--rounded-card) var(--rounded-card);padding:8px 12px 12px}
+body[data-width="phone"][data-hist="open"] .rail-total,body[data-width="phone"][data-hist="open"] .links{display:none}
+
+.back{display:none;margin:22px 0 0;font-size:13px;color:var(--text-muted)}
+.back a{color:var(--text-secondary);text-underline-offset:.22em}
+body[data-picked] .back{display:block}
+
+/* needs-you card: the one amber thing */
+.asks{margin:22px 0 0;padding:14px 16px 16px;border-radius:var(--rounded-card);background:var(--needs-raised);border:1px solid color-mix(in oklab,var(--light) 35%,transparent)}
+.asks h2{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:8px;margin-bottom:8px !important}
+.asks ol{padding-left:20px !important;display:grid;gap:6px}
+.asks li{color:var(--text)}
+.asks li::marker{color:var(--text-muted)}
+.asks .reply{display:flex;gap:8px;margin-top:14px}
+.asks .reply input{flex:1;min-width:0;min-height:36px;border-radius:var(--rounded-input);border:1px solid var(--field-line);background:var(--page);color:var(--text);font:inherit;font-size:13.5px;padding:0 10px}
+body[data-width="phone"] .asks .reply{flex-direction:column}
+body[data-width="phone"] .asks .reply input{min-height:44px}
+
+/* live step */
+.live{margin:22px 0 0;display:flex;gap:10px;align-items:baseline;color:var(--text-secondary)}
+.live .dot{transform:translateY(-1px)}
+
+/* the answer, rendered markdown */
+.answer{margin:24px 0 0;color:var(--text)}
+.answer .by{font-size:13px;color:var(--text-muted);margin-bottom:10px !important}
+.answer h3{font-size:15px;font-weight:600;margin:18px 0 6px !important}
+.answer p{margin:0 0 10px !important;color:var(--text)}
+.answer ul,.answer ol{padding-left:20px !important;margin:0 0 10px !important;display:grid;gap:4px}
+.answer code{font-family:var(--font-code);font-size:.9em;padding:1px 5px;border-radius:5px;background:var(--hover)}
+.answer .from-run{margin-top:14px !important;font-size:13px;color:var(--text-muted)}
+.answer .from-run a{color:var(--text-secondary);text-underline-offset:.22em}
+.fold{margin:14px 0 0;font-size:13px;color:var(--text-muted)}
+.fold summary{cursor:pointer;min-height:32px;display:flex;align-items:center}
+.fold p{margin:4px 0 0 18px !important}
+
+/* right rail: the minimap */
+.rail{position:sticky;top:20px;font-size:13px}
+.rail-total{color:var(--text-secondary);padding:0 0 10px;border-bottom:1px solid var(--line)}
+.rail-total b{color:var(--text);font-weight:600}
+.rail h2{font-size:12px;font-weight:600;color:var(--text-muted);text-transform:none;margin:14px 0 6px !important}
+.rounds{list-style:none;display:grid;gap:2px}
+.round{display:grid;grid-template-columns:14px minmax(0,1fr);gap:8px;width:100%;text-align:left;appearance:none;border:0;background:transparent;font:inherit;color:inherit;padding:8px 8px;border-radius:var(--rounded-control);cursor:pointer}
+.round:hover{background:var(--hover)}
+.round[aria-current="true"]{background:var(--current)}
+.round .dot{margin-top:6px}
+.round .q,.round .m{display:block}
+.round .q{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.round .q i{font-style:normal;color:var(--text-muted)}
+.round .m{color:var(--text-muted)}
+body[data-width="phone"] .round{min-height:44px}
+.links{margin-top:18px;padding-top:12px;border-top:1px solid var(--line)}
+.links a{display:block;color:var(--text-secondary);padding:3px 0;text-underline-offset:.22em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+[data-for]{display:none}
+body[data-state="waiting"] [data-for~="waiting"],
+body[data-state="running"] [data-for~="running"],
+body[data-state="done"] [data-for~="done"]{display:revert}
+body[data-picked] [data-newest]{display:none !important}
+body:not([data-picked]) [data-older]{display:none}
+</style>
+</head>
+<body data-state="waiting" data-width="desktop">
+
+<div class="ctl" aria-label="Mockup controls">
+  <div class="ctl-group">Theme <span class="seg" data-key="theme"><button data-v="dark" aria-pressed="true">Dark</button><button data-v="light">Light</button></span></div>
+  <div class="ctl-group">Width <span class="seg" data-key="width"><button data-v="desktop" aria-pressed="true">Desktop</button><button data-v="phone">Phone</button></span></div>
+  <div class="ctl-group">Task <span class="seg" data-key="state"><button data-v="waiting" aria-pressed="true">Waiting on you</button><button data-v="running">Running</button><button data-v="done">Done</button></span></div>
+</div>
+
+<div class="screen">
+  <nav class="side" aria-label="Sidebar"><b>zerohead</b><span>Home</span><span class="on">Tasks</span><span>Team</span><span>Memory</span></nav>
+
+  <div class="work">
+    <main class="main">
+      <p class="crumb">Tasks / #4</p>
+      <h1>Formal teams</h1>
+      <div class="state">
+        <span data-for="waiting"><span class="dot needs"></span> <span class="who">In review, waiting on you</span></span>
+        <span data-for="running"><span class="dot run"></span> <span class="who">CEO is working</span></span>
+        <span data-for="done"><span class="dot done"></span> <span class="who">Done</span></span>
+        <span class="facts">CEO · <span data-for="waiting done">3 runs</span><span data-for="running">4 runs</span> · $6.22 · 5 min</span>
+        <span class="acts"><button class="btn" data-for="running">Stop</button></span>
+      </div>
+
+      <button class="hist-row" type="button" aria-expanded="false" id="hist-row"><span>History · 3 rounds</span><span aria-hidden="true">▾</span></button>
+
+      <p class="back"><span id="which">Round 1 of 3</span> · <a href="#" id="back">Back to the newest</a></p>
+
+      <!-- newest: waiting -->
+      <section class="asks" data-for="waiting" data-newest aria-labelledby="asks-h">
+        <h2 id="asks-h"><span class="dot needs"></span> What CEO needs from you</h2>
+        <ol>
+          <li>Create a “Kipnote” team under CEO and put the Head of Kipnote in it.</li>
+          <li>Say whether the Head of Kipnote's hires land in that team by themselves.</li>
+          <li>Resume the Head of Kipnote if it is still paused.</li>
+        </ol>
+        <div class="reply"><input aria-label="Reply to CEO" placeholder="Reply to CEO"><button class="btn go">Send</button></div>
+      </section>
+
+      <!-- newest: running -->
+      <p class="live" data-for="running" data-newest><span class="dot run"></span> Reading the memory page <i>decisions/team-structure.md</i></p>
+
+      <article class="answer" data-newest>
+        <p class="by"><span data-for="waiting done">CEO answered at 22:58</span><span data-for="running">CEO's last answer, 22:58</span></p>
+        <p>No formal team exists yet: I have no tool to create one or to see teams and agent IDs, so I moved nobody. Task #4 is in review with the ask above.</p>
+        <h3>Recorded in company memory</h3>
+        <p><code>decisions/team-structure.md</code></p>
+        <ul>
+          <li>Formal teams, one per product.</li>
+          <li>The three cross-product leads are removed.</li>
+          <li>The repo question is deferred, so no CTO or developer is requested until you reopen it.</li>
+        </ul>
+        <p>I created no separate task for the Head of Kipnote; the hiring constraint is on that memory page.</p>
+        <p>Heads for dwellyo.io and zerohead.app are still not requested; say “all now” if you want both requested.</p>
+        <details class="fold"><summary>› What CEO did · 1 min · $2.11</summary><p>Read the task, searched memory 2 times, ran 2 commands, wrote the memory page Team structure: one team per product, set the task to in review.</p></details>
+      </article>
+
+      <!-- an older round, shown when picked in the rail (the mockup has round 1's words for every older round) -->
+      <article class="answer" data-older>
+        <p class="by">You asked at 22:23</p>
+        <p style="color:var(--text-secondary)">There are multiple companies, one is called adoms.io which holds zerohead.app and dwellyo.io, and the other is just my personal brand…</p>
+        <p class="by" style="margin-top:18px !important">CEO answered at 22:26</p>
+        <h3>Done this run</h3>
+        <ul><li>Asked to hire a Head of Kipnote, a Head of Design and a Head of Marketing.</li><li>Wrote <code>decisions/companies.md</code>.</li></ul>
+        <h3>Hires approved, first tasks not yet assigned</h3>
+        <p>The three heads are paused under me. I will give each a first task once you resume them.</p>
+        <details class="fold"><summary>› What CEO did · 2 min · $1.96</summary><p>Read the task, searched memory, asked to hire 3 agents, wrote 1 memory page.</p></details>
+      </article>
+    </main>
+
+    <aside class="rail" aria-label="What happened">
+      <p class="rail-total"><b>$6.22</b> · 3 runs · 5 min</p>
+      <h2>What happened</h2>
+      <ol class="rounds">
+        <li><button class="round" data-round="1"><span class="dot done"></span><span><span class="q"><i>22:23</i> You: There are multiple companies…</span><span class="m">CEO · 2 min · $1.96</span></span></button></li>
+        <li><button class="round" data-round="2"><span class="dot done"></span><span><span class="q"><i>22:43</i> You: Yes to all, but manage and hire…</span><span class="m">CEO · 2 min · $2.15</span></span></button></li>
+        <li><button class="round" data-round="3" aria-current="true"><span class="dot" data-dot3></span><span><span class="q"><i>22:56</i> You: I've dropped the leads</span><span class="m">CEO · 1 min · $2.11</span></span></button></li>
+        <li data-for="running"><button class="round" data-round="4"><span class="dot run"></span><span><span class="q"><i>23:04</i> You: Teams now exist, try again</span><span class="m">CEO · working</span></span></button></li>
+      </ol>
+      <div class="links"><h2>Links</h2><a href="#">decisions/team-structure.md</a><a href="#">zerohead.app</a></div>
+    </aside>
+  </div>
+</div>
+
+<script>
+(function(){
+  var body=document.body,root=document.documentElement;
+  function set(key,v){
+    if(key==='theme')root.setAttribute('data-theme',v);else body.setAttribute('data-'+key,v);
+    document.querySelectorAll('.seg[data-key="'+key+'"] button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.v===v)});
+    if(key==='state'){
+      root.setAttribute('data-agents-state',{waiting:'needs',running:'working',done:'quiet'}[v]);
+      var d=document.querySelector('[data-dot3]');d.className='dot '+(v==='waiting'?'needs':'done');
+      document.querySelector('.hist-row span').textContent='History · '+(v==='running'?4:3)+' rounds';
+      pick(null);
+    }
+  }
+  function pick(n){
+    var newest=body.dataset.state==='running'?'4':'3';
+    if(!n||n===newest){body.removeAttribute('data-picked');n=newest}else{body.setAttribute('data-picked',n);document.getElementById('which').textContent='Round '+n+' of '+newest}
+    document.querySelectorAll('.round').forEach(function(r){r.setAttribute('aria-current',r.dataset.round===n)});
+  }
+  document.querySelectorAll('.seg button').forEach(function(b){b.addEventListener('click',function(){set(b.parentNode.dataset.key,b.dataset.v)})});
+  document.querySelectorAll('.round').forEach(function(r){r.addEventListener('click',function(){pick(r.dataset.round==='1'?'1':r.dataset.round)})});
+  document.getElementById('back').addEventListener('click',function(e){e.preventDefault();pick(null)});
+  document.getElementById('hist-row').addEventListener('click',function(){var o=body.dataset.hist==='open';body.dataset.hist=o?'':'open';this.setAttribute('aria-expanded',!o)});
+  var q=new URLSearchParams(location.hash.slice(1));['theme','width','state'].forEach(function(k){if(q.get(k))set(k,q.get(k))});
+  if(q.get('round'))pick(q.get('round'));if(q.get('hist'))body.dataset.hist='open';
+})();
+</script>
+</body>
+</html>
