@@ -21,6 +21,7 @@ import {
   TASK_STATUS_LABELS,
   TASK_STATUS_ORDER,
 } from "../lib/format";
+import { ChevronRight } from "lucide-react";
 import { Button, Field, Input, Select, Textarea } from "./ui";
 
 export interface TaskCreateFormProps {
@@ -120,139 +121,149 @@ export function TaskCreateForm({
         />
       </Field>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <Field label="Status" htmlFor="task-create-status">
-          <Select
-            id="task-create-status"
-            value={status}
-            onChange={(e) => setStatus(e.target.value as TaskStatus)}
-            disabled={submitting}
-          >
-            {TASK_STATUS_ORDER.map((s) => (
-              <option key={s} value={s}>
-                {TASK_STATUS_LABELS[s]}
-              </option>
-            ))}
-          </Select>
-        </Field>
-
-        <Field label="Priority" htmlFor="task-create-priority">
-          <Select
-            id="task-create-priority"
-            value={priority}
-            onChange={(e) => setPriority(e.target.value as TaskPriority)}
-            disabled={submitting}
-          >
-            {TASK_PRIORITY_ORDER.map((p) => (
-              <option key={p} value={p}>
-                {TASK_PRIORITY_LABELS[p]}
-              </option>
-            ))}
-          </Select>
-        </Field>
-
-        <Field label="Kind" htmlFor="task-create-kind">
-          <Select
-            id="task-create-kind"
-            value={kind}
-            onChange={(e) => setKind(e.target.value as TaskKind)}
-            disabled={submitting}
-          >
-            {TASK_KIND_ORDER.map((k) => (
-              <option key={k} value={k}>
-                {TASK_KIND_LABELS[k]}
-              </option>
-            ))}
-          </Select>
-        </Field>
-      </div>
-
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field
-          label="Assignee"
-          htmlFor="task-create-assignee"
-          hint="Assigning an active agent wakes it up."
+      <Field
+        label="Assignee"
+        htmlFor="task-create-assignee"
+        hint="Assigning an active agent wakes it up."
+      >
+        <Select
+          id="task-create-assignee"
+          value={assigneeId}
+          onChange={(e) => setAssigneeId(e.target.value)}
+          disabled={submitting}
         >
-          <Select
-            id="task-create-assignee"
-            value={assigneeId}
-            onChange={(e) => setAssigneeId(e.target.value)}
-            disabled={submitting}
-          >
-            <option value="">Unassigned</option>
-            {agents.map((agent) => (
-              <option key={agent.id} value={agent.id}>
-                {agent.name} — {agent.title}
-                {agent.status === "paused" ? " (paused)" : ""}
-              </option>
-            ))}
-          </Select>
-        </Field>
+          <option value="">Unassigned</option>
+          {agents.map((agent) => (
+            <option key={agent.id} value={agent.id}>
+              {agent.name} — {agent.title}
+              {agent.status === "paused" ? " (paused)" : ""}
+            </option>
+          ))}
+        </Select>
+      </Field>
 
-        <Field label="Project" htmlFor="task-create-project">
-          <Select
-            id="task-create-project"
-            value={projectId}
-            onChange={(e) => setProjectId(e.target.value)}
-            disabled={submitting}
-          >
-            <option value="">No project</option>
-            {projects.map((project) => (
-              <option key={project.id} value={project.id}>
-                {project.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-      </div>
+      {/* The rest have defaults (To do, Medium, Work, none), so they wait under one toggle. */}
+      <details className="group min-w-0" open={defaultParentTaskId ? true : undefined}>
+        <summary className="flex min-h-10 cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)] [&::-webkit-details-marker]:hidden">
+          <ChevronRight aria-hidden="true" className="h-4 w-4 transition-transform group-open:rotate-90" />
+          More options
+        </summary>
+        <div className="space-y-4 pt-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <Field label="Status" htmlFor="task-create-status">
+              <Select
+                id="task-create-status"
+                value={status}
+                onChange={(e) => setStatus(e.target.value as TaskStatus)}
+                disabled={submitting}
+              >
+                {TASK_STATUS_ORDER.map((s) => (
+                  <option key={s} value={s}>
+                    {TASK_STATUS_LABELS[s]}
+                  </option>
+                ))}
+              </Select>
+            </Field>
 
-      {tasks.length > 0 ? (
-        <>
-          <Field label="Parent task" htmlFor="task-create-parent">
-            <Select
-              id="task-create-parent"
-              value={parentTaskId}
-              onChange={(e) => setParentTaskId(e.target.value)}
-              disabled={submitting}
-            >
-              <option value="">None</option>
-              {tasks.map((t) => (
-                <option key={t.id} value={t.id}>
-                  #{t.number} {t.title}
-                </option>
-              ))}
-            </Select>
-          </Field>
+            <Field label="Priority" htmlFor="task-create-priority">
+              <Select
+                id="task-create-priority"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as TaskPriority)}
+                disabled={submitting}
+              >
+                {TASK_PRIORITY_ORDER.map((p) => (
+                  <option key={p} value={p}>
+                    {TASK_PRIORITY_LABELS[p]}
+                  </option>
+                ))}
+              </Select>
+            </Field>
 
-          <fieldset className="space-y-1.5">
-            <legend className="text-sm font-medium text-[var(--text)]">
-              Blocked by
-            </legend>
-            <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
-              {tasks.map((t) => {
-                const checked = blockedBy.includes(t.id);
-                return (
-                  <label
-                    key={t.id}
-                    className="flex min-h-9 items-center gap-2 rounded px-1.5 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleBlocker(t.id)}
-                      className="h-4 w-4 rounded accent-[var(--accent-solid)]"
-                    />
-                    <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                      #{t.number}
-                    </span>
-                    <span className="truncate">{t.title}</span>
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
-        </>
-      ) : null}
+            <Field label="Kind" htmlFor="task-create-kind">
+              <Select
+                id="task-create-kind"
+                value={kind}
+                onChange={(e) => setKind(e.target.value as TaskKind)}
+                disabled={submitting}
+              >
+                {TASK_KIND_ORDER.map((k) => (
+                  <option key={k} value={k}>
+                    {TASK_KIND_LABELS[k]}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          {projects.length > 0 ? (
+            <Field label="Project" htmlFor="task-create-project">
+              <Select
+                id="task-create-project"
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                disabled={submitting}
+              >
+                <option value="">No project</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          ) : null}
+
+          {tasks.length > 0 ? (
+            <>
+              <Field label="Parent task" htmlFor="task-create-parent">
+                <Select
+                  id="task-create-parent"
+                  value={parentTaskId}
+                  onChange={(e) => setParentTaskId(e.target.value)}
+                  disabled={submitting}
+                >
+                  <option value="">None</option>
+                  {tasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      #{t.number} {t.title}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+
+              {/* min-w-0: a fieldset is as wide as its longest title otherwise, past the dialog. */}
+              <fieldset className="min-w-0 space-y-1.5">
+                <legend className="text-sm font-medium text-[var(--text)]">
+                  Blocked by
+                </legend>
+                <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
+                  {tasks.map((t) => {
+                    const checked = blockedBy.includes(t.id);
+                    return (
+                      <label
+                        key={t.id}
+                        className="flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-hover)]"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleBlocker(t.id)}
+                          className="h-4 w-4 shrink-0 rounded accent-[var(--accent-solid)]"
+                        />
+                        <span className="shrink-0 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                          #{t.number}
+                        </span>
+                        <span className="min-w-0 truncate">{t.title}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            </>
+          ) : null}
+        </div>
+      </details>
 
       <div className="flex justify-end gap-2 pt-2">
         {onCancel ? (

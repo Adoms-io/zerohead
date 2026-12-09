@@ -302,8 +302,11 @@ for (const vp of VIEWPORTS) {
       const taskDialog = page.getByRole("dialog");
       await taskDialog.getByLabel("Title").fill("Ship the walking skeleton");
       await taskDialog.getByLabel("Description").fill("Verify the full core loop end to end.");
-      await taskDialog.getByLabel("Priority").selectOption("high");
       await taskDialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Staff Engineer" });
+      // Everything else has a default and waits under More options.
+      await expect(taskDialog.getByLabel("Priority")).toBeHidden();
+      await taskDialog.getByText("More options").click();
+      await taskDialog.getByLabel("Priority").selectOption("high");
       await taskDialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
       await taskDialog.getByRole("button", { name: "Create task" }).click();
 
@@ -796,6 +799,7 @@ for (const vp of VIEWPORTS) {
       await taskDialog1
         .getByLabel("Assignee", { exact: true })
         .selectOption({ label: "Ada — Staff Engineer" });
+      await taskDialog1.getByText("More options").click();
       await taskDialog1
         .getByLabel("Project", { exact: true })
         .selectOption({ label: "Core Repo" });
@@ -900,6 +904,7 @@ for (const vp of VIEWPORTS) {
       await taskDialog2
         .getByLabel("Assignee", { exact: true })
         .selectOption({ label: "Junior — Apprentice" });
+      await taskDialog2.getByText("More options").click();
       await taskDialog2
         .getByLabel("Project", { exact: true })
         .selectOption({ label: "Core Repo" });
