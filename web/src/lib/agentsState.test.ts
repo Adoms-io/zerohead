@@ -7,8 +7,10 @@ import {
   finishedToday,
   homeSentence,
   setupSteps,
+  tabTitle,
   visibleNeeds,
   type AgentsStateInput,
+  type AgentsStateResult,
 } from "./agentsState";
 import { formatMoneyE7 } from "./money";
 
@@ -246,6 +248,24 @@ describe("the agents' state", () => {
       "held:a",
     ]);
     expect(visibleNeeds(result.needs, true)).toHaveLength(6);
+  });
+});
+
+describe("the tab's title", () => {
+  const of = (state: AgentsStateResult["state"], needs = 0, working = 0): AgentsStateResult => ({
+    state,
+    stoppedBy: state === "stopped" ? "spend_fault" : null,
+    needs: Array.from({ length: needs }, () => ({}) as AgentsStateResult["needs"][number]),
+    running: [],
+    runningAgentIds: Array.from({ length: working }, (_, i) => `a${i}`),
+  });
+
+  it("says Home's sentence, without its full stop, and only the name when all is quiet", () => {
+    expect(tabTitle(null)).toBe("zerohead");
+    expect(tabTitle(of("quiet"))).toBe("zerohead");
+    expect(tabTitle(of("working", 0, 2))).toBe("Two agents are at work · zerohead");
+    expect(tabTitle(of("needs", 1, 1))).toBe("One thing needs you · zerohead");
+    expect(tabTitle(of("stopped"))).toBe("Everything is stopped · zerohead");
   });
 });
 

@@ -18,7 +18,7 @@ import {
 import { useApi } from "../api/provider";
 import { hasComposio, hasIndependentAgents, hasSeenMark, hasTeamBudgets, hasTeamTasks } from "../api/serverInfo";
 import type { AgentId, CompanyId, MemoryProposal } from "../api/types";
-import { computeAgentsState, type AgentsStateResult } from "./agentsState";
+import { computeAgentsState, tabTitle, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
 import { needsInstallKey } from "./openrouter";
 import { agentMemoryBase } from "./memoryScope";
@@ -179,4 +179,34 @@ export function useAgentsStateAttribute(state: AgentsStateResult["state"] | null
     else root.removeAttribute("data-agents-state");
   }, [state]);
   useEffect(() => () => document.documentElement.removeAttribute("data-agents-state"), []);
+}
+
+/**
+ * The tab: the favicon with a water dot while the state is working, and, while the owner is in
+ * another tab, Home's sentence as the title ("Two things need you · zerohead"). Back in this tab
+ * the title is the name again.
+ */
+export function useAgentsStateTab(result: AgentsStateResult | null): void {
+  const working = result?.state === "working";
+  useEffect(() => {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!icon) return;
+    icon.href = working ? "/favicon-working.svg" : "/favicon.svg";
+    return () => {
+      icon.href = "/favicon.svg";
+    };
+  }, [working]);
+
+  const title = tabTitle(result);
+  useEffect(() => {
+    const apply = () => {
+      document.title = document.hidden ? title : "zerohead";
+    };
+    apply();
+    document.addEventListener("visibilitychange", apply);
+    return () => {
+      document.removeEventListener("visibilitychange", apply);
+      document.title = "zerohead";
+    };
+  }, [title]);
 }

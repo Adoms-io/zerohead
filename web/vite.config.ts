@@ -58,6 +58,7 @@ export default defineConfig(({ mode }) => {
       injectRegister: null,
       includeAssets: [
         "favicon.svg",
+        "favicon-working.svg",
         "icons/icon-192.png",
         "icons/icon-512.png",
         "icons/maskable-512.png",
@@ -104,7 +105,7 @@ export default defineConfig(({ mode }) => {
             // hosted app is always the latest one, and no route is registered for the service's
             // own addresses (/v1, /api, the relay socket): a request the worker has no route for
             // is not touched by it.
-            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg", "theme-boot.js"],
+            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg", "favicon-working.svg", "theme-boot.js"],
             importScripts: ["push-sw.js"],
             navigateFallback: null,
             cleanupOutdatedCaches: true,
