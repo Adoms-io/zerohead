@@ -28,6 +28,8 @@ pub struct TeamsChanged {
     /// Every task that changed with it: a deleted team's tasks, and a team's task whose asked
     /// agent can no longer pick (`plan/22` milestone 3).
     pub tasks: Vec<Task>,
+    /// After a delete: the team as it was, and the id of the budget that went with it.
+    pub deleted: Option<(Team, Option<zerohead_core::ids::BudgetId>)>,
 }
 
 /// What [`settle`] changed besides the change itself.
@@ -487,7 +489,8 @@ impl Reach {
     pub fn check_place(&self, place: &TeamPlace) -> Result<()> {
         match (&place.agent_id, &place.team_id) {
             (None, None) => Err(invalid(
-                "A team you make sits under you, under an agent below you, or inside a team                  below you, never at the top.",
+                "A team you make sits under you, under an agent below you, or inside a team \
+                 below you, never at the top.",
             )),
             (Some(agent), None) if agent != &self.caller.id && !self.has_agent(agent) => Err(
                 invalid(format!("{agent} is not below you. {}", self.agent_words())),
@@ -506,8 +509,13 @@ impl Reach {
 pub(super) fn reach(conn: &Connection, caller: &AgentId) -> Result<Reach> {
     let me = read_agent(conn, caller)?;
     if me.archived_at.is_some() || me.deleted_at.is_some() {
+        let state = if me.deleted_at.is_some() {
+            "deleted"
+        } else {
+            "archived"
+        };
         return Err(StoreError::Conflict(format!(
-            "{} is archived, so it acts on nobody.",
+            "{} is {state}, so it acts on nobody.",
             me.name
         )));
     }
@@ -782,6 +790,7 @@ impl CompanyDb {
             teams: Vec::new(),
             agents,
             tasks,
+            deleted: None,
         })
     }
 
@@ -852,6 +861,13 @@ impl CompanyDb {
             params![id.as_str(), now],
         )?;
         // Its budget goes with it (`plan/22` §6), and the budget's incidents with that.
+        let budget = tx
+            .query_row(
+                "SELECT id FROM budgets WHERE scope = 'team' AND team_id = ?1",
+                [id.as_str()],
+                |row| get_id(row, "id"),
+            )
+            .optional()?;
         tx.execute(
             "DELETE FROM budgets WHERE scope = 'team' AND team_id = ?1",
             [id.as_str()],
@@ -880,6 +896,7 @@ impl CompanyDb {
             teams,
             agents,
             tasks,
+            deleted: Some((team, budget)),
         })
     }
 

@@ -35,7 +35,6 @@ impl Engine {
         for agent in archived.moved {
             self.publish(company_id, Event::AgentUpdated { agent });
         }
-        let moved_teams = !archived.teams.is_empty();
         for team in archived.teams {
             self.publish(company_id, Event::TeamUpdated { team });
         }
@@ -49,9 +48,9 @@ impl Engine {
             self.publish(company_id, Event::ApprovalDecided { approval });
         }
         self.announce_routines(company_id, db, &archived.routines);
-        if moved_teams {
-            self.refresh_team_holds(company_id);
-        }
+        // The agent left its team, so a team budget may count less now: work the holds out
+        // again, whether or not any team moved with it.
+        self.refresh_team_holds(company_id);
         archived.agent
     }
 

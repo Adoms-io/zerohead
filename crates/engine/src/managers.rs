@@ -92,22 +92,13 @@ impl Engine {
         team_id: &TeamId,
     ) -> Result<Team> {
         let db = self.inner.store.company(company_id)?;
-        let team = db.get_team(team_id)?;
-        let budget = db
-            .list_budgets()?
-            .into_iter()
-            .find(|b| b.team_id.as_ref() == Some(team_id));
-        let changed = match by {
+        let mut changed = match by {
             Some(caller) => db.delete_team_by(caller, team_id)?,
             None => db.delete_team(team_id)?,
         };
-        if let Some(budget) = budget {
-            self.publish(
-                company_id,
-                Event::BudgetDeleted {
-                    budget_id: budget.id,
-                },
-            );
+        let (team, budget) = changed.deleted.take().expect("a deleted team");
+        if let Some(budget_id) = budget {
+            self.publish(company_id, Event::BudgetDeleted { budget_id });
         }
         self.publish(
             company_id,
