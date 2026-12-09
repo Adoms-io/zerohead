@@ -174,7 +174,7 @@ for (const size of SIZES) {
       // No usage reported: no cost, and never $0.
       await expect(row(page, "Write the December changelog")).not.toContainText("$");
       await expect(main(page).getByRole("link", { name: /^Open/ })).toBeVisible();
-      await shoot(page, size, "tasks-open");
+      await shoot(page, size, "tasks-by-agent");
 
       // Sections: what waits on you across agents, then each agent's, then nobody's.
       await expect(main(page).getByRole("heading", { level: 2 })).toHaveText(["Waiting on you", /Ada$/, "Unassigned"]);
@@ -188,11 +188,13 @@ for (const size of SIZES) {
       // Keyboard: the filters, More filters, then each section's rows, an agent's name before its
       // rows, in order, each with a focus ring.
       await main(page).getByRole("link", { name: /^Open/ }).focus();
-      const walk = await tabThrough(page, 9);
+      const walk = await tabThrough(page, 11);
       expect(walk.map((o) => o.name.replace(/\s*\d+$/, ""))).toEqual([
         "Waiting on you",
         "Finished",
         "All",
+        "By agent",
+        "All together",
         "More filters",
         expect.stringContaining("Migrate the database"),
         expect.stringContaining("Answer the refund question"),
@@ -201,6 +203,21 @@ for (const size of SIZES) {
         expect.stringContaining("Write the December changelog"),
       ]);
       expect(walk.filter((o) => !o.ring)).toEqual([]);
+
+      // All together: one list with no sections, what waits still first, each row naming its
+      // agent. The choice is kept on this device, through a reload.
+      const grouping = main(page).getByRole("group", { name: "Show the list" });
+      await expect(grouping.getByRole("button", { name: "By agent" })).toHaveAttribute("aria-pressed", "true");
+      await grouping.getByRole("button", { name: "All together" }).click();
+      await expect(main(page).getByRole("heading", { level: 2 })).toHaveCount(0);
+      await expect(main(page).locator("a.task-row").first()).toContainText("Migrate the database");
+      await expect(row(page, "Write the December changelog")).toContainText("Nobody yet");
+      await expect(row(page, "Fix the login redirect")).toContainText(/Ada|busy line/);
+      await shoot(page, size, "tasks-all-together");
+      await page.reload();
+      await expect(grouping.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+      await grouping.getByRole("button", { name: "By agent" }).click();
+      await expect(main(page).getByRole("heading", { level: 2 })).toHaveCount(3);
 
       // The filter lives in the address: reload and Back keep it.
       await main(page).getByRole("link", { name: /^Waiting on you/ }).click();

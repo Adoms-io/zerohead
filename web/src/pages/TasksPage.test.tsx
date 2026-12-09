@@ -189,6 +189,34 @@ describe("Tasks", () => {
     expect(within(section("Unassigned")).getByRole("link", { name: /Write the December changelog/ })).toBeInTheDocument();
   });
 
+  it("draws All together as one list, each row naming its agent, and keeps the choice on this device", async () => {
+    const user = userEvent.setup();
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const switcher = within(screen.getByRole("group", { name: "Show the list" }));
+    // By agent is the default.
+    expect(switcher.getByRole("button", { name: "By agent" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(switcher.getByRole("button", { name: "All together" }));
+    expect(switcher.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(screen.getByRole("main")).queryAllByRole("heading", { level: 2 })).toHaveLength(0);
+    // What waits still comes first, and each row says who has it.
+    expect(rows().map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Fix the login redirect"),
+      expect.stringContaining("Answer the refund question"),
+      expect.stringContaining("Compare competitor pricing"),
+      expect.stringContaining("Write the December changelog"),
+    ]);
+    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Nobody yet.");
+    expect(window.localStorage.getItem("zerohead.tasks_grouping")).toBe("flat");
+  });
+
+  it("opens on the choice kept on this device", async () => {
+    window.localStorage.setItem("zerohead.tasks_grouping", "flat");
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(screen.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("draws one section when the agent filter is on", async () => {
     await tasks(FULL, `/tasks?agent=${ADA.id}`);
     await waitFor(() => expect(rows()).toHaveLength(3));

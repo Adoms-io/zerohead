@@ -20,12 +20,15 @@ import {
   finishedTodayCount,
   groupTasks,
   isOpenTask,
+  keepTaskGrouping,
+  readTaskGrouping,
   parseTaskFilter,
   sortTasks,
   tasksSentence,
   type ExtraFilters,
   type TaskFilter,
   type TaskGroup,
+  type TaskGrouping,
 } from "../lib/tasks";
 
 const EMPTY_WORDS: Record<TaskFilter, string> = {
@@ -59,6 +62,11 @@ export function TasksPage() {
   const createTask = useCreateTask();
   const [createTitle, setCreateTitle] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [grouping, setGrouping] = useState<TaskGrouping>(readTaskGrouping);
+  const chooseGrouping = (value: TaskGrouping) => {
+    setGrouping(value);
+    keepTaskGrouping(value);
+  };
 
   const allTasks = tasksQuery.data;
 
@@ -77,10 +85,14 @@ export function TasksPage() {
     () => sortTasks(filterTasks(narrowed, filter, waiting), waiting, runningIds),
     [narrowed, filter, waiting, runningIds],
   );
-  // Sections: what waits on the owner, then each agent's in the Team order, then nobody's.
-  const groups = useMemo(
-    () => groupTasks(shown, waiting, state.agents.map((a) => a.id), Boolean(extra.agent)),
-    [shown, waiting, state.agents, extra.agent],
+  // By agent: what waits on the owner, then each agent's in the Team order, then nobody's.
+  // All together: one list with no heading, what waits still first, each row naming its agent.
+  const groups = useMemo<TaskGroup[] | null>(
+    () =>
+      grouping === "flat"
+        ? null
+        : groupTasks(shown, waiting, state.agents.map((a) => a.id), Boolean(extra.agent)),
+    [grouping, shown, waiting, state.agents, extra.agent],
   );
 
   const offline = allTasks === undefined && !tasksQuery.isError && connection.state !== "connected";
@@ -162,6 +174,25 @@ export function TasksPage() {
               );
             })}
           </nav>
+
+          <div className="grouping" role="group" aria-label="Show the list">
+            {(
+              [
+                ["agent", "By agent"],
+                ["flat", "All together"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className="filter"
+                aria-pressed={grouping === value}
+                onClick={() => chooseGrouping(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
           <details className="more-filters" open={hasExtra || undefined}>
             <summary>More filters{hasExtra ? " (on)" : ""}</summary>
@@ -245,6 +276,12 @@ export function TasksPage() {
                 ? "No task matches these filters."
                 : EMPTY_WORDS[filter]}
             </p>
+          ) : groups === null ? (
+            <ul className="task-list">
+              {shown.map((task) => (
+                <TaskRow key={task.id} task={task} facts={facts} />
+              ))}
+            </ul>
           ) : (
             groups.map((group) => {
               const key = group.kind === "agent" ? group.agentId : group.kind;

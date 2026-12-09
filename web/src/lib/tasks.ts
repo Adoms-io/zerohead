@@ -363,3 +363,24 @@ export function agentTaskList(
   const shown = [...open, ...done.slice(0, AGENT_DONE_SHOWN)].slice(0, AGENT_TASKS_SHOWN);
   return { shown, more: shown.length < tasks.length };
 }
+
+/** How the Tasks list is drawn: in sections by agent, or all together as one list. */
+export type TaskGrouping = "agent" | "flat";
+export const TASK_GROUPING_KEY = "zerohead.tasks_grouping";
+
+/** The choice kept on this device; By agent when nothing (or nothing readable) is kept. */
+export function readTaskGrouping(): TaskGrouping {
+  try {
+    return localStorage.getItem(TASK_GROUPING_KEY) === "flat" ? "flat" : "agent";
+  } catch {
+    return "agent";
+  }
+}
+
+export function keepTaskGrouping(value: TaskGrouping): void {
+  try {
+    localStorage.setItem(TASK_GROUPING_KEY, value);
+  } catch {
+    // A browser that keeps nothing starts By agent next time.
+  }
+}

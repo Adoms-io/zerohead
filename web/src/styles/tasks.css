@@ -729,3 +729,29 @@ details[open] > summary > .fold-icon {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* By agent or All together: two of the filters' pills, the chosen one filled. */
+.grouping {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.grouping .filter {
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.grouping .filter:hover {
+  background: var(--hover);
+}
+.grouping .filter[aria-pressed="true"] {
+  background: var(--current);
+  color: var(--text);
+  font-weight: 600;
+}
+@media (max-width: 599.98px) {
+  .grouping .filter {
+    height: 44px;
+  }
+}
