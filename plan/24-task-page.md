@@ -1,6 +1,6 @@
 # 24. One task's page: the answer in the middle, the history as a map
 
-Status: proposed on 2026-12-10, waiting for the owner's approval. It is web only and needs no server change. The terminal UI keeps its task screen for now.
+Status: approved by the owner on 2026-12-10 with the recommended choices (§7). It is web only and needs no server change. The terminal UI keeps its task screen for now.
 
 The owner (2026-12-09): one task's page (`TaskDetailPage.tsx`) is too texty and has no coherence. You can't tell what is going on at a glance. "What happened" should become a small minimap at the top right, with the main output in the centre.
 
@@ -74,7 +74,7 @@ Nothing here calls the server more than today.
 - `web/e2e/tasks.spec.ts`: pictures of a task waiting, running and done, in both themes, at desktop and phone widths (with the history open).
 - `DESIGN.md` and `PRODUCT.md` hold: quiet, tokens only, amber only for the asks, 44 px targets on a phone.
 
-## 7. Open choices (with the recommendation)
+## 7. Choices (the owner took the recommendation on both, 2026-12-10)
 
 1. **Where the map sits from 1100 to 1620 px:** in the rail (recommended), or as the History row up to 1620 px.
 2. **What the card holds:** the asks and the reply box (recommended), or the asks only, with the reply box staying at the end of the page.
