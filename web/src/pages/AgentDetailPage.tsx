@@ -60,6 +60,9 @@ import { agentMemoryBase } from "../lib/memoryScope";
  * Every other control of the old page (assigned tasks, direct reports, connectors) is under
  * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
  */
+/** Runs drawn at the top of the page; the rest are on Runs, filtered to this agent. */
+const RUNS_SHOWN = 5;
+
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
@@ -414,6 +417,67 @@ export function AgentDetailPage() {
             </ul>
           ) : null}
 
+          {/* What it did comes first: the owner opens an agent to see its work. */}
+          <section aria-labelledby="agent-runs-title">
+            <h2 className="label" id="agent-runs-title">
+              Recent runs
+            </h2>
+            {runsQuery.isLoading ? (
+              <p className="home-note">Loading its runs.</p>
+            ) : runs.length === 0 ? (
+              <p className="home-note">{agent.name} has not run yet.</p>
+            ) : (
+              <ul className="task-list agent-runs" aria-label="Recent runs">
+                {runs.slice(0, RUNS_SHOWN).map((run) => {
+                  const task = run.task_id ? tasksById.get(run.task_id) : null;
+                  const stateOf = runStateWords(run, now, seenMark);
+                  const cost = formatCostE7(run.cost_e7) ?? (run.estimated_cost_e7 ? `${formatCostE7(run.estimated_cost_e7)} (estimate)` : null);
+                  const title = task
+                    ? task.title
+                    : run.task_id
+                      ? `Task ${run.task_id.slice(0, 8)}`
+                      : "A general wake-up";
+                  return (
+                    <li key={run.id}>
+                      <Link to={`/runs/${run.id}`} className="task-row">
+                        <span className="task-main">
+                          <span className="task-title">{title}</span>
+                          <span className="task-sub">
+                            {[task ? `Task ${task.number}` : null, runDurationWords(run, now) || null]
+                              .filter(Boolean)
+                              .join(". ")}
+                          </span>
+                        </span>
+                        <span className="task-state" data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}>
+                          {stateOf.alert ? (
+                            <AlertTriangle className="alert-icon" aria-hidden="true" />
+                          ) : (
+                            <span
+                              className="dot"
+                              data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
+                              aria-hidden="true"
+                            />
+                          )}
+                          {stateOf.text}
+                        </span>
+                        <span className="task-cost" aria-hidden={cost ? undefined : true}>
+                          {cost ?? ""}
+                        </span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {runs.length > RUNS_SHOWN ? (
+              <p className="home-note">
+                <Link to={`/runs?agent=${agent.id}`} className="inline-link">
+                  All its runs
+                </Link>
+              </p>
+            ) : null}
+          </section>
+
           <AgentLines
             agent={agent}
             agents={agents}
@@ -470,59 +534,6 @@ export function AgentDetailPage() {
               />
             </section>
           ) : null}
-
-          <section aria-labelledby="agent-runs-title">
-            <h2 className="label" id="agent-runs-title">
-              Recent runs
-            </h2>
-            {runsQuery.isLoading ? (
-              <p className="home-note">Loading its runs.</p>
-            ) : runs.length === 0 ? (
-              <p className="home-note">{agent.name} has not run yet.</p>
-            ) : (
-              <ul className="task-list agent-runs" aria-label="Recent runs">
-                {runs.map((run) => {
-                  const task = run.task_id ? tasksById.get(run.task_id) : null;
-                  const stateOf = runStateWords(run, now, seenMark);
-                  const cost = formatCostE7(run.cost_e7) ?? (run.estimated_cost_e7 ? `${formatCostE7(run.estimated_cost_e7)} (estimate)` : null);
-                  const title = task
-                    ? task.title
-                    : run.task_id
-                      ? `Task ${run.task_id.slice(0, 8)}`
-                      : "A general wake-up";
-                  return (
-                    <li key={run.id}>
-                      <Link to={`/runs/${run.id}`} className="task-row">
-                        <span className="task-main">
-                          <span className="task-title">{title}</span>
-                          <span className="task-sub">
-                            {[task ? `Task ${task.number}` : null, runDurationWords(run, now) || null]
-                              .filter(Boolean)
-                              .join(". ")}
-                          </span>
-                        </span>
-                        <span className="task-state" data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}>
-                          {stateOf.alert ? (
-                            <AlertTriangle className="alert-icon" aria-hidden="true" />
-                          ) : (
-                            <span
-                              className="dot"
-                              data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
-                              aria-hidden="true"
-                            />
-                          )}
-                          {stateOf.text}
-                        </span>
-                        <span className="task-cost" aria-hidden={cost ? undefined : true}>
-                          {cost ?? ""}
-                        </span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
 
           <details className="task-details">
             <summary>Details</summary>

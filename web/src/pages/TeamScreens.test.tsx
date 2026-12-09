@@ -76,6 +76,24 @@ describe("Team", () => {
 });
 
 describe("One agent", () => {
+  it("puts its runs first, above its settings, the newest five with a link to the rest", async () => {
+    const many = Array.from({ length: 7 }, (_, i) => ({ ...RUNNING, id: `run-${i}` }));
+    await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.get": () => ({ agent: ADA }),
+        "runs.list": () => ({ runs: many }),
+      },
+    });
+    const list = await screen.findByRole("list", { name: "Recent runs" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+    expect(main().getByRole("link", { name: "All its runs" })).toHaveAttribute("href", "/runs?agent=agent-1");
+    const name = main().getByRole("button", { name: /^Name/ });
+    expect(list.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("running: says what it does, its recent run, and keeps Run now and Pause; there is no Edit", async () => {
     await renderInShell({
       entry: "/agents/agent-1",
