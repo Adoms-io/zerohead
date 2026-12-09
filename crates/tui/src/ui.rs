@@ -961,6 +961,8 @@ fn push_need_card(
                     hire.title,
                     crate::team::adapter_label(hire.adapter)
                 )
+            } else if let Some(gone) = &approval.delete {
+                format!("Wants {}, {}, deleted for good. ", gone.name, gone.title)
             } else if let Some(task) = approval
                 .task_id
                 .as_ref()
@@ -2455,6 +2457,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 1_000,
             updated_at: 1_000,
         };

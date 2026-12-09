@@ -1,4 +1,4 @@
-import type { Approval, ApprovalDecision, HireRequest } from "../api/types";
+import type { Approval, ApprovalDecision, DeleteRequest, HireRequest } from "../api/types";
 import { ADAPTER_LABELS } from "./format";
 
 /** The kind of an approval an agent raised with `hire_agent` (`plan/21`). */
@@ -25,6 +25,11 @@ export function hireSummary(hire: HireRequest): string {
   return `Wants to hire ${hire.name}, ${hire.title}, on ${ADAPTER_LABELS[hire.adapter] ?? hire.adapter}.`;
 }
 
+/** One line for a list: "Wants Tim, Toolsmith, deleted for good." (`plan/23`) */
+export function deleteSummary(request: DeleteRequest): string {
+  return `Wants ${request.name}, ${request.title}, deleted for good.`;
+}
+
 /**
  * What the owner is told once a decision is saved. Approving a hire can come back rejected,
  * with the computer's words why (`Not hired: …`): that is said as it is, and that nothing was made.
@@ -42,6 +47,11 @@ export function decidedWords(
     }
     const why = saved.reason?.trim() || "Not hired.";
     return `${why} Nothing was made. ${again}`;
+  }
+  if (saved.delete && choice === "approved") {
+    if (saved.status === "approved") return `Approved. ${saved.delete.name} is deleted for good. ${again}`;
+    const why = saved.reason?.trim() || "Not deleted.";
+    return `${why} Nothing was deleted. ${again}`;
   }
   return `${choice === "approved" ? "Approved" : "Rejected"}. ${again}`;
 }

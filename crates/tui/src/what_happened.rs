@@ -217,6 +217,7 @@ pub(crate) enum Kind {
     ApprovalRun,
     SetMyInstructions,
     HireAgent,
+    DeleteAgent,
     Connector,
     Mcp,
 }
@@ -243,6 +244,7 @@ fn zerohead_kind(name: &str) -> Option<Kind> {
         "approval_run" => Kind::ApprovalRun,
         "set_my_instructions" => Kind::SetMyInstructions,
         "hire_agent" => Kind::HireAgent,
+        "delete_agent" => Kind::DeleteAgent,
         _ => return None,
     })
 }
@@ -1023,6 +1025,10 @@ fn say(action: &Action, tense: Tense, context: &SayContext<'_>) -> Vec<Part> {
         }
         Kind::HireAgent => vec![text(format!(
             "{} you to hire an agent",
+            verb("Asked", "Asking")
+        ))],
+        Kind::DeleteAgent => vec![text(format!(
+            "{} you to delete an agent",
             verb("Asked", "Asking")
         ))],
         Kind::Connector => vec![text(format!(

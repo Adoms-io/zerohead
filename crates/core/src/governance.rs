@@ -15,6 +15,19 @@ pub const MAX_PENDING_APPROVALS: i64 = 5;
 /// The kind of an approval raised by the tool `hire_agent`. Only that tool raises it.
 pub const HIRE_AGENT_KIND: &str = "hire_agent";
 
+/// The kind of an approval raised by the tool `delete_agent` (`plan/23`). Only that tool raises
+/// it.
+pub const DELETE_AGENT_KIND: &str = "delete_agent";
+
+/// The agent an approval of kind `delete_agent` asks to delete for good, as it was when asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteRequest {
+    pub agent_id: AgentId,
+    pub name: String,
+    pub title: String,
+}
+
 /// The agent an approval of kind `hire_agent` asks to hire. Nothing is created until the owner
 /// approves it; then the agent is made paused, reporting to the agent that asked, with an
 /// introduction that waits for the owner to resume it.
@@ -255,6 +268,10 @@ pub struct Approval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub hire: Option<HireRequest>,
+    /// Set for an approval of kind `delete_agent`: the agent it asks to delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delete: Option<Box<DeleteRequest>>,
     pub created_at: i64,
     pub updated_at: i64,
 }

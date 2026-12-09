@@ -738,45 +738,25 @@ fn teams_list(state: &AppState, p: TeamsListParams) -> Outcome<TeamsListResult> 
 }
 
 fn teams_create(state: &AppState, p: TeamsCreateParams) -> Outcome<TeamResult> {
-    let db = state.store.company(&p.company_id)?;
-    let team = db.create_team(&p.name, &p.place.unwrap_or_default())?;
-    state
+    let team = state
         .engine
-        .publish(&p.company_id, Event::TeamUpdated { team: team.clone() });
+        .create_team(&p.company_id, None, &p.name, p.place.as_ref())?;
     Ok(TeamResult { team })
 }
 
 fn teams_update(state: &AppState, p: TeamsUpdateParams) -> Outcome<TeamResult> {
-    let db = state.store.company(&p.company_id)?;
-    let changed = db.update_team(&p.team_id, p.name.as_deref(), p.place.as_ref())?;
-    let team = changed.team.clone().expect("an updated team");
-    state.engine.announce_teams(&p.company_id, changed);
+    let team = state.engine.update_team(
+        &p.company_id,
+        None,
+        &p.team_id,
+        p.name.as_deref(),
+        p.place.as_ref(),
+    )?;
     Ok(TeamResult { team })
 }
 
 fn teams_delete(state: &AppState, p: TeamParams) -> Outcome<Empty> {
-    let db = state.store.company(&p.company_id)?;
-    // Its budget goes with it: said to every device too (API level 23).
-    let budget = db
-        .list_budgets()?
-        .into_iter()
-        .find(|b| b.team_id.as_ref() == Some(&p.team_id));
-    let changed = db.delete_team(&p.team_id)?;
-    if let Some(budget) = budget {
-        state.engine.publish(
-            &p.company_id,
-            Event::BudgetDeleted {
-                budget_id: budget.id,
-            },
-        );
-    }
-    state.engine.publish(
-        &p.company_id,
-        Event::TeamDeleted {
-            team_id: p.team_id.clone(),
-        },
-    );
-    state.engine.announce_teams(&p.company_id, changed);
+    state.engine.delete_team(&p.company_id, None, &p.team_id)?;
     Ok(Empty {})
 }
 

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
-    TaskStatus, TeamId, enum_str, parse_enum,
+    TaskStatus, TeamId, TeamPlace, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 15] = [
+const TOOLS: [Tool; 21] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -259,9 +259,9 @@ const TOOLS: [Tool; 15] = [
     },
     Tool {
         name: "move_to_team",
-        description: "Move an agent between the teams that sit under you, or leave team_id out \
-                      to take it out of them (it then still reports to you). Only agents in \
-                      those teams, only into those teams, and never yourself. It wakes nobody.",
+        description: "Move an agent below you (at any depth) into a team below you, or leave \
+                      team_id out to take it out of its team (it keeps the manager it had). \
+                      Never yourself. It wakes nobody.",
         properties: r#"{"agent_id": {"type": "string"}, "team_id": {"type": "string"}}"#,
         required: &["agent_id"],
     },
@@ -272,6 +272,54 @@ const TOOLS: [Tool; 15] = [
                       never to yourself. The agent you pick is woken once.",
         properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}}"#,
         required: &["task_id", "agent_id"],
+    },
+    Tool {
+        name: "team_create",
+        description: "Make a team under you (the default), under an agent below you \
+                      (parent_agent_id), or inside a team below you (parent_team_id). Never at \
+                      the top. It wakes nobody.",
+        properties: r#"{"name": {"type": "string"}, "parent_agent_id": {"type": "string"}, "parent_team_id": {"type": "string"}}"#,
+        required: &["name"],
+    },
+    Tool {
+        name: "team_update",
+        description: "Rename a team below you, or move it under you, under an agent below you \
+                      (parent_agent_id) or inside another team below you (parent_team_id). Its \
+                      people then report to the agent above its new place. It wakes nobody.",
+        properties: r#"{"team_id": {"type": "string"}, "name": {"type": "string"}, "parent_agent_id": {"type": "string"}, "parent_team_id": {"type": "string"}}"#,
+        required: &["team_id"],
+    },
+    Tool {
+        name: "team_delete",
+        description: "Delete a team below you. Its people leave it and keep their manager, and \
+                      the teams inside it move to its place. Its budget goes with it. It wakes \
+                      nobody.",
+        properties: r#"{"team_id": {"type": "string"}}"#,
+        required: &["team_id"],
+    },
+    Tool {
+        name: "agent_archive",
+        description: "Archive an agent below you, with your reason. It stops, its open tasks \
+                      are unassigned, the agents below it move up to its manager and its \
+                      routines pause. It can be restored. Never yourself; refused while it is \
+                      working.",
+        properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
+        required: &["agent_id", "reason"],
+    },
+    Tool {
+        name: "agent_restore",
+        description: "Restore an archived agent that reported to you or to an agent below you. \
+                      It comes back paused and runs only when the owner resumes it.",
+        properties: r#"{"agent_id": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "delete_agent",
+        description: "Ask the owner to delete an agent below you for good (archived or not), \
+                      with your reason. Nothing changes until the owner approves. You do not \
+                      need to stop: you are run again when the owner decides.",
+        properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
+        required: &["agent_id", "reason"],
     },
 ];
 
@@ -328,6 +376,12 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
         "move_to_team" => parse(arguments).and_then(|args| caller.move_to_team(args)),
         "task_assign" => parse(arguments).and_then(|args| caller.task_assign(args)),
+        "team_create" => parse(arguments).and_then(|args| caller.team_create(args)),
+        "team_update" => parse(arguments).and_then(|args| caller.team_update(args)),
+        "team_delete" => parse(arguments).and_then(|args| caller.team_delete(args)),
+        "agent_archive" => parse(arguments).and_then(|args| caller.agent_archive(args)),
+        "agent_restore" => parse(arguments).and_then(|args| caller.agent_restore(args)),
+        "delete_agent" => parse(arguments).and_then(|args| caller.delete_agent(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -354,6 +408,12 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "hire_agent"
                 | "move_to_team"
                 | "task_assign"
+                | "team_create"
+                | "team_update"
+                | "team_delete"
+                | "agent_archive"
+                | "agent_restore"
+                | "delete_agent"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -461,6 +521,45 @@ struct TaskAssignArgs {
 struct MoveToTeamArgs {
     agent_id: AgentId,
     team_id: Option<TeamId>,
+}
+
+#[derive(Deserialize)]
+struct TeamCreateArgs {
+    name: String,
+    parent_agent_id: Option<AgentId>,
+    parent_team_id: Option<TeamId>,
+}
+
+#[derive(Deserialize)]
+struct TeamUpdateArgs {
+    team_id: TeamId,
+    name: Option<String>,
+    parent_agent_id: Option<AgentId>,
+    parent_team_id: Option<TeamId>,
+}
+
+#[derive(Deserialize)]
+struct TeamArgs {
+    team_id: TeamId,
+}
+
+#[derive(Deserialize)]
+struct AgentReasonArgs {
+    agent_id: AgentId,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct AgentArgs {
+    agent_id: AgentId,
+}
+
+/// The place a tool names, when it names one. Both is the store's refusal.
+fn place_of(agent: Option<AgentId>, team: Option<TeamId>) -> Option<TeamPlace> {
+    (agent.is_some() || team.is_some()).then_some(TeamPlace {
+        agent_id: agent,
+        team_id: team,
+    })
 }
 
 #[derive(Deserialize)]
@@ -576,18 +675,153 @@ impl Caller<'_> {
                 args.team_id.as_ref(),
             )
             .map_err(|error| error.to_string())?;
-        let moved = changed.agents[0].name.clone();
+        let moved = changed.agents[0].clone();
+        let boss = self.name_for_caller(moved.reports_to.as_ref());
         let answer = match &args.team_id {
             Some(team) => {
                 let team = self.db.get_team(team).map_err(|error| error.to_string())?;
-                format!("{moved} is now in {}, and reports to you.", team.name)
+                format!(
+                    "{} is now in {}, and reports to {boss}.",
+                    moved.name, team.name
+                )
             }
-            None => format!("{moved} is in no team now, and still reports to you."),
+            None => format!(
+                "{} is in no team now, and still reports to {boss}.",
+                moved.name
+            ),
         };
         self.state
             .engine
             .announce_teams(&self.context.company_id, changed);
         Ok(answer)
+    }
+
+    /// "you" for the caller, an agent's name, or "the owner".
+    fn name_for_caller(&self, agent: Option<&AgentId>) -> String {
+        match agent {
+            None => "the owner".to_owned(),
+            Some(id) if id == &self.context.agent_id => "you".to_owned(),
+            Some(id) => self
+                .db
+                .get_agent(id)
+                .map_or_else(|_| id.to_string(), |a| a.name),
+        }
+    }
+
+    /// Where a team sits, in words: "under you", "under Tim", "inside Lab".
+    fn place_words(&self, team: &zerohead_core::Team) -> String {
+        match (&team.parent_agent_id, &team.parent_team_id) {
+            (_, Some(parent)) => format!(
+                "inside {}",
+                self.db
+                    .get_team(parent)
+                    .map_or_else(|_| parent.to_string(), |t| t.name)
+            ),
+            (agent, None) => format!("under {}", self.name_for_caller(agent.as_ref())),
+        }
+    }
+
+    fn team_create(&self, args: TeamCreateArgs) -> ToolOutcome {
+        let place = place_of(args.parent_agent_id, args.parent_team_id);
+        let team = self
+            .state
+            .engine
+            .create_team(
+                &self.context.company_id,
+                Some(&self.context.agent_id),
+                &args.name,
+                place.as_ref(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Made {}, {}. Team ID: {}",
+            team.name,
+            self.place_words(&team),
+            team.id
+        ))
+    }
+
+    fn team_update(&self, args: TeamUpdateArgs) -> ToolOutcome {
+        let place = place_of(args.parent_agent_id, args.parent_team_id);
+        let team = self
+            .state
+            .engine
+            .update_team(
+                &self.context.company_id,
+                Some(&self.context.agent_id),
+                &args.team_id,
+                args.name.as_deref(),
+                place.as_ref(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(match place {
+            Some(_) => format!("{} is {} now.", team.name, self.place_words(&team)),
+            None => format!("The team is called {} now.", team.name),
+        })
+    }
+
+    fn team_delete(&self, args: TeamArgs) -> ToolOutcome {
+        let team = self
+            .state
+            .engine
+            .delete_team(
+                &self.context.company_id,
+                Some(&self.context.agent_id),
+                &args.team_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Deleted {}.", team.name))
+    }
+
+    fn agent_archive(&self, args: AgentReasonArgs) -> ToolOutcome {
+        let agent = self
+            .state
+            .engine
+            .archive_agent_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &args.agent_id,
+                &args.reason,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Archived {}. Its open tasks are unassigned and the agents below it moved up. \
+             agent_restore brings it back.",
+            agent.name
+        ))
+    }
+
+    fn agent_restore(&self, args: AgentArgs) -> ToolOutcome {
+        let agent = self
+            .state
+            .engine
+            .restore_agent_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &args.agent_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Restored {}, paused. It runs only when the owner resumes it.",
+            agent.name
+        ))
+    }
+
+    fn delete_agent(&self, args: AgentReasonArgs) -> ToolOutcome {
+        let approval = self
+            .state
+            .engine
+            .request_delete(
+                &self.context.company_id,
+                zerohead_engine::DeleteAsk {
+                    agent_id: self.context.agent_id.clone(),
+                    run_id: self.context.run_id.clone(),
+                    target: args.agent_id,
+                    reason: args.reason,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(zerohead_engine::Engine::delete_wait_message(&approval))
     }
 
     /// The caller and every agent below it in the tree.
@@ -1125,6 +1359,12 @@ mod tests {
                 "hire_agent",
                 "move_to_team",
                 "task_assign",
+                "team_create",
+                "team_update",
+                "team_delete",
+                "agent_archive",
+                "agent_restore",
+                "delete_agent",
             ]
         );
         for tool in &tools {

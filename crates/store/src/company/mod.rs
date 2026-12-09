@@ -26,7 +26,7 @@ use zerohead_core::{
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
-pub use approvals::{ApprovalRequest, ExternalRequest, HireDecision, HireLimits};
+pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision, HireLimits};
 pub use archive::{Archived, Deleted};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0017_team_budgets.sql"),
     include_str!("../../migrations/company/0018_team_tasks.sql"),
     include_str!("../../migrations/company/0019_runs_task_index.sql"),
+    include_str!("../../migrations/company/0020_delete_requests.sql"),
 ];
 
 pub struct CompanyDb {

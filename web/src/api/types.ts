@@ -204,6 +204,7 @@ export type { HarnessResult } from "./generated/HarnessResult";
 export type { HarnessWaiting } from "./generated/HarnessWaiting";
 export type { HarnessWaitingResult } from "./generated/HarnessWaitingResult";
 export type { HireRequest } from "./generated/HireRequest";
+export type { DeleteRequest } from "./generated/DeleteRequest";
 export type { HarnessState } from "./generated/HarnessState";
 export type { HarnessesResult } from "./generated/HarnessesResult";
 export type { InstallState } from "./generated/InstallState";

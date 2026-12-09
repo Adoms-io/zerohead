@@ -324,28 +324,26 @@ async fn the_agent_above_moves_its_people_with_move_to_team_and_wakes_nobody() {
     let event = client.event_named("agent.updated").await;
     assert_eq!(event["data"]["agent"]["team_id"], backend["id"]);
 
-    // Never itself, never someone in another agent's team, never into another's team.
+    // Never itself. Tim is in Fay's Tools, two layers down, so Cora reaches him and Tools too
+    // (`plan/23`); Tim then reports to Cora, and back in Tools to Fay.
     let refused = mcp_call(&url, &token, json!({"agent_id": cora["id"]})).await;
     assert_eq!(refused, Err("You cannot move yourself.".into()));
-    let refused = mcp_call(
+    let said = mcp_call(
         &url,
         &token,
         json!({"agent_id": tim["id"], "team_id": backend["id"]}),
     )
     .await
-    .unwrap_err();
-    assert!(
-        refused.starts_with("Tim is not in a team under you."),
-        "{refused}"
-    );
-    let refused = mcp_call(
+    .unwrap();
+    assert_eq!(said, "Tim is now in Backend, and reports to you.");
+    let said = mcp_call(
         &url,
         &token,
-        json!({"agent_id": fay["id"], "team_id": tools["id"]}),
+        json!({"agent_id": tim["id"], "team_id": tools["id"]}),
     )
     .await
-    .unwrap_err();
-    assert!(refused.contains("is not a team under you."), "{refused}");
+    .unwrap();
+    assert_eq!(said, "Tim is now in Tools, and reports to Fay.");
 
     // Out of the team: still reports to Cora.
     let said = mcp_call(&url, &token, json!({"agent_id": fay["id"]}))
@@ -366,15 +364,15 @@ async fn the_agent_above_moves_its_people_with_move_to_team_and_wakes_nobody() {
         .collect();
     assert_eq!(
         moves.len(),
-        2 + 2,
-        "two by the owner, two by Cora: {moves:?}"
+        2 + 4,
+        "two by the owner, four by Cora: {moves:?}"
     );
     assert!(
         moves
             .iter()
             .filter(|a| a["actor"] == format!("agent:{}", cora["id"].as_str().unwrap()))
             .count()
-            == 2
+            == 4
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     for who in [&fay, &tim] {

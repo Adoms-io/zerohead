@@ -993,24 +993,29 @@ fn asked_about_team_task(
     Ok(db.agent_above_team(team)?.as_ref() == Some(agent))
 }
 
-/// The teams `agent` is the agent above of, with their members, for its prompt.
+/// The teams below `agent` (`plan/23`), with where each sits and its members, for its prompt.
 fn team_briefs(
     db: &zerohead_store::CompanyDb,
     agent: &zerohead_core::AgentId,
 ) -> zerohead_store::Result<Vec<prompt::TeamBrief>> {
-    let led = db.teams_led_by(agent)?;
-    if led.is_empty() {
+    let below = db.teams_below(agent)?;
+    if below.is_empty() {
         return Ok(Vec::new());
     }
     let agents = db.list_agents()?;
-    Ok(led
+    let name_of =
+        |id: &zerohead_core::AgentId| agents.iter().find(|a| &a.id == id).map(|a| a.name.clone());
+    Ok(below
         .iter()
         .map(|team| prompt::TeamBrief {
-            inside: team
-                .parent_team_id
-                .as_ref()
-                .and_then(|p| led.iter().find(|t| &t.id == p))
-                .map(|t| t.name.clone()),
+            inside: match (&team.parent_team_id, &team.parent_agent_id) {
+                (Some(parent), _) => below
+                    .iter()
+                    .find(|t| &t.id == parent)
+                    .map(|t| format!("inside {}", t.name)),
+                (None, Some(boss)) if boss != agent => name_of(boss).map(|n| format!("under {n}")),
+                _ => None,
+            },
             members: agents
                 .iter()
                 .filter(|a| a.team_id.as_ref() == Some(&team.id))

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, HireRequest } from "../api/types";
-import { decidedWords, hireFacts, hireSummary, ownInstructionsChoice, ownInstructionsWords } from "./hiring";
+import { decidedWords, deleteSummary, hireFacts, hireSummary, ownInstructionsChoice, ownInstructionsWords } from "./hiring";
 
 const hire: HireRequest = {
   name: "Bo",
@@ -62,6 +62,19 @@ describe("a hire in words", () => {
     expect(decidedWords("approved", approval({ status: "approved", hire: undefined }), "Ada", false)).toBe(
       "Approved. Ada will run again once.",
     );
+    const tim = { agent_id: "tim", name: "Tim", title: "Toolsmith" };
+    expect(deleteSummary(tim)).toBe("Wants Tim, Toolsmith, deleted for good.");
+    expect(decidedWords("approved", approval({ status: "approved", hire: undefined, delete: tim }), "Ada", false)).toBe(
+      "Approved. Tim is deleted for good. Ada will run again once.",
+    );
+    expect(
+      decidedWords(
+        "approved",
+        approval({ status: "rejected", hire: undefined, delete: tim, reason: "Not deleted: Tim is no longer below Ada." }),
+        "Ada",
+        false,
+      ),
+    ).toBe("Not deleted: Tim is no longer below Ada. Nothing was deleted. Ada will run again once.");
   });
 });
 

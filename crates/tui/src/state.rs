@@ -4437,6 +4437,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 2_000,
             updated_at: 2_000,
         }

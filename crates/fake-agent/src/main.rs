@@ -27,6 +27,9 @@
 //!   `ZEROHEAD_FAKE_HIRE_ADAPTER` (default `claude_code`), with fixed instructions and reason,
 //!   then end with the tool's answer as its result. When the prompt carries the owner's
 //!   decision on a request (`a request you made`) it asks for nothing and ends.
+//! - `move_team`: call `move_to_team` once with `agent_id` from `ZEROHEAD_FAKE_MOVE_AGENT` and
+//!   `team_id` from `ZEROHEAD_FAKE_MOVE_TEAM` (left out when empty), then end with the tool's
+//!   answer as its result (a refusal fails the run).
 //! - `use_connector`: through the run's MCP server, list the tools, call one connector tool (the
 //!   first whose name starts with `x_`, or the one named by `ZEROHEAD_FAKE_CONNECTOR_TOOL`) with
 //!   fixed arguments (`{"text": "hello from the fake agent"}`, or the JSON in
@@ -163,6 +166,7 @@ fn main() -> ExitCode {
         "spend" => spend(format),
         "ask_approval" => ask_approval(format, &args, &prompt),
         "hire" => hire(format, &args, &prompt),
+        "move_team" => move_team(format, &args),
         "use_connector" => use_connector(format, &args, &prompt),
         "use_cli" => use_cli(&prompt),
         "busy_log" => busy_log(),
@@ -770,6 +774,62 @@ fn try_hire(format: Format, args: &[String]) -> Result<String, String> {
             "reason": "Nobody tests our changes before they ship.",
         }),
     )
+}
+
+fn move_team(format: Format, args: &[String]) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+        Format::Cursor => cursor_init(),
+        Format::Opencode | Format::Pi | Format::Plain => {}
+    }
+    let outcome = try_move_team(format, args);
+    let (failed, text) = match &outcome {
+        Ok(text) => (false, text.as_str()),
+        Err(text) => (true, text.as_str()),
+    };
+    match format {
+        Format::Claude => result(failed, text),
+        Format::Codex if failed => emit(json!({"type": "error", "message": text})),
+        Format::Codex => {
+            agent_message(text);
+            turn_completed();
+        }
+        Format::Cursor => cursor_result(failed, text),
+        Format::Opencode | Format::Pi | Format::Plain => {}
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn try_move_team(format: Format, args: &[String]) -> Result<String, String> {
+    let mcp = mcp_from(format, args)?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    let mut arguments =
+        json!({"agent_id": std::env::var("ZEROHEAD_FAKE_MOVE_AGENT").unwrap_or_default()});
+    if let Ok(team) = std::env::var("ZEROHEAD_FAKE_MOVE_TEAM")
+        && !team.trim().is_empty()
+    {
+        arguments["team_id"] = json!(team);
+    }
+    mcp.tool_text(format, "move_to_team", arguments)
 }
 
 /// What a connector call says when it waits for the owner. Matches zerohead's own wording.

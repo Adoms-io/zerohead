@@ -4,10 +4,13 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zerohead_core::{
     ActivityId, Actor, Agent, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
-    EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HIRE_AGENT_KIND, HireRequest, MAX_PENDING_APPROVALS,
-    RunId, Task, TaskId, WakeReason, enum_str, now_ms, parse_enum,
+    DELETE_AGENT_KIND, DeleteRequest, EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HIRE_AGENT_KIND,
+    HireRequest, MAX_PENDING_APPROVALS, RunId, Task, TaskId, WakeReason, enum_str, now_ms,
+    parse_enum,
 };
 
+use super::archive::{Archived, Deleted, archive_in, delete_in, name_or_id};
+use super::teams::reach;
 use super::{CompanyDb, NewAgent};
 use crate::db::{bad_value, get_opt_id};
 use crate::{Result, StoreError};
@@ -59,6 +62,52 @@ pub struct HireDecision<'a> {
     pub max_live_agents: i64,
     pub intro_title: &'a str,
     pub intro_description: &'a str,
+}
+
+/// What deciding an approval did besides the decision.
+pub struct Decided {
+    pub approval: Approval,
+    /// A hire approved: the agent made and its introduction task.
+    pub hired: Option<(Agent, Task)>,
+    /// A delete approved (`plan/23`): what archiving did, when the agent was not archived yet,
+    /// and what deleting did.
+    pub deleted: Option<(Option<Archived>, Deleted)>,
+}
+
+/// Why `asker` may no longer have `target` deleted, in words, or `None` when it may: the agent
+/// still exists, and the asker is live and still above it.
+fn delete_refusal(
+    tx: &rusqlite::Transaction<'_>,
+    asker: &AgentId,
+    target: &AgentId,
+) -> Result<Option<String>> {
+    let agent = tx
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [target.as_str()],
+            super::agent_from_row,
+        )
+        .optional()?;
+    let Some(agent) = agent.filter(|a| a.deleted_at.is_none()) else {
+        return Ok(Some("That agent was already deleted.".into()));
+    };
+    let reach = match reach(tx, asker) {
+        Ok(reach) => reach,
+        Err(StoreError::NotFound(_)) => {
+            return Ok(Some("The agent that asked no longer exists.".into()));
+        }
+        Err(StoreError::Conflict(_)) => {
+            return Ok(Some(format!("{} is archived now.", name_or_id(tx, asker))));
+        }
+        Err(error) => return Err(error),
+    };
+    if !reach.covers(&agent) {
+        return Ok(Some(format!(
+            "{} is no longer below {}.",
+            agent.name, reach.caller.name
+        )));
+    }
+    Ok(None)
 }
 
 /// Why `agent` may not hire, in words, or `None` when it may. An agent that works on its own
@@ -123,6 +172,21 @@ impl CompanyDb {
         Ok(self.insert_approval(request, None, Some((hire, limits)))?.0)
     }
 
+    /// Records an approval of kind `delete_agent` (`plan/23`) for `target`, in one transaction:
+    /// the target is the asker's (below it, or archived with a kept manager the asker reaches),
+    /// it is not the asker, it has no delete request waiting already, and the asker has fewer
+    /// than `max_pending` waiting. A refusal says what the asker can reach and records nothing.
+    pub fn request_delete(
+        &self,
+        request: &ApprovalRequest,
+        target: &AgentId,
+        max_pending: i64,
+    ) -> Result<Approval> {
+        Ok(self
+            .insert_approval_with(request, None, None, Some((target, max_pending)))?
+            .0)
+    }
+
     /// Like [`CompanyDb::request_approval`], for an outside call. When this agent already has a
     /// pending approval for the same connector, tool and arguments, that one is returned
     /// (with `false`) and nothing is added, so asking twice neither fills the five places nor
@@ -140,6 +204,16 @@ impl CompanyDb {
         request: &ApprovalRequest,
         external: Option<&ExternalRequest>,
         hire: Option<(&HireRequest, &HireLimits)>,
+    ) -> Result<(Approval, bool)> {
+        self.insert_approval_with(request, external, hire, None)
+    }
+
+    fn insert_approval_with(
+        &self,
+        request: &ApprovalRequest,
+        external: Option<&ExternalRequest>,
+        hire: Option<(&HireRequest, &HireLimits)>,
+        delete: Option<(&AgentId, i64)>,
     ) -> Result<(Approval, bool)> {
         let now = now_ms();
         let id = ApprovalId::new();
@@ -202,6 +276,63 @@ impl CompanyDb {
                 )));
             }
         }
+        let mut delete_json = None;
+        if let Some((target, max_pending)) = delete {
+            if target == &request.agent_id {
+                return Err(StoreError::Invalid(
+                    "You cannot ask to delete yourself.".into(),
+                ));
+            }
+            let reach = reach(&tx, &request.agent_id)?;
+            let agent = tx
+                .query_row(
+                    "SELECT * FROM agents WHERE id = ?1",
+                    [target.as_str()],
+                    super::agent_from_row,
+                )
+                .optional()?
+                .filter(|a| reach.covers(a));
+            let Some(agent) = agent else {
+                return Err(StoreError::Invalid(format!(
+                    "{} is not below you. {}",
+                    name_or_id(&tx, target),
+                    reach.agent_words()
+                )));
+            };
+            let waiting: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM approvals
+                 WHERE kind = ?1 AND status = 'pending'
+                   AND json_extract(delete_agent, '$.agent_id') = ?2",
+                params![DELETE_AGENT_KIND, target.as_str()],
+                |row| row.get(0),
+            )?;
+            if waiting > 0 {
+                return Err(StoreError::Conflict(format!(
+                    "A request to delete {} already waits for the owner.",
+                    agent.name
+                )));
+            }
+            let mine: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM approvals
+                 WHERE kind = ?1 AND agent_id = ?2 AND status = 'pending'",
+                params![DELETE_AGENT_KIND, request.agent_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if mine >= max_pending {
+                return Err(StoreError::Conflict(format!(
+                    "You already have {mine} requests to delete an agent waiting for the owner. \
+                     Wait for the owner to decide them."
+                )));
+            }
+            delete_json = Some(
+                serde_json::to_string(&DeleteRequest {
+                    agent_id: agent.id,
+                    name: agent.name,
+                    title: agent.title,
+                })
+                .map_err(|error| StoreError::Conflict(error.to_string()))?,
+            );
+        }
         let pending: i64 = tx.query_row(
             "SELECT COUNT(*) FROM approvals WHERE agent_id = ?1 AND status = 'pending'",
             [request.agent_id.as_str()],
@@ -236,8 +367,9 @@ impl CompanyDb {
         tx.execute(
             "INSERT INTO approvals (id, kind, title, details, agent_id, run_id, task_id,
                  blocked_task, status, created_at, updated_at, external, external_connector_id,
-                 external_tool, external_digest, hire)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 external_tool, external_digest, hire, delete_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15)",
             params![
                 id.as_str(),
                 request.kind,
@@ -253,6 +385,7 @@ impl CompanyDb {
                 external.map(|external| external.tool.as_str()),
                 external.map(|external| external.arguments_digest.as_str()),
                 hire_json,
+                delete_json,
             ],
         )?;
         let (entity_type, entity_id) = match &request.task_id {
@@ -276,6 +409,8 @@ impl CompanyDb {
                 now,
                 if hire.is_some() {
                     "tool.hire_agent"
+                } else if delete.is_some() {
+                    "tool.delete_agent"
                 } else {
                     "tool.approval_request"
                 },
@@ -407,7 +542,7 @@ impl CompanyDb {
         reason: Option<&str>,
         decided_by: &str,
         hire: Option<&HireDecision<'_>>,
-    ) -> Result<(Approval, Option<(Agent, Task)>)> {
+    ) -> Result<Decided> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -496,6 +631,42 @@ impl CompanyDb {
                 }
             }
         }
+        // A delete approved is checked again here (`plan/23` §3): the agent still exists, and
+        // the asker is live and still above it. A failed check is answered as rejected; the
+        // asker is still woken once. A live agent is archived first, in this transaction. An
+        // agent that is working refuses the whole decision, which stays pending.
+        let mut deleted = None;
+        if let (Some(request), ApprovalStatus::Approved) = (&current.delete, status) {
+            match delete_refusal(&tx, &current.agent_id, &request.agent_id)? {
+                Some(words) => {
+                    status = ApprovalStatus::Rejected;
+                    reason = Some(match reason.as_deref().map(str::trim) {
+                        Some(own) if !own.is_empty() => {
+                            format!("Not deleted: {words} The owner's reason: {own}")
+                        }
+                        _ => format!("Not deleted: {words}"),
+                    });
+                }
+                None => {
+                    let target = tx.query_row(
+                        "SELECT * FROM agents WHERE id = ?1",
+                        [request.agent_id.as_str()],
+                        super::agent_from_row,
+                    )?;
+                    let archived = if target.archived_at.is_none() {
+                        let why = format!(
+                            "Deleted on {}'s request.",
+                            name_or_id(&tx, &current.agent_id)
+                        );
+                        Some(archive_in(&tx, &target.id, &Actor::User, Some(&why), now)?)
+                    } else {
+                        None
+                    };
+                    let gone = delete_in(&tx, &target.id, &Actor::User, now)?;
+                    deleted = Some((archived, gone));
+                }
+            }
+        }
         tx.execute(
             "UPDATE approvals SET status = ?2, decided_by = ?3, decided_at = ?4, reason = ?5,
                  updated_at = ?4, hire = COALESCE(?6, hire)
@@ -539,6 +710,7 @@ impl CompanyDb {
                     "agent_id": current.agent_id,
                     "task_id": current.task_id,
                     "hired_agent_id": hired.as_ref().map(|(agent, _)| agent.id.clone()),
+                    "deleted_agent_id": deleted.as_ref().map(|(_, gone)| gone.agent.id.clone()),
                 })
                 .to_string(),
                 now,
@@ -546,7 +718,11 @@ impl CompanyDb {
         )?;
         tx.commit()?;
         drop(conn);
-        Ok((self.get_approval(id)?, hired))
+        Ok(Decided {
+            approval: self.get_approval(id)?,
+            hired,
+            deleted,
+        })
     }
 
     /// Decided approvals for this agent and task that no run has been shown yet.
@@ -635,6 +811,12 @@ pub(super) fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App
             Some(text) => {
                 Some(serde_json::from_str(&text).map_err(|_| bad_value("hire", "not JSON"))?)
             }
+            None => None,
+        },
+        delete: match row.get::<_, Option<String>>("delete_agent")? {
+            Some(text) => Some(
+                serde_json::from_str(&text).map_err(|_| bad_value("delete_agent", "not JSON"))?,
+            ),
             None => None,
         },
         created_at: row.get("created_at")?,

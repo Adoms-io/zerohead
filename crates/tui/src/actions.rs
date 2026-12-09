@@ -434,6 +434,19 @@ impl ApproveDialog {
                 format!("{why} Nothing was made. {again}")
             };
         }
+        if let (Some(gone), ApprovalDecision::Approved) = (&saved.delete, self.decision) {
+            return if saved.status == ApprovalStatus::Approved {
+                format!("Approved. {} is deleted for good. {again}", gone.name)
+            } else {
+                let why = saved
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|why| !why.is_empty())
+                    .unwrap_or("Not deleted.");
+                format!("{why} Nothing was deleted. {again}")
+            };
+        }
         let word = match self.decision {
             ApprovalDecision::Approved => "Approved",
             ApprovalDecision::Rejected => "Rejected",
@@ -1284,6 +1297,7 @@ mod tests {
             reason: None,
             external: None,
             hire: None,
+            delete: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1427,6 +1441,27 @@ mod tests {
         assert_eq!(
             dialog.decided_message(&hire),
             "Not hired: Codex is not a connected agent tool. Nothing was made. \
+             Ada will run again once, and is shown your reason."
+        );
+
+        // A delete approved says who went; one refused on approval says why (`plan/23`).
+        let mut gone = sample_approval();
+        gone.kind = "delete_agent".into();
+        gone.delete = Some(Box::new(zerohead_core::governance::DeleteRequest {
+            agent_id: "tim".into(),
+            name: "Tim".into(),
+            title: "Toolsmith".into(),
+        }));
+        gone.status = ApprovalStatus::Approved;
+        assert_eq!(
+            dialog.decided_message(&gone),
+            "Approved. Tim is deleted for good. Ada will run again once, and is shown your reason."
+        );
+        gone.status = ApprovalStatus::Rejected;
+        gone.reason = Some("Not deleted: Tim is no longer below Ada.".into());
+        assert_eq!(
+            dialog.decided_message(&gone),
+            "Not deleted: Tim is no longer below Ada. Nothing was deleted. \
              Ada will run again once, and is shown your reason."
         );
 

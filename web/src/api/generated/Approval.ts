@@ -2,6 +2,7 @@
 import type { AgentId } from "./AgentId";
 import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalStatus } from "./ApprovalStatus";
+import type { DeleteRequest } from "./DeleteRequest";
 import type { ExternalAction } from "./ExternalAction";
 import type { HireRequest } from "./HireRequest";
 import type { RunId } from "./RunId";
@@ -19,4 +20,8 @@ external?: ExternalAction,
 /**
  * Set for an approval of kind `hire_agent`: the agent it asks to hire.
  */
-hire?: HireRequest, created_at: number, updated_at: number, };
+hire?: HireRequest, 
+/**
+ * Set for an approval of kind `delete_agent`: the agent it asks to delete.
+ */
+delete?: DeleteRequest, created_at: number, updated_at: number, };

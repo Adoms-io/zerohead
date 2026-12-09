@@ -27,10 +27,10 @@ pub(crate) struct TeamTaskBrief {
     pub people: Vec<Agent>,
 }
 
-/// A team the agent is the agent above of (`plan/22`): its name, where it sits, and its people.
+/// A team below the agent (`plan/23`): its name, where it sits, and its people.
 pub(crate) struct TeamBrief {
     pub team: zerohead_core::Team,
-    /// The team it sits inside, when that is also one of the agent's.
+    /// Where it sits, when not directly under the agent: "inside Developers", "under Fay".
     pub inside: Option<String>,
     pub members: Vec<Agent>,
 }
@@ -215,20 +215,23 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-/// The teams under the agent, so it knows whom it may move with `move_to_team`. Names are made
-/// one line.
+/// The teams below the agent and the tools it manages its part of the tree with (`plan/23`).
+/// Names are made one line.
 fn teams_section(prompt: &mut String, teams: &[TeamBrief]) {
     if teams.is_empty() {
         return;
     }
     prompt.push_str(
-        "\n## Your teams\n\nThese teams sit under you, and everyone in them reports to you. \
-         Move someone between them, or out of them, with move_to_team.\n\n",
+        "\n## Your teams\n\nThese teams are below you. You manage everyone below you, at any \
+         depth: move_to_team puts one of them in a team below you or takes it out of its team; \
+         team_create, team_update and team_delete make, rename, move and delete the teams below \
+         you; agent_archive and agent_restore archive one of them and bring one back; \
+         delete_agent asks the owner to delete one for good. None of these wakes anyone.\n\n",
     );
     for brief in teams {
         let name = one_line(&brief.team.name);
         let place = match &brief.inside {
-            Some(parent) => format!(", inside {}", one_line(parent)),
+            Some(place) => format!(", {}", one_line(place)),
             None => String::new(),
         };
         let people = if brief.members.is_empty() {
@@ -633,7 +636,7 @@ mod tests {
             },
             TeamBrief {
                 team: team("fe", "Frontend"),
-                inside: Some("Developers".into()),
+                inside: Some("inside Developers".into()),
                 members: vec![fay],
             },
         ];
@@ -881,6 +884,7 @@ mod tests {
             reason: reason.map(str::to_owned),
             external: None,
             hire: None,
+            delete: None,
             created_at: 0,
             updated_at: 1,
         }
