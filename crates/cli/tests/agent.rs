@@ -130,6 +130,33 @@ async fn without_a_session_it_says_it_works_only_inside_a_run() {
     );
 }
 
+/// A session file that names an endpoint off this computer over plain `http` is refused before
+/// anything is sent, and the token is never printed.
+#[tokio::test]
+async fn a_session_naming_another_endpoint_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let token = format!("made-up-{}", std::process::id());
+    // A closed loopback port and a documentation address: neither is ever contacted.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    for url in [
+        format!("http://127.0.0.1:{port}/elsewhere"),
+        "http://192.0.2.10:4100/mcp".to_owned(),
+    ] {
+        std::fs::write(&session, json!({"url": url, "token": token}).to_string()).unwrap();
+        let said = agent(Some(&session), &["tools"], "").await;
+        assert!(!said.ok);
+        assert!(
+            said.err.contains("not zerohead's on this computer"),
+            "{url}: {}",
+            said.err
+        );
+        assert!(!said.err.contains(&token) && !said.out.contains(&token));
+    }
+}
+
 #[tokio::test]
 async fn tools_and_call_work_as_the_agent_and_a_refusal_is_the_tools_words() {
     let mut held = held().await;

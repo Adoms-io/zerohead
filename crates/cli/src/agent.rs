@@ -7,6 +7,7 @@
 //! the server. The token is never printed.
 
 use std::io::Read;
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -312,10 +313,13 @@ impl Session {
         let session: Value = serde_json::from_str(&text)
             .map_err(|_| "The run's session file is not one zerohead wrote.".to_owned())?;
         match (session["url"].as_str(), session["token"].as_str()) {
-            (Some(url), Some(token)) if !url.is_empty() && !token.is_empty() => Ok(Self {
-                url: url.to_owned(),
-                authorization: format!("Bearer {token}"),
-            }),
+            (Some(url), Some(token)) if !url.is_empty() && !token.is_empty() => {
+                check_endpoint(url)?;
+                Ok(Self {
+                    url: url.to_owned(),
+                    authorization: format!("Bearer {token}"),
+                })
+            }
             _ => Err("The run's session file is not one zerohead wrote.".to_owned()),
         }
     }
@@ -327,6 +331,8 @@ impl Session {
             .timeout_global(Some(TIMEOUT))
             // The endpoint is this computer's server: never through a proxy.
             .proxy(None)
+            // A redirect would carry the token somewhere else: it is an error.
+            .max_redirects(0)
             .build()
             .into();
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -349,13 +355,19 @@ impl Session {
             .map_err(|error| format!("Could not read zerohead's answer: {error}"))?;
         let answer: Value = serde_json::from_str(&text)
             .map_err(|_| format!("zerohead answered {status} with something that is not JSON."))?;
-        if let Some(message) = answer["error"]["message"].as_str() {
-            return Err(message.to_owned());
+        if let Some(error) = answer.get("error") {
+            return Err(match error["message"].as_str() {
+                Some(message) if !message.is_empty() => message.to_owned(),
+                _ => format!("zerohead answered {status} with an error and no words for it."),
+            });
         }
         if !(200..300).contains(&status) {
             return Err(format!("zerohead answered {status}."));
         }
-        Ok(answer["result"].clone())
+        match answer.get("result") {
+            Some(result) => Ok(result.clone()),
+            None => Err("zerohead answered in a way this program does not understand.".to_owned()),
+        }
     }
 
     fn tools(&self) -> Result<String, String> {
@@ -396,6 +408,45 @@ impl Session {
     }
 }
 
+/// The session file's endpoint must be the tool endpoint of a server on this computer, or one
+/// reached over `https`: plain `http` only to loopback, `localhost`, or an address of this
+/// computer itself (the server writes the address it is bound to). Anything else is refused, so a
+/// changed session file cannot send the run's token over the network in the clear.
+fn check_endpoint(url: &str) -> Result<(), String> {
+    let refused = || {
+        "The run's session file names an endpoint that is not zerohead's on this computer."
+            .to_owned()
+    };
+    let uri: ureq::http::Uri = url.parse().map_err(|_| refused())?;
+    if uri.path() != "/mcp" || uri.query().is_some() {
+        return Err(refused());
+    }
+    let host = uri.host().ok_or_else(refused)?;
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if host.eq_ignore_ascii_case("localhost") => Ok(()),
+        Some("http") => {
+            let ip: IpAddr = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse()
+                .map_err(|_| refused())?;
+            if ip.is_loopback() || is_this_computer(ip) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Whether `ip` is an address of this computer: only those can be bound. Traffic to one never
+/// leaves the computer.
+fn is_this_computer(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && TcpListener::bind((ip, 0)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +459,130 @@ mod tests {
             ("parent_task_id", Some("t1".to_owned())),
         ]);
         assert_eq!(sent, json!({"title": "Ship", "parent_task_id": "t1"}));
+    }
+
+    #[test]
+    fn only_an_endpoint_on_this_computer_or_https_is_accepted() {
+        for url in [
+            "http://127.0.0.1:4100/mcp",
+            "http://127.9.9.9:4100/mcp",
+            "http://[::1]:4100/mcp",
+            "http://localhost:4100/mcp",
+            "https://zerohead.example/mcp",
+        ] {
+            assert_eq!(check_endpoint(url), Ok(()), "{url}");
+        }
+        for url in [
+            "http://attacker.example/mcp",
+            "http://192.0.2.10:4100/mcp",
+            "http://0.0.0.0:4100/mcp",
+            "http://127.0.0.1:4100/other",
+            "http://127.0.0.1:4100/mcp?x=1",
+            "https://zerohead.example/",
+            "ftp://127.0.0.1/mcp",
+            "not a url",
+        ] {
+            assert!(check_endpoint(url).is_err(), "{url}");
+        }
+    }
+
+    /// A stand-in server on loopback that answers one request with `response`; the request it got
+    /// comes back through the handle.
+    fn stand_in(response: String) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains("\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buffer[..read]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        (format!("http://{address}/mcp"), handle)
+    }
+
+    fn session(url: String) -> Session {
+        // A made-up token, built at run time.
+        let token = format!(
+            "test-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        );
+        Session {
+            url,
+            authorization: format!("Bearer {token}"),
+        }
+    }
+
+    fn json_answer(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        // The redirect's address answers too, so a followed redirect is seen, not waited on.
+        let (target, elsewhere) = stand_in(json_answer(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+        let (url, handle) = stand_in(format!(
+            "HTTP/1.1 303 See Other\r\nLocation: {target}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ));
+        let answer = session(url).request("tools/list", json!({}));
+        handle.join().unwrap();
+        assert!(answer.is_err(), "{answer:?}");
+        // Nobody went there: this probe is the first request it gets.
+        let address = target
+            .trim_start_matches("http://")
+            .trim_end_matches("/mcp");
+        let mut probe = std::net::TcpStream::connect(address).unwrap();
+        std::io::Write::write_all(&mut probe, b"PROBE\r\n\r\n").unwrap();
+        let seen = elsewhere.join().unwrap();
+        assert!(
+            seen.starts_with("PROBE"),
+            "the redirect was followed: {seen}"
+        );
+    }
+
+    #[test]
+    fn only_an_answer_with_a_result_is_a_result() {
+        for (body, words) in [
+            (r#"{"jsonrpc":"2.0","id":1}"#, "does not understand"),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}"#,
+                "an error",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"error":{"message":7}}"#,
+                "an error",
+            ),
+            (r#"{"jsonrpc":"2.0","id":1,"error":"no"}"#, "an error"),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"error":{"message":"Not yours."}}"#,
+                "Not yours.",
+            ),
+        ] {
+            let (url, handle) = stand_in(json_answer(body));
+            let answer = session(url).request("tools/list", json!({}));
+            handle.join().unwrap();
+            let error = answer.expect_err(body);
+            assert!(error.contains(words), "{body}: {error}");
+        }
+        let (url, handle) = stand_in(json_answer(r#"{"jsonrpc":"2.0","id":1,"result":null}"#));
+        assert_eq!(
+            session(url).request("tools/list", json!({})),
+            Ok(Value::Null)
+        );
+        handle.join().unwrap();
     }
 }
