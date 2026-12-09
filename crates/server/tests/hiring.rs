@@ -287,6 +287,23 @@ async fn a_rejected_hire_makes_nothing_and_wakes_the_asker_once() {
 }
 
 #[tokio::test]
+async fn a_hired_agent_is_never_more_trusted_than_the_agent_that_hired_it() {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "low"})).await;
+    held.hire("Bo").await.unwrap();
+    let asked = held.pending().await.remove(0);
+    let company_id = held.company_id.clone();
+    let approved = decide(&mut held.client, &company_id, &asked, "approved").await;
+    assert_eq!(approved["status"], "approved");
+    let bo = agents(&mut held.client, &company_id)
+        .await
+        .into_iter()
+        .find(|agent| agent["name"] == "Bo")
+        .unwrap();
+    assert_eq!(bo["trust"], "low");
+    held.server.stop().await;
+}
+
+#[tokio::test]
 async fn approval_request_cannot_pose_as_a_hire() {
     let held = Held::start(json!({"name": "Ada"})).await;
     let refused = mcp_call(

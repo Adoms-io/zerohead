@@ -10,7 +10,7 @@ An agent calls the MCP tool `hire_agent` with `name`, `title`, `adapter` (one of
 
 The approval carries the request in `Approval.hire` (`HireRequest`). The kind `hire_agent` is reserved: `approval_request` refuses it, so an agent cannot pose a plain approval as a hire.
 
-**Approve.** In one transaction the computer checks again (§2), then makes the agent: it reports to the agent that asked, it is **paused**, its trust is trusted, it has no heartbeat, its first instructions are the ones asked for (written by the agent that asked), its model is put in its settings, and it gets an introduction task as `agents.create {introduce: true, paused: true}` would. Its introduction therefore starts only when the owner resumes it, and the agent's page says "Bo is paused. Resume starts its introduction". The approval keeps the new agent's id (`hire.agent_id`).
+**Approve.** In one transaction the computer checks again (§2), then makes the agent: it reports to the agent that asked, it is **paused**, its memory trust is that of the agent that asked (never more), it has no heartbeat, its first instructions are the ones asked for (written by the agent that asked), its model is put in its settings, and it gets an introduction task as `agents.create {introduce: true, paused: true}` would. Its introduction therefore starts only when the owner resumes it, and the agent's page says "Bo is paused. Resume starts its introduction". The approval keeps the new agent's id (`hire.agent_id`).
 
 **Reject.** Nothing is made.
 
@@ -62,6 +62,6 @@ Hiring adds no run of its own: the request waits for the owner; the decision wak
 7. The hired agent's first instructions are written by the agent that asked (`agent:<id>`), so the page says "Written by Ada". The introduction rule now refuses only instructions the owner wrote, so the new agent may replace that draft during its introduction.
 8. A check that fails on Approve is answered as rejected ("Not hired: …"); `decided_by` stays the owner, and the asker is woken once with the words.
 9. Archiving the agent that asked retires its waiting approvals, hires included (as before); a later Approve is a conflict.
-10. The hired agent is trusted, has no heartbeat, and its introduction task is titled from its role.
+10. The hired agent has the memory trust of the agent that asked, so a low-trust agent cannot make a trusted one; it has no heartbeat, and its introduction task is titled from its role.
 11. The model is checked with the tool's settings rules (`engine::agent_config`) when the agent asks; the tool is checked before the model, so an unknown tool says so first.
 12. `hire_agent` checks the tool strictly, whatever `require_connected_harness` says: a hire on a tool that is not connected could never run.

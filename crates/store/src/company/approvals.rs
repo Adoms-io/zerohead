@@ -3,9 +3,9 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zerohead_core::{
-    ActivityId, Actor, Agent, AgentId, AgentTrust, Approval, ApprovalDecision, ApprovalId,
-    ApprovalStatus, EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HIRE_AGENT_KIND, HireRequest,
-    MAX_PENDING_APPROVALS, RunId, Task, TaskId, WakeReason, enum_str, now_ms, parse_enum,
+    ActivityId, Actor, Agent, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
+    EXTERNAL_APPROVAL_TTL_MS, ExternalAction, HIRE_AGENT_KIND, HireRequest, MAX_PENDING_APPROVALS,
+    RunId, Task, TaskId, WakeReason, enum_str, now_ms, parse_enum,
 };
 
 use super::{CompanyDb, NewAgent};
@@ -459,7 +459,14 @@ impl CompanyDb {
                         reports_to: Some(current.agent_id.clone()),
                         adapter: request.adapter,
                         adapter_config,
-                        trust: AgentTrust::Trusted,
+                        // Never more trusted with memory than the agent that hired it.
+                        trust: tx
+                            .query_row(
+                                "SELECT * FROM agents WHERE id = ?1",
+                                [current.agent_id.as_str()],
+                                super::agent_from_row,
+                            )?
+                            .trust,
                         heartbeat_interval_s: None,
                         instructions: request.instructions.clone(),
                         independent: false,
