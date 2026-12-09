@@ -25,6 +25,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatProposalAuthor } from "../lib/memory";
 import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { useMemoryPathWords } from "../lib/useMemoryPathWords";
 
 const STALE_PROPOSAL_MESSAGE =
   "This page changed after the proposal was made. Reject it and let the agent propose again.";
@@ -46,6 +47,7 @@ function ProposalCard({
   onApprove: () => void;
   onReject: () => void;
 }) {
+  const pathWords = useMemoryPathWords();
   const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
   const { readOnly } = useMemoryScope();
   const authorLabel = formatProposalAuthor(proposal.author, agentsById);
@@ -73,7 +75,7 @@ function ProposalCard({
           </div>
 
           <p className="font-mono text-xs text-[var(--text-secondary)] break-all">
-            {proposal.path}
+            {pathWords(proposal.path)}
           </p>
 
           <p className="text-sm font-medium text-[var(--text)] break-words">

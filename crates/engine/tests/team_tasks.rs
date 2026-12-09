@@ -1,6 +1,8 @@
 //! A task given to a team (`plan/22` milestone 3): it wakes the agent above once, and nobody
 //! again while it stays with the team. A team at the top, or a paused agent above, wakes
-//! nobody: the task waits for the owner. The adapter plays a script and starts no process.
+//! nobody: the task waits for the owner. A team's memory (`plan/22` milestone 4) is in the
+//! prompt of its people and the agent above, and of nobody else. The adapter plays a script and
+//! starts no process.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -369,4 +371,126 @@ async fn an_agent_or_a_team_never_both() {
     let now = h.task(&task);
     assert_eq!(now.assignee_team_id, None);
     assert_eq!(now.asked_agent_id, None);
+}
+
+fn task_for(h: &Harness, title: &str, agent: &Agent) -> Task {
+    h.engine
+        .create_task(
+            &h.company.id,
+            NewTask {
+                title: title.to_owned(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: Vec::new(),
+            },
+        )
+        .unwrap()
+}
+
+/// The prompt of the newest run of `agent`.
+fn prompt_of(h: &Harness, agent: &Agent) -> String {
+    h.stub
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|spec| spec.agent_id == agent.id.as_str())
+        .map(|spec| spec.prompt.clone())
+        .unwrap_or_else(|| panic!("{} never ran", agent.name))
+}
+
+#[tokio::test]
+async fn a_teams_memory_is_in_the_prompt_of_its_people_and_the_agent_above_only() {
+    let h = harness();
+    let cora = h.agent("Cora", None);
+    let dee = h.agent("Dee", Some(&cora));
+    let max = h.agent("Max", Some(&cora));
+    let design = h.team("Design", Some(&cora));
+    h.join(&dee, &design);
+    let page = format!("teams/{}/palette.md", design.id);
+    h.engine
+        .memory(&h.company.id)
+        .unwrap()
+        .write(
+            &page,
+            "# Palette\n\nThe logo palette is teal and stone.",
+            &zerohead_engine::memory::author_for_user(),
+            "palette",
+        )
+        .unwrap();
+
+    // The same words in each task's title, so the summary would find the page for anyone.
+    task_for(&h, "Choose the logo palette", &max);
+    task_for(&h, "Choose the logo palette", &dee);
+    task_for(&h, "Choose the logo palette", &cora);
+    h.settle().await;
+
+    let outsider = prompt_of(&h, &max);
+    assert!(!outsider.contains(design.id.as_str()), "{outsider}");
+    assert!(!outsider.contains("## Your teams' memory"), "{outsider}");
+    assert!(!outsider.contains("teal"), "{outsider}");
+    for who in [&dee, &cora] {
+        let prompt = prompt_of(&h, who);
+        assert!(prompt.contains("## Your teams' memory"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("- Design (teams/{}/): {page}", design.id)),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("teal"),
+            "the summary finds it for {}: {prompt}",
+            who.name
+        );
+    }
+}
+
+#[test]
+fn an_archived_or_independent_agent_reaches_no_teams_memory() {
+    use zerohead_engine::memory::{TeamMemory, team_folder_of};
+    let h = harness();
+    let cora = h.agent("Cora", None);
+    let dee = h.agent("Dee", Some(&cora));
+    let design = h.team("Design", Some(&cora));
+    h.join(&dee, &design);
+    let dee = h.db.get_agent(&dee.id).unwrap();
+    let page = format!("teams/{}/x.md", design.id);
+    assert!(TeamMemory::for_agent(&h.db, &dee).unwrap().reaches(&page));
+    let other = format!("teams/{}/x.md", "elsewhere");
+    assert!(!TeamMemory::for_agent(&h.db, &dee).unwrap().reaches(&other));
+    assert!(
+        TeamMemory::for_agent(&h.db, &dee)
+            .unwrap()
+            .reaches("knowledge/x.md")
+    );
+    assert_eq!(team_folder_of("TEAMS/abc/x.md"), Some("abc"));
+    let mut archived = dee.clone();
+    archived.archived_at = Some(now_ms());
+    assert!(
+        !TeamMemory::for_agent(&h.db, &archived)
+            .unwrap()
+            .reaches(&page)
+    );
+    let mut independent = dee.clone();
+    independent.independent = true;
+    assert!(
+        !TeamMemory::for_agent(&h.db, &independent)
+            .unwrap()
+            .reaches(&page)
+    );
+    // Archived for real: it leaves its team, and reaches nothing.
+    h.engine.archive_agent(&h.company.id, &dee.id).unwrap();
+    let archived = h.db.get_agent(&dee.id).unwrap();
+    assert!(
+        !TeamMemory::for_agent(&h.db, &archived)
+            .unwrap()
+            .reaches(&page)
+    );
 }

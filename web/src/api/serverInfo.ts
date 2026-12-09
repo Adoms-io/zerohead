@@ -225,6 +225,18 @@ export function hasTeamTasks(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TEAM_TASKS_API_LEVEL;
 }
 
+/**
+ * From this level company memory has a folder per team (`teams/<team id>/`, plan/22 milestone 4)
+ * that only the team's people and the agent above it reach. The memory screens name it by its
+ * team only from here.
+ */
+export const TEAM_MEMORY_API_LEVEL = 22;
+
+/** Whether the computer has team memory. */
+export function hasTeamMemory(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEAM_MEMORY_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

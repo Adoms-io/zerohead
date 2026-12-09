@@ -548,6 +548,18 @@ async fn a_task_given_to_a_team_goes_to_one_of_its_people_through_the_agent_abov
     // Cora can read the team's task before it picks.
     let read = tool_call(&url, &token, "task_get", json!({"task_id": task["id"]})).await;
     assert!(read.is_ok(), "{read:?}");
+    let refused = tool_call(
+        &url,
+        &token,
+        "task_set_status",
+        json!({"task_id": task["id"], "status": "done"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.contains("give it to someone with task_assign"),
+        "{refused}"
+    );
 
     let said = tool_call(
         &url,
@@ -601,5 +613,191 @@ async fn a_task_given_to_a_team_goes_to_one_of_its_people_through_the_agent_abov
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(specs.try_recv().is_err(), "no other run started");
+    server.stop().await;
+}
+
+/// `plan/22` milestone 4 over the protocol: a team's memory (`teams/<team id>/`) is read and
+/// written with the memory tools by its people and the agent above it, and by nobody else. A
+/// member of a team inside another reads the outer team's pages; not the other way round.
+#[tokio::test]
+async fn a_teams_memory_is_its_peoples_and_the_agent_aboves_only() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(HoldingAdapter::install(config));
+        config.engine.max_runs = 8;
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+    let c = company(&mut client).await;
+    let boss = agent(&mut client, &c, "Boss").await;
+    let cora = agent(&mut client, &c, "Cora").await;
+    let ben = agent(&mut client, &c, "Ben").await;
+    let fay = agent(&mut client, &c, "Fay").await;
+    let max = agent(&mut client, &c, "Max").await;
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": cora["id"], "reports_to": boss["id"]}),
+        )
+        .await;
+    let developers = team(
+        &mut client,
+        &c,
+        "Developers",
+        json!({"agent_id": cora["id"]}),
+    )
+    .await;
+    let frontend = team(
+        &mut client,
+        &c,
+        "Frontend",
+        json!({"team_id": developers["id"]}),
+    )
+    .await;
+    join(&mut client, &c, &ben, &developers["id"]).await;
+    join(&mut client, &c, &fay, &frontend["id"]).await;
+    let dev = developers["id"].as_str().unwrap().to_owned();
+    let front = frontend["id"].as_str().unwrap().to_owned();
+    // The owner writes in both folders, and sees every team's pages.
+    for (path, words) in [
+        (
+            format!("teams/{dev}/rollout.md"),
+            "# Rollout\n\nThe rollout plan is secret.",
+        ),
+        (
+            format!("teams/{front}/buttons.md"),
+            "# Buttons\n\nThe rollout of buttons is teal.",
+        ),
+    ] {
+        client
+            .ok(
+                "memory.write",
+                json!({"company_id": c, "path": path, "content": words, "message": "start"}),
+            )
+            .await;
+    }
+
+    let mut tokens = std::collections::HashMap::new();
+    for who in [&boss, &cora, &ben, &fay, &max] {
+        client
+            .ok(
+                "agents.run_now",
+                json!({"company_id": c, "agent_id": who["id"]}),
+            )
+            .await;
+        let spec = next_run(&mut specs).await;
+        tokens.insert(spec.agent_id.clone(), spec.mcp.unwrap().token);
+    }
+    let url = server.url("/mcp");
+    let token = |who: &Value| tokens[who["id"].as_str().unwrap()].clone();
+    let read = |who: &Value, path: String| {
+        let token = token(who);
+        let url = url.clone();
+        async move { tool_call(&url, &token, "memory_read", json!({"path": path})).await }
+    };
+    let dev_page = format!("teams/{dev}/rollout.md");
+    let front_page = format!("teams/{front}/buttons.md");
+
+    // Who reads what.
+    for (who, dev_ok, front_ok) in [
+        (&cora, true, true),
+        (&ben, true, false),
+        (&fay, true, true),
+        (&boss, false, false),
+        (&max, false, false),
+    ] {
+        let name = who["name"].as_str().unwrap();
+        assert_eq!(
+            read(who, dev_page.clone()).await.is_ok(),
+            dev_ok,
+            "{name} reads Developers"
+        );
+        assert_eq!(
+            read(who, front_page.clone()).await.is_ok(),
+            front_ok,
+            "{name} reads Frontend"
+        );
+    }
+    // A refusal says the same whether or not the page is there.
+    let refused = read(&max, dev_page.clone()).await.unwrap_err();
+    let missing = read(&max, format!("teams/{dev}/nothing.md"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused, missing);
+    assert!(refused.contains("not in"), "{refused}");
+
+    // Search and list leave out the folders the agent does not reach.
+    let search = |who: &Value| {
+        let token = token(who);
+        let url = url.clone();
+        async move {
+            tool_call(&url, &token, "memory_search", json!({"query": "rollout"}))
+                .await
+                .unwrap()
+        }
+    };
+    let list = |who: &Value| {
+        let token = token(who);
+        let url = url.clone();
+        async move {
+            tool_call(&url, &token, "memory_list", json!({"folder": "teams"}))
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        !search(&max).await.contains("teams/"),
+        "an outsider finds no team page"
+    );
+    assert!(
+        !list(&max).await.contains("teams/"),
+        "an outsider lists no team page"
+    );
+    let ben_found = search(&ben).await;
+    assert!(
+        ben_found.contains(&dev_page) && !ben_found.contains(&front_page),
+        "{ben_found}"
+    );
+    let ben_listed = list(&ben).await;
+    assert!(
+        ben_listed.contains(&dev_page) && !ben_listed.contains(&front_page),
+        "{ben_listed}"
+    );
+    assert!(search(&cora).await.contains(&front_page));
+
+    // Writing: in a folder it reaches, yes; elsewhere, or a team that does not exist, no.
+    let write = |who: &Value, path: String| {
+        let token = token(who);
+        let url = url.clone();
+        async move {
+            tool_call(
+                &url,
+                &token,
+                "memory_write",
+                json!({"path": path, "content": "# Note\n\nHi.", "message": "note"}),
+            )
+            .await
+        }
+    };
+    assert!(write(&ben, format!("teams/{dev}/note.md")).await.is_ok());
+    assert!(write(&cora, format!("teams/{front}/note.md")).await.is_ok());
+    assert!(
+        write(&ben, format!("teams/{front}/note2.md"))
+            .await
+            .is_err()
+    );
+    assert!(write(&max, format!("teams/{dev}/note3.md")).await.is_err());
+    assert!(write(&boss, format!("teams/{dev}/note3.md")).await.is_err());
+    assert!(
+        write(&cora, "teams/no-such-team/note.md".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        write(&cora, "Teams/no-such-team/note.md".into())
+            .await
+            .is_err()
+    );
     server.stop().await;
 }

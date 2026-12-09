@@ -482,7 +482,21 @@ impl Engine {
             }),
             None => None,
         };
-        let memory = self.memory_brief(company_id, agent, brief.as_ref().map(|b| &b.task));
+        // The team folders of memory it reaches (`plan/22` §6). When they cannot be read the
+        // prompt shows no team's page, and the run still starts.
+        let team_memory = match crate::memory::TeamMemory::for_agent(db, agent) {
+            Ok(team_memory) => Some(team_memory),
+            Err(error) => {
+                tracing::warn!(%error, agent = %agent.id, "could not read the teams of a memory");
+                None
+            }
+        };
+        let memory = self.memory_brief(
+            company_id,
+            agent,
+            brief.as_ref().map(|b| &b.task),
+            team_memory.as_ref(),
+        );
         // A grant is read once per run, for the standing line about outside tools. A grant
         // that cannot be read means no line, never a failed run.
         let connectors = db

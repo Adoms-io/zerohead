@@ -15,6 +15,25 @@ use crate::team::OrgRow;
 /// The computer has teams (`teams.*`, `Agent.team_id`).
 pub const TEAMS_API_LEVEL: u32 = 19;
 
+/// Company memory has a folder per team, `teams/<team id>/` (plan/22 milestone 4).
+pub const TEAM_MEMORY_API_LEVEL: u32 = 22;
+
+/// A page's path with its team's folder named by its team, as the app's `teamMemoryPath`:
+/// `teams/<id>/brand.md` is `teams/Design/brand.md`. A team not known keeps its id.
+pub fn team_memory_path(path: &str, teams: &[Team]) -> String {
+    let mut parts = path.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("teams"), Some(id), Some(rest)) => teams
+            .iter()
+            .find(|team| team.id.as_str() == id)
+            .map_or_else(
+                || path.to_owned(),
+                |team| format!("teams/{}/{rest}", team.name),
+            ),
+        _ => path.to_owned(),
+    }
+}
+
 /// A task can be given to a team (`assignee_team_id`, `asked_agent_id`; plan/22 milestone 3).
 pub const TEAM_TASKS_API_LEVEL: u32 = 21;
 
@@ -407,6 +426,20 @@ mod tests {
         .unwrap_or_else(|e| panic!("agent json: {e}"));
         a.team_id = team.map(TeamId::from);
         a
+    }
+
+    #[test]
+    fn a_teams_memory_folder_is_named_by_its_team() {
+        let teams = vec![team("design", "Design", Some("cora"), None, 1)];
+        assert_eq!(
+            team_memory_path("teams/design/brand.md", &teams),
+            "teams/Design/brand.md"
+        );
+        assert_eq!(
+            team_memory_path("teams/other/brand.md", &teams),
+            "teams/other/brand.md"
+        );
+        assert_eq!(team_memory_path("knowledge/x.md", &teams), "knowledge/x.md");
     }
 
     #[test]

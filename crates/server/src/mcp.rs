@@ -23,7 +23,7 @@ use zerohead_core::{
     TaskStatus, TeamId, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
-    MemoryScope, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
+    MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
     to_core_page_info, to_core_proposal, to_core_search_hit,
 };
 use zerohead_engine::{EngineError, RunContext, tree};
@@ -205,7 +205,7 @@ const TOOLS: [Tool; 15] = [
     Tool {
         name: "memory_list",
         description: "List memory pages, optionally restricted to one folder.",
-        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs"]}}"#,
+        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs", "teams"]}}"#,
         required: &[],
     },
     Tool {
@@ -216,8 +216,9 @@ const TOOLS: [Tool; 15] = [
     },
     Tool {
         name: "memory_write",
-        description: "Create or update a memory page under decisions/, skills/ or knowledge/. \
-                      Agents cannot write under handoffs/.",
+        description: "Create or update a memory page under decisions/, skills/ or knowledge/, \
+                      or in teams/<team id>/ for a team you are in or above. Agents cannot write \
+                      under handoffs/.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },
@@ -735,6 +736,14 @@ impl Caller<'_> {
     fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
         let status = parse_status(&args.status)?;
         let task = self.task_in_scope(&args.task_id)?;
+        // The agent asked about a team's task reads it and comments, and picks who does it; its
+        // status stays the owner's and the agent's who gets it.
+        if task.assignee_agent_id.is_none() {
+            return Err(format!(
+                "task #{} is its team's: give it to someone with task_assign",
+                task.number
+            ));
+        }
         if status == TaskStatus::Done {
             let blockers = self
                 .db
@@ -850,31 +859,56 @@ impl Caller<'_> {
         Ok((repo, scope, agent))
     }
 
+    /// The team folders the caller reaches (`plan/22` §6); when they cannot be read, no team page.
+    fn team_memory(&self, agent: &Agent) -> Result<TeamMemory, String> {
+        TeamMemory::for_agent(self.db, agent).map_err(|error| {
+            tracing::error!(%error, "could not read the teams of an agent's memory");
+            "memory is unavailable right now".to_owned()
+        })
+    }
+
+    /// Refuses a path in a team's folder the caller does not reach, in the same words whether or
+    /// not the page is there.
+    fn check_team_path(team_memory: &TeamMemory, path: &str) -> Result<(), String> {
+        if team_memory.reaches(path) {
+            Ok(())
+        } else {
+            Err("that page is in the memory of a team you are not in or above".into())
+        }
+    }
+
     fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
         let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        let team_memory = self.team_memory(&agent)?;
+        // Asked for more, so the pages left out do not take the places of those shown.
         let hits: Vec<_> = repo
-            .search(&args.query, limit)
+            .search(&args.query, limit * 4)
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
+            .filter(|hit| team_memory.reaches(&hit.path))
+            .take(limit)
             .map(to_core_search_hit)
             .collect();
         Ok(json!({"hits": hits}).to_string())
     }
 
     fn memory_list(&self, args: MemoryList) -> ToolOutcome {
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        let team_memory = self.team_memory(&agent)?;
         let pages: Vec<_> = repo
             .list(args.folder.as_deref())
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
+            .filter(|page| team_memory.reaches(&page.path))
             .map(to_core_page_info)
             .collect();
         Ok(json!({"pages": pages}).to_string())
     }
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
-        let (repo, _, _) = self.memory()?;
+        let (repo, _, agent) = self.memory()?;
+        Self::check_team_path(&self.team_memory(&agent)?, &args.path)?;
         let page = to_core_page(repo.read(&args.path).map_err(|error| {
             crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
         })?);
@@ -902,6 +936,7 @@ impl Caller<'_> {
             return Err("message must not be empty".into());
         }
         let (repo, scope, agent) = self.memory()?;
+        Self::check_team_path(&self.team_memory(&agent)?, &path)?;
         let author = author_for_agent(&agent);
         match agent.trust {
             AgentTrust::Trusted => {

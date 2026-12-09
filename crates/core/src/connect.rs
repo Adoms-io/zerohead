@@ -54,7 +54,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 21: a task for a team (`plan/22` milestone 3): `assignee_team_id` and `asked_agent_id` on
 /// `Task`, `assignee_team_id` on `tasks.create` and `tasks.update`, and the agents' tool
 /// `task_assign`.
-pub const API_LEVEL: u32 = 21;
+/// 22: team memory (`plan/22` milestone 4): `teams/<team id>/` in company memory, read and
+/// written with the memory tools only by the team's people and the agent above it.
+pub const API_LEVEL: u32 = 22;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

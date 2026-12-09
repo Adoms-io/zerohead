@@ -4,6 +4,7 @@ import type {
   MemoryAuthor,
   MemoryChange,
   MemoryPageInfo,
+  Team,
 } from "../api/types";
 import { countWord } from "./agentsState";
 
@@ -225,6 +226,17 @@ export function memorySentence(pages: number, proposals: number, owner?: string 
       ? `Only ${owner} reads them, before it works.`
       : "Your agents read them before they work.",
   };
+}
+
+/**
+ * A page's path as the screens say it, with a team's folder named by its team (plan/22 §6):
+ * `teams/<team id>/brand.md` is "teams/Design/brand.md". A team that is not known keeps its id.
+ */
+export function teamMemoryPath(path: string, teams: readonly Pick<Team, "id" | "name">[]): string {
+  const match = /^teams\/([^/]+)\/(.+)$/.exec(path);
+  if (!match) return path;
+  const team = teams.find((t) => t.id === match[1]);
+  return team ? `teams/${team.name}/${match[2]}` : path;
 }
 
 /** The crumb path split for display: "support / refund-policy.md". */
