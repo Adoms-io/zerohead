@@ -61,7 +61,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 24: managers (`plan/23`): the agents' tools `team_create`, `team_update`, `team_delete`,
 /// `agent_archive`, `agent_restore` and `delete_agent`, a wider `move_to_team`, approvals of kind
 /// `delete_agent` with `delete`, and `agent:<id>` as the actor on team and archive activity.
-pub const API_LEVEL: u32 = 24;
+/// 25: `agents_hire_without_approval` on `CompanySettings` and `companies.update_settings`: with
+/// it on, `hire_agent` makes the agent at once, active, with no approval. Hiring has no caps.
+pub const API_LEVEL: u32 = 25;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

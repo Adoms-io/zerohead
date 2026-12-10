@@ -644,7 +644,7 @@ impl Caller<'_> {
         {
             return Err("the model must be one line with no control characters".into());
         }
-        let approval = self
+        let hired = self
             .state
             .engine
             .request_hire(
@@ -661,7 +661,12 @@ impl Caller<'_> {
                 },
             )
             .map_err(|error| error.to_string())?;
-        Ok(zerohead_engine::Engine::hire_wait_message(&approval))
+        Ok(match hired {
+            zerohead_engine::Hired::Now(agent) => zerohead_engine::Engine::hired_message(&agent),
+            zerohead_engine::Hired::Asked(approval) => {
+                zerohead_engine::Engine::hire_wait_message(&approval)
+            }
+        })
     }
 
     /// Moves an agent between the teams the caller is the agent above of (`plan/22` §3). The

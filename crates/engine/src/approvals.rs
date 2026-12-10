@@ -222,7 +222,6 @@ impl Engine {
         let rules = match &pending.hire {
             Some(hire) if decision == ApprovalDecision::Approved => Some(HireDecision {
                 harness_block: self.hire_tool_block(hire.adapter)?,
-                max_live_agents: crate::hiring::MAX_LIVE_AGENTS,
                 intro_title: crate::hiring::INTRO_TASK_TITLE,
                 intro_description: &intro_description,
             }),

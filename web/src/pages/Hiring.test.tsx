@@ -2,6 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, Approval } from "../api/types";
+import { HiringCard } from "../components/HiringCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { ADA, renderInShell } from "../test/harness";
 import { AgentDetailPage } from "./AgentDetailPage";
@@ -44,6 +45,7 @@ const ROUTES = [
   { path: "approvals/:approvalId", element: <ApprovalDetailPage /> },
   { path: "agents/:agentId", element: <AgentDetailPage /> },
   { path: "settings", element: <OwnInstructionsCard /> },
+  { path: "hiring", element: <HiringCard /> },
 ];
 
 async function approvals(decide: (p: Record<string, unknown>) => Approval, entry = "/approvals/ap-hire") {
@@ -99,6 +101,39 @@ describe("a hire in Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await user.click(screen.getByRole("button", { name: "Confirm approval" }));
     expect(await screen.findByText(/Not hired: Claude Code is not a connected agent tool\. Nothing was made\./)).toBeInTheDocument();
+  });
+});
+
+describe("hiring without approval", () => {
+  it("the Settings switch sends the company setting once", async () => {
+    let on = false;
+    const { calls } = await renderInShell({
+      entry: "/hiring",
+      routes: ROUTES,
+      serverApiLevel: 25,
+      handlers: {
+        "companies.settings": () => ({ settings: { agents_edit_own_instructions: false, agents_hire_without_approval: on } }),
+        "companies.update_settings": (p) => {
+          on = p.agents_hire_without_approval as boolean;
+          return { settings: { agents_edit_own_instructions: false, agents_hire_without_approval: on } };
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole("switch", { name: "Agents hire without asking you" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(screen.getByText(/its introduction starts/)).toBeInTheDocument();
+    expect(calls.filter((c) => c.method === "companies.update_settings").map((c) => c.params)).toEqual([
+      { company_id: "comp-1", agents_hire_without_approval: true },
+    ]);
+  });
+
+  it("the switch is not drawn below level 25", async () => {
+    await renderInShell({ entry: "/hiring", routes: ROUTES, serverApiLevel: 24, handlers: {} });
+    expect(screen.queryByRole("switch", { name: "Agents hire without asking you" })).toBeNull();
   });
 });
 

@@ -344,7 +344,10 @@ fn companies_update_settings(
     p: CompanySettingsUpdateParams,
 ) -> Outcome<CompanySettingsResult> {
     let db = state.store.company(&p.company_id)?;
-    let settings = db.update_company_settings(p.agents_edit_own_instructions)?;
+    let settings = db.update_company_settings(
+        p.agents_edit_own_instructions,
+        p.agents_hire_without_approval,
+    )?;
     state
         .engine
         .publish(&p.company_id, Event::CompanySettingsUpdated { settings });

@@ -1,30 +1,30 @@
 //! Agents asking to hire agents (`plan/21`). The tool `hire_agent` never makes an agent: it
-//! records an approval of kind `hire_agent` that waits for the owner. Approving it checks every
-//! limit again and makes the agent paused, reporting to the asker, with its introduction
+//! records an approval of kind `hire_agent` that waits for the owner. Approving it checks the
+//! asker and the tool again and makes the agent paused, reporting to the asker, with its introduction
 //! waiting for the owner to resume it. Nothing here wakes anyone; deciding wakes the asker
 //! once, as every approval decision does.
 
 use zerohead_core::{
-    AdapterKind, AgentId, Approval, CompanyId, HIRE_AGENT_KIND, HireRequest, RunId, now_ms,
+    AdapterKind, Agent, AgentId, Approval, CompanyId, Event, HIRE_AGENT_KIND, HireRequest, RunId,
 };
 use zerohead_runner::harness;
-use zerohead_store::HireLimits;
 
 use crate::approvals::{ApprovalAsk, checked_request};
 use crate::{Engine, EngineError, Result};
 
-/// Live agents in one company, counting hires that wait for the owner.
-pub const MAX_LIVE_AGENTS: i64 = 25;
-/// Hires one agent may leave waiting for the owner.
-pub const MAX_PENDING_HIRES: i64 = 3;
-/// Hires one agent may ask for in one UTC day.
-pub const MAX_HIRES_PER_DAY: i64 = 5;
-
-const DAY_MS: i64 = 86_400_000;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 const MAX_REASON_CHARS: usize = 2000;
+
+/// What asking to hire did. Made once per call, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
+pub enum Hired {
+    /// The company lets agents hire without approval: the agent, made active.
+    Now(Agent),
+    /// The hire waits for the owner.
+    Asked(Approval),
+}
 
 /// The title of a new agent's introduction task in a company.
 pub const INTRO_TASK_TITLE: &str = "Get to know the company and write your instructions";
@@ -120,11 +120,6 @@ fn hire_details(hire: &HireRequest) -> String {
     )
 }
 
-/// The start of the UTC day `now` is in.
-fn day_start(now: i64) -> i64 {
-    now - now.rem_euclid(DAY_MS)
-}
-
 impl Engine {
     /// Why no agent may be hired on `kind` now, in words, or `None` when one may: it must be
     /// one of the agent tools and connected. When the connection cannot be read, the answer is
@@ -156,9 +151,10 @@ impl Engine {
         )))
     }
 
-    /// Records the request to hire, after every check, as an approval that waits for the owner.
-    /// Refusals are `Conflict` or `Invalid` in plain words and record nothing.
-    pub fn request_hire(&self, company_id: &CompanyId, ask: HireAsk) -> Result<Approval> {
+    /// Hires: at once when the company lets agents hire without approval, else as an approval
+    /// that waits for the owner, after every check. Refusals are `Conflict` or `Invalid` in plain
+    /// words and record nothing.
+    pub fn request_hire(&self, company_id: &CompanyId, ask: HireAsk) -> Result<Hired> {
         let name = one_line(&ask.name, "name", MAX_NAME_CHARS)?;
         let title = one_line(&ask.title, "title", MAX_TITLE_CHARS)?;
         let instructions = text(&ask.instructions, "instructions", MAX_INSTRUCTIONS_CHARS)?;
@@ -193,6 +189,20 @@ impl Engine {
             reason,
             agent_id: None,
         };
+        let db = self.inner.store.company(company_id)?;
+        let intro = intro_task_description(&hire.title);
+        if let Some((agent, task)) =
+            db.hire_at_once(&ask.agent_id, &hire, INTRO_TASK_TITLE, &intro)?
+        {
+            self.publish(
+                company_id,
+                Event::AgentCreated {
+                    agent: agent.clone(),
+                },
+            );
+            self.publish(company_id, Event::TaskCreated { task });
+            return Ok(Hired::Now(agent));
+        }
         let request = checked_request(ApprovalAsk {
             agent_id: ask.agent_id,
             run_id: ask.run_id,
@@ -203,16 +213,18 @@ impl Engine {
             details: hire_details(&hire),
             kind: Some(HIRE_AGENT_KIND.to_owned()),
         })?;
-        let limits = HireLimits {
-            max_live_agents: MAX_LIVE_AGENTS,
-            max_pending_per_agent: MAX_PENDING_HIRES,
-            max_per_day: MAX_HIRES_PER_DAY,
-            day_start: day_start(now_ms()),
-        };
-        let db = self.inner.store.company(company_id)?;
-        let approval = db.request_hire(&request, &hire, &limits)?;
+        let approval = db.request_hire(&request, &hire)?;
         self.announce_requested(company_id, &db, &approval);
-        Ok(approval)
+        Ok(Hired::Asked(approval))
+    }
+
+    /// The sentence the tool returns to the agent after it hired without approval.
+    pub fn hired_message(agent: &Agent) -> String {
+        format!(
+            "You hired {}. It reports to you and starts now by getting to know the company.\n\
+             Agent ID: {}",
+            agent.name, agent.id
+        )
     }
 
     /// The sentence the tool returns to the agent after a hire is asked for.
@@ -232,13 +244,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_day_starts_at_midnight_utc() {
-        let noon = 1_765_281_600_000; // 2025-12-09 12:00 UTC
-        assert_eq!(day_start(noon), noon - DAY_MS / 2);
-        assert_eq!(day_start(day_start(noon)), day_start(noon));
-    }
 
     #[test]
     fn the_details_say_the_hire_in_words() {

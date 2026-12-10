@@ -368,11 +368,11 @@ async fn a_hire_must_name_a_connected_agent_tool() {
 }
 
 #[tokio::test]
-async fn a_company_holds_at_most_25_agents_counting_hires_that_wait() {
+async fn an_agent_may_ask_for_any_number_of_hires() {
+    // The owner removed the caps on hiring (2026-12-10): every hire waits for the owner anyway.
     let mut held = Held::start(json!({"name": "Ada"})).await;
     let company_id = held.company_id.clone();
-    // Ada and 23 more make 24; one hire waiting makes 25.
-    for n in 0..23 {
+    for n in 0..24 {
         create_agent(
             &mut held.client,
             &company_id,
@@ -380,54 +380,72 @@ async fn a_company_holds_at_most_25_agents_counting_hires_that_wait() {
         )
         .await;
     }
-    held.hire("Bo").await.unwrap();
-    let refused = held.hire("Cy").await.unwrap_err();
-    assert_eq!(
-        refused,
-        "The company has 25 agents, the most it can have, counting hires that wait for the owner."
-    );
-    assert_eq!(held.pending().await.len(), 1);
+    // More than 3 waiting, more than 5 in a day, past 25 agents counting hires that wait. Only
+    // the cap on any approvals waiting (5 per agent) still holds.
+    for n in 0..5 {
+        held.hire(&format!("B{n}")).await.unwrap();
+    }
+    for asked in held.pending().await.into_iter().take(2) {
+        decide(&mut held.client, &company_id, &asked, "rejected").await;
+    }
+    for n in 5..7 {
+        held.hire(&format!("B{n}")).await.unwrap();
+    }
+    assert_eq!(held.pending().await.len(), 5);
+    let asked = held.pending().await.remove(0);
+    let answered = decide(&mut held.client, &company_id, &asked, "approved").await;
+    assert_eq!(answered["status"], "approved");
+    assert_eq!(agents(&mut held.client, &company_id).await.len(), 26);
     held.server.stop().await;
 }
 
 #[tokio::test]
-async fn an_agent_may_leave_three_hires_waiting_and_ask_for_five_a_day() {
+async fn with_the_setting_on_a_hire_is_made_at_once_active_and_its_introduction_runs() {
     let mut held = Held::start(json!({"name": "Ada"})).await;
     let company_id = held.company_id.clone();
-    for name in ["B1", "B2", "B3"] {
-        held.hire(name).await.unwrap();
-    }
-    let refused = held.hire("B4").await.unwrap_err();
-    assert_eq!(
-        refused,
-        "You already have 3 hires waiting for the owner. Wait for the owner to decide them."
-    );
-    for asked in held.pending().await.into_iter().take(2) {
-        decide(&mut held.client, &company_id, &asked, "rejected").await;
-    }
-    held.hire("B4").await.unwrap();
-    held.hire("B5").await.unwrap();
-    let asked = held.pending().await.remove(0);
-    decide(&mut held.client, &company_id, &asked, "rejected").await;
-    assert_eq!(held.pending().await.len(), 2);
-    let refused = held.hire("B6").await.unwrap_err();
-    assert_eq!(
-        refused,
-        "You have asked to hire 5 agents today, the most in one day. Ask again tomorrow."
-    );
-    // Refusals are on the record, as every tool call is.
-    let activity = held
+    let settings = held
         .client
-        .ok("activity.list", json!({"company_id": company_id}))
-        .await["activity"]
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": company_id, "agents_hire_without_approval": true}),
+        )
+        .await["settings"]
         .clone();
-    let hires: Vec<_> = activity
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["action"] == "tool.hire_agent")
-        .collect();
-    assert_eq!(hires.len(), 7, "{activity}");
+    assert_eq!(settings["agents_hire_without_approval"], true);
+    assert_eq!(settings["agents_edit_own_instructions"], false);
+
+    let said = held.hire("Bo").await.unwrap();
+    assert!(
+        said.starts_with("You hired Bo. It reports to you"),
+        "{said}"
+    );
+    assert!(held.pending().await.is_empty());
+    let bo = agents(&mut held.client, &company_id)
+        .await
+        .into_iter()
+        .find(|agent| agent["name"] == "Bo")
+        .unwrap();
+    assert_eq!(bo["status"], "active");
+    assert_eq!(bo["reports_to"], held.ada["id"]);
+    assert_eq!(
+        bo["instructions_author"],
+        format!("agent:{}", held.ada["id"].as_str().unwrap())
+    );
+    // Bo's introduction starts by itself: one run, on its introduction task.
+    let run = next_run(&mut held.specs).await;
+    assert_eq!(run.agent_id, bo["id"].as_str().unwrap());
+    assert!(run.task_id.is_some());
+
+    // Turned off again, a hire waits for the owner.
+    held.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": company_id, "agents_hire_without_approval": false}),
+        )
+        .await;
+    let said = held.hire("Cy").await.unwrap();
+    assert!(said.contains("waits for the owner's approval"), "{said}");
+    assert_eq!(held.pending().await.len(), 1);
     held.server.stop().await;
 }
 
@@ -501,32 +519,6 @@ async fn a_refused_hire_keeps_the_owner_s_reason_for_the_asker() {
         reason.ends_with("The owner's reason: We need a tester."),
         "{reason}"
     );
-    held.server.stop().await;
-}
-
-#[tokio::test]
-async fn approving_checks_again_that_the_company_has_room() {
-    let mut held = Held::start(json!({"name": "Ada"})).await;
-    let company_id = held.company_id.clone();
-    held.hire("Bo").await.unwrap();
-    let asked = held.pending().await.remove(0);
-    // The owner makes the company full by hand while the hire waits.
-    for n in 0..24 {
-        create_agent(
-            &mut held.client,
-            &company_id,
-            json!({"name": format!("A{n}")}),
-        )
-        .await;
-    }
-    let answered = decide(&mut held.client, &company_id, &asked, "approved").await;
-    assert_eq!(answered["status"], "rejected");
-    assert_eq!(
-        answered["reason"],
-        "Not hired: The company has 25 agents, the most it can have, counting hires that wait \
-         for the owner."
-    );
-    assert_eq!(agents(&mut held.client, &company_id).await.len(), 25);
     held.server.stop().await;
 }
 
