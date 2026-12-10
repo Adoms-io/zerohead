@@ -2,7 +2,7 @@ status: It installs on Linux, macOS and Windows today.
 start:
   title: Install it.
   commands:
-    - label: Linux and macOS, in a terminal
+    - label: Linux (x86_64) and macOS (Apple Silicon), in a terminal
       code: curl -fsSL https://zerohead.app/install.sh | sh
       systems: [linux, macos]
     - label: Windows, in PowerShell
