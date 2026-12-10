@@ -60,6 +60,8 @@ export type { ComposioAccountsResult } from "./generated/ComposioAccountsResult"
 export type { ComposioConnectParams } from "./generated/ComposioConnectParams";
 export type { ComposioConnectResult } from "./generated/ComposioConnectResult";
 export type { ComposioDisconnectParams } from "./generated/ComposioDisconnectParams";
+export type { ComposioImportParams } from "./generated/ComposioImportParams";
+export type { ComposioImportResult } from "./generated/ComposioImportResult";
 export type { ComposioKeyState } from "./generated/ComposioKeyState";
 export type { ComposioSetKeyParams } from "./generated/ComposioSetKeyParams";
 export type { ComposioSetKeyResult } from "./generated/ComposioSetKeyResult";

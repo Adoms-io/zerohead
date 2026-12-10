@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Client, HoldingAdapter, PATIENCE, TestServer, next_run, post};
-use composio_standin::{ComposioStandin, ExecuteMode, FakeTool, FakeToolkit, Fault};
+use composio_standin::{ComposioStandin, ExecuteMode, FakeAccount, FakeTool, FakeToolkit, Fault};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zerohead_connectors::Limits;
@@ -1382,4 +1382,185 @@ async fn an_agent_on_its_own_is_granted_and_calls_composio_tools() {
     assert_eq!(called["result"]["isError"], false, "{called}");
     assert_eq!(rig.standin.executions().len(), 1);
     rig.end_run(&spec).await;
+}
+
+#[tokio::test]
+async fn import_from_composio_adds_project_accounts_is_idempotent_executes_and_marks_revoked_expired()
+ {
+    let mut rig = Rig::new().await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    // Two active Gmail accounts under external project users, one active Slack, and one non-active.
+    rig.standin.add_account(FakeAccount {
+        id: "ca_gmail_1".into(),
+        user_id: "owner-personal".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: Some("alice@example.com".into()),
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_gmail_2".into(),
+        user_id: "owner-work".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_slack_1".into(),
+        user_id: "team-user".into(),
+        toolkit_slug: "slack".into(),
+        auth_config_id: "ac_slack".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_inactive".into(),
+        user_id: "team-user".into(),
+        toolkit_slug: "notion".into(),
+        auth_config_id: "ac_notion".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "INITIATED".into(),
+        api_key: None,
+        label: None,
+    });
+
+    let first = rig
+        .client
+        .ok("composio.import", json!({"company_id": rig.company_id}))
+        .await;
+    let imported = first["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 3, "{first}");
+
+    let list = rig
+        .client
+        .ok("connectors.list", json!({"company_id": rig.company_id}))
+        .await;
+    let conns = list["connectors"].as_array().unwrap();
+    assert_eq!(conns.len(), 3, "{conns:?}");
+
+    let gmail_1 = conns
+        .iter()
+        .find(|c| c["composio"]["account_id"] == "ca_gmail_1")
+        .unwrap();
+    let gmail_2 = conns
+        .iter()
+        .find(|c| c["composio"]["account_id"] == "ca_gmail_2")
+        .unwrap();
+    let slack_1 = conns
+        .iter()
+        .find(|c| c["composio"]["account_id"] == "ca_slack_1")
+        .unwrap();
+
+    assert_eq!(gmail_1["composio"]["imported"], true);
+    assert_eq!(gmail_1["composio"]["user_id"], "owner-personal");
+    assert_eq!(gmail_1["name"], "Gmail (alice@example.com)");
+    assert!(
+        gmail_2["name"].as_str().unwrap().starts_with("Gmail (")
+            && (gmail_2["name"].as_str().unwrap().contains("mail_2")
+                || gmail_2["name"].as_str().unwrap().contains("ca_gmail_2")),
+        "expected labeled second gmail name, got {}",
+        gmail_2["name"]
+    );
+    assert_eq!(slack_1["name"], "Slack");
+    assert_eq!(slack_1["composio"]["imported"], true);
+    assert_eq!(slack_1["composio"]["user_id"], "team-user");
+
+    // Calling import again makes none twice.
+    let second = rig
+        .client
+        .ok("composio.import", json!({"company_id": rig.company_id}))
+        .await;
+    assert!(
+        second["imported"].as_array().unwrap().is_empty(),
+        "{second}"
+    );
+
+    // Imported connector executes using its own account user_id and connected_account_id.
+    let ada = rig.create_agent("Ada").await;
+    let gmail_id = gmail_1["id"].as_str().unwrap().to_owned();
+    rig.client
+        .ok(
+            "connectors.grant",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": gmail_id,
+                "agent_id": ada,
+                "scope": {"type": "connector"},
+            }),
+        )
+        .await;
+    rig.client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": gmail_id,
+                "approval": {"type": "never"},
+            }),
+        )
+        .await;
+    let spec = rig.start_run(&ada).await;
+    let tools = rig.tool_names(&spec).await;
+    assert!(
+        tools.contains(&format!(
+            "x_{}_GMAIL_SEND_EMAIL",
+            gmail_1["slug"].as_str().unwrap()
+        )),
+        "{tools:?}"
+    );
+    let call = rig
+        .call_tool(
+            &spec,
+            &format!("x_{}_GMAIL_SEND_EMAIL", gmail_1["slug"].as_str().unwrap()),
+            json!({"to": "bob@example.com"}),
+        )
+        .await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    let execs = rig.standin.executions();
+    assert_eq!(execs.len(), 1);
+    assert_eq!(execs[0].user_id.as_deref(), Some("owner-personal"));
+    assert_eq!(execs[0].connected_account_id.as_deref(), Some("ca_gmail_1"));
+    rig.end_run(&spec).await;
+
+    // A revoked account becomes `expired` without removing connector, grants, or call logs.
+    rig.standin.set_account_status("ca_gmail_1", "REVOKED");
+    rig.standin.remove_account("ca_slack_1");
+    rig.client
+        .ok("composio.import", json!({"company_id": rig.company_id}))
+        .await;
+    let after = rig
+        .client
+        .ok("connectors.list", json!({"company_id": rig.company_id}))
+        .await;
+    let after_conns = after["connectors"].as_array().unwrap();
+    assert_eq!(after_conns.len(), 3);
+    assert_eq!(
+        after_conns.iter().find(|c| c["id"] == gmail_id).unwrap()["composio"]["account_status"],
+        "expired"
+    );
+    assert_eq!(
+        after_conns
+            .iter()
+            .find(|c| c["composio"]["account_id"] == "ca_slack_1")
+            .unwrap()["composio"]["account_status"],
+        "expired"
+    );
+    let calls = rig
+        .client
+        .ok(
+            "connectors.calls",
+            json!({"company_id": rig.company_id, "connector_id": gmail_id}),
+        )
+        .await;
+    assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
 }

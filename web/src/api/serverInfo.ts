@@ -212,6 +212,16 @@ export function hasAllConnectors(server: ServerInfo | null): boolean {
 }
 
 /**
+ * Composio accounts read directly (`composio.import`, multiple accounts per toolkit, all
+ * toolkits/tools paged) and `outside_calls_need_approval` on `CompanySettings` (API level 27).
+ */
+export const COMPOSIO_DIRECT_API_LEVEL = 27;
+
+export function hasComposioDirect(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= COMPOSIO_DIRECT_API_LEVEL;
+}
+
+/**
  * From this level the computer has teams (`teams.*`, `team.updated`, `team.deleted`, `team_id` on
  * agents and `agents.update`; `plan/22`). Below it the app calls none of them and draws no team.
  */

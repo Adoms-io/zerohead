@@ -9,15 +9,17 @@ import {
   useConnectorGrants,
   useConnectorPresets,
   useConnectors,
+  useImportComposio,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAllConnectors, hasComposio } from "../api/serverInfo";
+import { hasAllConnectors, hasComposio, hasComposioDirect } from "../api/serverInfo";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
   Button,
   EmptyState,
   ErrorState,
+  InlineAlert,
   LoadingState,
   OfflineState,
   PageHeader,
@@ -34,10 +36,13 @@ export function ConnectorsPage() {
   const composioSupported = hasComposio(connection.server);
   const composioStatus = useComposioStatus();
   const composioAccounts = useComposioAccounts(activeCompanyId);
+  const importComposio = useImportComposio();
   const agentsQuery = useAgents(activeCompanyId);
   const settingsQuery = useCompanySettings(activeCompanyId);
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
 
   const explicitByConnector = useMemo(() => {
     const byConn = new Map<string, Set<string>>();
@@ -67,23 +72,61 @@ export function ConnectorsPage() {
       connectors.some((c) => c.kind === "composio") ||
       composioAccounts.data.calls_this_month > 0);
 
+  const keySet = Boolean(composioStatus.data?.key.set);
+  const canImport = hasComposioDirect(connection.server) && keySet && Boolean(activeCompanyId);
+
+  async function runImport() {
+    if (!activeCompanyId || importComposio.isPending) return;
+    setImportNotice(null);
+    setImportError(null);
+    try {
+      const res = await importComposio.mutateAsync({ company_id: activeCompanyId });
+      if (res.imported.length > 0) {
+        setImportNotice(
+          `Imported ${res.imported.length}: ${res.imported.map((c) => c.name).join(", ")}.`,
+        );
+      } else if (res.expired.length > 0) {
+        setImportNotice(`Marked ${res.expired.length} vanished or revoked account(s) expired.`);
+      } else {
+        setImportNotice("No new active accounts found in your Composio project.");
+      }
+    } catch (err) {
+      setImportError(formatErrorMessage(err, "Could not import accounts from Composio."));
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Connectors"
         subtitle="Outside services your agents can use, only where you allow it."
         actions={
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!activeCompanyId}
-            onClick={() => setAdding(true)}
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Add connector
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canImport ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={importComposio.isPending}
+                onClick={() => void runImport()}
+              >
+                {importComposio.isPending ? "Importing…" : "Import from Composio"}
+              </Button>
+            ) : null}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!activeCompanyId}
+              onClick={() => setAdding(true)}
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Add connector
+            </Button>
+          </div>
         }
       />
+
+      {importError ? <InlineAlert>{importError}</InlineAlert> : null}
+      {importNotice ? <InlineAlert tone="success">{importNotice}</InlineAlert> : null}
 
       {showMonthlyCalls && composioAccounts.data ? (
         <p className="text-xs text-[var(--text-secondary)] tabular-nums" data-testid="composio-monthly-calls">

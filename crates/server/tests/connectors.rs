@@ -2695,3 +2695,104 @@ async fn company_and_agent_all_connectors_setting_controls_tools_calls_and_appro
 
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn outside_calls_need_approval_setting_controls_whether_approval_is_required() {
+    let mut rig = Rig::new().await;
+    let settings = rig
+        .client
+        .ok("companies.settings", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(settings["settings"]["outside_calls_need_approval"], true);
+
+    let connector = rig.connector("stand", None).await;
+    let connector_id = connector["id"].as_str().unwrap().to_owned();
+    let ada = rig.agent("Ada").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+
+    // On by default: calling an approval-gated tool creates an approval and does not run yet.
+    let asked = ada
+        .call(&rig, "x_stand_echo", json!({"text": "pending-first"}))
+        .await
+        .unwrap();
+    assert!(asked.contains("needs the owner's approval"), "{asked}");
+    assert_eq!(rig.standin.calls(), 0);
+
+    // Turning `outside_calls_need_approval` off: subsequent calls run at once and are logged,
+    // while the pending approval made before stays and can still be decided.
+    let updated = rig
+        .client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "outside_calls_need_approval": false}),
+        )
+        .await;
+    assert_eq!(updated["settings"]["outside_calls_need_approval"], false);
+
+    let tool_names = ada.connector_tools(&rig).await;
+    assert!(
+        tool_names.contains(&"x_stand_echo".to_owned()),
+        "{tool_names:?}"
+    );
+    let immediate = ada
+        .call(&rig, "x_stand_echo", json!({"text": "run-at-once"}))
+        .await
+        .unwrap();
+    assert!(
+        !immediate.contains("needs the owner's approval"),
+        "{immediate}"
+    );
+    assert_eq!(rig.standin.calls(), 1);
+
+    let calls = rig
+        .client
+        .ok(
+            "connectors.calls",
+            json!({"company_id": rig.company_id, "connector_id": connector_id}),
+        )
+        .await;
+    let log = calls["calls"].as_array().unwrap();
+    assert!(
+        log.iter()
+            .any(|c| c["agent_id"] == ada.id && c["status"] == "ok" && c["approved"] == false),
+        "{log:?}"
+    );
+
+    // Pending approval created beforehand still exists and is decidable.
+    let pending = rig
+        .client
+        .ok(
+            "approvals.list",
+            json!({"company_id": rig.company_id, "status": "pending"}),
+        )
+        .await;
+    let pending_list = pending["approvals"].as_array().unwrap();
+    assert_eq!(pending_list.len(), 1, "{pending_list:?}");
+    let approval_id = pending_list[0]["id"].as_str().unwrap();
+    rig.client
+        .ok(
+            "approvals.decide",
+            json!({"company_id": rig.company_id, "approval_id": approval_id, "decision": "rejected"}),
+        )
+        .await;
+
+    // Turning `outside_calls_need_approval` back on restores gating.
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "outside_calls_need_approval": true}),
+        )
+        .await;
+    let asked_again = ada
+        .call(&rig, "x_stand_echo", json!({"text": "ask-again"}))
+        .await
+        .unwrap();
+    assert!(
+        asked_again.contains("needs the owner's approval"),
+        "{asked_again}"
+    );
+    assert_eq!(rig.standin.calls(), 1);
+
+    rig.stop().await;
+}

@@ -300,6 +300,9 @@ pub struct CompanyData {
     /// The company's "Every agent can use every connector" (`companies.settings`, API level 26).
     /// `None` below that level or when the call failed.
     pub use_all_connectors_company: Option<bool>,
+    /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
+    /// `None` below that level or when the call failed.
+    pub outside_calls_need_approval_company: Option<bool>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -362,6 +365,7 @@ impl Default for CompanyData {
             triggers: Vec::new(),
             own_instructions_company: None,
             use_all_connectors_company: None,
+            outside_calls_need_approval_company: None,
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -3985,6 +3989,10 @@ impl AppState {
                 if self.api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
                     self.company_data.use_all_connectors_company =
                         Some(settings.agents_use_all_connectors);
+                }
+                if self.api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
+                    self.company_data.outside_calls_need_approval_company =
+                        Some(settings.outside_calls_need_approval);
                 }
                 EventSideEffect::None
             }

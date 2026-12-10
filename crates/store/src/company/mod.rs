@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0020_delete_requests.sql"),
     include_str!("../../migrations/company/0021_hire_without_approval.sql"),
     include_str!("../../migrations/company/0022_use_all_connectors.sql"),
+    include_str!("../../migrations/company/0023_composio_direct.sql"),
 ];
 
 pub struct CompanyDb {
@@ -314,6 +315,7 @@ impl CompanyDb {
         agents_edit_own_instructions: Option<bool>,
         agents_hire_without_approval: Option<bool>,
         agents_use_all_connectors: Option<bool>,
+        outside_calls_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -325,6 +327,7 @@ impl CompanyDb {
              SET agents_edit_own_instructions = COALESCE(?1, agents_edit_own_instructions),
                  agents_hire_without_approval = COALESCE(?3, agents_hire_without_approval),
                  agents_use_all_connectors = COALESCE(?4, agents_use_all_connectors),
+                 outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -332,6 +335,7 @@ impl CompanyDb {
                 now,
                 agents_hire_without_approval,
                 agents_use_all_connectors,
+                outside_calls_need_approval,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -345,6 +349,7 @@ impl CompanyDb {
                 "agents_edit_own_instructions": settings.agents_edit_own_instructions,
                 "agents_hire_without_approval": settings.agents_hire_without_approval,
                 "agents_use_all_connectors": settings.agents_use_all_connectors,
+                "outside_calls_need_approval": settings.outside_calls_need_approval,
             }),
             now,
         )?;
@@ -659,17 +664,18 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors): (i64, i64, i64) = conn.query_row(
+    let (edit, hire, all_connectors, outside_approval): (i64, i64, i64, i64) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
-                agents_use_all_connectors
+                agents_use_all_connectors, outside_calls_need_approval
          FROM company_settings WHERE id = 1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
         agents_use_all_connectors: all_connectors != 0,
+        outside_calls_need_approval: outside_approval != 0,
     })
 }
 
@@ -840,6 +846,52 @@ pub(crate) mod tests {
         assert!(
             db.list_incidents().unwrap().is_empty(),
             "an incident still goes with its budget"
+        );
+    }
+
+    #[test]
+    fn upgrading_to_composio_direct_keeps_connectors_and_allows_multiple_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        let conn = db::open(&path, &MIGRATIONS[..22]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO connectors (id, kind, slug, name, url, auth, headers, enabled, approval,
+                     composio_toolkit, composio_version, composio_account_id, composio_account_status,
+                     created_at, updated_at)
+                 VALUES ('c1', 'composio', 'gmail', 'Gmail', '', '{\"type\":\"none\"}', '{}', 1,
+                         '{\"type\":\"always\"}', 'gmail', 'v1', 'ca_own', 'active', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        assert!(db.company_settings().unwrap().outside_calls_need_approval);
+        let first = db
+            .get_connector(&zerohead_core::ConnectorId::from("c1".to_owned()))
+            .unwrap();
+        let comp = first.composio.unwrap();
+        assert!(!comp.imported);
+        assert_eq!(comp.user_id, None);
+
+        let second = db
+            .create_composio_connector(crate::company::NewComposioConnector {
+                id: zerohead_core::ConnectorId::new(),
+                slug: "gmail2".into(),
+                name: "Gmail (work)".into(),
+                toolkit: "gmail".into(),
+                version: "v1".into(),
+                account_id: Some("ca_proj".into()),
+                account_status: zerohead_core::ComposioAccountStatus::Active,
+                auth_config_id: None,
+                user_id: Some("owner-work".into()),
+                imported: true,
+                approval: zerohead_core::ConnectorApproval::Always,
+            })
+            .unwrap();
+        assert!(second.composio.as_ref().unwrap().imported);
+        assert_eq!(
+            second.composio.as_ref().unwrap().user_id.as_deref(),
+            Some("owner-work")
         );
     }
 

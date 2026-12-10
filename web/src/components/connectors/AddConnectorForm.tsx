@@ -81,11 +81,7 @@ export function AddConnectorForm({
 
   if (step.kind === "choose") {
     const toolkits = toolkitsQuery.data ?? [];
-    const shownToolkits = search.trim()
-      ? toolkits
-      : toolkits.filter((t) => t.featured).length > 0
-        ? toolkits.filter((t) => t.featured)
-        : toolkits;
+    const shownToolkits = [...toolkits].sort((a, b) => Number(b.featured) - Number(a.featured));
 
     return (
       <div className="space-y-4">

@@ -64,6 +64,7 @@ pub struct FakeAccount {
     /// `INITIATED`, `ACTIVE`, `EXPIRED`, `FAILED`.
     pub status: String,
     pub api_key: Option<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +255,7 @@ impl ComposioStandin {
             .route("/_test/bump_version/{slug}/{version}", post(test_bump))
             .route("/_test/executions", get(test_executions))
             .route("/_test/set_key", post(test_set_key))
+            .route("/_test/add_account", post(test_add_account))
             .with_state(shared.clone());
 
         let task = tokio::spawn(async move {
@@ -304,6 +306,23 @@ impl ComposioStandin {
         if let Some(acct) = self.shared.lock().unwrap().accounts.get_mut(account_id) {
             acct.status = status.to_owned();
         }
+    }
+
+    pub fn add_account(&self, account: FakeAccount) {
+        self.shared
+            .lock()
+            .unwrap()
+            .accounts
+            .insert(account.id.clone(), account);
+    }
+
+    pub fn remove_account(&self, account_id: &str) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .accounts
+            .remove(account_id)
+            .is_some()
     }
 
     pub fn add_version(&self, toolkit_slug: &str, version: &str, tools: Vec<FakeTool>) {
@@ -482,12 +501,17 @@ async fn list_toolkits(
         .get("search")
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let limit = params
+    let cursor = params
+        .get("cursor")
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page_size = params
         .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50);
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(guard.page_size)
+        .min(guard.page_size);
 
-    let mut items: Vec<Value> = guard
+    let mut all_items: Vec<Value> = guard
         .toolkits
         .values()
         .filter(|tk| {
@@ -498,14 +522,25 @@ async fn list_toolkits(
         })
         .map(toolkit_json)
         .collect();
-    items.sort_by(|a, b| {
+    all_items.sort_by(|a, b| {
         a["slug"]
             .as_str()
             .unwrap_or("")
             .cmp(b["slug"].as_str().unwrap_or(""))
     });
-    items.truncate(limit);
-    (StatusCode::OK, Json(json!({ "items": items }))).into_response()
+    let total = all_items.len();
+    let end = (cursor + page_size).min(total);
+    let items = if cursor < total {
+        all_items[cursor..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let next_cursor = (end < total).then(|| end.to_string());
+    (
+        StatusCode::OK,
+        Json(json!({ "items": items, "next_cursor": next_cursor })),
+    )
+        .into_response()
 }
 
 async fn get_toolkit(
@@ -667,6 +702,7 @@ async fn create_connect_link(
             auth_scheme,
             status: "INITIATED".to_owned(),
             api_key: None,
+            label: None,
         },
     );
     (
@@ -723,6 +759,7 @@ async fn create_connected_account(
         auth_scheme,
         status: "ACTIVE".to_owned(),
         api_key,
+        label: None,
     };
     let out = account_json(&account);
     guard.accounts.insert(id, account);
@@ -740,7 +777,18 @@ async fn list_connected_accounts(
     }
     let user_filter = params.get("user_ids").cloned();
     let toolkit_filter = params.get("toolkit_slugs").map(|s| s.to_ascii_lowercase());
-    let items: Vec<Value> = guard
+    let status_filter = params.get("statuses").map(|s| s.to_ascii_uppercase());
+    let cursor = params
+        .get("cursor")
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page_size = params
+        .get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(guard.page_size)
+        .min(guard.page_size);
+
+    let mut all_accounts: Vec<&FakeAccount> = guard
         .accounts
         .values()
         .filter(|a| user_filter.as_deref().is_none_or(|u| a.user_id == u))
@@ -749,9 +797,30 @@ async fn list_connected_accounts(
                 .as_deref()
                 .is_none_or(|t| a.toolkit_slug.eq_ignore_ascii_case(t))
         })
-        .map(account_json)
+        .filter(|a| {
+            status_filter
+                .as_deref()
+                .is_none_or(|s| a.status.eq_ignore_ascii_case(s))
+        })
         .collect();
-    (StatusCode::OK, Json(json!({ "items": items }))).into_response()
+    all_accounts.sort_by(|a, b| a.id.cmp(&b.id));
+    let total = all_accounts.len();
+    let end = (cursor + page_size).min(total);
+    let items: Vec<Value> = if cursor < total {
+        all_accounts[cursor..end]
+            .iter()
+            .copied()
+            .map(account_json)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let next_cursor = (end < total).then(|| end.to_string());
+    (
+        StatusCode::OK,
+        Json(json!({ "items": items, "next_cursor": next_cursor })),
+    )
+        .into_response()
 }
 
 async fn get_connected_account(
@@ -822,7 +891,7 @@ async fn delete_connected_account(
 }
 
 fn account_json(a: &FakeAccount) -> Value {
-    json!({
+    let mut obj = json!({
         "id": a.id,
         "user_id": a.user_id,
         "status": a.status,
@@ -831,7 +900,11 @@ fn account_json(a: &FakeAccount) -> Value {
             "id": a.auth_config_id,
             "auth_scheme": a.auth_scheme,
         },
-    })
+    });
+    if let Some(label) = a.label.as_deref() {
+        obj["params"] = json!({ "email": label });
+    }
+    obj
 }
 
 async fn list_tools(
@@ -1151,6 +1224,41 @@ async fn test_set_key(
         shared.lock().unwrap().api_key = key.to_owned();
     }
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+async fn test_add_account(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let mut guard = shared.lock().unwrap();
+    let id = body["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| guard.alloc_id("ca"));
+    let user_id = body["user_id"]
+        .as_str()
+        .unwrap_or("project-user")
+        .to_owned();
+    let toolkit_slug = body["toolkit_slug"]
+        .as_str()
+        .unwrap_or("gmail")
+        .to_ascii_lowercase();
+    let status = body["status"].as_str().unwrap_or("ACTIVE").to_owned();
+    let label = body["label"].as_str().map(str::to_owned);
+    guard.accounts.insert(
+        id.clone(),
+        FakeAccount {
+            id: id.clone(),
+            user_id,
+            toolkit_slug,
+            auth_config_id: "ac_project".to_owned(),
+            auth_scheme: "OAUTH2".to_owned(),
+            status,
+            api_key: None,
+            label,
+        },
+    );
+    (StatusCode::OK, Json(json!({ "id": id }))).into_response()
 }
 
 fn signed_trigger_event(

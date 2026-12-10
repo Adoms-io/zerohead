@@ -773,6 +773,7 @@ pub fn page_key(
                     ComposioConnectParams {
                         company_id: view.company_id.clone(),
                         toolkit: composio.toolkit.clone(),
+                        connector_id: Some(connector.id.clone()),
                         name: Some(connector.name.clone()),
                         slug: None,
                         api_key: None,
@@ -1119,6 +1120,8 @@ pub(crate) mod tests {
                 version: "20250101_00".into(),
                 account_id: None,
                 account_status: status,
+                user_id: None,
+                imported: false,
             }),
             ..connector(id, name, ConnectorApproval::Never)
         }
@@ -1203,9 +1206,10 @@ pub(crate) mod tests {
             },
         );
         let rows = choose_rows(&c, &world.view().page());
-        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(matches!(&rows[0], ChooseRow::Toolkit(t) if t.slug == "gmail"));
-        assert_eq!(rows[1], ChooseRow::Custom);
+        assert!(matches!(&rows[1], ChooseRow::Toolkit(t) if t.slug == "zendesk"));
+        assert_eq!(rows[2], ChooseRow::Custom);
         // `/` types a search; Enter asks Composio once and is not held as a write.
         on_key(&mut c, press(KeyCode::Char('/')), &world.view());
         for ch in "zen".chars() {

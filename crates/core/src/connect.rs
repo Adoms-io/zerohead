@@ -66,7 +66,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// 26: `agents_use_all_connectors` on `CompanySettings` and `companies.update_settings`, and
 /// `use_all_connectors` on `Agent` and `agents.update`; `hire_agent` takes every agent setting
 /// and `agent_update` updates agents below a manager.
-pub const API_LEVEL: u32 = 26;
+/// 27: Composio accounts read directly (`composio.import`, `user_id` and `imported` on
+/// `ConnectorComposio`, multiple accounts per toolkit, all apps/tools paged) and
+/// `outside_calls_need_approval` on `CompanySettings` and `companies.update_settings`.
+pub const API_LEVEL: u32 = 27;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

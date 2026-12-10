@@ -139,7 +139,8 @@ async fn the_company_setting_is_off_by_default_and_turning_it_on_lets_any_run_wr
         json!({
             "agents_edit_own_instructions": false,
             "agents_hire_without_approval": false,
-            "agents_use_all_connectors": true
+            "agents_use_all_connectors": true,
+            "outside_calls_need_approval": true
         })
     );
 

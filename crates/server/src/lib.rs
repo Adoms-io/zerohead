@@ -318,6 +318,7 @@ impl Server {
         };
         let updating = tokio::spawn(update::supervise(updates, on_trial));
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
+        tokio::spawn(composio::sync_accounts(state.clone()));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));

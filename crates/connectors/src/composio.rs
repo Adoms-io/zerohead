@@ -1,9 +1,35 @@
-//! Composio REST client (v3 / v3.1) for zerohead (`plan/11-composio.md`).
+//! Composio REST client (v3 / v3.1) for zerohead (`plan/11-composio.md`, `plan/26-composio-direct.md`).
 //!
 //! Talks only to `https://backend.composio.dev` (overridable strictly behind the test-only
 //! `test-support` feature; no environment variable is read here). Uses the same HTTP discipline
 //! as MCP connectors: no redirects, no proxy, bounded response sizes, per-stage timeouts,
 //! cancellation tokens, no automatic retries, and secret redaction on every outside string.
+//!
+//! # Composio v3 / v3.1 shapes this client relies on (checked against `docs.composio.dev`)
+//! - `GET /api/v3/toolkits` (`sort_by`, `include_deprecated`, `limit`, `search`, `cursor`):
+//!   `{ items: [{ slug, name, meta: { description, version, available_versions } | description,
+//!   version, available_versions, auth_schemes, composio_managed_auth_schemes,
+//!   auth_config_details }], next_cursor | cursor }`.
+//! - `GET /api/v3/toolkits/{slug}`: single toolkit object in the same shape as an item above.
+//! - `GET /api/v3/auth_configs` (`toolkit_slug`, `is_composio_managed`):
+//!   `{ items: [{ id, auth_scheme, is_composio_managed }] }`.
+//! - `POST /api/v3/auth_configs`: returns `{ id | auth_config: { id } }`.
+//! - `POST /api/v3/connected_accounts/link` (`auth_config_id`, `user_id`):
+//!   returns `{ redirect_url, connected_account_id | id, expires_at }`.
+//! - `POST /api/v3/connected_accounts` (`auth_config_id`, `user_id`, `connection`):
+//!   returns `{ id, status, user_id, toolkit: { slug }, auth_config: { id, auth_scheme } }`.
+//! - `GET /api/v3/connected_accounts` (`limit`, `cursor`, optional `user_ids`, `toolkit_slugs`):
+//!   `{ items: [{ id, user_id, status, toolkit: { slug } | toolkit_slug,
+//!   auth_config: { id, auth_scheme }, label | email | account_label | params.email |
+//!   state.val.email }], next_cursor | cursor }`.
+//! - `GET /api/v3/connected_accounts/{id}`: single account object in the same shape.
+//! - `DELETE /api/v3/connected_accounts/{id}`: HTTP 2xx or 404 (already gone).
+//! - `GET /api/v3/tools` (`toolkit_slug`, `toolkit_versions`, `limit`, `tool_slugs`, `search`,
+//!   `cursor`): `{ items: [{ slug, name, description, input_parameters, annotations, readOnlyHint,
+//!   tags, toolkit }], next_cursor | cursor }`.
+//! - `POST /api/v3.1/tools/execute/{tool_slug}` (`user_id`, `connected_account_id`, `version`,
+//!   `arguments`): `{ successful, data, error }`.
+//! - Trigger and webhook shapes live at the top of `crates/connectors/src/composio/triggers.rs`.
 
 use std::time::Duration;
 
@@ -88,6 +114,8 @@ pub struct ComposioAccountInfo {
     pub status: String,
     pub auth_config_id: Option<String>,
     pub auth_scheme: Option<String>,
+    /// Optional human label (e.g. account email) when Composio includes one.
+    pub label: Option<String>,
 }
 
 /// Checks a Composio API key before storing or sending it.
@@ -184,40 +212,63 @@ impl ComposioClient {
         Ok(())
     }
 
-    /// Lists available toolkits, optionally filtered by `search`.
+    /// Lists every available toolkit across cursor pages, optionally filtered by `search`.
     pub async fn list_toolkits(
         &self,
         api_key: &Secret,
         search: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<ComposioToolkitInfo>, Failure> {
-        let mut url = reqwest::Url::parse(&format!("{}/api/v3/toolkits", self.base_url))
-            .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("sort_by", "usage");
-            q.append_pair("include_deprecated", "false");
-            q.append_pair("limit", "50");
-            if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
-                q.append_pair("search", s);
+        let redactor = Redactor::new([api_key]);
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..self.limits.max_list_pages {
+            let mut url = reqwest::Url::parse(&format!("{}/api/v3/toolkits", self.base_url))
+                .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("sort_by", "usage");
+                q.append_pair("include_deprecated", "false");
+                q.append_pair("limit", "100");
+                if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
+                    q.append_pair("search", s);
+                }
+                if let Some(ref c) = cursor {
+                    q.append_pair("cursor", c);
+                }
+            }
+            let body = self
+                .get_json(
+                    url.as_str(),
+                    api_key,
+                    Stage::List,
+                    self.limits.list_timeout,
+                    &redactor,
+                    cancel,
+                )
+                .await?;
+            let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            collected.extend(
+                items
+                    .iter()
+                    .filter_map(|item| parse_toolkit(item, &redactor)),
+            );
+            cursor = next_cursor_from(&body);
+            if cursor.is_none() {
+                break;
+            }
+            if page + 1 == self.limits.max_list_pages {
+                return Err(Failure::new_pub(
+                    FailureKind::TooLarge,
+                    Stage::List,
+                    format!(
+                        "Composio's toolkit list did not end within {} pages",
+                        self.limits.max_list_pages
+                    ),
+                ));
             }
         }
-        let redactor = Redactor::new([api_key]);
-        let body = self
-            .get_json(
-                url.as_str(),
-                api_key,
-                Stage::List,
-                self.limits.list_timeout,
-                &redactor,
-                cancel,
-            )
-            .await?;
-        let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        Ok(items
-            .iter()
-            .filter_map(|item| parse_toolkit(item, &redactor))
-            .collect())
+        Ok(collected)
     }
 
     /// Gets one toolkit's details, including its latest version and auth schemes.
@@ -482,29 +533,79 @@ impl ComposioClient {
             .ok_or_else(|| Failure::protocol(Stage::Connect, COMPOSIO_UNREACHABLE_MSG))
     }
 
-    /// Lists connected accounts for one company (`zh-<company_id>`).
+    /// Lists connected accounts for one user (`zh-<company_id>`), following cursor pages.
     pub async fn list_connected_accounts(
         &self,
         api_key: &Secret,
         user_id: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<ComposioAccountInfo>, Failure> {
-        let mut url = reqwest::Url::parse(&format!("{}/api/v3/connected_accounts", self.base_url))
-            .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
-        url.query_pairs_mut().append_pair("user_ids", user_id);
+        self.list_connected_accounts_filtered(api_key, Some(user_id), cancel)
+            .await
+    }
+
+    /// Lists every connected account in the owner's Composio project across all `user_id`s and
+    /// cursor pages.
+    pub async fn list_all_connected_accounts(
+        &self,
+        api_key: &Secret,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ComposioAccountInfo>, Failure> {
+        self.list_connected_accounts_filtered(api_key, None, cancel)
+            .await
+    }
+
+    async fn list_connected_accounts_filtered(
+        &self,
+        api_key: &Secret,
+        user_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ComposioAccountInfo>, Failure> {
         let redactor = Redactor::new([api_key]);
-        let body = self
-            .get_json(
-                url.as_str(),
-                api_key,
-                Stage::List,
-                self.limits.list_timeout,
-                &redactor,
-                cancel,
-            )
-            .await?;
-        let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        Ok(items.iter().filter_map(parse_account).collect())
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        for page in 0..self.limits.max_list_pages {
+            let mut url =
+                reqwest::Url::parse(&format!("{}/api/v3/connected_accounts", self.base_url))
+                    .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("limit", "100");
+                if let Some(uid) = user_id {
+                    q.append_pair("user_ids", uid);
+                }
+                if let Some(ref c) = cursor {
+                    q.append_pair("cursor", c);
+                }
+            }
+            let body = self
+                .get_json(
+                    url.as_str(),
+                    api_key,
+                    Stage::List,
+                    self.limits.list_timeout,
+                    &redactor,
+                    cancel,
+                )
+                .await?;
+            let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            collected.extend(items.iter().filter_map(parse_account));
+            cursor = next_cursor_from(&body);
+            if cursor.is_none() {
+                break;
+            }
+            if page + 1 == self.limits.max_list_pages {
+                return Err(Failure::new_pub(
+                    FailureKind::TooLarge,
+                    Stage::List,
+                    format!(
+                        "Composio's connected account list did not end within {} pages",
+                        self.limits.max_list_pages
+                    ),
+                ));
+            }
+        }
+        Ok(collected)
     }
 
     /// Deletes a connected account at Composio. 404 is treated as already gone.
@@ -582,14 +683,11 @@ impl ComposioClient {
                 .await?;
             let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             collected.extend(items.iter().cloned());
-            cursor = body["next_cursor"]
-                .as_str()
-                .filter(|c| !c.is_empty())
-                .map(str::to_owned);
-            if cursor.is_none() || collected.len() > self.limits.max_tools + 64 {
+            cursor = next_cursor_from(&body);
+            if cursor.is_none() || collected.len() >= self.limits.max_tools {
                 break;
             }
-            if page + 1 == self.limits.max_list_pages && cursor.is_some() {
+            if page + 1 == self.limits.max_list_pages {
                 return Err(Failure::new_pub(
                     FailureKind::TooLarge,
                     Stage::List,
@@ -956,6 +1054,15 @@ fn parse_toolkit(raw: &Value, redactor: &Redactor) -> Option<ComposioToolkitInfo
     })
 }
 
+fn next_cursor_from(body: &Value) -> Option<String> {
+    body["next_cursor"]
+        .as_str()
+        .or_else(|| body["cursor"].as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_account(raw: &Value) -> Option<ComposioAccountInfo> {
     let id = raw["id"].as_str()?.trim().to_owned();
     if id.is_empty() {
@@ -975,6 +1082,20 @@ fn parse_account(raw: &Value) -> Option<ComposioAccountInfo> {
     let auth_scheme = raw["auth_config"]["auth_scheme"]
         .as_str()
         .map(str::to_owned);
+    let label = [
+        raw["label"].as_str(),
+        raw["account_label"].as_str(),
+        raw["email"].as_str(),
+        raw["params"]["email"].as_str(),
+        raw["connection"]["state"]["val"]["email"].as_str(),
+        raw["state"]["val"]["email"].as_str(),
+        raw["meta"]["email"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_owned);
     Some(ComposioAccountInfo {
         id,
         user_id,
@@ -982,6 +1103,7 @@ fn parse_account(raw: &Value) -> Option<ComposioAccountInfo> {
         status,
         auth_config_id,
         auth_scheme,
+        label,
     })
 }
 

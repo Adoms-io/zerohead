@@ -69,6 +69,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "composio.set_key",
   "composio.remove_key",
   "composio.connect",
+  "composio.import",
   "composio.disconnect",
   "composio.update_version",
   "composio.set_triggers",

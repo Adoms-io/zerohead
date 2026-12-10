@@ -348,6 +348,7 @@ fn companies_update_settings(
         p.agents_edit_own_instructions,
         p.agents_hire_without_approval,
         p.agents_use_all_connectors,
+        p.outside_calls_need_approval,
     )?;
     state
         .engine

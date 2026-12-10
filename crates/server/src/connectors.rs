@@ -124,7 +124,11 @@ impl ConnectorRuntime {
             let target = zc::ComposioTarget {
                 toolkit: comp.toolkit.clone(),
                 version: comp.version.clone(),
-                user_id: crate::composio::user_id_for_company(company_id),
+                user_id: comp
+                    .user_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| crate::composio::user_id_for_company(company_id)),
                 connected_account_id: comp.account_id.clone(),
             };
             return zc::Connector::new_composio(crate_config(connector), target, api_key)
@@ -179,7 +183,13 @@ impl ConnectorRuntime {
                 scope: crate_scope(&grant.scope),
             })
             .collect();
-        zc::Access::new(connectors, grants).map_err(|error| error.to_string())
+        let outside_calls_need_approval = db
+            .company_settings()
+            .map_err(|error| error.to_string())?
+            .outside_calls_need_approval;
+        zc::Access::new(connectors, grants)
+            .map(|access| access.with_approval_required(outside_calls_need_approval))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -1313,16 +1323,20 @@ fn prepare(state: &AppState, context: &RunContext, source: &Source) -> Result<Pr
     let approved = match target {
         // Only a tool that still needs approval spends one. A rule the owner relaxed since
         // makes the call an ordinary one.
-        Some((config, tool)) if config.approval.needs_approval(tool) => state
-            .engine
-            .usable_external_approval(
-                &context.company_id,
-                &context.agent_id,
-                &config.id,
-                tool,
-                &zc::arguments_digest(arguments),
-            )
-            .map_err(|error| error.to_string())?,
+        Some((config, tool))
+            if access.outside_calls_need_approval() && config.approval.needs_approval(tool) =>
+        {
+            state
+                .engine
+                .usable_external_approval(
+                    &context.company_id,
+                    &context.agent_id,
+                    &config.id,
+                    tool,
+                    &zc::arguments_digest(arguments),
+                )
+                .map_err(|error| error.to_string())?
+        }
         _ => None,
     };
     Ok(Prepared::Ready {

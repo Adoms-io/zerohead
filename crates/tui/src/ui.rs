@@ -696,6 +696,13 @@ fn render_home(
                 )));
             }
 
+            if app.company_data.outside_calls_need_approval_company == Some(false) {
+                lines.push(Line::from(Span::styled(
+                    "Outside tool calls run without asking you for approval.",
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+
             if app.company_data.partial_error {
                 lines.push(Line::from(Span::styled(
                     "Part of this could not be loaded, so it may be incomplete. Press r to try again.",
@@ -4839,6 +4846,8 @@ mod tests {
             version: "20260101_00".into(),
             account_id: Some("ca-1".into()),
             account_status: ComposioAccountStatus::Active,
+            user_id: None,
+            imported: false,
         });
         app.connectors.list = Some(vec![gmail]);
         app.connectors.presets = Some(vec![]);
@@ -5633,6 +5642,8 @@ mod tests {
             version: "20250101_00".into(),
             account_id: None,
             account_status: ComposioAccountStatus::Pending,
+            user_id: None,
+            imported: false,
         });
         app.connectors.list = Some(vec![gmail.clone()]);
         app.connectors.open = Some(ConnectorId::from("k1"));
@@ -5690,10 +5701,14 @@ mod tests {
         // Expired, with its tools and a held trigger further down.
         let mut expired = gmail;
         expired.composio.as_mut().unwrap().account_status = ComposioAccountStatus::Expired;
+        expired.composio.as_mut().unwrap().imported = true;
+        app.company_data.outside_calls_need_approval_company = Some(false);
         app.connectors.list = Some(vec![expired]);
         app.connectors.app.link = None;
         let text = render_text_at(&app, 120, 60, NOW_2026);
         for needle in [
+            "From your Composio project",
+            "Outside tool calls run without asking you for approval.",
             "Sign-in expired",
             "Your sign-in for Gmail expired.",
             "i Reconnect",

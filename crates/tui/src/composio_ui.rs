@@ -314,6 +314,9 @@ pub fn detail(
     };
     lines.push(kv("Toolkit", clean(&composio.toolkit)));
     lines.push(kv("Pinned version", clean(&composio.version)));
+    if composio.imported {
+        lines.push(kv("Source", "From your Composio project".into()));
+    }
     if let Some(Load::Done(accounts)) = c.app.accounts.as_ref() {
         lines.push(kv(
             "Company usage",
@@ -397,6 +400,14 @@ pub fn detail(
     lines.push(bold("Tools", palette));
     for row in wrap_plain(&describe_approval(&connector.approval), width) {
         lines.push(muted_line(row, palette));
+    }
+    if app.company_data.outside_calls_need_approval_company == Some(false) {
+        for row in wrap_plain(
+            "Outside tool calls run without asking you for approval.",
+            width,
+        ) {
+            lines.push(muted_line(row, palette));
+        }
     }
     match c.app.tools.get(&connector.id) {
         None | Some(Load::Loading) => lines.push(muted_line("Loading toolkit tools…", palette)),

@@ -23,6 +23,7 @@ import { OtherComputersCard } from "../components/OtherComputersCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { HiringCard } from "../components/HiringCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
+import { OutsideToolsCard } from "../components/OutsideToolsCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
@@ -273,6 +274,7 @@ export function SettingsPage() {
       <OwnInstructionsCard />
       <HiringCard />
       <ConnectorsForAgentsCard />
+      <OutsideToolsCard />
 
       <ComposioCard />
 

@@ -515,6 +515,7 @@ describe("an expired Composio account", () => {
       version: "20260101_00",
       account_id: "ca-1",
       account_status: status,
+      imported: false,
     },
     created_at: 1,
     updated_at: 1,

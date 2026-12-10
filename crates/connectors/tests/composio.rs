@@ -16,7 +16,7 @@ use zerohead_connectors::{
     presets,
 };
 
-use composio_standin::{ComposioStandin, ExecuteMode, FakeTool};
+use composio_standin::{ComposioStandin, ExecuteMode, FakeAccount, FakeTool, FakeToolkit};
 
 fn made_up_key() -> String {
     ["made", "up", "composio", "project", "key", "98765"].join("-")
@@ -751,4 +751,229 @@ async fn composio_client_manages_triggers_and_the_webhook_subscription() {
         .await
         .unwrap();
     assert!(standin.trigger_instances().is_empty());
+}
+
+#[tokio::test]
+async fn lists_connected_accounts_across_users_and_pages_and_executes_with_account_user() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    standin.set_page_size(2);
+    standin.add_account(FakeAccount {
+        id: "ca_alpha".into(),
+        user_id: "owner-1".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_project".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: Some("alice@example.com".into()),
+    });
+    standin.add_account(FakeAccount {
+        id: "ca_beta".into(),
+        user_id: "owner-2".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_project".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "EXPIRED".into(),
+        api_key: None,
+        label: None,
+    });
+    standin.add_account(FakeAccount {
+        id: "ca_gamma".into(),
+        user_id: "zh-cmp_9".into(),
+        toolkit_slug: "slack".into(),
+        auth_config_id: "ac_project".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: Some("work".into()),
+    });
+
+    let client = ComposioClient::for_test(standin.url.clone(), Limits::default()).unwrap();
+    let secret = Secret::new(&key);
+    let cancel = CancellationToken::new();
+
+    let all = client
+        .list_all_connected_accounts(&secret, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3, "{all:?}");
+    let alpha = all.iter().find(|a| a.id == "ca_alpha").unwrap();
+    assert_eq!(alpha.user_id, "owner-1");
+    assert_eq!(alpha.label.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        all.iter().find(|a| a.id == "ca_beta").unwrap().status,
+        "EXPIRED"
+    );
+
+    let config = ConnectorConfig {
+        id: "con_imp".into(),
+        slug: "gmail".into(),
+        name: "Gmail".into(),
+        url: String::new(),
+        auth: zerohead_connectors::AuthScheme::None,
+        headers: Default::default(),
+        enabled: true,
+        approval: ApprovalRule::Never,
+    };
+    let target = ComposioTarget {
+        toolkit: "gmail".into(),
+        version: "20260101_00".into(),
+        user_id: "owner-1".into(),
+        connected_account_id: Some("ca_alpha".into()),
+    };
+    let connector = Connector::new_composio(config, target, Secret::new(&key)).unwrap();
+    let gateway = Gateway::with_composio_base_url(Limits::default(), standin.url.clone()).unwrap();
+    let access = Access::new(
+        vec![connector],
+        vec![Grant {
+            agent_id: "ag_1".into(),
+            connector_id: "con_imp".into(),
+            scope: GrantScope::Connector,
+        }],
+    )
+    .unwrap();
+    let report = gateway
+        .call(
+            &access,
+            CallRequest {
+                agent_id: "ag_1".into(),
+                tool: "x_gmail_GMAIL_SEND_EMAIL".into(),
+                arguments: json!({"to": "a@example.com"}),
+            },
+            &cancel,
+        )
+        .await;
+    assert_eq!(report.record.status, CallStatus::Ok, "{report:?}");
+    let execs = standin.executions();
+    assert_eq!(execs.len(), 1);
+    assert_eq!(execs[0].user_id.as_deref(), Some("owner-1"));
+    assert_eq!(execs[0].connected_account_id.as_deref(), Some("ca_alpha"));
+}
+
+#[tokio::test]
+async fn pages_past_fifty_toolkits_and_past_128_tools() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    standin.set_page_size(20);
+    for i in 0..65 {
+        standin.add_toolkit(FakeToolkit {
+            slug: format!("extra_{i:03}"),
+            name: format!("Extra {i:03}"),
+            description: "Extra app".into(),
+            auth_schemes: vec!["OAUTH2".into()],
+            managed_auth_schemes: vec!["OAUTH2".into()],
+            versions: vec!["v1".into()],
+            tools_by_version: Default::default(),
+        });
+    }
+    let big_tools: Vec<FakeTool> = (0..160)
+        .map(|i| FakeTool {
+            slug: format!("BIG_TOOL_{i:03}"),
+            name: format!("Big tool {i:03}"),
+            description: "One of many".into(),
+            input_parameters: json!({"type": "object", "properties": {}}),
+            read_only: i % 2 == 0,
+        })
+        .collect();
+    standin.add_toolkit(FakeToolkit {
+        slug: "bigapp".into(),
+        name: "Big App".into(),
+        description: "More than 128 tools".into(),
+        auth_schemes: vec!["OAUTH2".into()],
+        managed_auth_schemes: vec!["OAUTH2".into()],
+        versions: vec!["v1".into()],
+        tools_by_version: [("v1".into(), big_tools)].into_iter().collect(),
+    });
+
+    let client = ComposioClient::for_test(standin.url.clone(), Limits::default()).unwrap();
+    let secret = Secret::new(&key);
+    let cancel = CancellationToken::new();
+
+    let toolkits = client.list_toolkits(&secret, None, &cancel).await.unwrap();
+    assert!(
+        toolkits.len() >= 65,
+        "expected >= 65 toolkits across pages, got {}",
+        toolkits.len()
+    );
+
+    standin.set_page_size(50);
+    let connector = composio_connector(
+        "con_big",
+        "bigapp",
+        "Big App",
+        "bigapp",
+        "v1",
+        Some("ca_big"),
+        ApprovalRule::Never,
+        &key,
+    );
+    let gateway = Gateway::with_composio_base_url(Limits::default(), standin.url.clone()).unwrap();
+    let catalog = gateway.inspect(&connector, &cancel).await.unwrap();
+    assert_eq!(catalog.tools.len(), 160, "expected all 160 tools");
+    assert_eq!(catalog.skipped_total, 0);
+}
+
+#[tokio::test]
+async fn outside_calls_need_approval_false_runs_approval_tool_immediately() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    standin.add_account(FakeAccount {
+        id: "ca_1".into(),
+        user_id: "zh-cmp_1".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_project".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    let connector = composio_connector(
+        "con_gmail",
+        "gmail",
+        "Gmail",
+        "gmail",
+        "20260101_00",
+        Some("ca_1"),
+        ApprovalRule::Always,
+        &key,
+    );
+    let gateway = Gateway::with_composio_base_url(Limits::default(), standin.url.clone()).unwrap();
+    let access = Access::new(
+        vec![connector],
+        vec![Grant {
+            agent_id: "ag_1".into(),
+            connector_id: "con_gmail".into(),
+            scope: GrantScope::Connector,
+        }],
+    )
+    .unwrap()
+    .with_approval_required(false);
+    let cancel = CancellationToken::new();
+
+    let listing = gateway.tools_for(&access, "ag_1", &cancel).await;
+    let tool = listing
+        .tools
+        .iter()
+        .find(|t| t.name == "x_gmail_GMAIL_SEND_EMAIL")
+        .unwrap();
+    assert!(
+        !tool.description.contains("needs the owner's approval"),
+        "{}",
+        tool.description
+    );
+
+    let report = gateway
+        .call(
+            &access,
+            CallRequest {
+                agent_id: "ag_1".into(),
+                tool: "x_gmail_GMAIL_SEND_EMAIL".into(),
+                arguments: json!({"to": "a@example.com"}),
+            },
+            &cancel,
+        )
+        .await;
+    assert_eq!(report.record.status, CallStatus::Ok, "{report:?}");
+    assert_eq!(standin.executions().len(), 1);
 }

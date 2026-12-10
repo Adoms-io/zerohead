@@ -490,6 +490,7 @@ impl AddFlow {
         Some(ComposioConnectParams {
             company_id: company_id.clone(),
             toolkit: toolkit.slug,
+            connector_id: None,
             name: Some(toolkit.name),
             slug: None,
             api_key,

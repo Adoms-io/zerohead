@@ -63,6 +63,13 @@ pub struct ConnectorComposio {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     pub account_status: ComposioAccountStatus,
+    /// Composio `user_id` that owns this connected account (`zh-<company_id>` when signed in
+    /// through zerohead, or the project account's own `user_id` when imported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// True when this connector was imported from the owner's Composio project.
+    #[serde(default)]
+    pub imported: bool,
 }
 
 /// One Composio toolkit offered to connect.
@@ -140,6 +147,9 @@ pub struct ComposioConnectParams {
     pub company_id: CompanyId,
     /// Composio toolkit slug (e.g. `gmail`).
     pub toolkit: String,
+    /// Reconnect this specific connector when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<ConnectorId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +157,23 @@ pub struct ComposioConnectParams {
     /// For API-key toolkits only. Sent once to Composio, never stored in zerohead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<Credential>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioImportParams {
+    /// Import into this company, or all companies on this computer when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_id: Option<CompanyId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioImportResult {
+    /// Connectors created by this import for the requested (or active) company list.
+    pub imported: Vec<Connector>,
+    /// Existing connectors whose Composio account vanished or was revoked and was marked `expired`.
+    pub expired: Vec<ConnectorId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

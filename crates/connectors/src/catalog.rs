@@ -218,8 +218,13 @@ impl ExposedTool {
 }
 
 /// `None` when the tool cannot be exposed, which the catalog already rules out.
-pub(crate) fn expose(connector: &ConnectorConfig, tool: &CatalogTool) -> Option<ExposedTool> {
-    let needs_approval = connector.approval.needs_approval(&tool.name);
+pub(crate) fn expose(
+    connector: &ConnectorConfig,
+    tool: &CatalogTool,
+    outside_calls_need_approval: bool,
+) -> Option<ExposedTool> {
+    let needs_approval =
+        outside_calls_need_approval && connector.approval.needs_approval(&tool.name);
     let approval = if needs_approval {
         ", each call needs the owner's approval"
     } else {
