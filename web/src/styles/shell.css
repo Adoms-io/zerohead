@@ -370,7 +370,10 @@
   position: absolute;
   inset: -3px;
   border-radius: var(--rounded-agent);
-  border: 1px solid var(--water);
+  /* An outline, not a scaled border: an outline never counts toward a list's scroll height, so
+     the last agent's ring cannot make the sidebar's list grow a scrollbar while it runs. */
+  outline: 1px solid var(--water);
+  outline-offset: 0;
   animation: zh-ring 2.4s var(--ease) infinite;
 }
 .face[data-ring="you"] {
@@ -384,11 +387,11 @@
 }
 @keyframes zh-ring {
   from {
-    transform: scale(1);
+    outline-offset: 0;
     opacity: 0.65;
   }
   to {
-    transform: scale(1.7);
+    outline-offset: 10px;
     opacity: 0;
   }
 }
