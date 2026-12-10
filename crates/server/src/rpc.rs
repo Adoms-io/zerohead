@@ -349,6 +349,7 @@ fn companies_update_settings(
         p.agents_hire_without_approval,
         p.agents_use_all_connectors,
         p.outside_calls_need_approval,
+        p.agents_delete_without_approval,
     )?;
     state
         .engine
@@ -640,6 +641,25 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
 }
 
 fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult> {
+    if let Some(status) = p.status
+        && p.name.is_none()
+        && p.title.is_none()
+        && p.reports_to.is_none()
+        && p.adapter.is_none()
+        && p.adapter_config.is_none()
+        && p.trust.is_none()
+        && p.heartbeat_interval_s.is_none()
+        && p.instructions.is_none()
+        && p.independent.is_none()
+        && p.can_edit_own_instructions.is_none()
+        && p.use_all_connectors.is_none()
+        && p.team_id.is_none()
+    {
+        let agent = state
+            .engine
+            .set_agent_status(&p.company_id, &p.agent_id, status)?;
+        return Ok(AgentResult { agent });
+    }
     let db = state.store.company(&p.company_id)?;
     // An archived agent is only restored (`agents.restore`); a deleted one is not found.
     let mut agent = db.get_working_agent(&p.agent_id)?;
@@ -714,12 +734,11 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         check_on_its_own(&db, &agent, turning_on)?;
     }
     let (agent, others) = db.save_agent_and_team(&agent, p.team_id.as_ref().map(Option::as_ref))?;
-    announce_agent(state, &p.company_id, &db, &agent, false)?;
-    // Its other agents and tasks that changed with it, and who a team budget holds now.
-    state.engine.announce_teams(&p.company_id, others);
-    Ok(AgentResult {
-        agent: agent_config::mask_agent(agent),
-    })
+    log(&db, "agent.updated", "agent", agent.id.as_str())?;
+    let agent = state
+        .engine
+        .announce_agent_updated(&p.company_id, agent, others);
+    Ok(AgentResult { agent })
 }
 
 /// "Bo is in Design, so it reports to Cora. Take it out of Design to choose its manager."

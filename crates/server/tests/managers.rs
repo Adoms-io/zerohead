@@ -153,6 +153,8 @@ impl Org {
             .await;
         let spec = next_run(&mut specs).await;
         assert!(spec.prompt.contains("## Your teams"), "{}", spec.prompt);
+        assert!(spec.prompt.contains("agent_pause"), "{}", spec.prompt);
+        assert!(spec.prompt.contains("agent_resume"), "{}", spec.prompt);
         assert!(spec.prompt.contains("agent_archive"), "{}", spec.prompt);
         assert!(
             spec.prompt.contains(&format!(
@@ -947,5 +949,301 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
         .unwrap_err();
     assert!(del_err.contains("not below you"), "{del_err}");
 
+    o.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_manager_pauses_and_resumes_a_subordinate_two_layers_below() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+
+    // Cora -> Fay -> Tim (two layers below Cora).
+    let paused = o
+        .call(
+            "agent_pause",
+            json!({"agent_id": o.tim["id"], "reason": "Waiting on design."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused, "Paused Tim.");
+    assert_eq!(
+        get(&mut o.client, &c, &o.tim.clone()).await["status"],
+        "paused"
+    );
+    let events = drain(&mut o.client).await;
+    assert!(
+        events.iter().any(|e| {
+            e["event"] == "agent.updated"
+                && e["data"]["agent"]["id"] == o.tim["id"]
+                && e["data"]["agent"]["status"] == "paused"
+        }),
+        "{events:?}"
+    );
+    let actions = o.actions_by_cora().await;
+    let pause_act = actions
+        .iter()
+        .find(|a| a["action"] == "agent.paused" && a["entity_id"] == o.tim["id"])
+        .expect("agent.paused activity");
+    assert_eq!(pause_act["details"]["reason"], "Waiting on design.");
+
+    // Pausing an already paused agent is refused.
+    assert_eq!(
+        o.call("agent_pause", json!({"agent_id": o.tim["id"]}))
+            .await,
+        Err("Tim is already paused.".into())
+    );
+
+    // Pause does not start a run, and a task created for Tim waits while paused.
+    o.nobody_woken().await;
+    o.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Wait until resumed", "assignee_agent_id": o.tim["id"]}),
+        )
+        .await;
+    o.nobody_woken().await;
+
+    // Resuming Tim with no pending run? Here Tim has the pending task wakeup, so wait: first
+    // verify resume on Fay (active -> pause -> resume with no pending work) starts nothing.
+    o.call("agent_pause", json!({"agent_id": o.fay["id"]}))
+        .await
+        .unwrap();
+    o.call("agent_resume", json!({"agent_id": o.fay["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        o.call("agent_resume", json!({"agent_id": o.fay["id"]}))
+            .await,
+        Err("Fay is already active.".into())
+    );
+    o.nobody_woken().await;
+
+    // Resuming Tim lets its pending task wakeup run.
+    let resumed = o
+        .call("agent_resume", json!({"agent_id": o.tim["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(resumed, "Resumed Tim.");
+    assert_eq!(
+        get(&mut o.client, &c, &o.tim.clone()).await["status"],
+        "active"
+    );
+    let tim_run = next_run(&mut o.specs).await;
+    assert_eq!(tim_run.agent_id.as_str(), o.tim["id"].as_str().unwrap());
+    let actions = o.actions_by_cora().await;
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["action"] == "agent.resumed" && a["entity_id"] == o.tim["id"]),
+        "{actions:?}"
+    );
+
+    // Refused on self, on an agent not below, and on an archived agent.
+    assert_eq!(
+        o.call("agent_pause", json!({"agent_id": o.cora["id"]}))
+            .await,
+        Err("You cannot pause yourself.".into())
+    );
+    assert_eq!(
+        o.call("agent_resume", json!({"agent_id": o.cora["id"]}))
+            .await,
+        Err("You cannot resume yourself.".into())
+    );
+    let not_below = o
+        .call("agent_pause", json!({"agent_id": o.zed["id"]}))
+        .await
+        .unwrap_err();
+    assert!(
+        not_below.starts_with("Zed is not below you. The agents below you: "),
+        "{not_below}"
+    );
+    let not_below_resume = o
+        .call("agent_resume", json!({"agent_id": o.zed["id"]}))
+        .await
+        .unwrap_err();
+    assert!(
+        not_below_resume.starts_with("Zed is not below you. The agents below you: "),
+        "{not_below_resume}"
+    );
+
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        o.call("agent_pause", json!({"agent_id": o.dee["id"]}))
+            .await,
+        Err("Dee is archived. Restore it first.".into())
+    );
+    assert_eq!(
+        o.call("agent_resume", json!({"agent_id": o.dee["id"]}))
+            .await,
+        Err("Dee is archived. Restore it first.".into())
+    );
+
+    // Bad optional reason is refused.
+    assert!(
+        o.call(
+            "agent_pause",
+            json!({"agent_id": o.fay["id"], "reason": "   "})
+        )
+        .await
+        .is_err()
+    );
+
+    // Resume of an agent whose introduction waits starts its introduction, just like the owner's.
+    let newbie = o
+        .client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": c,
+                "name": "Neo",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "reports_to": o.tim["id"],
+                "paused": true,
+                "introduce": true,
+            }),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(newbie["status"], "paused");
+    o.call("agent_resume", json!({"agent_id": newbie["id"]}))
+        .await
+        .unwrap();
+    let intro_run = next_run(&mut o.specs).await;
+    assert_eq!(intro_run.agent_id.as_str(), newbie["id"].as_str().unwrap());
+    assert!(intro_run.task_id.is_some());
+
+    o.server.stop().await;
+}
+
+#[tokio::test]
+async fn delete_agent_deletes_at_once_when_setting_is_on_and_requests_when_off() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+
+    let settings = o
+        .client
+        .ok("companies.settings", json!({"company_id": c}))
+        .await["settings"]
+        .clone();
+    assert_eq!(settings["agents_delete_without_approval"], false);
+
+    // Off by default: delete_agent still records a request for the owner.
+    let waited = o
+        .call(
+            "delete_agent",
+            json!({"agent_id": o.dee["id"], "reason": "Try first."}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        waited.contains("waits for the owner's approval"),
+        "{waited}"
+    );
+    let asked = pending(&mut o.client, &c).await;
+    assert_eq!(asked.len(), 1);
+    decide(&mut o.client, &c, &asked[0], "rejected").await;
+    drain(&mut o.client).await;
+
+    // Turn on agents_delete_without_approval.
+    let updated = o
+        .client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_delete_without_approval": true}),
+        )
+        .await["settings"]
+        .clone();
+    assert_eq!(updated["agents_delete_without_approval"], true);
+
+    // Give Dee a folder on disk so we verify deletion removes it.
+    let dee_id = o.dee["id"].as_str().unwrap().to_owned();
+    let dee_dir = o
+        .server
+        .server
+        .store()
+        .company_dir(&c.as_str().into())
+        .join("agents")
+        .join(&dee_id);
+    std::fs::create_dir_all(&dee_dir).unwrap();
+    std::fs::write(dee_dir.join("note.txt"), "temp").unwrap();
+    assert!(dee_dir.exists());
+
+    // Refused on self and outside reach even with setting on.
+    assert_eq!(
+        o.call(
+            "delete_agent",
+            json!({"agent_id": o.cora["id"], "reason": "No."})
+        )
+        .await,
+        Err("You cannot delete yourself.".into())
+    );
+    let outside = o
+        .call(
+            "delete_agent",
+            json!({"agent_id": o.zed["id"], "reason": "Outside."}),
+        )
+        .await
+        .unwrap_err();
+    assert!(outside.starts_with("Zed is not below you."), "{outside}");
+
+    // With the setting on, Dee is archived and deleted at once in one transaction.
+    let done = o
+        .call(
+            "delete_agent",
+            json!({"agent_id": dee_id, "reason": "No longer needed."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done, "Deleted Dee.");
+    assert!(pending(&mut o.client, &c).await.is_empty());
+    let dee_after = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert!(dee_after["archived_at"].is_i64(), "{dee_after}");
+    assert!(dee_after["deleted_at"].is_i64(), "{dee_after}");
+    assert!(!dee_dir.exists(), "agent folder should be removed");
+    let events = drain(&mut o.client).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "agent.deleted" && e["data"]["agent_id"] == dee_id),
+        "{events:?}"
+    );
+    let actions = o.actions_by_cora().await;
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["action"] == "agent.archived" && a["entity_id"] == dee_id),
+        "{actions:?}"
+    );
+    let del_act = actions
+        .iter()
+        .find(|a| a["action"] == "agent.deleted" && a["entity_id"] == dee_id)
+        .expect("agent.deleted activity");
+    assert_eq!(del_act["details"]["reason"], "No longer needed.");
+    assert_eq!(del_act["details"]["without_approval"], true);
+
+    // An already-archived agent below Cora can also be deleted at once.
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.tim["id"], "reason": "Archive first."}),
+    )
+    .await
+    .unwrap();
+    let done_tim = o
+        .call(
+            "delete_agent",
+            json!({"agent_id": o.tim["id"], "reason": "Clean up."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_tim, "Deleted Tim.");
+    assert!(get(&mut o.client, &c, &o.tim.clone()).await["deleted_at"].is_i64());
+
+    o.nobody_woken().await;
     o.server.stop().await;
 }

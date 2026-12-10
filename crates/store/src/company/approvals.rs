@@ -8,7 +8,7 @@ use zerohead_core::{
     MAX_PENDING_APPROVALS, RunId, Task, TaskId, WakeReason, enum_str, now_ms, parse_enum,
 };
 
-use super::archive::{Archived, Deleted, archive_in, delete_in, name_or_id};
+use super::archive::{Archived, Deleted, archive_in, delete_in_with_reason, name_or_id};
 use super::teams::reach;
 use super::{CompanyDb, NewAgent};
 use crate::db::{bad_value, get_opt_id};
@@ -58,6 +58,30 @@ pub struct Decided {
     /// A delete approved (`plan/23`): what archiving did, when the agent was not archived yet,
     /// and what deleting did.
     pub deleted: Option<(Option<Archived>, Deleted)>,
+}
+
+/// Archives `target` when it is not archived yet and then deletes it in the same transaction.
+fn archive_and_delete_in(
+    tx: &rusqlite::Transaction<'_>,
+    target: &Agent,
+    actor: &Actor,
+    archive_reason: &str,
+    delete_reason: Option<&str>,
+    now: i64,
+) -> Result<(Option<Archived>, Deleted)> {
+    let archived = if target.archived_at.is_none() {
+        Some(archive_in(
+            tx,
+            &target.id,
+            actor,
+            Some(archive_reason),
+            now,
+        )?)
+    } else {
+        None
+    };
+    let gone = delete_in_with_reason(tx, &target.id, actor, delete_reason, now)?;
+    Ok((archived, gone))
 }
 
 /// Why `asker` may no longer have `target` deleted, in words, or `None` when it may: the agent
@@ -282,6 +306,52 @@ impl CompanyDb {
     /// nothing. The engine records it with no task, so no task is blocked by it.
     pub fn request_hire(&self, request: &ApprovalRequest, hire: &HireRequest) -> Result<Approval> {
         Ok(self.insert_approval(request, None, Some(hire))?.0)
+    }
+
+    /// Deletes `target` at once when the company lets managers delete without the owner's
+    /// approval, in one transaction (archive if live, then delete), with `asker` as the actor.
+    /// `None` when the setting is off, changing nothing.
+    pub fn delete_at_once(
+        &self,
+        asker: &AgentId,
+        target: &AgentId,
+        reason: &str,
+    ) -> Result<Option<(Option<Archived>, Deleted)>> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !super::company_settings(&tx)?.agents_delete_without_approval {
+            return Ok(None);
+        }
+        if target == asker {
+            return Err(StoreError::Invalid("You cannot delete yourself.".into()));
+        }
+        let reach = reach(&tx, asker)?;
+        let agent = tx
+            .query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [target.as_str()],
+                super::agent_from_row,
+            )
+            .optional()?
+            .filter(|a| reach.covers(a));
+        let Some(agent) = agent else {
+            return Err(StoreError::Invalid(format!(
+                "{} is not below you. {}",
+                name_or_id(&tx, target),
+                reach.agent_words()
+            )));
+        };
+        let deleted = archive_and_delete_in(
+            &tx,
+            &agent,
+            &Actor::Agent(asker.clone()),
+            reason,
+            Some(reason),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(Some(deleted))
     }
 
     /// Records an approval of kind `delete_agent` (`plan/23`) for `target`, in one transaction:
@@ -722,27 +792,21 @@ impl CompanyDb {
                         [request.agent_id.as_str()],
                         super::agent_from_row,
                     )?;
-                    let archived = if target.archived_at.is_none() {
-                        let why = format!(
-                            "Deleted on {}'s request.",
-                            name_or_id(&tx, &current.agent_id)
-                        );
-                        // A working agent cannot be archived. Said as `invalid`, not `conflict`,
-                        // which the apps read as "already decided": the request still waits.
-                        let archived = archive_in(&tx, &target.id, &Actor::User, Some(&why), now)
-                            .map_err(|error| match error {
+                    let why = format!(
+                        "Deleted on {}'s request.",
+                        name_or_id(&tx, &current.agent_id)
+                    );
+                    // A working agent cannot be archived. Said as `invalid`, not `conflict`,
+                    // which the apps read as "already decided": the request still waits.
+                    let result = archive_and_delete_in(&tx, &target, &Actor::User, &why, None, now)
+                        .map_err(|error| match error {
                             StoreError::Conflict(words) => StoreError::Invalid(format!(
                                 "{} Then approve again.",
                                 words.replace(", then archive it.", ".")
                             )),
                             other => other,
                         })?;
-                        Some(archived)
-                    } else {
-                        None
-                    };
-                    let gone = delete_in(&tx, &target.id, &Actor::User, now)?;
-                    deleted = Some((archived, gone));
+                    deleted = Some(result);
                 }
             }
         }

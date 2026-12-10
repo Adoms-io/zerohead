@@ -302,3 +302,10 @@ export function versionProblem(info: ServerInfo): "server_outdated" | "app_outda
   if (APP_LEVEL < info.minAppLevel) return "app_outdated";
   return null;
 }
+
+/** The level at which managers may delete without the owner's approval (`agents_delete_without_approval`). */
+export const DELETE_WITHOUT_APPROVAL_API_LEVEL = 28;
+
+export function hasDeleteWithoutApproval(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= DELETE_WITHOUT_APPROVAL_API_LEVEL;
+}

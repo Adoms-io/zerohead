@@ -74,11 +74,12 @@ pub(crate) fn build(
     approvals: &[Approval],
     memory: Option<&MemoryBrief>,
 ) -> String {
-    build_with(agent, brief, approvals, memory, false, &[])
+    build_with_managing(agent, brief, approvals, memory, false, &[], false)
 }
 
 /// `connectors`: the agent holds a grant on an outside connector, so the prompt says how to
 /// treat its tools.
+#[cfg(test)]
 pub(crate) fn build_with(
     agent: &Agent,
     brief: Option<&TaskBrief>,
@@ -86,6 +87,27 @@ pub(crate) fn build_with(
     memory: Option<&MemoryBrief>,
     connectors: bool,
     teams: &[TeamBrief],
+) -> String {
+    build_with_managing(
+        agent,
+        brief,
+        approvals,
+        memory,
+        connectors,
+        teams,
+        !teams.is_empty(),
+    )
+}
+
+/// Like `build_with`, also noting when an agent with no teams still has reports below it.
+pub(crate) fn build_with_managing(
+    agent: &Agent,
+    brief: Option<&TaskBrief>,
+    approvals: &[Approval],
+    memory: Option<&MemoryBrief>,
+    connectors: bool,
+    teams: &[TeamBrief],
+    has_reports: bool,
 ) -> String {
     // An agent that works on its own works for the owner, not in a team (`plan/14`).
     let framing = if agent.independent {
@@ -113,7 +135,7 @@ pub(crate) fn build_with(
     if connectors {
         prompt.push_str(CONNECTORS_NOTE);
     }
-    teams_section(&mut prompt, teams);
+    teams_section(&mut prompt, teams, has_reports);
     // The owner's own words: zerohead's part of the prompt, never inside the quoted memory.
     approval_section(&mut prompt, approvals);
     if let Some(memory) = memory {
@@ -215,10 +237,22 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-/// The teams below the agent and the tools it manages its part of the tree with (`plan/23`).
-/// Names are made one line.
-fn teams_section(prompt: &mut String, teams: &[TeamBrief]) {
+/// The teams below the agent and the tools it manages its part of the tree with (`plan/23`,
+/// build 120). Names are made one line.
+fn teams_section(prompt: &mut String, teams: &[TeamBrief], has_reports: bool) {
     if teams.is_empty() {
+        if has_reports {
+            prompt.push_str(
+                "\n## Managing agents below you\n\nYou manage everyone below you, at any depth: \
+                 agent_update changes one's settings, role, instructions or tool (never its status, \
+                 and never to higher memory trust than yours); agent_pause and agent_resume pause \
+                 and resume one of them; agent_archive and agent_restore archive one of them and \
+                 bring one back; delete_agent deletes one for good or asks the owner to, depending \
+                 on the company's setting; move_to_team, team_create, team_update and team_delete \
+                 manage teams below you. Pause or archive only when the work calls for it; delete \
+                 only an agent that will never be needed again. None of these wakes anyone.\n",
+            );
+        }
         return;
     }
     prompt.push_str(
@@ -226,9 +260,11 @@ fn teams_section(prompt: &mut String, teams: &[TeamBrief]) {
          depth: move_to_team puts one of them in a team below you or takes it out of its team; \
          agent_update changes one's settings, role, instructions or tool (never its status, and \
          never to higher memory trust than yours); team_create, team_update and team_delete make, \
-         rename, move and delete the teams below you; agent_archive and agent_restore archive one \
-         of them and bring one back; delete_agent asks the owner to delete one for good. None of \
-         these wakes anyone.\n\n",
+         rename, move and delete the teams below you; agent_pause and agent_resume pause and \
+         resume one of them; agent_archive and agent_restore archive one of them and bring one \
+         back; delete_agent deletes one for good or asks the owner to, depending on the company's \
+         setting. Pause or archive only when the work calls for it; delete only an agent that \
+         will never be needed again. None of these wakes anyone.\n\n",
     );
     for brief in teams {
         let name = one_line(&brief.team.name);
@@ -655,6 +691,16 @@ mod tests {
         ];
         let prompt = build_with(&agent(), None, &[], None, false, &teams);
         assert!(prompt.contains("## Your teams"), "{prompt}");
+        assert!(prompt.contains("agent_pause"), "{prompt}");
+        assert!(prompt.contains("agent_resume"), "{prompt}");
+        assert!(
+            prompt.contains("Pause or archive only when the work calls for it"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("delete only an agent that will never be needed again"),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("- Developers (team dev): nobody yet\n"),
             "{prompt}"
@@ -664,6 +710,17 @@ mod tests {
             "{prompt}"
         );
         assert!(!build(&agent(), None, &[], None).contains("## Your teams"));
+        let reports_only = build_with_managing(&agent(), None, &[], None, false, &[], true);
+        assert!(
+            reports_only.contains("## Managing agents below you"),
+            "{reports_only}"
+        );
+        assert!(reports_only.contains("agent_pause"), "{reports_only}");
+        assert!(reports_only.contains("agent_resume"), "{reports_only}");
+        assert!(
+            reports_only.contains("Pause or archive only when the work calls for it"),
+            "{reports_only}"
+        );
     }
 
     #[test]

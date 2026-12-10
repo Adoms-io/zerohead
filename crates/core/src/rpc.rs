@@ -565,6 +565,8 @@ pub struct CompanySettingsUpdateParams {
     pub agents_use_all_connectors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_calls_need_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_delete_without_approval: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -516,6 +516,18 @@ pub(super) fn delete_in(
     actor: &Actor,
     now: i64,
 ) -> Result<Deleted> {
+    delete_in_with_reason(tx, id, actor, None, now)
+}
+
+/// Deletes an archived agent inside `tx`, recording `reason` and `without_approval` when a
+/// manager deletes without approval.
+pub(super) fn delete_in_with_reason(
+    tx: &Transaction<'_>,
+    id: &AgentId,
+    actor: &Actor,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<Deleted> {
     let agent = read_kept_agent(tx, id)?;
     if agent.archived_at.is_none() {
         return Err(StoreError::Conflict(format!(
@@ -552,13 +564,18 @@ pub(super) fn delete_in(
         params![id.as_str(), now],
     )?;
     let routines = pause_agent_routines(tx, id, &format!("{} was deleted.", agent.name), now)?;
+    let mut details = json!({"name": agent.name});
+    if let Some(reason) = reason {
+        details["reason"] = json!(reason);
+        details["without_approval"] = json!(true);
+    }
     insert_activity(
         tx,
         actor,
         "agent.deleted",
         "agent",
         id.as_str(),
-        json!({"name": agent.name}),
+        details,
         now,
     )?;
     let agent = read_agent(tx, id)?;
