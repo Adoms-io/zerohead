@@ -18,14 +18,19 @@ export function AgentConnectorsCard({ agentId }: { agentId: AgentId }) {
   const connectors = new Map((connectorsQuery.data ?? []).map((c) => [c.id, c]));
   const grants = grantsQuery.data ?? [];
   const agent = (agentsQuery.data ?? []).find((a) => a.id === agentId);
+  const allPossible = hasAllConnectors(connection.server);
+  const loading =
+    grantsQuery.isLoading ||
+    (allPossible && (agentsQuery.isLoading || settingsQuery.isLoading));
   const effectiveAll =
-    hasAllConnectors(connection.server) &&
-    (agent?.use_all_connectors ?? settingsQuery.data?.agents_use_all_connectors ?? false);
+    agent !== undefined &&
+    allPossible &&
+    (agent.use_all_connectors ?? settingsQuery.data?.agents_use_all_connectors ?? false);
   const fromCompany = agent?.use_all_connectors == null;
   return (
     <Card className="space-y-3 p-4">
       <h2 className="text-sm font-semibold text-[var(--text)]">Connectors</h2>
-      {grantsQuery.isLoading ? (
+      {loading ? (
         <p className="text-sm text-[var(--text-muted)]">Loading…</p>
       ) : grants.length === 0 ? (
         <p className="text-sm text-[var(--text-secondary)]">

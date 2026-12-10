@@ -127,9 +127,15 @@ export function ConnectorsPage() {
                 if (excluded === 0) return "every agent may use it";
                 return `every agent except ${excluded} may use it`;
               }
-              return granted === 0
+              const optedIn =
+                hasAllConnectors(connection.server) && connector.enabled
+                  ? agents.filter((a) => a.use_all_connectors === true && !explicitSet?.has(a.id))
+                      .length
+                  : 0;
+              const effective = granted + optedIn;
+              return effective === 0
                 ? "no agent may use it"
-                : `${granted} agent${granted === 1 ? "" : "s"} may use it`;
+                : `${effective} agent${effective === 1 ? "" : "s"} may use it`;
             })();
             const composio = connector.kind === "composio" ? connector.composio : undefined;
             return (

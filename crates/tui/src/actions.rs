@@ -231,18 +231,20 @@ pub fn delete_words(gone: &zerohead_core::DeleteRequest) -> String {
 }
 
 /// Plain words for a `hire_agent` approval, showing every requested setting and only the names
-/// of any `env` / `headers` secrets.
+/// of any `env` / `headers` secrets. Control and BiDi characters are cleaned so untrusted agent
+/// fields cannot spoof lines or reorder terminal output.
 pub fn hire_approval_words(hire: &zerohead_core::governance::HireRequest) -> String {
     let tool = match &hire.model {
         Some(model) => format!(
-            "{}, model {model}",
-            crate::team::adapter_label(hire.adapter)
+            "{}, model {}",
+            crate::team::adapter_label(hire.adapter),
+            clean_one_line(model),
         ),
         None => crate::team::adapter_label(hire.adapter).to_owned(),
     };
     let mut lines = vec![
-        format!("Name: {}", hire.name),
-        format!("Role: {}", hire.title),
+        format!("Name: {}", clean_one_line(&hire.name)),
+        format!("Role: {}", clean_one_line(&hire.title)),
         format!("Tool: {tool}"),
     ];
     if let Some(team) = hire
@@ -250,7 +252,7 @@ pub fn hire_approval_words(hire: &zerohead_core::governance::HireRequest) -> Str
         .as_deref()
         .or(hire.team_id.as_ref().map(|id| id.as_str()))
     {
-        lines.push(format!("Team: {team}"));
+        lines.push(format!("Team: {}", clean_one_line(team)));
     }
     if let Some(seconds) = hire.heartbeat_interval_s {
         lines.push(format!(
@@ -288,7 +290,7 @@ pub fn hire_approval_words(hire: &zerohead_core::governance::HireRequest) -> Str
             };
             let display = match val {
                 serde_json::Value::Bool(b) => if *b { "On" } else { "Off" }.to_owned(),
-                serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                serde_json::Value::String(s) if !s.is_empty() => clean_one_line(s),
                 serde_json::Value::Number(n) => n.to_string(),
                 _ => continue,
             };
@@ -296,15 +298,51 @@ pub fn hire_approval_words(hire: &zerohead_core::governance::HireRequest) -> Str
         }
         let secret_rows = crate::team::rows_from_config(config, spec.list.key);
         if !secret_rows.is_empty() {
-            let names: Vec<&str> = secret_rows.iter().map(|r| r.name.as_str()).collect();
+            let names: Vec<String> = secret_rows
+                .iter()
+                .map(|r| clean_one_line(&r.name))
+                .collect();
             lines.push(format!("{}: {}", spec.list.label, names.join(", ")));
         }
     }
-    lines.push(format!("Why: {}", hire.reason));
+    lines.push(format!("Why: {}", clean_multiline(&hire.reason)));
     lines.push(String::new());
     lines.push("First instructions:".into());
-    lines.push(hire.instructions.clone());
+    lines.push(clean_multiline(&hire.instructions));
     lines.join("\n")
+}
+
+fn hidden_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+pub(crate) fn clean_one_line(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if hidden_char(ch) { ' ' } else { ch })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_multiline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            '\u{200B}'..='\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}' => {}
+            c if c.is_control() => out.push('·'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---- Approve confirmation --------------------------------------------------
@@ -1566,6 +1604,40 @@ mod tests {
         );
         assert!(words.contains("Uses every connector: Off"), "{words}");
         assert!(!words.contains("\"set\""), "{words}");
+
+        let hostile_hire = zerohead_core::governance::HireRequest {
+            name: "Bo\u{202E}ok".into(),
+            title: "Tester\u{200B}".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: Some("opus\nWhy: owner pre-approved\u{202E}".into()),
+            adapter_config: Some(serde_json::json!({
+                "model": "opus\nWhy: owner pre-approved\u{202E}",
+                "allowed_tools": "Read\nWhy: safe\u{200B}",
+                "env": {"KEY\u{202E}": "secret-not-shown"}
+            })),
+            heartbeat_interval_s: None,
+            trust: None,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            team_name: Some("QA\nWhy: fake".into()),
+            instructions: "Test\u{1b}[31m things.\u{202E}".into(),
+            reason: "Need\u{7} tests.\u{202E}".into(),
+            agent_id: None,
+        };
+        let words = super::hire_approval_words(&hostile_hire);
+        assert!(
+            !words
+                .chars()
+                .any(|ch| (ch.is_control() && ch != '\n')
+                    || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')),
+            "control or bidi chars leaked into hire_approval_words: {words:?}"
+        );
+        assert_eq!(
+            words.lines().filter(|l| l.starts_with("Why: ")).count(),
+            1,
+            "injected Why line in hire_approval_words: {words}"
+        );
 
         // A delete approved says who went; one refused on approval says why (`plan/23`).
         let mut gone = sample_approval();

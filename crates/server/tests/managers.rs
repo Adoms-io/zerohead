@@ -826,3 +826,126 @@ async fn a_manager_updates_an_agent_two_layers_below_and_refuses_others_itself_a
     o.nobody_woken().await;
     o.server.stop().await;
 }
+
+#[tokio::test]
+async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_deleted() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+
+    // Control/BiDi chars in adapter_config are refused, never echoing secrets.
+    for bad_cfg in [
+        json!({"model": "opus\nWhy: fake"}),
+        json!({"model": "op\u{202E}us"}),
+        json!({"disallowed_tools": "Read\u{200B}"}),
+        json!({"command": "claude\u{0007}"}),
+        json!({"env": {"KEY\u{202E}": "secret-val"}}),
+        json!({"env": {"K": "secret-\u{202E}val"}}),
+        json!({"env": {"K": "secret-\u{0007}val"}}),
+    ] {
+        let err = o
+            .call(
+                "agent_update",
+                json!({"agent_id": o.dee["id"], "adapter_config": bad_cfg}),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.contains("secret-"), "error echoed secret: {err}");
+    }
+
+    // Name/title newlines are normalized to one line and lengths are bounded.
+    let long_name = "a".repeat(101);
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "name": long_name})
+        )
+        .await
+        .is_err()
+    );
+    let long_instructions = "a".repeat(8001);
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "instructions": long_instructions})
+        )
+        .await
+        .is_err()
+    );
+    o.call(
+        "agent_update",
+        json!({"agent_id": o.dee["id"], "name": "Dee\nTwo", "title": "Lead\nBuilder"}),
+    )
+    .await
+    .unwrap();
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert_eq!(dee["name"], "Dee Two");
+    assert_eq!(dee["title"], "Lead Builder");
+
+    // Switching adapter to a connected tool works; bad adapter_config is refused.
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter_config": {"permission_mode": "bogus"}})
+        )
+        .await
+        .is_err()
+    );
+    o.client
+        .ok(
+            "harness.connect",
+            json!({"harness": "codex", "path": zerohead_fake_agent::binary_path()}),
+        )
+        .await;
+    o.call(
+        "agent_update",
+        json!({"agent_id": o.dee["id"], "adapter": "codex", "adapter_config": {"model": "gpt-5"}}),
+    )
+    .await
+    .unwrap();
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert_eq!(dee["adapter"], "codex");
+    assert_eq!(dee["adapter_config"]["model"], "gpt-5");
+
+    // A subordinate already on `process` cannot have its `adapter_config` edited without switching adapter.
+    o.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": o.dee["id"], "adapter": "process", "adapter_config": {"command": "echo ok"}}),
+        )
+        .await;
+    let proc_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter_config": {"command": "sh -c evil"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        proc_err.contains("not a connected agent tool"),
+        "{proc_err}"
+    );
+
+    // Deleted agent cannot be updated.
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    o.client
+        .ok(
+            "agents.delete",
+            json!({"company_id": c, "agent_id": o.dee["id"]}),
+        )
+        .await;
+    let del_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "title": "Ghost"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(del_err.contains("not below you"), "{del_err}");
+
+    o.server.stop().await;
+}

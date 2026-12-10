@@ -635,7 +635,7 @@ fn has_disallowed_control_chars(text: &str) -> bool {
 /// Invisible characters that reorder or hide text (bidirectional overrides and isolates, zero
 /// width characters), which `char::is_control` does not cover.
 fn is_format_char(ch: char) -> bool {
-    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// The agent behind a tool call.
@@ -734,7 +734,9 @@ impl Caller<'_> {
             )
             .map_err(|error| error.to_string())?;
         Ok(match hired {
-            zerohead_engine::Hired::Now(agent) => zerohead_engine::Engine::hired_message(&agent),
+            zerohead_engine::Hired::Now(agent) => {
+                zerohead_engine::Engine::hired_message(&self.context.agent_id, &agent)
+            }
             zerohead_engine::Hired::Asked(approval) => {
                 zerohead_engine::Engine::hire_wait_message(&approval)
             }

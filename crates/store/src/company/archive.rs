@@ -232,15 +232,23 @@ pub(super) fn archive_in(
     };
     let mut unblocked: Vec<TaskId> = Vec::new();
     for approval in &pending {
+        let hire_json = approval
+            .hire
+            .as_ref()
+            .map(super::approvals::scrub_hire_secrets)
+            .map(|h| serde_json::to_string(&h))
+            .transpose()
+            .map_err(|error| StoreError::Conflict(error.to_string()))?;
         tx.execute(
             "UPDATE approvals SET status = 'rejected', decided_by = ?2, decided_at = ?3,
-                     reason = ?4, updated_at = ?3
+                     reason = ?4, updated_at = ?3, hire = COALESCE(?5, hire)
                  WHERE id = ?1 AND status = 'pending'",
             params![
                 approval.id.as_str(),
                 Actor::System.to_string(),
                 now,
-                because
+                because,
+                hire_json,
             ],
         )?;
         if approval.blocked_task
