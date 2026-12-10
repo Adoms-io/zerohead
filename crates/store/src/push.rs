@@ -17,6 +17,8 @@ pub struct StoredSubscription {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
+    /// This device shows the live notification (`plan/27`). Alerts ignore it.
+    pub live: bool,
 }
 
 impl Store {
@@ -38,18 +40,25 @@ impl Store {
 
     /// Inserts or replaces the subscription for this endpoint. The endpoint is unique, so a
     /// browser that signs in as another device moves the row.
+    /// Inserts or replaces the subscription for this endpoint. `live` left out keeps the stored
+    /// choice; a new row is off. The endpoint is unique, so a browser that signs in as another
+    /// device moves the row.
     pub fn upsert_push_subscription(
         &self,
         device_id: &DeviceId,
         subscription: &PushSubscription,
+        live: Option<bool>,
     ) -> Result<()> {
+        let live = live.map(i64::from);
         self.conn().execute(
-            "INSERT INTO push_subscriptions (id, device_id, endpoint, p256dh, auth, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO push_subscriptions
+                (id, device_id, endpoint, p256dh, auth, created_at, live)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, 0))
              ON CONFLICT (endpoint) DO UPDATE SET
                  device_id = excluded.device_id,
                  p256dh = excluded.p256dh,
-                 auth = excluded.auth",
+                 auth = excluded.auth,
+                 live = COALESCE(?7, push_subscriptions.live)",
             params![
                 PushSubscriptionId::new().as_str(),
                 device_id.as_str(),
@@ -57,9 +66,20 @@ impl Store {
                 subscription.keys.p256dh,
                 subscription.keys.auth,
                 now_ms(),
+                live,
             ],
         )?;
         Ok(())
+    }
+
+    /// Sets the live notification for every subscription of this device. Returns how many rows
+    /// changed. Alerts are not stored here.
+    pub fn set_device_push_live(&self, device_id: &DeviceId, live: bool) -> Result<usize> {
+        let changed = self.conn().execute(
+            "UPDATE push_subscriptions SET live = ?2 WHERE device_id = ?1",
+            params![device_id.as_str(), i64::from(live)],
+        )?;
+        Ok(changed)
     }
 
     /// Drops one endpoint for this device, or every subscription of the device when `endpoint` is
@@ -101,6 +121,7 @@ impl Store {
                 endpoint: row.get("endpoint")?,
                 p256dh: row.get("p256dh")?,
                 auth: row.get("auth")?,
+                live: row.get::<_, i64>("live")? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

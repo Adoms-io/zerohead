@@ -595,6 +595,7 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
         ("push.subscribe", json!({}), ErrorCode::Conflict, NO_PUSH),
         ("push.unsubscribe", json!({}), ErrorCode::Conflict, NO_PUSH),
         ("push.test", json!({}), ErrorCode::Conflict, NO_PUSH),
+        ("push.set_live", json!({}), ErrorCode::Conflict, NO_PUSH),
         // Updates: the other computer's refusal, in its words (`plan/10` §6).
         (
             "update.check",

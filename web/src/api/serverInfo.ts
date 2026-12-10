@@ -303,6 +303,17 @@ export function versionProblem(info: ServerInfo): "server_outdated" | "app_outda
   return null;
 }
 
+/**
+ * From this level the computer has the live notification (`live` on `push.subscribe`,
+ * `push.set_live`; plan/27). Below it the switch is hidden and `live` is not sent.
+ */
+export const LIVE_API_LEVEL = 29;
+
+/** Whether this computer can show one notification that follows the agents. */
+export function hasLiveNotifications(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= LIVE_API_LEVEL;
+}
+
 /** The level at which managers may delete without the owner's approval (`agents_delete_without_approval`). */
 export const DELETE_WITHOUT_APPROVAL_API_LEVEL = 28;
 

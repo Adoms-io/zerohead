@@ -1,6 +1,6 @@
 # 27. Live notifications: what the agents are doing, on the phone too
 
-Planned 2026-12-10 at the owner's request, for later. Not built.
+Built 2026-12-10 (API level 29, instance migration `0013_live_status.sql`). Milestones 1–5 are in. Not tried on a real phone, or in iOS from the Home Screen, or in desktop Safari. The 30 second window is tested with a clock the test sets; a burst on the real listener is one push and wakes nothing.
 
 ## 1. Why
 

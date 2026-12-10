@@ -71,7 +71,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// `outside_calls_need_approval` on `CompanySettings` and `companies.update_settings`.
 /// 28: managers pause, resume and delete (`agent_pause`, `agent_resume`, and
 /// `agents_delete_without_approval` on `CompanySettings` and `companies.update_settings`).
-pub const API_LEVEL: u32 = 28;
+/// 29: live notifications (`plan/27`): `live` on `push.subscribe`, `push.set_live`, and
+/// `{live}` on both answers. The live notification itself is a push, not a method.
+pub const API_LEVEL: u32 = 29;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

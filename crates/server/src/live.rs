@@ -1,0 +1,1281 @@
+//! The live notification (`plan/27`): one per company, replaced in place, closed when quiet.
+//!
+//! It reads the company and sends a push. It never wakes, starts or retries a run.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::sync::broadcast;
+use zerohead_core::{
+    Agent, AgentHold, AgentStatus, ApprovalStatus, BudgetScope, CompanyId, Connector,
+    ConnectorKind, Event, Run, RunEvent, RunId, RunStatus, Task, TaskId, TaskStatus, TriggerRule,
+    enum_str, now_ms,
+};
+use zerohead_engine::Published;
+use zerohead_engine::openrouter::needs_install_key;
+use zerohead_store::{RunFilter, TaskFilter};
+
+use crate::AppState;
+use crate::push::{self, Notice};
+
+const WINDOW_MS: i64 = 30_000;
+const MAX_LINES: usize = 4;
+const LINE_CHARS: usize = 80;
+const LIST_LIMIT: u32 = 200;
+
+const NUMBER_WORDS: [&str; 13] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Quiet,
+    Stopped,
+    Needs,
+    Working,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NeedKind {
+    SpendFault,
+    CompanyBudget,
+    Approval,
+    TeamTask,
+    ExpiredAccount,
+    Proposal,
+    FailedRun,
+    HeldTeam,
+    HeldAgent,
+    Tool,
+    HeldTrigger,
+    OpenRouter,
+}
+
+struct Need {
+    key: String,
+    kind: NeedKind,
+    task_id: Option<TaskId>,
+}
+
+struct Worker {
+    name: String,
+    step: String,
+    task_id: Option<TaskId>,
+}
+
+struct Alert {
+    id: String,
+    notice: Notice,
+}
+
+struct Picture {
+    phase: Phase,
+    notice: LiveNotice,
+    questions: Vec<Alert>,
+    team_tasks: Vec<Alert>,
+    accounts: Vec<Alert>,
+}
+
+#[derive(Clone)]
+struct LiveNotice {
+    close: bool,
+    title: String,
+    body: String,
+    navigate: String,
+    fingerprint: String,
+    need_keys: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Slot {
+    shown: Option<String>,
+    last_sent_ms: i64,
+    pending: Option<LiveNotice>,
+    known_needs: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Coalescer {
+    slots: HashMap<CompanyId, Slot>,
+}
+
+enum LiveAction {
+    Send(LiveNotice),
+    /// The words changed inside the 30 second window. `flush` sends them when it ends.
+    Hold,
+    Skip,
+}
+
+impl Coalescer {
+    /// `None` is a quiet company. A new need sends at once; other changes wait out the window.
+    fn consider(
+        &mut self,
+        company: &CompanyId,
+        notice: Option<LiveNotice>,
+        now: i64,
+    ) -> LiveAction {
+        let slot = self.slots.entry(company.clone()).or_default();
+        let Some(notice) = notice else {
+            slot.pending = None;
+            if slot.shown.take().is_some() {
+                slot.known_needs.clear();
+                slot.last_sent_ms = now;
+                return LiveAction::Send(close_notice());
+            }
+            return LiveAction::Skip;
+        };
+        if slot.shown.as_ref() == Some(&notice.fingerprint) {
+            slot.pending = None;
+            slot.known_needs.clone_from(&notice.need_keys);
+            return LiveAction::Skip;
+        }
+        let new_need = notice
+            .need_keys
+            .iter()
+            .any(|key| !slot.known_needs.contains(key));
+        let due = slot.last_sent_ms.saturating_add(WINDOW_MS);
+        if slot.shown.is_none() || new_need || now >= due {
+            slot.shown = Some(notice.fingerprint.clone());
+            slot.known_needs.clone_from(&notice.need_keys);
+            slot.last_sent_ms = now;
+            slot.pending = None;
+            LiveAction::Send(notice)
+        } else {
+            slot.pending = Some(notice);
+            LiveAction::Hold
+        }
+    }
+
+    fn flush(&mut self, now: i64) -> Vec<(CompanyId, LiveNotice)> {
+        let mut ready = Vec::new();
+        for (company, slot) in &mut self.slots {
+            let due = slot
+                .pending
+                .is_some()
+                .then_some(slot.last_sent_ms.saturating_add(WINDOW_MS));
+            if due.is_some_and(|due| now >= due)
+                && let Some(notice) = slot.pending.take()
+            {
+                slot.shown = Some(notice.fingerprint.clone());
+                slot.known_needs.clone_from(&notice.need_keys);
+                slot.last_sent_ms = now;
+                ready.push((company.clone(), notice));
+            }
+        }
+        ready
+    }
+
+    fn next_due_ms(&self) -> Option<i64> {
+        self.slots
+            .values()
+            .filter(|slot| slot.pending.is_some())
+            .map(|slot| slot.last_sent_ms.saturating_add(WINDOW_MS))
+            .min()
+    }
+}
+
+/// Causes already announced. A cause is recorded once and never announced again.
+#[derive(Default)]
+struct AlertBook {
+    questions: HashSet<String>,
+    team_tasks: HashSet<String>,
+    accounts: HashSet<String>,
+}
+
+impl AlertBook {
+    fn take(&mut self, picture: &Picture, announce: bool) -> Vec<Notice> {
+        let mut out = Vec::new();
+        for alert in &picture.questions {
+            if self.questions.insert(alert.id.clone()) && announce {
+                out.push(alert.notice.clone());
+            }
+        }
+        for alert in &picture.team_tasks {
+            if self.team_tasks.insert(alert.id.clone()) && announce {
+                out.push(alert.notice.clone());
+            }
+        }
+        for alert in &picture.accounts {
+            if self.accounts.insert(alert.id.clone()) && announce {
+                out.push(alert.notice.clone());
+            }
+        }
+        out
+    }
+}
+
+pub(crate) async fn listen(state: AppState, mut events: broadcast::Receiver<Published>) {
+    let mut coalescer = Coalescer::default();
+    let mut books: HashMap<CompanyId, AlertBook> = HashMap::new();
+    let mut steps: HashMap<RunId, String> = HashMap::new();
+    // What is already true at start is not news. Later changes are.
+    if let Ok(companies) = state.store.list_companies() {
+        for company in companies {
+            if let Err(error) = apply(
+                &state,
+                &company.id,
+                &steps,
+                &mut coalescer,
+                &mut books,
+                now_ms(),
+                false,
+            ) {
+                tracing::warn!(%error, "could not read a company for the live notification");
+            }
+        }
+    }
+    let mut due: Option<tokio::time::Instant> = None;
+    loop {
+        let sleep = async {
+            if let Some(at) = due {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = state.shutdown.cancelled() => break,
+            () = sleep => {
+                let now = now_ms();
+                for (company, notice) in coalescer.flush(now) {
+                    queue_live(&state, &company, &notice);
+                }
+                due = due_at(&coalescer, now);
+            }
+            received = events.recv() => {
+                match received {
+                    Ok(published) => {
+                        note_step(&mut steps, &published.event);
+                        let now = now_ms();
+                        if let Err(error) = apply(
+                            &state,
+                            &published.company_id,
+                            &steps,
+                            &mut coalescer,
+                            &mut books,
+                            now,
+                            true,
+                        ) {
+                            tracing::warn!(%error, "could not update the live notification");
+                        }
+                        due = due_at(&coalescer, now);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "the live notification listener fell behind");
+                        let now = now_ms();
+                        if let Ok(companies) = state.store.list_companies() {
+                            for company in companies {
+                                if let Err(error) = apply(
+                                    &state,
+                                    &company.id,
+                                    &steps,
+                                    &mut coalescer,
+                                    &mut books,
+                                    now,
+                                    true,
+                                ) {
+                                    tracing::warn!(%error, "could not refresh the live notification");
+                                }
+                            }
+                        }
+                        due = due_at(&coalescer, now);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn due_at(coalescer: &Coalescer, now: i64) -> Option<tokio::time::Instant> {
+    let due = coalescer.next_due_ms()?;
+    let wait = due.saturating_sub(now).max(0) as u64;
+    Some(tokio::time::Instant::now() + Duration::from_millis(wait))
+}
+
+/// Reads the company, sends alerts that are new, and decides the live notification.
+/// Reading only: nothing here inserts a wakeup or starts a run.
+fn apply(
+    state: &AppState,
+    company: &CompanyId,
+    steps: &HashMap<RunId, String>,
+    coalescer: &mut Coalescer,
+    books: &mut HashMap<CompanyId, AlertBook>,
+    now: i64,
+    announce: bool,
+) -> Result<(), String> {
+    let picture = load(state, company, steps)?;
+    let book = books.entry(company.clone()).or_default();
+    if announce {
+        for notice in book.take(&picture, true) {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || push::send_notice(&state, &notice));
+        }
+    } else {
+        book.take(&picture, false);
+    }
+    let action = match picture.phase {
+        Phase::Quiet => coalescer.consider(company, None, now),
+        _ => coalescer.consider(company, Some(picture.notice), now),
+    };
+    if let LiveAction::Send(notice) = action {
+        queue_live(state, company, &notice);
+    }
+    Ok(())
+}
+
+fn queue_live(state: &AppState, company: &CompanyId, notice: &LiveNotice) {
+    let state = state.clone();
+    let company = company.clone();
+    let notice = notice.clone();
+    tokio::task::spawn_blocking(move || {
+        push::deliver_live(
+            &state,
+            &company,
+            notice.close,
+            &notice.title,
+            &notice.body,
+            &notice.navigate,
+        );
+    });
+}
+
+fn note_step(steps: &mut HashMap<RunId, String>, event: &Event) {
+    match event {
+        Event::RunEvent { run_id, entry } => {
+            if let Some(text) = step_text(&entry.event) {
+                steps.insert(run_id.clone(), text);
+            }
+        }
+        Event::RunFinished { run } => {
+            steps.remove(&run.id);
+        }
+        _ => {}
+    }
+}
+
+fn step_text(event: &RunEvent) -> Option<String> {
+    let text = match event {
+        RunEvent::Text { text } => text.clone(),
+        RunEvent::ToolCall { name, summary } => {
+            if summary.trim().is_empty() {
+                name.clone()
+            } else {
+                summary.clone()
+            }
+        }
+        RunEvent::ToolResult { summary, .. } if !summary.trim().is_empty() => summary.clone(),
+        _ => return None,
+    };
+    let line = one_line(&text);
+    if line.is_empty() { None } else { Some(line) }
+}
+
+fn load(
+    state: &AppState,
+    company: &CompanyId,
+    steps: &HashMap<RunId, String>,
+) -> Result<Picture, String> {
+    let db = state
+        .store
+        .company(company)
+        .map_err(|error| error.to_string())?;
+    let agents = db.list_agents().map_err(|error| error.to_string())?;
+    let tasks = db
+        .list_tasks(&TaskFilter {
+            status: None,
+            assignee_agent_id: None,
+            project_id: None,
+            routine_id: None,
+        })
+        .map_err(|error| error.to_string())?;
+    let teams = db.list_teams().map_err(|error| error.to_string())?;
+    let budgets = db.list_budgets().map_err(|error| error.to_string())?;
+    let fault = db.spend_fault().map_err(|error| error.to_string())?;
+    let approvals = db
+        .list_approvals(Some(ApprovalStatus::Pending), LIST_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let running = db
+        .list_runs(
+            &RunFilter {
+                status: Some(RunStatus::Running),
+                ..RunFilter::default()
+            },
+            LIST_LIMIT,
+        )
+        .map_err(|error| error.to_string())?;
+    let recent = db
+        .list_runs(&RunFilter::default(), LIST_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let unseen = db
+        .list_runs(
+            &RunFilter {
+                unseen_failed: true,
+                ..RunFilter::default()
+            },
+            LIST_LIMIT,
+        )
+        .map_err(|error| error.to_string())?;
+    let connectors = db.list_connectors().map_err(|error| error.to_string())?;
+    let triggers = db
+        .list_triggers(None, now_ms())
+        .map_err(|error| error.to_string())?;
+    let grants = db
+        .effective_connector_grants(None)
+        .map_err(|error| error.to_string())?;
+    let needed: HashSet<String> = grants
+        .iter()
+        .map(|grant| grant.connector_id.to_string())
+        .collect();
+
+    let spend_fault = fault.is_some()
+        || (!agents.is_empty()
+            && agents
+                .iter()
+                .all(|agent| agent.holds.iter().any(is_spend_fault)));
+    let company_budget = !spend_fault
+        && !agents.is_empty()
+        && agents
+            .iter()
+            .all(|agent| agent.holds.iter().any(is_company_budget));
+
+    let mut needs = Vec::new();
+    if spend_fault {
+        needs.push(Need {
+            key: "spend_fault".into(),
+            kind: NeedKind::SpendFault,
+            task_id: None,
+        });
+    } else if company_budget {
+        needs.push(Need {
+            key: "company_budget".into(),
+            kind: NeedKind::CompanyBudget,
+            task_id: None,
+        });
+    }
+
+    let harnesses = match state.harnesses.list() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "could not read agent tools for the live notification");
+            Vec::new()
+        }
+    };
+    for harness in &harnesses {
+        if harness.state == zerohead_core::HarnessState::Connected {
+            continue;
+        }
+        let waiting = agents
+            .iter()
+            .any(|agent| agent.status == AgentStatus::Active && agent.adapter == harness.harness);
+        if waiting {
+            needs.push(Need {
+                key: format!("tool:{}", enum_str(&harness.harness)),
+                kind: NeedKind::Tool,
+                task_id: None,
+            });
+        }
+    }
+
+    let key_set = state
+        .store
+        .get_openrouter_config()
+        .map(|config| config.to_status().key.set)
+        .unwrap_or(true);
+    if !key_set
+        && agents.iter().any(|agent| {
+            agent.status == AgentStatus::Active
+                && needs_install_key(agent.adapter, &agent.adapter_config)
+        })
+    {
+        needs.push(Need {
+            key: "openrouter".into(),
+            kind: NeedKind::OpenRouter,
+            task_id: None,
+        });
+    }
+
+    let mut pending = approvals;
+    pending.sort_by_key(|approval| approval.created_at);
+    for approval in &pending {
+        needs.push(Need {
+            key: format!("approval:{}", approval.id),
+            kind: NeedKind::Approval,
+            task_id: approval.task_id.clone(),
+        });
+    }
+
+    let mut team_tasks = Vec::new();
+    for task in &tasks {
+        let Some(team_id) = &task.assignee_team_id else {
+            continue;
+        };
+        if task.status.is_closed() {
+            continue;
+        }
+        let Some(team) = teams.iter().find(|team| team.id == *team_id) else {
+            continue;
+        };
+        let above = db.agent_above_team(team_id).ok().flatten();
+        let asked = task.asked_agent_id.as_ref();
+        let agent = asked.and_then(|id| agents.iter().find(|agent| agent.id == *id));
+        let waiting = above.is_none()
+            || asked != above.as_ref()
+            || agent.is_none_or(|agent| agent.status != AgentStatus::Active);
+        if !waiting {
+            continue;
+        }
+        needs.push(Need {
+            key: format!("team_task:{}", task.id),
+            kind: NeedKind::TeamTask,
+            task_id: Some(task.id.clone()),
+        });
+        team_tasks.push(Alert {
+            id: task.id.to_string(),
+            notice: Notice {
+                title: "Pick an agent".into(),
+                body: clip(
+                    &format!(
+                        "{} has a task waiting: {}.",
+                        team.name,
+                        one_line(&task.title)
+                    ),
+                    200,
+                ),
+                navigate: format!("/tasks/{}", task.id),
+            },
+        });
+    }
+
+    let mut accounts = Vec::new();
+    let mut expired: Vec<&Connector> = connectors
+        .iter()
+        .filter(|connector| {
+            connector.kind == ConnectorKind::Composio
+                && connector.enabled
+                && connector.composio.as_ref().is_some_and(|composio| {
+                    composio.account_status == zerohead_core::ComposioAccountStatus::Expired
+                })
+        })
+        .collect();
+    expired.sort_by(|a, b| a.name.cmp(&b.name));
+    for connector in expired {
+        needs.push(Need {
+            key: format!("composio:{}", connector.id),
+            kind: NeedKind::ExpiredAccount,
+            task_id: None,
+        });
+        if needed.contains(&connector.id.to_string()) {
+            accounts.push(Alert {
+                id: connector.id.to_string(),
+                notice: Notice {
+                    title: "Sign-in expired".into(),
+                    body: clip(&format!("{} needs signing in again.", connector.name), 200),
+                    navigate: format!("/connectors/{}", connector.id),
+                },
+            });
+        }
+    }
+
+    for trigger in &triggers {
+        if trigger.held.is_some() && trigger.rule == TriggerRule::CreateTask && !trigger.paused {
+            needs.push(Need {
+                key: format!("trigger:{}", trigger.id),
+                kind: NeedKind::HeldTrigger,
+                task_id: None,
+            });
+        }
+    }
+
+    for budget in &budgets {
+        if budget.scope != BudgetScope::Team {
+            continue;
+        }
+        let Some(team_id) = &budget.team_id else {
+            continue;
+        };
+        let holds = agents.iter().any(|agent| {
+            agent
+                .holds
+                .iter()
+                .any(|hold| budget_id_of(hold) == Some(&budget.id))
+        });
+        if !holds {
+            continue;
+        }
+        if teams.iter().any(|team| team.id == *team_id) {
+            needs.push(Need {
+                key: format!("held_team:{}", budget.id),
+                kind: NeedKind::HeldTeam,
+                task_id: None,
+            });
+        }
+    }
+
+    for agent in &agents {
+        if agent.holds.iter().any(is_own_budget) {
+            needs.push(Need {
+                key: format!("held:{}", agent.id),
+                kind: NeedKind::HeldAgent,
+                task_id: None,
+            });
+        }
+    }
+
+    let memory = state.store.company_dir(company).join("memory");
+    if memory.join(".git").is_dir()
+        && let Ok(repo) = state.engine.memory(company)
+        && let Ok(proposals) = repo.proposals()
+    {
+        let mut proposals = proposals;
+        proposals.sort_by_key(|proposal| proposal.created_at);
+        for proposal in proposals {
+            needs.push(Need {
+                key: format!("proposal:{}", proposal.id),
+                kind: NeedKind::Proposal,
+                task_id: None,
+            });
+        }
+    }
+
+    for run in &unseen {
+        if run.status == RunStatus::Failed && run.seen_at.is_none() {
+            needs.push(Need {
+                key: format!("run:{}", run.id),
+                kind: NeedKind::FailedRun,
+                task_id: run.task_id.clone(),
+            });
+        }
+    }
+
+    let questions = questions_of(&db, &agents, &tasks, &recent);
+    let working = workers_of(state, company, &agents, &running, steps);
+
+    Ok(compose(
+        spend_fault || company_budget,
+        needs,
+        questions,
+        working,
+        team_tasks,
+        accounts,
+    ))
+}
+
+fn questions_of(
+    db: &zerohead_store::CompanyDb,
+    agents: &[Agent],
+    tasks: &[Task],
+    recent: &[Run],
+) -> Vec<Alert> {
+    let mut out = Vec::new();
+    for task in tasks {
+        if task.status != TaskStatus::Blocked || task_busy(task, recent) {
+            continue;
+        }
+        let blocked_by_open = task.blocked_by.iter().any(|id| {
+            tasks
+                .iter()
+                .find(|other| other.id == *id)
+                .is_none_or(|other| !other.status.is_closed())
+        });
+        if blocked_by_open {
+            continue;
+        }
+        let name = task
+            .assignee_agent_id
+            .as_ref()
+            .and_then(|id| agents.iter().find(|agent| agent.id == *id))
+            .map(|agent| agent.name.as_str())
+            .unwrap_or("An agent");
+        let asked = db
+            .last_run_with_result(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|run| run.result_text)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| task.title.clone());
+        let line = asked
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("a question");
+        out.push(Alert {
+            id: task.id.to_string(),
+            notice: Notice {
+                title: "Question".into(),
+                body: clip(&format!("{name} asks: {}", one_line(line)), 200),
+                navigate: format!("/tasks/{}", task.id),
+            },
+        });
+    }
+    out
+}
+
+fn task_busy(task: &Task, recent: &[Run]) -> bool {
+    task.checkout_run_id.is_some()
+        || recent.iter().any(|run| {
+            run.task_id.as_ref() == Some(&task.id)
+                && matches!(run.status, RunStatus::Queued | RunStatus::Running)
+        })
+}
+
+fn workers_of(
+    state: &AppState,
+    company: &CompanyId,
+    agents: &[Agent],
+    running: &[Run],
+    steps: &HashMap<RunId, String>,
+) -> Vec<Worker> {
+    let mut seen = HashSet::new();
+    let mut working = Vec::new();
+    for run in running {
+        if !seen.insert(run.agent_id.clone()) {
+            continue;
+        }
+        let name = agents
+            .iter()
+            .find(|agent| agent.id == run.agent_id)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| "An agent".into());
+        let step = steps.get(&run.id).cloned().unwrap_or_else(|| {
+            logged_step(state, company, &run.id).unwrap_or_else(|| "Working".into())
+        });
+        working.push(Worker {
+            name,
+            step,
+            task_id: run.task_id.clone(),
+        });
+    }
+    working
+}
+
+fn logged_step(state: &AppState, company: &CompanyId, run: &RunId) -> Option<String> {
+    let entries = state.engine.read_run_log(company, run, 0).ok()?;
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| step_text(&entry.event))
+}
+
+fn compose(
+    stopped: bool,
+    needs: Vec<Need>,
+    questions: Vec<Alert>,
+    working: Vec<Worker>,
+    team_tasks: Vec<Alert>,
+    accounts: Vec<Alert>,
+) -> Picture {
+    let phase = if stopped {
+        Phase::Stopped
+    } else if !needs.is_empty() {
+        Phase::Needs
+    } else if !working.is_empty() {
+        Phase::Working
+    } else {
+        Phase::Quiet
+    };
+    let title = title_of(phase, needs.len(), working.len()).unwrap_or_default();
+    let body = body_of(&needs, questions.len(), &working);
+    let navigate = navigate_of(&needs, &working, questions.len());
+    let mut need_keys: BTreeSet<String> = needs.iter().map(|need| need.key.clone()).collect();
+    for question in &questions {
+        need_keys.insert(format!("question:{}", question.id));
+    }
+    let fingerprint = format!("{title}\n{body}\n{navigate}");
+    Picture {
+        phase,
+        notice: LiveNotice {
+            close: false,
+            title,
+            body,
+            navigate,
+            fingerprint,
+            need_keys,
+        },
+        questions,
+        team_tasks,
+        accounts,
+    }
+}
+
+/// The same words as the tab title, without " · zerohead". Quiet has none: the notification closes.
+fn title_of(phase: Phase, needs: usize, working: usize) -> Option<String> {
+    match phase {
+        Phase::Quiet => None,
+        Phase::Stopped => Some("Everything is stopped".into()),
+        Phase::Needs => {
+            let word = capitalize(&count_word(needs));
+            let tail = if needs == 1 {
+                "thing needs you"
+            } else {
+                "things need you"
+            };
+            Some(format!("{word} {tail}"))
+        }
+        Phase::Working => {
+            if working == 1 {
+                Some("One agent is at work".into())
+            } else {
+                Some(format!(
+                    "{} agents are at work",
+                    capitalize(&count_word(working))
+                ))
+            }
+        }
+    }
+}
+
+fn body_of(needs: &[Need], questions: usize, working: &[Worker]) -> String {
+    let mut lines = Vec::new();
+    if needs.iter().any(|need| need.kind == NeedKind::SpendFault) {
+        lines.push("Spend could not be recorded.".into());
+    } else if needs
+        .iter()
+        .any(|need| need.kind == NeedKind::CompanyBudget)
+    {
+        lines.push("The company's budget is spent.".into());
+    }
+    if let Some(counts) = count_line(needs, questions) {
+        lines.push(counts);
+    }
+    for worker in working {
+        lines.push(clip(
+            &format!("{} · {}", worker.name, worker.step),
+            LINE_CHARS,
+        ));
+    }
+    if lines.len() > MAX_LINES {
+        let extra = lines.len() - (MAX_LINES - 1);
+        lines.truncate(MAX_LINES - 1);
+        lines.push(format!("+{extra} more"));
+    }
+    lines.join("\n")
+}
+
+fn count_line(needs: &[Need], questions: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    let push = |parts: &mut Vec<String>, n: usize, one: &str, many: &str| {
+        if n > 0 {
+            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+    };
+    push(
+        &mut parts,
+        count(needs, NeedKind::Approval),
+        "approval",
+        "approvals",
+    );
+    push(&mut parts, questions, "question", "questions");
+    push(
+        &mut parts,
+        count(needs, NeedKind::TeamTask),
+        "team task",
+        "team tasks",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::ExpiredAccount),
+        "expired account",
+        "expired accounts",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::Proposal),
+        "proposal",
+        "proposals",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::FailedRun),
+        "failed run",
+        "failed runs",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::HeldTeam),
+        "held team",
+        "held teams",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::HeldAgent),
+        "held agent",
+        "held agents",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::Tool),
+        "tool to connect",
+        "tools to connect",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::HeldTrigger),
+        "held trigger",
+        "held triggers",
+    );
+    push(
+        &mut parts,
+        count(needs, NeedKind::OpenRouter),
+        "OpenRouter key",
+        "OpenRouter keys",
+    );
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{} waiting", parts.join(", ")))
+    }
+}
+
+fn count(needs: &[Need], kind: NeedKind) -> usize {
+    needs.iter().filter(|need| need.kind == kind).count()
+}
+
+fn navigate_of(needs: &[Need], working: &[Worker], questions: usize) -> String {
+    if questions == 0
+        && needs.is_empty()
+        && working.len() == 1
+        && let Some(task) = &working[0].task_id
+    {
+        return format!("/tasks/{task}");
+    }
+    if questions == 0
+        && working.is_empty()
+        && needs.len() == 1
+        && let Some(task) = &needs[0].task_id
+    {
+        return format!("/tasks/{task}");
+    }
+    "/".into()
+}
+
+fn close_notice() -> LiveNotice {
+    LiveNotice {
+        close: true,
+        title: String::new(),
+        body: String::new(),
+        navigate: "/".into(),
+        fingerprint: "close".into(),
+        need_keys: BTreeSet::new(),
+    }
+}
+
+fn count_word(n: usize) -> String {
+    NUMBER_WORDS
+        .get(n)
+        .copied()
+        .map(str::to_owned)
+        .unwrap_or_else(|| n.to_string())
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
+    format!("{cut}…")
+}
+
+fn is_spend_fault(hold: &AgentHold) -> bool {
+    matches!(hold, AgentHold::SpendFault)
+}
+
+fn is_company_budget(hold: &AgentHold) -> bool {
+    matches!(
+        hold,
+        AgentHold::BudgetReached {
+            scope: BudgetScope::Company,
+            ..
+        }
+    )
+}
+
+fn is_own_budget(hold: &AgentHold) -> bool {
+    matches!(
+        hold,
+        AgentHold::BudgetReached {
+            scope: BudgetScope::Agent,
+            ..
+        }
+    )
+}
+
+fn budget_id_of(hold: &AgentHold) -> Option<&zerohead_core::BudgetId> {
+    match hold {
+        AgentHold::BudgetReached { budget_id, .. } => Some(budget_id),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::push::{PushMessage, PushTransport};
+
+    fn notice(step: &str, keys: &[&str]) -> LiveNotice {
+        LiveNotice {
+            close: false,
+            title: "One agent is at work".into(),
+            body: format!("Ada · {step}"),
+            navigate: "/tasks/t1".into(),
+            fingerprint: format!("work:{step}"),
+            need_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        }
+    }
+
+    struct Count(AtomicUsize);
+
+    impl PushTransport for Count {
+        fn send(&self, _: &PushMessage) -> Result<u16, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(201)
+        }
+    }
+
+    fn push_if_send(transport: &Count, action: LiveAction) {
+        if let LiveAction::Send(notice) = action {
+            let _ = transport.send(&PushMessage {
+                endpoint: "https://push.example/live".into(),
+                ttl: 60,
+                body: notice.fingerprint.into_bytes(),
+                headers: Vec::new(),
+            });
+        }
+    }
+
+    #[test]
+    fn the_title_matches_the_tab() {
+        assert_eq!(title_of(Phase::Quiet, 0, 0), None);
+        assert_eq!(
+            title_of(Phase::Working, 0, 2).as_deref(),
+            Some("Two agents are at work")
+        );
+        assert_eq!(
+            title_of(Phase::Working, 0, 1).as_deref(),
+            Some("One agent is at work")
+        );
+        assert_eq!(
+            title_of(Phase::Needs, 1, 1).as_deref(),
+            Some("One thing needs you")
+        );
+        assert_eq!(
+            title_of(Phase::Needs, 3, 0).as_deref(),
+            Some("Three things need you")
+        );
+        assert_eq!(
+            title_of(Phase::Needs, 13, 0).as_deref(),
+            Some("13 things need you")
+        );
+        assert_eq!(
+            title_of(Phase::Stopped, 1, 0).as_deref(),
+            Some("Everything is stopped")
+        );
+    }
+
+    #[test]
+    fn the_body_puts_needs_first_then_the_newest_steps_and_folds_the_rest() {
+        let needs = vec![Need {
+            key: "approval:1".into(),
+            kind: NeedKind::Approval,
+            task_id: None,
+        }];
+        let working = vec![
+            Worker {
+                name: "Ada".into(),
+                step: "Editing landing.md".into(),
+                task_id: None,
+            },
+            Worker {
+                name: "Bo".into(),
+                step: "Reading memory: pricing".into(),
+                task_id: None,
+            },
+            Worker {
+                name: "Cy".into(),
+                step: "Running the tests".into(),
+                task_id: None,
+            },
+            Worker {
+                name: "Di".into(),
+                step: "Writing the notes".into(),
+                task_id: None,
+            },
+        ];
+        let body = body_of(&needs, 1, &working);
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(lines[0], "1 approval, 1 question waiting");
+        assert_eq!(lines[1], "Ada · Editing landing.md");
+        assert_eq!(lines[2], "Bo · Reading memory: pricing");
+        assert_eq!(lines[3], "+2 more");
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn one_task_opens_that_task_and_anything_more_opens_home() {
+        let working = vec![Worker {
+            name: "Ada".into(),
+            step: "Working".into(),
+            task_id: Some(TaskId::from("task-1")),
+        }];
+        assert_eq!(navigate_of(&[], &working, 0), "/tasks/task-1");
+        assert_eq!(navigate_of(&[], &working, 1), "/");
+        let needs = vec![Need {
+            key: "team_task:task-2".into(),
+            kind: NeedKind::TeamTask,
+            task_id: Some(TaskId::from("task-2")),
+        }];
+        assert_eq!(navigate_of(&needs, &[], 0), "/tasks/task-2");
+    }
+
+    #[test]
+    fn a_burst_of_steps_pushes_once_per_30_seconds_a_new_need_at_once_and_quiet_sends_nothing() {
+        let transport = Count(AtomicUsize::new(0));
+        let mut coalescer = Coalescer::default();
+        let company = CompanyId::from("company-1");
+
+        push_if_send(
+            &transport,
+            coalescer.consider(&company, Some(notice("a.md", &[])), 0),
+        );
+        for second in 1..30 {
+            let action = coalescer.consider(
+                &company,
+                Some(notice(&format!("file{second}.md"), &[])),
+                second * 1000,
+            );
+            assert!(
+                matches!(action, LiveAction::Hold),
+                "second {second} should wait"
+            );
+        }
+        assert_eq!(
+            transport.0.load(Ordering::SeqCst),
+            1,
+            "the burst is one push"
+        );
+
+        for (_, notice) in coalescer.flush(30_000) {
+            push_if_send(&transport, LiveAction::Send(notice));
+        }
+        assert_eq!(
+            transport.0.load(Ordering::SeqCst),
+            2,
+            "the next window sends once"
+        );
+
+        push_if_send(
+            &transport,
+            coalescer.consider(&company, Some(notice("need", &["approval:1"])), 31_000),
+        );
+        assert_eq!(
+            transport.0.load(Ordering::SeqCst),
+            3,
+            "a new need sends at once"
+        );
+        let held = coalescer.consider(&company, Some(notice("later", &["approval:1"])), 32_000);
+        assert!(matches!(held, LiveAction::Hold));
+
+        let mut quiet = Coalescer::default();
+        let action = quiet.consider(&company, None, 0);
+        assert!(matches!(action, LiveAction::Skip));
+        assert_eq!(
+            transport.0.load(Ordering::SeqCst),
+            3,
+            "a quiet company sends nothing"
+        );
+
+        let closing = coalescer.consider(&company, None, 40_000);
+        assert!(matches!(closing, LiveAction::Send(notice) if notice.close));
+    }
+
+    #[test]
+    fn each_new_alert_fires_once_per_cause() {
+        let question = Alert {
+            id: "task-1".into(),
+            notice: Notice {
+                title: "Question".into(),
+                body: "Ada asks: the refund page?".into(),
+                navigate: "/tasks/task-1".into(),
+            },
+        };
+        let team = Alert {
+            id: "task-2".into(),
+            notice: Notice {
+                title: "Pick an agent".into(),
+                body: "Design has a task waiting: Landing.".into(),
+                navigate: "/tasks/task-2".into(),
+            },
+        };
+        let account = Alert {
+            id: "conn-1".into(),
+            notice: Notice {
+                title: "Sign-in expired".into(),
+                body: "Gmail needs signing in again.".into(),
+                navigate: "/connectors/conn-1".into(),
+            },
+        };
+        let picture = Picture {
+            phase: Phase::Needs,
+            notice: close_notice(),
+            questions: vec![question],
+            team_tasks: vec![team],
+            accounts: vec![account],
+        };
+        let mut book = AlertBook::default();
+        assert!(
+            book.take(&picture, false).is_empty(),
+            "what is already there is not news"
+        );
+        assert!(
+            book.take(&picture, true).is_empty(),
+            "the same cause does not fire again"
+        );
+
+        let again = Picture {
+            questions: vec![Alert {
+                id: "task-9".into(),
+                notice: Notice {
+                    title: "Question".into(),
+                    body: "Bo asks: which price?".into(),
+                    navigate: "/tasks/task-9".into(),
+                },
+            }],
+            ..picture
+        };
+        let fired = book.take(&again, true);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].title, "Question");
+        assert!(book.take(&again, true).is_empty());
+    }
+
+    #[test]
+    fn a_tool_step_is_its_summary() {
+        assert_eq!(
+            step_text(&RunEvent::ToolCall {
+                name: "Edit".into(),
+                summary: "landing.md".into(),
+            })
+            .as_deref(),
+            Some("landing.md")
+        );
+        assert_eq!(step_text(&RunEvent::Started { pid: 1 }), None);
+    }
+}

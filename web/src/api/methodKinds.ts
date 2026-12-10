@@ -46,6 +46,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "push.subscribe",
   "push.unsubscribe",
   "push.test",
+  "push.set_live",
   "connect.refuse",
   "connect.allow",
   // Signing in sends a password, and a code is made once: neither is sent again by itself.
