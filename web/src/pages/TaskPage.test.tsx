@@ -634,6 +634,37 @@ describe("One task", () => {
     });
   });
 
+  describe("blocked by its agent", () => {
+    const blocked = (resultText: string, task: Record<string, unknown> = {}) =>
+      page({
+        "tasks.get": () => ({ task: { ...TASK, status: "blocked", ...task } }),
+        "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: resultText })] }),
+      });
+
+    it("waits on the owner, with the question and its options in the amber card", async () => {
+      await blocked(
+        "I could not check this.\n\n**Question:** how do you want me to reach Composio? Options:\n\n1. Add it to this agent.\n2. Check it yourself.\n\nTask set to blocked until you answer.",
+      );
+      const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+      expect(card).toHaveTextContent("how do you want me to reach Composio?");
+      expect(within(card).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        "Add it to this agent.",
+        "Check it yourself.",
+      ]);
+      expect(within(card).getByLabelText("Reply to Ada")).toBeInTheDocument();
+      expect(meta()).toHaveTextContent("Blocked, waiting on you");
+      expect(answer()).toHaveTextContent("I could not check this.");
+      expect(answer()).not.toHaveTextContent("Add it to this agent.");
+    });
+
+    it("has the card with the reply box even when the answer names no asks", async () => {
+      await blocked("I need the database password before I go on.");
+      const card = await screen.findByRole("region", { name: "What Ada needs from you" });
+      expect(within(card).getByLabelText("Reply to Ada")).toBeInTheDocument();
+      expect(meta()).toHaveTextContent("Blocked, waiting on you");
+    });
+  });
+
   it("does not call a failed run not yet opened when the computer has no seen mark", async () => {
     const failed = run("run-1", "failed", { error: "exited with code 1" });
     const { calls } = await page(

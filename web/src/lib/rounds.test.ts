@@ -269,12 +269,13 @@ describe("what the agent needs from you (plan/24 §3)", () => {
     expect(needsFromYou(text)).toEqual({
       asks: ["Create a team.", "Resume the head."],
       rest: "No team exists yet.\n\nThat is all.",
+      question: null,
     });
   });
 
   it("reads a line that is all bold as a heading, and a bulleted list", () => {
     const text = "Done this run.\n\n**What I need from you**\n- Say yes.\n- Or say *no*,\n  with a reason.";
-    expect(needsFromYou(text)).toEqual({ asks: ["Say yes.", "Or say *no*,\nwith a reason."], rest: "Done this run." });
+    expect(needsFromYou(text)).toEqual({ asks: ["Say yes.", "Or say *no*,\nwith a reason."], rest: "Done this run.", question: null });
     expect(needsFromYou("**Your asks:**\n\n* One")?.asks).toEqual(["One"]);
     expect(needsFromYou("### To do\n1) First")?.asks).toEqual(["First"]);
   });
@@ -285,6 +286,16 @@ describe("what the agent needs from you (plan/24 §3)", () => {
     // A word that only contains one of the words is not the heading.
     expect(needsFromYou("### Tasks created\n- #5\n- #6")).toBeNull();
     expect(needsFromYou("## Background\n- a")).toBeNull();
+  });
+
+  it("takes a bold Question label with its words and the options under it", () => {
+    const text =
+      "I could not check this.\n\n**Question:** how do you want me to reach Composio? Options:\n\n1. Add it to this agent.\n2. Check it yourself.\n\nTask set to blocked until you answer.";
+    expect(needsFromYou(text)).toEqual({
+      asks: ["Add it to this agent.", "Check it yourself."],
+      question: "how do you want me to reach Composio? Options:",
+      rest: "I could not check this.\n\nTask set to blocked until you answer.",
+    });
   });
 
   it("looks past a heading with no list to a later one that has it", () => {
