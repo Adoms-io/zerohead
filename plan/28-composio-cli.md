@@ -1,6 +1,6 @@
 # 28. Composio without an API key: sign in through Composio's CLI
 
-Planned 2026-12-10 at the owner's request. Not built.
+Planned 2026-12-10 at the owner's request, with the owner's answers in §8. Not built.
 
 ## 1. Why
 
@@ -39,7 +39,7 @@ Settings → Composio, and the first Composio app in New connector:
 2. **Sign in to Composio**. zerohead runs `composio login --no-wait -y --no-skill-install` and shows the address as a button. On a phone through Connect, the button opens the address on the phone. zerohead then waits with `composio login --key …` for up to ten minutes, showing "Waiting for you to sign in…", and Cancel stops waiting.
 3. **Signed in as <email>**, from `composio whoami`. Each app then connects with `composio link <toolkit>`, whose address opens the same way. The accounts and the apps list come from the CLI.
 
-The install command of zerohead itself (`install.sh`, `install.ps1`) does not install Composio's CLI. Installing third-party software is a choice the owner makes in the app, one press, never a side effect of installing zerohead. If "install with zerohead" was meant literally, the alternative is a question at the end of `install.sh` ("Also install Composio's CLI? [y/N]"), off unless answered yes.
+**zerohead's install command asks too** (the owner, 2026-12-10). At its end, `install.sh` asks "Also install Composio's CLI, to connect apps like Gmail and Slack? [y/N]". The default is no. It installs only on a yes, by running Composio's own installer (`curl -fsSL https://composio.dev/install | sh`), and prints that the sign-in happens in the app. Without a terminal (`curl … | sh` with no tty, or a scripted install), it asks nothing and installs nothing. `install.ps1` does not ask, because Composio's CLI is experimental on Windows (§5). `--uninstall` leaves Composio's CLI alone, since it is Composio's program. Either way, the app's **Turn on Composio** finds the CLI if it is already there and installs it otherwise, so the two paths meet. The site's install page says what the question is for.
 
 ## 5. Limits to settle in milestone 0
 
@@ -59,9 +59,10 @@ Nothing here wakes or starts a run. Tool calls still go through the grants, the 
 1. **Install and sign-in**: Composio's CLI in the harness machinery (find, check, install after showing the command, version pin), and `composio.cli_login` / `cli_status` / `cli_logout` with the waiting state. Tests run a stand-in `composio` program, as the fake agent stands in for agent CLIs. No test runs the real CLI or contacts Composio.
 2. **Calls through the CLI**: a second Composio backend behind the same connector code (`crates/connectors/src/composio.rs`), chosen per install. Link, accounts, toolkits, tools and execute each go through it, under the same limits and error words ("Composio could not be reached. Try again later.").
 3. **The app and the terminal UI**: Turn on Composio, Sign in, Signed in as, and **Use a project key instead**.
-4. **Docs**: the site's Composio page leads with the sign-in; the privacy page too.
+4. **The install question**: `install.sh` asks as §4 says, with `scripts/test-install.sh` covering no, yes (against a stand-in installer) and no tty.
+5. **Docs**: the site's Composio and install pages, and the privacy page.
 
-## 8. Questions for the owner
+## 8. The owner's answers (2026-12-10)
 
-1. "Install with zerohead": is one press in the app enough (recommended), or should `install.sh` ask too?
-2. Should the project-key path stay for triggers and Windows (recommended), or should it go?
+1. **Both.** `install.sh` asks at its end (default no, only with a terminal, not on Windows), and the app's **Turn on Composio** installs the CLI with one press as planned (§4).
+2. **The project key stays** as **Use a project key instead**, for triggers, Windows, and owners who already have one.
