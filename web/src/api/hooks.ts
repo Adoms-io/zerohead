@@ -14,6 +14,7 @@ import { useApi } from "./provider";
 import {
   hasArchive,
   hasComposio,
+  hasComposioCli,
   hasHarnesses,
   hasOpenRouter,
   hasOwnInstructions,
@@ -78,6 +79,8 @@ import type {
   ComposioImportResult,
   ComposioSetKeyParams,
   ComposioSetKeyResult,
+  ComposioCliInstallParams,
+  ComposioCliStatus,
   ComposioStatus,
   ComposioTestKeyResult,
   ComposioToolkit,
@@ -1839,6 +1842,59 @@ export function useComposioStatus() {
     queryKey: queryKeys.composioStatus(),
     queryFn: async () => await client.rpc("composio.status"),
     enabled: connected && hasComposio(connection.server),
+  });
+}
+
+export function useComposioCliStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const enabled = connected && hasComposioCli(connection.server);
+  return useQuery<ComposioCliStatus>({
+    queryKey: queryKeys.composioCli(),
+    queryFn: async () => await client.rpc("composio.cli_status"),
+    enabled,
+    refetchInterval: (query) => {
+      const phase = query.state.data?.phase;
+      return phase === "waiting" || phase === "installing" ? 2_000 : false;
+    },
+  });
+}
+
+function invalidateCli(queryClient: ReturnType<typeof useQueryClient>) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.composioCli() });
+}
+
+export function useComposioCliLogin() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioCliStatus, unknown, void>({
+    mutationFn: async () => await client.rpc("composio.cli_login"),
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.composioCli(), status);
+    },
+  });
+}
+
+export function useComposioCliLogout() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioCliStatus, unknown, void>({
+    mutationFn: async () => await client.rpc("composio.cli_logout"),
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.composioCli(), status);
+      invalidateCli(queryClient);
+    },
+  });
+}
+
+export function useComposioCliInstall() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioCliStatus, unknown, ComposioCliInstallParams>({
+    mutationFn: async (params) => await client.rpc("composio.cli_install", params),
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.composioCli(), status);
+    },
   });
 }
 

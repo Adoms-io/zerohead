@@ -320,6 +320,7 @@ mod tests {
             push: Some(Arc::new(NoPush)),
             connect_url: None,
             update: Default::default(),
+            composio_cli: Default::default(),
             harness: zerohead_server::harness::HarnessOptions {
                 home: Some(dir.path().join("home")),
                 search: Some(Vec::new()),

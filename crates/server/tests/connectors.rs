@@ -50,6 +50,10 @@ fn config_with(dir: &tempfile::TempDir, run_timeout: Duration) -> Config {
         push: Some(Arc::new(NoPush)),
         connect_url: None,
         update: Default::default(),
+        composio_cli: zerohead_server::ComposioCliOptions {
+            search_path: false,
+            ..Default::default()
+        },
         harness: zerohead_server::harness::HarnessOptions {
             home: Some(dir.path().join("home")),
             search: Some(Vec::new()),

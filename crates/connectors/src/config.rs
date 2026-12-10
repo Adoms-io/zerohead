@@ -244,6 +244,35 @@ impl Connector {
         })
     }
 
+    /// A Composio toolkit reached through the CLI. There is no project key to seal or redact:
+    /// the CLI holds the sign-in (`plan/28`).
+    pub fn new_composio_cli(
+        mut config: ConnectorConfig,
+        target: ComposioTarget,
+    ) -> Result<Self, ConfigError> {
+        check_id(&config.id)?;
+        if !valid_slug(&config.slug) {
+            return Err(ConfigError::Slug);
+        }
+        if !valid_label(&config.name, MAX_NAME) {
+            return Err(ConfigError::Name);
+        }
+        if !valid_label(&target.toolkit, MAX_NAME)
+            || !valid_label(&target.version, MAX_NAME)
+            || !valid_label(&target.user_id, MAX_ID)
+        {
+            return Err(ConfigError::Name);
+        }
+        config.url.clear();
+        config.auth = AuthScheme::None;
+        config.headers.clear();
+        Ok(Self {
+            config,
+            credential: None,
+            composio: Some(target),
+        })
+    }
+
     pub fn composio(&self) -> Option<&ComposioTarget> {
         self.composio.as_ref()
     }

@@ -6151,6 +6151,7 @@ mod tests {
                         Ok(crate::composio::ComposioAnswer {
                             status,
                             test_ok: Some(true),
+                            cli: None,
                         }),
                     )))
                 }
@@ -6713,6 +6714,7 @@ mod tests {
                 Ok(ComposioAnswer {
                     status: key_status(true),
                     test_ok: None,
+                    cli: None,
                 }),
             ),
         )));

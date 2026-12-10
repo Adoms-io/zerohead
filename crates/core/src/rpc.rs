@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 116] = [
+pub const METHODS: [&str; 120] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -228,6 +228,10 @@ pub const METHODS: [&str; 116] = [
     "composio.toolkit_tools",
     "composio.update_version",
     "composio.set_triggers",
+    "composio.cli_status",
+    "composio.cli_login",
+    "composio.cli_logout",
+    "composio.cli_install",
     "triggers.list",
     "triggers.types",
     "triggers.create",
@@ -1432,6 +1436,15 @@ pub struct Methods {
     pub composio_update_version: MethodDef<ComposioUpdateVersionParams, ConnectorResult>,
     #[ts(rename = "composio.set_triggers")]
     pub composio_set_triggers: MethodDef<crate::triggers::TriggersSetParams, ComposioStatus>,
+    #[ts(rename = "composio.cli_status")]
+    pub composio_cli_status: MethodDef<Empty, crate::composio::ComposioCliStatus>,
+    #[ts(rename = "composio.cli_login")]
+    pub composio_cli_login: MethodDef<Empty, crate::composio::ComposioCliStatus>,
+    #[ts(rename = "composio.cli_logout")]
+    pub composio_cli_logout: MethodDef<Empty, crate::composio::ComposioCliStatus>,
+    #[ts(rename = "composio.cli_install")]
+    pub composio_cli_install:
+        MethodDef<crate::composio::ComposioCliInstallParams, crate::composio::ComposioCliStatus>,
     #[ts(rename = "triggers.list")]
     pub triggers_list:
         MethodDef<crate::triggers::TriggersListParams, crate::triggers::TriggersListResult>,

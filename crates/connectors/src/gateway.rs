@@ -240,6 +240,11 @@ impl Gateway {
         self.upstream.composio_client()
     }
 
+    /// The `composio` program used when a connector was signed in through the CLI.
+    pub fn set_composio_cli_program(&self, path: std::path::PathBuf) {
+        self.upstream.set_composio_cli_program(path);
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }

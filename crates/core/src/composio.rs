@@ -238,6 +238,89 @@ pub struct ComposioToolkitToolsResult {
     pub latest_version: Option<String>,
 }
 
+/// Where Composio calls go for this install (`plan/28`). `none` until a key is saved or the
+/// CLI sign-in finishes. A project key and a CLI sign-in can both be stored; `calls` says which
+/// one link, listings and tool calls use. Triggers always use the project key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComposioCalls {
+    #[default]
+    None,
+    Key,
+    Cli,
+}
+
+/// What the Composio CLI sign-in is doing. `unsupported` is Windows, where the CLI is not offered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComposioCliPhase {
+    #[default]
+    Missing,
+    Unsupported,
+    WrongVersion,
+    SignedOut,
+    Installing,
+    Waiting,
+    SignedIn,
+}
+
+/// One line of an installer that is running or has finished. Never a key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioCliInstall {
+    /// The command the owner was shown, and the only text `cli_install` will run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// `running`, `succeeded` or `failed` once an install has been asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Composio's CLI on this computer (`plan/28`). No field is an API key. `login_url` is the
+/// address the owner opens while a sign-in waits; it is not written to a log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioCliStatus {
+    /// `linux`, `macos` or `windows`.
+    pub platform: String,
+    /// False on Windows: sign-in through the CLI is not offered there.
+    pub offered: bool,
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub version_ok: bool,
+    /// The only CLI version this zerohead will run.
+    pub needed_version: String,
+    pub phase: ComposioCliPhase,
+    /// Which path link, listings and tool calls use.
+    pub calls: ComposioCalls,
+    pub key: ComposioKeyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Present only while `phase` is `waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    /// Said when calls go through the CLI and a project key is also stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub install: ComposioCliInstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioCliInstallParams {
+    /// The install command `cli_status` showed. Anything else is refused and nothing runs.
+    pub confirm: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields)]
 pub struct ComposioUpdateVersionParams {

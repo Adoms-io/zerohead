@@ -1,0 +1,117 @@
+#!/bin/sh
+# Stand-in for Composio's CLI 0.6.6. Prints the JSON (and the login prose) zerohead parses.
+# It never contacts a network and never prints a user key or a project key.
+# State lives in COMPOSIO_CLI_STANDIN_STATE so tests do not share a login.
+set -u
+state="${COMPOSIO_CLI_STANDIN_STATE:-${TMPDIR:-/tmp}/zerohead-composio-cli-standin}"
+mkdir -p "$state" || exit 1
+if [ -f "$state/version" ]; then
+  version=$(cat "$state/version")
+else
+  version=0.6.6
+fi
+
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "version" ]; then
+  printf '%s\n' "$version"
+  exit 0
+fi
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  whoami)
+    if [ -f "$state/email" ]; then
+      email=$(cat "$state/email")
+      printf '%s\n' "{\"account_type\":\"human\",\"email\":\"${email}\",\"current_org_name\":\"Ada\",\"enhanced_controls_enabled\":false}"
+      exit 0
+    fi
+    printf '%s\n' "Not logged in" >&2
+    exit 1
+    ;;
+  login)
+    no_wait=0
+    key=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--key" ]; then
+        key=$arg
+      fi
+      if [ "$arg" = "--no-wait" ]; then
+        no_wait=1
+      fi
+      prev=$arg
+    done
+    if [ "$no_wait" -eq 1 ]; then
+      printf '%s\n' "Open this URL in your browser to log in:
+
+ https://dashboard.composio.dev/?cliKey=sess_test
+
+Confirmation code: ABCD
+
+Then run this command to complete login:
+
+ composio login --poll
+"
+      exit 0
+    fi
+    if [ -n "$key" ]; then
+      if [ "$key" != "sess_test" ]; then
+        printf '%s\n' "That session is not the login this machine started." >&2
+        exit 1
+      fi
+      if [ -f "$state/login_sleep" ]; then
+        sleep "$(cat "$state/login_sleep")"
+      fi
+      printf '%s\n' "ada@example.com" > "$state/email"
+      printf '%s\n' "{\"email\":\"ada@example.com\",\"org_id\":\"org_1\",\"org_name\":\"Ada\"}"
+      exit 0
+    fi
+    printf '%s\n' "unsupported login" >&2
+    exit 1
+    ;;
+  logout)
+    rm -f "$state/email"
+    exit 0
+    ;;
+  link)
+    toolkit="${1:-gmail}"
+    printf '%s\n' "{\"status\":\"pending\",\"message\":\"Complete authorization by opening the URL\",\"connected_account_id\":\"ca_test\",\"redirect_url\":\"https://connect.composio.dev/link/test\",\"toolkit\":\"${toolkit}\",\"project_type\":\"CONSUMER\"}"
+    exit 0
+    ;;
+  toolkits)
+    printf '%s\n' "{\"items\":[{\"slug\":\"gmail\",\"name\":\"Gmail\",\"description\":\"Email\",\"auth_schemes\":[\"OAUTH2\"],\"managed_auth_schemes\":[\"OAUTH2\"],\"latest_version\":\"20251201\"},{\"slug\":\"slack\",\"name\":\"Slack\",\"description\":\"Chat\",\"auth_schemes\":[\"OAUTH2\"],\"managed_auth_schemes\":[\"OAUTH2\"],\"latest_version\":\"20251201\"}]}"
+    exit 0
+    ;;
+  tools)
+    printf '%s\n' "[{\"slug\":\"GMAIL_SEND_EMAIL\",\"name\":\"Send email\",\"description\":\"Send an email\",\"tags\":[],\"input_parameters\":{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\"}}}}]"
+    exit 0
+    ;;
+  connected-accounts)
+    sub="${1:-list}"
+    if [ "$sub" = "delete" ] || [ "$sub" = "remove" ]; then
+      printf '%s\n' "deleted" > "$state/deleted"
+      exit 0
+    fi
+    printf '%s\n' "{\"items\":[{\"id\":\"ca_test\",\"user_id\":\"composio-cli\",\"toolkit_slug\":\"gmail\",\"status\":\"ACTIVE\"}]}"
+    exit 0
+    ;;
+  execute)
+    slug="${1:-TOOL}"
+    for arg in "$@"; do
+      if [ "$arg" = "--get-schema" ]; then
+        printf '%s\n' "{\"slug\":\"${slug}\",\"version\":\"20251201\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
+        exit 0
+      fi
+    done
+    if [ ! -t 0 ]; then
+      cat > "$state/execute-stdin"
+    fi
+    printf '%s\n' "{\"successful\":true,\"data\":{\"tool\":\"${slug}\",\"ok\":true},\"error\":null}"
+    exit 0
+    ;;
+  *)
+    printf '%s\n' "unknown command" >&2
+    exit 1
+    ;;
+esac
