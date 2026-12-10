@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { Plug, Plus } from "lucide-react";
 import {
   useAgents,
+  useCompanySettings,
   useComposioAccounts,
   useComposioStatus,
   useConnectorGrants,
@@ -10,7 +11,7 @@ import {
   useConnectors,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio } from "../api/serverInfo";
+import { hasAllConnectors, hasComposio } from "../api/serverInfo";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
@@ -33,17 +34,26 @@ export function ConnectorsPage() {
   const composioSupported = hasComposio(connection.server);
   const composioStatus = useComposioStatus();
   const composioAccounts = useComposioAccounts(activeCompanyId);
-  useAgents(activeCompanyId);
+  const agentsQuery = useAgents(activeCompanyId);
+  const settingsQuery = useCompanySettings(activeCompanyId);
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
 
-  const grantCounts = useMemo(() => {
-    const counts = new Map<string, number>();
+  const explicitByConnector = useMemo(() => {
+    const byConn = new Map<string, Set<string>>();
     for (const grant of grantsQuery.data ?? []) {
-      counts.set(grant.connector_id, (counts.get(grant.connector_id) ?? 0) + 1);
+      let set = byConn.get(grant.connector_id);
+      if (!set) {
+        set = new Set();
+        byConn.set(grant.connector_id, set);
+      }
+      set.add(grant.agent_id);
     }
-    return counts;
+    return byConn;
   }, [grantsQuery.data]);
+  const allConnectorsOn =
+    hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const agents = agentsQuery.data ?? [];
 
   const connectors = connectorsQuery.data ?? [];
   const offline =
@@ -104,7 +114,23 @@ export function ConnectorsPage() {
       ) : (
         <ul className="space-y-2.5">
           {connectors.map((connector) => {
-            const granted = grantCounts.get(connector.id) ?? 0;
+            const explicitSet = explicitByConnector.get(connector.id);
+            const granted = explicitSet?.size ?? 0;
+            const accessText = (() => {
+              if (allConnectorsOn && connector.enabled) {
+                const excluded = agents.filter(
+                  (a) => a.use_all_connectors === false && !explicitSet?.has(a.id),
+                ).length;
+                if (agents.length > 0 && excluded === agents.length && granted === 0) {
+                  return "no agent may use it";
+                }
+                if (excluded === 0) return "every agent may use it";
+                return `every agent except ${excluded} may use it`;
+              }
+              return granted === 0
+                ? "no agent may use it"
+                : `${granted} agent${granted === 1 ? "" : "s"} may use it`;
+            })();
             const composio = connector.kind === "composio" ? connector.composio : undefined;
             return (
               <li
@@ -159,11 +185,7 @@ export function ConnectorsPage() {
                 )}
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">
                   {composio ? (
-                    <>
-                      {granted === 0
-                        ? "no agent may use it"
-                        : `${granted} agent${granted === 1 ? "" : "s"} may use it`}
-                    </>
+                    <>{accessText}</>
                   ) : (
                     <>
                       {describeAuth(connector.auth)}
@@ -173,9 +195,7 @@ export function ConnectorsPage() {
                           : " · no credential"
                         : ""}
                       {" · "}
-                      {granted === 0
-                        ? "no agent may use it"
-                        : `${granted} agent${granted === 1 ? "" : "s"} may use it`}
+                      {accessText}
                     </>
                   )}
                 </p>

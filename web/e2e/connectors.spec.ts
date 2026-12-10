@@ -122,6 +122,7 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Echo something through the connector.");
   await dialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Staff Engineer" });
+  await dialog.getByText("More options").click();
   await dialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
   await dialog.getByRole("button", { name: "Create task" }).click();
   await expect(dialog).toBeHidden();
@@ -290,7 +291,7 @@ for (const vp of VIEWPORTS) {
 
       // 10. The list, with its summary line, and the confirmation before removing.
       await openConnectors(page, vp);
-      await expect(page.getByRole("main").getByRole("list").first()).toContainText("1 agent may use it");
+      await expect(page.getByRole("main").getByRole("list").first()).toContainText("every agent may use it");
       await assertScreenLayout(page, `${vp.name}-connectors-list`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-list-light.png`);
       await saveDarkScreenshot(page, `${vp.name}-connectors-list-dark.png`);

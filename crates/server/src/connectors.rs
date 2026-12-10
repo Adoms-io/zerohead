@@ -170,7 +170,7 @@ impl ConnectorRuntime {
             }
         }
         let grants = db
-            .list_connector_grants(None, None)
+            .effective_connector_grants(None)
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|grant| zc::Grant {
@@ -919,7 +919,7 @@ pub(crate) async fn agent_tools(state: &AppState, context: &RunContext) -> Vec<V
                 .company(&context.company_id)
                 .map_err(|error| error.to_string())?;
             let granted = db
-                .list_connector_grants(None, Some(&context.agent_id))
+                .effective_connector_grants(Some(&context.agent_id))
                 .map_err(|error| error.to_string())?;
             if granted.is_empty() {
                 return Ok(None);

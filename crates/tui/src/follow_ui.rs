@@ -346,6 +346,11 @@ fn render_approval(
         ));
         lines.push(text_line(external.arguments_summary.clone(), palette));
         lines.push(text_line(EXTERNAL_ONCE_ONLY, palette));
+    } else if let Some(hire) = &approval.hire {
+        lines.push(text_line(
+            crate::actions::hire_approval_words(hire),
+            palette,
+        ));
     } else if let Some(gone) = &approval.delete {
         lines.push(text_line(crate::actions::delete_words(gone), palette));
         lines.push(text_line(

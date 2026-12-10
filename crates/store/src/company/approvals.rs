@@ -122,28 +122,27 @@ fn hirer_refusal(conn: &rusqlite::Connection, agent_id: &AgentId) -> Result<Opti
     })
 }
 
-/// Makes a hired agent inside the caller's transaction: it reports to `asker`, never more
-/// trusted with memory than the asker, with the asker as the author of its first instructions
-/// and its introduction task (whose wakeup waits while it is `paused`).
+/// Makes a hired agent inside the caller's transaction: it reports to `asker` (or is placed in
+/// `request.team_id`, reporting to the agent above it), never more trusted with memory than the
+/// asker, with the asker as the author of its first instructions and its introduction task (whose
+/// wakeup waits while it is `paused`).
 fn insert_hire(
-    tx: &rusqlite::Connection,
+    tx: &rusqlite::Transaction<'_>,
     asker: &AgentId,
     request: &HireRequest,
     intro_title: &str,
     intro_description: &str,
     paused: bool,
 ) -> Result<(Agent, Task)> {
-    let adapter_config = match &request.model {
-        Some(model) => serde_json::json!({"model": model}),
-        None => serde_json::json!({}),
+    let adapter_config = match &request.adapter_config {
+        Some(config) => config.clone(),
+        None => match &request.model {
+            Some(model) => serde_json::json!({"model": model}),
+            None => serde_json::json!({}),
+        },
     };
-    let trust = tx
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [asker.as_str()],
-            super::agent_from_row,
-        )?
-        .trust;
+    let asker_trust = super::teams::read_agent(tx, asker)?.trust;
+    let trust = request.trust.unwrap_or(asker_trust);
     let new = NewAgent {
         name: request.name.clone(),
         title: request.title.clone(),
@@ -151,18 +150,67 @@ fn insert_hire(
         adapter: request.adapter,
         adapter_config,
         trust,
-        heartbeat_interval_s: None,
+        heartbeat_interval_s: request.heartbeat_interval_s,
         instructions: request.instructions.clone(),
         independent: false,
         paused,
     };
-    super::insert_agent_with_introduction(
+    let (mut agent, task) = super::insert_agent_with_introduction(
         tx,
         new,
         &Actor::Agent(asker.clone()),
         intro_title,
         intro_description,
-    )
+    )?;
+    if request.can_edit_own_instructions.is_some() || request.use_all_connectors.is_some() {
+        tx.execute(
+            "UPDATE agents
+             SET can_edit_own_instructions = ?2,
+                 use_all_connectors = ?3
+             WHERE id = ?1",
+            params![
+                agent.id.as_str(),
+                request.can_edit_own_instructions,
+                request.use_all_connectors,
+            ],
+        )?;
+    }
+    if let Some(team_id) = &request.team_id {
+        let now = now_ms();
+        let actor = Actor::Agent(asker.clone());
+        super::teams::set_team(tx, &actor, &agent.id, Some(team_id), now)?;
+        super::teams::settle(tx, now, std::slice::from_ref(&agent.id))?;
+    }
+    agent = super::teams::read_agent(tx, &agent.id)?;
+    Ok((agent, task))
+}
+
+/// Why a hire's settings (`trust` or `team_id`) are invalid for `asker`, or `None` when allowed.
+fn hire_setting_error(
+    tx: &rusqlite::Transaction<'_>,
+    asker: &AgentId,
+    hire: &HireRequest,
+) -> Result<Option<String>> {
+    let asker_agent = super::teams::read_agent(tx, asker)?;
+    if hire.trust == Some(zerohead_core::AgentTrust::Trusted)
+        && asker_agent.trust != zerohead_core::AgentTrust::Trusted
+    {
+        return Ok(Some(format!(
+            "{} has low trust, so it cannot hire a trusted agent.",
+            asker_agent.name
+        )));
+    }
+    if let Some(team_id) = &hire.team_id {
+        let reach = reach(tx, asker)?;
+        if !reach.has_team(team_id) {
+            let label = hire.team_name.as_deref().unwrap_or(team_id.as_str());
+            return Ok(Some(format!(
+                "{label} is not a team below you. {}",
+                reach.team_words()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 impl CompanyDb {
@@ -190,6 +238,9 @@ impl CompanyDb {
         }
         if let Some(refusal) = hirer_refusal(&tx, asker)? {
             return Err(StoreError::Conflict(refusal));
+        }
+        if let Some(invalid) = hire_setting_error(&tx, asker, hire)? {
+            return Err(StoreError::Invalid(invalid));
         }
         let made = insert_hire(&tx, asker, hire, intro_title, intro_description, false)?;
         super::tasks::insert_activity(
@@ -280,10 +331,13 @@ impl CompanyDb {
                 return Ok((existing, false));
             }
         }
-        if hire.is_some()
-            && let Some(refusal) = hirer_refusal(&tx, &request.agent_id)?
-        {
-            return Err(StoreError::Conflict(refusal));
+        if let Some(hire) = hire {
+            if let Some(refusal) = hirer_refusal(&tx, &request.agent_id)? {
+                return Err(StoreError::Conflict(refusal));
+            }
+            if let Some(invalid) = hire_setting_error(&tx, &request.agent_id, hire)? {
+                return Err(StoreError::Invalid(invalid));
+            }
         }
         let mut delete_json = None;
         if let Some((target, max_pending)) = delete {
@@ -581,7 +635,10 @@ impl CompanyDb {
             };
             let refusal = match hirer_refusal(&tx, &current.agent_id)? {
                 Some(refusal) => Some(refusal),
-                None => rules.harness_block.clone(),
+                None => match &rules.harness_block {
+                    Some(block) => Some(block.clone()),
+                    None => hire_setting_error(&tx, &current.agent_id, request)?,
+                },
             };
             match refusal {
                 Some(words) => {

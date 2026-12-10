@@ -182,6 +182,16 @@ pub fn mask_agent(mut agent: Agent) -> Agent {
     agent
 }
 
+/// The approval as any client may see it: any hire's `adapter_config` has its secrets masked.
+pub fn mask_approval(mut approval: zerohead_core::Approval) -> zerohead_core::Approval {
+    if let Some(hire) = approval.hire.as_mut()
+        && let Some(config) = hire.adapter_config.as_mut()
+    {
+        *config = mask(hire.adapter, config);
+    }
+    approval
+}
+
 /// The event as any client may see it. Every event goes through here before it is sent.
 pub fn mask_event(event: Event) -> Event {
     match event {
@@ -190,6 +200,12 @@ pub fn mask_event(event: Event) -> Event {
         },
         Event::AgentUpdated { agent } => Event::AgentUpdated {
             agent: mask_agent(agent),
+        },
+        Event::ApprovalRequested { approval } => Event::ApprovalRequested {
+            approval: mask_approval(approval),
+        },
+        Event::ApprovalDecided { approval } => Event::ApprovalDecided {
+            approval: mask_approval(approval),
         },
         other => other,
     }

@@ -1563,6 +1563,13 @@ fn render_approve_dialog(
             padded.width,
             Style::default().fg(palette.text),
         );
+    } else if let Some(hire) = &dialog.approval.hire {
+        push_text(
+            &mut body,
+            &crate::actions::hire_approval_words(hire),
+            padded.width,
+            Style::default().fg(palette.text_secondary),
+        );
     } else {
         if let Some(gone) = &dialog.approval.delete {
             push_text(
@@ -2444,6 +2451,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,
@@ -3708,6 +3716,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,

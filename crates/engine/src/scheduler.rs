@@ -499,10 +499,10 @@ impl Engine {
             brief.as_ref().map(|b| &b.task),
             team_memory.as_ref(),
         );
-        // A grant is read once per run, for the standing line about outside tools. A grant
-        // that cannot be read means no line, never a failed run.
+        // A grant (explicit or from the company setting) is read once per run, for the standing
+        // line about outside tools. A failure leaves no line, never a failed run.
         let connectors = db
-            .list_connector_grants(None, Some(&agent.id))
+            .effective_connector_grants(Some(&agent.id))
             .is_ok_and(|grants| !grants.is_empty());
         // The teams it is the agent above of (`plan/22`), so it knows whom it may move. Read
         // once per run; a failure leaves the section out, never fails the run.
@@ -1053,6 +1053,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,

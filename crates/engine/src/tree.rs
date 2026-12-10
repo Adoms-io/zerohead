@@ -51,6 +51,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,

@@ -352,6 +352,7 @@ pub fn move_key(d: &mut MoveDialog, key: KeyEvent, company_id: &CompanyId) -> Mo
                 instructions: None,
                 independent: None,
                 can_edit_own_instructions: None,
+                use_all_connectors: None,
                 team_id: Some(confirm.kind.to.clone()),
             }))),
         };

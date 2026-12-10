@@ -230,6 +230,83 @@ pub fn delete_words(gone: &zerohead_core::DeleteRequest) -> String {
     format!("Wants {}, {}, deleted for good.", gone.name, gone.title)
 }
 
+/// Plain words for a `hire_agent` approval, showing every requested setting and only the names
+/// of any `env` / `headers` secrets.
+pub fn hire_approval_words(hire: &zerohead_core::governance::HireRequest) -> String {
+    let tool = match &hire.model {
+        Some(model) => format!(
+            "{}, model {model}",
+            crate::team::adapter_label(hire.adapter)
+        ),
+        None => crate::team::adapter_label(hire.adapter).to_owned(),
+    };
+    let mut lines = vec![
+        format!("Name: {}", hire.name),
+        format!("Role: {}", hire.title),
+        format!("Tool: {tool}"),
+    ];
+    if let Some(team) = hire
+        .team_name
+        .as_deref()
+        .or(hire.team_id.as_ref().map(|id| id.as_str()))
+    {
+        lines.push(format!("Team: {team}"));
+    }
+    if let Some(seconds) = hire.heartbeat_interval_s {
+        lines.push(format!(
+            "Wakes: {}",
+            crate::team::format_heartbeat(Some(seconds))
+        ));
+    }
+    if let Some(trust) = hire.trust {
+        let word = match trust {
+            zerohead_core::AgentTrust::Trusted => "Trusted",
+            zerohead_core::AgentTrust::Low => "Low",
+        };
+        lines.push(format!("Memory trust: {word}"));
+    }
+    if let Some(own) = hire.can_edit_own_instructions {
+        lines.push(format!(
+            "Can change its own instructions: {}",
+            if own { "On" } else { "Off" }
+        ));
+    }
+    if let Some(all) = hire.use_all_connectors {
+        lines.push(format!(
+            "Uses every connector: {}",
+            if all { "On" } else { "Off" }
+        ));
+    }
+    if let Some(config) = hire.adapter_config.as_ref() {
+        let spec = crate::team::spec_for(hire.adapter);
+        for field in spec.fields {
+            if field.key == "model" {
+                continue;
+            }
+            let Some(val) = config.get(field.key) else {
+                continue;
+            };
+            let display = match val {
+                serde_json::Value::Bool(b) => if *b { "On" } else { "Off" }.to_owned(),
+                serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            lines.push(format!("{}: {display}", field.label));
+        }
+        let secret_rows = crate::team::rows_from_config(config, spec.list.key);
+        if !secret_rows.is_empty() {
+            let names: Vec<&str> = secret_rows.iter().map(|r| r.name.as_str()).collect();
+            lines.push(format!("{}: {}", spec.list.label, names.join(", ")));
+        }
+    }
+    lines.push(format!("Why: {}", hire.reason));
+    lines.push(String::new());
+    lines.push("First instructions:".into());
+    lines.push(hire.instructions.clone());
+    lines.join("\n")
+}
+
 // ---- Approve confirmation --------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1330,6 +1407,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,
@@ -1432,6 +1510,13 @@ mod tests {
             title: "Tester".into(),
             adapter: AdapterKind::ClaudeCode,
             model: None,
+            adapter_config: None,
+            heartbeat_interval_s: None,
+            trust: None,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            team_name: None,
             instructions: "Test things.".into(),
             reason: "We need tests.".into(),
             agent_id: None,
@@ -1449,6 +1534,38 @@ mod tests {
             "Not hired: Codex is not a connected agent tool. Nothing was made. \
              Ada will run again once, and is shown your reason."
         );
+
+        let full_hire = zerohead_core::governance::HireRequest {
+            name: "Bo".into(),
+            title: "Tester".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: Some("opus".into()),
+            adapter_config: Some(serde_json::json!({
+                "model": "opus",
+                "permission_mode": "acceptEdits",
+                "env": {"API_TOKEN": {"set": true}}
+            })),
+            heartbeat_interval_s: Some(300),
+            trust: Some(zerohead_core::AgentTrust::Low),
+            can_edit_own_instructions: Some(true),
+            use_all_connectors: Some(false),
+            team_id: Some("team-qa".into()),
+            team_name: Some("QA".into()),
+            instructions: "Test things.".into(),
+            reason: "We need tests.".into(),
+            agent_id: None,
+        };
+        let words = super::hire_approval_words(&full_hire);
+        assert!(words.contains("QA"), "{words}");
+        assert!(words.contains("Every 5 minutes"), "{words}");
+        assert!(words.contains("Low"), "{words}");
+        assert!(words.contains("API_TOKEN"), "{words}");
+        assert!(
+            words.contains("Can change its own instructions: On"),
+            "{words}"
+        );
+        assert!(words.contains("Uses every connector: Off"), "{words}");
+        assert!(!words.contains("\"set\""), "{words}");
 
         // A delete approved says who went; one refused on approval says why (`plan/23`).
         let mut gone = sample_approval();

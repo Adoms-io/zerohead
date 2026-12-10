@@ -25,6 +25,10 @@ independent?: boolean,
  */
 can_edit_own_instructions?: boolean | null, 
 /**
+ * `true` or `false` for this agent; `null` follows the company's setting.
+ */
+use_all_connectors?: boolean | null, 
+/**
  * Puts the agent in a team, or `null` takes it out (`plan/22`, API level 19).
  */
 team_id?: TeamId | null, };

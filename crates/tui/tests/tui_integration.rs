@@ -456,7 +456,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
 
     let decided = client.decide_approval(&decide_params).await.unwrap();
     let approval_id = decided.id.clone();
-    app.apply_action_result(ActionResult::DecideApproval(Ok(decided)));
+    app.apply_action_result(ActionResult::DecideApproval(Box::new(Ok(decided))));
     assert!(app.dialog.is_none());
     assert_eq!(
         app.status_notice.as_deref(),

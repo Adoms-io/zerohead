@@ -36,6 +36,9 @@ const RETIRED_CLAUDE_SETTINGS: &[&str] =
 /// Hiring and own instructions (`plan/21`): `companies.settings` and an agent's
 /// `can_edit_own_instructions`, read from this level.
 pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
+/// Every agent can use every enabled connector by default (`plan/25`):
+/// `agents_use_all_connectors` and `use_all_connectors`, read from this level.
+pub const ALL_CONNECTORS_API_LEVEL: u32 = 26;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -2508,6 +2511,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             independent: (form.can_independent && !form.in_team)
                 .then_some(form.independent && form.reports_to.is_none()),
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
         })
     } else {
@@ -2623,6 +2627,7 @@ fn pause_key(
                 instructions: None,
                 independent: None,
                 can_edit_own_instructions: None,
+                use_all_connectors: None,
                 team_id: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
@@ -2875,6 +2880,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,

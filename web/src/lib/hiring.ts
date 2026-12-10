@@ -1,5 +1,6 @@
 import type { Approval, ApprovalDecision, DeleteRequest, HireRequest } from "../api/types";
-import { ADAPTER_LABELS } from "./format";
+import { specFor } from "./agentSettings";
+import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord } from "./format";
 
 /** The kind of an approval an agent raised with `hire_agent` (`plan/21`). */
 export const HIRE_AGENT_KIND = "hire_agent";
@@ -12,12 +13,73 @@ function toolWords(hire: HireRequest): string {
 
 /** The facts of a hire, in the order the owner reads them. The first instructions go apart. */
 export function hireFacts(hire: HireRequest): { label: string; value: string }[] {
-  return [
+  const facts: { label: string; value: string }[] = [
     { label: "Name", value: hire.name },
     { label: "Role", value: hire.title },
     { label: "Tool", value: toolWords(hire) },
-    { label: "Why", value: hire.reason },
   ];
+  const team = hire.team_name ?? hire.team_id;
+  if (team) facts.push({ label: "Team", value: team });
+  if (hire.heartbeat_interval_s != null) {
+    facts.push({ label: "Wakes", value: formatHeartbeat(hire.heartbeat_interval_s) });
+  }
+  if (hire.trust) {
+    facts.push({ label: "Memory trust", value: hire.trust === "trusted" ? "Trusted" : "Low" });
+  }
+  if (hire.can_edit_own_instructions != null) {
+    facts.push({
+      label: "Can change its own instructions",
+      value: hire.can_edit_own_instructions ? "On" : "Off",
+    });
+  }
+  if (hire.use_all_connectors != null) {
+    facts.push({ label: "Uses every connector", value: hire.use_all_connectors ? "On" : "Off" });
+  }
+  if (hire.adapter_config) {
+    const config = getAdapterConfigRecord(hire.adapter_config);
+    const spec = specFor(hire.adapter);
+    const seen = new Set<string>(["model", "env", "headers"]);
+    for (const field of spec?.fields ?? []) {
+      if (field.key === "model") continue;
+      seen.add(field.key);
+      const val = config[field.key];
+      if (val == null || val === "") continue;
+      const value =
+        typeof val === "boolean"
+          ? val
+            ? "On"
+            : "Off"
+          : typeof val === "string" || typeof val === "number"
+            ? String(val)
+            : null;
+      if (value != null) facts.push({ label: field.label, value });
+    }
+    for (const key of Object.keys(config).sort()) {
+      if (seen.has(key)) continue;
+      const val = config[key];
+      if (val == null || val === "") continue;
+      const value =
+        typeof val === "boolean"
+          ? val
+            ? "On"
+            : "Off"
+          : typeof val === "string" || typeof val === "number"
+            ? String(val)
+            : null;
+      if (value != null) facts.push({ label: key, value });
+    }
+    const secretKey = hire.adapter === "http" ? "headers" : "env";
+    const secrets = getAdapterConfigRecord(config[secretKey]);
+    const names = Object.keys(secrets).sort();
+    if (names.length > 0) {
+      facts.push({
+        label: secretKey === "headers" ? "Headers" : "Environment",
+        value: names.join(", "),
+      });
+    }
+  }
+  facts.push({ label: "Why", value: hire.reason });
+  return facts;
 }
 
 /** One line for a list: "Wants to hire Bo, Tester, on Claude Code." */

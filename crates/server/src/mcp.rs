@@ -16,7 +16,7 @@ use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 21] = [
+const TOOLS: [Tool; 22] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -248,14 +248,25 @@ const TOOLS: [Tool; 21] = [
     },
     Tool {
         name: "hire_agent",
-        description: "Ask the owner to hire a new agent that reports to you. Nothing is made \
-                      until the owner approves; then it starts paused, and its introduction \
-                      waits for the owner to resume it. Give its name, its role (title), the \
-                      tool that runs it, optionally a model, its first instructions, and why \
-                      you need it. You do not need to stop: you are run again when the owner \
-                      decides.",
-        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        description: "Ask the owner to hire a new agent that reports to you (or goes in a team \
+                      below you). Nothing is made until the owner approves (unless the company \
+                      lets agents hire without approval); then it starts paused, and its \
+                      introduction waits for the owner to resume it. Give its name, its role \
+                      (title), the tool that runs it, its first instructions, and why you need \
+                      it; optionally give adapter_config (model and any tool setting including \
+                      env secrets), heartbeat_interval_s, trust (never higher than yours), \
+                      can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
+                      to stop: you are run again when the owner decides.",
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
+    },
+    Tool {
+        name: "agent_update",
+        description: "Change the settings, name, role, instructions or tool of an agent below you \
+                      (at any depth, never yourself, never status, and never to higher memory trust \
+                      than yours). Wakes nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
+        required: &["agent_id"],
     },
     Tool {
         name: "move_to_team",
@@ -374,6 +385,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
+        "agent_update" => parse(arguments).and_then(|args| caller.agent_update(args)),
         "move_to_team" => parse(arguments).and_then(|args| caller.move_to_team(args)),
         "task_assign" => parse(arguments).and_then(|args| caller.task_assign(args)),
         "team_create" => parse(arguments).and_then(|args| caller.team_create(args)),
@@ -406,6 +418,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "approval_request"
                 | "set_my_instructions"
                 | "hire_agent"
+                | "agent_update"
                 | "move_to_team"
                 | "task_assign"
                 | "team_create"
@@ -501,14 +514,58 @@ struct ApprovalRequestArgs {
     task_id: Option<TaskId>,
 }
 
+fn patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct HireAgentArgs {
     name: String,
     title: String,
     adapter: String,
+    #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    adapter_config: Option<Value>,
+    #[serde(default)]
+    heartbeat_interval_s: Option<i64>,
+    #[serde(default)]
+    trust: Option<String>,
+    #[serde(default)]
+    can_edit_own_instructions: Option<bool>,
+    #[serde(default)]
+    use_all_connectors: Option<bool>,
+    #[serde(default)]
+    team_id: Option<TeamId>,
     instructions: String,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct AgentUpdateArgs {
+    agent_id: AgentId,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    adapter: Option<String>,
+    #[serde(default)]
+    adapter_config: Option<Value>,
+    #[serde(default, deserialize_with = "patch")]
+    heartbeat_interval_s: Option<Option<i64>>,
+    #[serde(default)]
+    trust: Option<String>,
+    #[serde(default, deserialize_with = "patch")]
+    can_edit_own_instructions: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "patch")]
+    use_all_connectors: Option<Option<bool>>,
 }
 
 #[derive(Deserialize)]
@@ -619,8 +676,9 @@ impl Caller<'_> {
         Ok(zerohead_engine::Engine::approval_wait_message(&approval))
     }
 
-    /// Asks the owner to hire an agent that would report to the caller. Records an approval
-    /// and nothing else; the run carries on.
+    /// Asks the owner to hire an agent that would report to the caller (or join a team below
+    /// it). Records an approval (or hires at once when the company setting is on); never leaks
+    /// secrets in its answer.
     fn hire_agent(&self, args: HireAgentArgs) -> ToolOutcome {
         let adapter = parse_enum(&args.adapter).ok_or_else(|| {
             format!(
@@ -628,6 +686,14 @@ impl Caller<'_> {
                 args.adapter
             )
         })?;
+        let trust = args
+            .trust
+            .as_deref()
+            .map(|value| {
+                parse_enum::<AgentTrust>(value)
+                    .ok_or_else(|| format!("unknown trust `{value}`: use trusted or low"))
+            })
+            .transpose()?;
         for text in [&args.name, &args.title, &args.instructions, &args.reason] {
             if has_disallowed_control_chars(text) {
                 return Err(
@@ -656,6 +722,12 @@ impl Caller<'_> {
                     title: args.title,
                     adapter,
                     model: args.model,
+                    adapter_config: args.adapter_config,
+                    heartbeat_interval_s: args.heartbeat_interval_s,
+                    trust,
+                    can_edit_own_instructions: args.can_edit_own_instructions,
+                    use_all_connectors: args.use_all_connectors,
+                    team_id: args.team_id,
                     instructions: args.instructions,
                     reason: args.reason,
                 },
@@ -667,6 +739,63 @@ impl Caller<'_> {
                 zerohead_engine::Engine::hire_wait_message(&approval)
             }
         })
+    }
+
+    /// Updates an agent below the caller (`agent_update`), never itself, never status, never
+    /// trust higher than the caller's. Wakes nobody and never reveals secrets.
+    fn agent_update(&self, args: AgentUpdateArgs) -> ToolOutcome {
+        let adapter = args
+            .adapter
+            .as_deref()
+            .map(|value| {
+                parse_enum(value).ok_or_else(|| {
+                    format!(
+                        "unknown tool `{value}`: use claude_code, codex, opencode, cursor or pi"
+                    )
+                })
+            })
+            .transpose()?;
+        let trust = args
+            .trust
+            .as_deref()
+            .map(|value| {
+                parse_enum::<AgentTrust>(value)
+                    .ok_or_else(|| format!("unknown trust `{value}`: use trusted or low"))
+            })
+            .transpose()?;
+        for text in [&args.name, &args.title, &args.instructions]
+            .into_iter()
+            .flatten()
+        {
+            if has_disallowed_control_chars(text) {
+                return Err(
+                    "the update must not contain control characters other than newline and tab"
+                        .into(),
+                );
+            }
+        }
+        let updated = self
+            .state
+            .engine
+            .update_agent_by(
+                &self.context.company_id,
+                zerohead_engine::AgentUpdate {
+                    caller: self.context.agent_id.clone(),
+                    run_id: self.context.run_id.clone(),
+                    target: args.agent_id,
+                    name: args.name,
+                    title: args.title,
+                    instructions: args.instructions,
+                    adapter,
+                    adapter_config: args.adapter_config,
+                    heartbeat_interval_s: args.heartbeat_interval_s,
+                    trust,
+                    can_edit_own_instructions: args.can_edit_own_instructions,
+                    use_all_connectors: args.use_all_connectors,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Updated {}.", updated.name))
     }
 
     /// Moves an agent between the teams the caller is the agent above of (`plan/22` §3). The
@@ -1362,6 +1491,7 @@ mod tests {
                 "approval_run",
                 "set_my_instructions",
                 "hire_agent",
+                "agent_update",
                 "move_to_team",
                 "task_assign",
                 "team_create",

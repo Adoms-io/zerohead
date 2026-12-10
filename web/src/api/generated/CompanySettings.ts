@@ -14,4 +14,10 @@ agents_edit_own_instructions: boolean,
  * active and its introduction runs. Off by default (API level 25; an older computer leaves
  * it out, which reads as off).
  */
-agents_hire_without_approval: boolean, };
+agents_hire_without_approval: boolean, 
+/**
+ * Every agent may use every enabled connector without an explicit grant, unless the
+ * agent's own `use_all_connectors` turns it off (or an explicit grant narrows its scope).
+ * On by default (API level 26; an older computer leaves it out, which reads as off).
+ */
+agents_use_all_connectors: boolean, };

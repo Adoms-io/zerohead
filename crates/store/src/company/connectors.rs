@@ -480,6 +480,80 @@ impl CompanyDb {
         Ok(grants.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every grant that decides what live agents may see and call: explicit grants for live
+    /// agents plus, when `agents_use_all_connectors` is effectively on for an agent, a
+    /// whole-connector grant for every enabled connector that agent has no explicit grant on (an
+    /// explicit grant, which may be narrower, wins for that connector). Archived and deleted
+    /// agents receive nothing.
+    pub fn effective_connector_grants(
+        &self,
+        agent_id: Option<&AgentId>,
+    ) -> Result<Vec<ConnectorGrant>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let company_on = super::company_settings(&tx)?.agents_use_all_connectors;
+        let agents: Vec<(AgentId, Option<bool>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, use_all_connectors FROM agents
+                 WHERE archived_at IS NULL AND deleted_at IS NULL
+                   AND (?1 IS NULL OR id = ?1)
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([agent_id.map(AgentId::as_str)], |row| {
+                Ok((
+                    get_id(row, "id")?,
+                    row.get::<_, Option<i64>>("use_all_connectors")?
+                        .map(|v| v != 0),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut grants: Vec<ConnectorGrant> = {
+            let mut stmt = tx.prepare(
+                "SELECT g.* FROM connector_grants g
+                 JOIN agents a ON a.id = g.agent_id
+                 WHERE a.archived_at IS NULL AND a.deleted_at IS NULL
+                   AND (?1 IS NULL OR g.agent_id = ?1)
+                 ORDER BY g.connector_id, g.agent_id",
+            )?;
+            let rows = stmt.query_map([agent_id.map(AgentId::as_str)], grant_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let explicit: std::collections::HashSet<(String, String)> = grants
+            .iter()
+            .map(|g| (g.agent_id.to_string(), g.connector_id.to_string()))
+            .collect();
+        if agents.iter().any(|(_, own)| own.unwrap_or(company_on)) {
+            let enabled_connectors: Vec<(ConnectorId, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, created_at FROM connectors WHERE enabled = 1 ORDER BY id",
+                )?;
+                let rows =
+                    stmt.query_map([], |row| Ok((get_id(row, "id")?, row.get("created_at")?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (agent_id, own) in &agents {
+                if !own.unwrap_or(company_on) {
+                    continue;
+                }
+                for (connector_id, created_at) in &enabled_connectors {
+                    if !explicit.contains(&(agent_id.to_string(), connector_id.to_string())) {
+                        grants.push(ConnectorGrant {
+                            agent_id: agent_id.clone(),
+                            connector_id: connector_id.clone(),
+                            scope: ConnectorGrantScope::Connector,
+                            created_at: *created_at,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(grants)
+    }
+
     // Calls
 
     /// Writes the record of a call and its `tool.<name>` activity row together.
@@ -1173,5 +1247,91 @@ mod tests {
         assert_eq!(db.increment_composio_usage("2026-12").unwrap(), 2);
         assert_eq!(db.get_composio_usage("2026-12").unwrap(), 2);
         assert_eq!(db.get_composio_usage("2026-11").unwrap(), 0);
+    }
+
+    #[test]
+    fn effective_grants_follow_company_setting_agent_override_explicit_grants_and_live_state() {
+        let (_dir, db) = company_db();
+        assert!(db.company_settings().unwrap().agents_use_all_connectors);
+
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let mut bob = db.create_agent(new_agent("Bob", None)).unwrap();
+        bob.use_all_connectors = Some(false);
+        let bob = db.save_agent(&bob).unwrap();
+        let mut dan = db.create_agent(new_agent("Dan", None)).unwrap();
+        dan.use_all_connectors = Some(true);
+        let dan = db.save_agent(&dan).unwrap();
+        let carol = db.create_agent(new_agent("Carol", None)).unwrap();
+
+        let one = db.create_connector(new_connector("one")).unwrap();
+        let two = db.create_connector(new_connector("two")).unwrap();
+        let off = db
+            .create_connector(NewConnector {
+                enabled: false,
+                ..new_connector("off")
+            })
+            .unwrap();
+
+        let echo_only = ConnectorGrantScope::Tools(["echo".to_owned()].into());
+        let read_only = ConnectorGrantScope::Tools(["read".to_owned()].into());
+        db.set_connector_grant(&ada.id, &one.id, &echo_only)
+            .unwrap();
+        db.set_connector_grant(&bob.id, &two.id, &read_only)
+            .unwrap();
+        db.set_connector_grant(&carol.id, &one.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.archive_agent(&carol.id).unwrap();
+
+        // With company setting on: Ada gets narrower explicit on `one` + full on `two` (not `off`);
+        // Bob (off) gets only explicit on `two`; Dan gets full on `one` and `two`; Carol (archived) gets none.
+        let scope_of = |grants: &[ConnectorGrant], agent: &AgentId, conn: &ConnectorId| {
+            grants
+                .iter()
+                .find(|g| &g.agent_id == agent && &g.connector_id == conn)
+                .map(|g| g.scope.clone())
+        };
+        let all = db.effective_connector_grants(None).unwrap();
+        assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only.clone()));
+        assert_eq!(
+            scope_of(&all, &ada.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(scope_of(&all, &ada.id, &off.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &one.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &two.id), Some(read_only.clone()));
+        assert_eq!(
+            scope_of(&all, &dan.id, &one.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(
+            scope_of(&all, &dan.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert!(
+            db.effective_connector_grants(Some(&carol.id))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.effective_connector_grants(Some(&bob.id)).unwrap().len(),
+            1
+        );
+
+        // Turn company setting off: Ada keeps only explicit `one`, Bob keeps `two`, Dan (explicitly true) keeps `one` and `two`.
+        db.update_company_settings(None, None, Some(false)).unwrap();
+        let all = db.effective_connector_grants(None).unwrap();
+        assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only));
+        assert_eq!(scope_of(&all, &ada.id, &two.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &two.id), Some(read_only));
+        assert_eq!(
+            scope_of(&all, &dan.id, &one.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(
+            scope_of(&all, &dan.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        // `list_connector_grants` still returns only explicit grants.
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
     }
 }

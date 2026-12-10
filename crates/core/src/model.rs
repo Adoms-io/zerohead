@@ -189,6 +189,11 @@ pub struct CompanySettings {
     /// it out, which reads as off).
     #[serde(default)]
     pub agents_hire_without_approval: bool,
+    /// Every agent may use every enabled connector without an explicit grant, unless the
+    /// agent's own `use_all_connectors` turns it off (or an explicit grant narrows its scope).
+    /// On by default (API level 26; an older computer leaves it out, which reads as off).
+    #[serde(default)]
+    pub agents_use_all_connectors: bool,
 }
 
 /// A paired device (a browser or phone holding a device token).
@@ -271,6 +276,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub can_edit_own_instructions: Option<bool>,
+    /// Whether this agent may use every enabled connector without an explicit grant: `true` or
+    /// `false` for this agent, left out to follow the company's setting
+    /// ([`CompanySettings::agents_use_all_connectors`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub use_all_connectors: Option<bool>,
     /// The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
     /// above that team, worked out by the computer. Left out when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

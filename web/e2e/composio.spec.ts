@@ -132,6 +132,7 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Use Gmail through Composio.");
   await dialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Ops Lead" });
+  await dialog.getByText("More options").click();
   await dialog.getByLabel("Project", { exact: true }).selectOption({ label: "Ops" });
   await dialog.getByRole("button", { name: "Create task" }).click();
   await expect(dialog).toBeHidden();

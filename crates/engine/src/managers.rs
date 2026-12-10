@@ -3,8 +3,10 @@
 //! owner's matching change with the agent as the actor, announced the same way. Nothing here
 //! starts, wakes or retries a run; deciding a delete wakes the asker once, as every approval does.
 
+use serde_json::Value;
 use zerohead_core::{
-    Agent, AgentId, Approval, CompanyId, DELETE_AGENT_KIND, Event, RunId, Team, TeamId, TeamPlace,
+    Actor, AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, DELETE_AGENT_KIND, Event,
+    RunId, Team, TeamId, TeamPlace, now_ms,
 };
 
 use crate::approvals::{ApprovalAsk, checked_request};
@@ -14,6 +16,7 @@ use crate::{Engine, EngineError, Result};
 pub const MAX_PENDING_DELETES: i64 = 3;
 
 const MAX_REASON_CHARS: usize = 2000;
+const MAX_TITLE_CHARS: usize = 200;
 
 /// A reason in the activity log or an approval: trimmed, not empty, capped, no hidden
 /// characters (newline and tab are kept).
@@ -38,6 +41,21 @@ pub fn checked_reason(reason: &str) -> Result<String> {
     Ok(reason.to_owned())
 }
 
+/// What a managing agent asks to change on an agent below it with `agent_update`.
+pub struct AgentUpdate {
+    pub caller: AgentId,
+    pub run_id: RunId,
+    pub target: AgentId,
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
+    pub adapter: Option<AdapterKind>,
+    pub adapter_config: Option<Value>,
+    pub heartbeat_interval_s: Option<Option<i64>>,
+    pub trust: Option<AgentTrust>,
+    pub can_edit_own_instructions: Option<Option<bool>>,
+    pub use_all_connectors: Option<Option<bool>>,
+}
 /// What an agent asks for with `delete_agent`.
 pub struct DeleteAsk {
     pub agent_id: AgentId,
@@ -47,6 +65,106 @@ pub struct DeleteAsk {
 }
 
 impl Engine {
+    /// `agent_update`: `caller` updates an agent below it (never itself, never status, never
+    /// trust higher than `caller`'s), in one transaction, with the same checks as the owner's
+    /// `agents.update`. Wakes nobody.
+    pub fn update_agent_by(&self, company_id: &CompanyId, ask: AgentUpdate) -> Result<Agent> {
+        let name = ask
+            .name
+            .as_deref()
+            .map(|text| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(EngineError::Invalid("name must not be empty".into()));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        let title = ask
+            .title
+            .as_deref()
+            .map(|text| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(EngineError::Invalid("title must not be empty".into()));
+                }
+                if trimmed.chars().count() > MAX_TITLE_CHARS {
+                    return Err(EngineError::Invalid(format!(
+                        "title must be at most {MAX_TITLE_CHARS} characters"
+                    )));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
+        if let Some(Some(seconds)) = ask.heartbeat_interval_s
+            && seconds <= 0
+        {
+            return Err(EngineError::Invalid(
+                "heartbeat_interval_s must be more than 0".into(),
+            ));
+        }
+        if let Some(adapter) = ask.adapter
+            && let Some(block) = self.hire_tool_block(adapter)?
+        {
+            return Err(EngineError::Conflict(block));
+        }
+        let db = self.inner.store.company(company_id)?;
+        let updated =
+            db.update_agent_by(&ask.caller, &ask.target, &ask.run_id, |caller, agent| {
+                if let Some(trust) = ask.trust {
+                    if trust == AgentTrust::Trusted && caller.trust != AgentTrust::Trusted {
+                        return Err(EngineError::Invalid(
+                        "You have low trust, so you cannot give an agent trusted memory access."
+                            .into(),
+                    ));
+                    }
+                    agent.trust = trust;
+                }
+                if let Some(name) = &name {
+                    agent.name = name.clone();
+                }
+                if let Some(title) = &title {
+                    agent.title = title.clone();
+                }
+                if let Some(config) = crate::agent_config::for_update(
+                    agent.adapter,
+                    &agent.adapter_config,
+                    ask.adapter,
+                    ask.adapter_config.as_ref(),
+                )
+                .map_err(EngineError::Invalid)?
+                {
+                    agent.adapter_config = config;
+                }
+                if let Some(adapter) = ask.adapter {
+                    agent.adapter = adapter;
+                }
+                if let Some(heartbeat) = ask.heartbeat_interval_s {
+                    agent.heartbeat_interval_s = heartbeat;
+                }
+                if let Some(instructions) = &ask.instructions
+                    && instructions != &agent.instructions
+                {
+                    agent.instructions = instructions.clone();
+                    agent.instructions_author = Some(Actor::Agent(caller.id.clone()));
+                    agent.instructions_updated_at = Some(now_ms());
+                }
+                if let Some(own) = ask.can_edit_own_instructions {
+                    agent.can_edit_own_instructions = own;
+                }
+                if let Some(all) = ask.use_all_connectors {
+                    agent.use_all_connectors = all;
+                }
+                Ok(())
+            })?;
+        self.publish(
+            company_id,
+            Event::AgentUpdated {
+                agent: updated.clone(),
+            },
+        );
+        Ok(crate::agent_config::mask_agent(updated))
+    }
     /// The owner's `teams.create`, or an agent's `team_create` when `by` is set.
     pub fn create_team(
         &self,

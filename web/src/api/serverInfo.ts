@@ -202,6 +202,16 @@ export function hasHireWithoutApproval(server: ServerInfo | null): boolean {
 }
 
 /**
+ * Every agent can use every enabled connector by default (`agents_use_all_connectors` on
+ * `CompanySettings`, `use_all_connectors` on `Agent`; API level 26).
+ */
+export const ALL_CONNECTORS_API_LEVEL = 26;
+
+export function hasAllConnectors(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ALL_CONNECTORS_API_LEVEL;
+}
+
+/**
  * From this level the computer has teams (`teams.*`, `team.updated`, `team.deleted`, `team_id` on
  * agents and `agents.update`; `plan/22`). Below it the app calls none of them and draws no team.
  */

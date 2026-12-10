@@ -224,9 +224,11 @@ fn teams_section(prompt: &mut String, teams: &[TeamBrief]) {
     prompt.push_str(
         "\n## Your teams\n\nThese teams are below you. You manage everyone below you, at any \
          depth: move_to_team puts one of them in a team below you or takes it out of its team; \
-         team_create, team_update and team_delete make, rename, move and delete the teams below \
-         you; agent_archive and agent_restore archive one of them and bring one back; \
-         delete_agent asks the owner to delete one for good. None of these wakes anyone.\n\n",
+         agent_update changes one's settings, role, instructions or tool (never its status, and \
+         never to higher memory trust than yours); team_create, team_update and team_delete make, \
+         rename, move and delete the teams below you; agent_archive and agent_restore archive one \
+         of them and bring one back; delete_agent asks the owner to delete one for good. None of \
+         these wakes anyone.\n\n",
     );
     for brief in teams {
         let name = one_line(&brief.team.name);
@@ -411,8 +413,10 @@ fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
         (
             "create a task for yourself or for someone who reports to you.",
             "company memory",
-            "- hire_agent: hire a new agent that reports to you, with its name, role, tool, first \
-instructions and why you need it. Hire only when the work truly needs another agent: every agent \
+            "- hire_agent: hire a new agent that reports to you (or goes in a team below you), \
+with its name, role, tool, first instructions, why you need it, and optionally any of its settings \
+(adapter_config, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
+use_all_connectors, team_id). Hire only when the work truly needs another agent: every agent \
 spends the owner's money each time it runs, so first give the work to the agents you have or do \
 it yourself, and never hire two agents for one job. Depending on the owner's setting the hire \
 waits for the owner's approval (and then starts paused) or is made at once; the tool's answer \
@@ -503,6 +507,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,

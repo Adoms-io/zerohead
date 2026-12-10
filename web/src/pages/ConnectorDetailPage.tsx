@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import {
   useAgents,
+  useCompanySettings,
   useComposioAccounts,
   useComposioToolkitTools,
   useConnectComposio,
@@ -40,7 +41,7 @@ import type {
 } from "../api/types";
 import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
 import { TriggersCard } from "../components/TriggersCard";
-import { hasTriggers } from "../api/serverInfo";
+import { hasAllConnectors, hasTriggers } from "../api/serverInfo";
 import {
   Button,
   Card,
@@ -888,6 +889,8 @@ function AccessCard({
   availableTools?: readonly ConnectorToolInfo[] | undefined;
 }) {
   const isComposio = connector.kind === "composio";
+  const { connection } = useApi();
+  const settingsQuery = useCompanySettings(companyId);
   const agentsQuery = useAgents(companyId);
   const grantsQuery = useConnectorGrants(companyId, { connector_id: connector.id });
   const grant = useGrantConnector();
@@ -972,15 +975,32 @@ function AccessCard({
   }
 
   const grants = grantsQuery.data ?? [];
+  const allConnectorsOn =
+    hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const explicitIds = new Set(grants.map((g) => g.agent_id));
+  const excluded = allConnectorsOn
+    ? agents.filter((a) => a.use_all_connectors === false && !explicitIds.has(a.id))
+    : [];
   return (
     <Card className="space-y-3 p-4">
       <h2 className="text-sm font-semibold text-[var(--text)]">Who may use it</h2>
-      <p className="text-xs text-[var(--text-muted)]">
-        An agent sees and can call nothing from a connector until you grant it.
-      </p>
+      {allConnectorsOn ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          {connector.enabled
+            ? "Every agent can use it (company setting)"
+            : "Switched off. When on, every agent can use it (company setting)"}
+          {excluded.length > 0 ? `, except: ${excluded.map((a) => a.name).join(", ")}` : ""}.
+        </p>
+      ) : (
+        <p className="text-xs text-[var(--text-muted)]">
+          An agent sees and can call nothing from a connector until you grant it.
+        </p>
+      )}
       {error ? <InlineAlert>{error}</InlineAlert> : null}
       {grants.length === 0 ? (
-        <p className="text-sm text-[var(--text-secondary)]">No agent may use this connector.</p>
+        <p className="text-sm text-[var(--text-secondary)]">
+          {allConnectorsOn ? "No explicit grants." : "No agent may use this connector."}
+        </p>
       ) : (
         <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]">
           {grants.map((g) => (
