@@ -100,6 +100,8 @@ fn rig() -> Rig {
             account_id: Some("ca_1".into()),
             account_status: ComposioAccountStatus::Active,
             auth_config_id: Some("ac_1".into()),
+            user_id: None,
+            imported: false,
             approval: ConnectorApproval::default(),
         })
         .unwrap()

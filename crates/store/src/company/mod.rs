@@ -64,6 +64,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0019_runs_task_index.sql"),
     include_str!("../../migrations/company/0020_delete_requests.sql"),
     include_str!("../../migrations/company/0021_hire_without_approval.sql"),
+    include_str!("../../migrations/company/0022_use_all_connectors.sql"),
+    include_str!("../../migrations/company/0023_composio_direct.sql"),
 ];
 
 pub struct CompanyDb {
@@ -199,7 +201,9 @@ impl CompanyDb {
         intro_description: &str,
     ) -> Result<(Agent, Task)> {
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
         let made =
             insert_agent_with_introduction(&tx, new, &Actor::User, intro_title, intro_description)?;
         tx.commit()?;
@@ -225,7 +229,9 @@ impl CompanyDb {
         let now = now_ms();
         let actor = Actor::Agent(agent_id.clone());
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
         let (intro_task_id, author, own): (Option<String>, Option<String>, Option<i64>) = tx
             .query_row(
                 "SELECT intro_task_id, instructions_author, can_edit_own_instructions
@@ -308,20 +314,28 @@ impl CompanyDb {
         &self,
         agents_edit_own_instructions: Option<bool>,
         agents_hire_without_approval: Option<bool>,
+        agents_use_all_connectors: Option<bool>,
+        outside_calls_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
         tx.execute(
             "UPDATE company_settings
              SET agents_edit_own_instructions = COALESCE(?1, agents_edit_own_instructions),
                  agents_hire_without_approval = COALESCE(?3, agents_hire_without_approval),
+                 agents_use_all_connectors = COALESCE(?4, agents_use_all_connectors),
+                 outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
                 agents_edit_own_instructions,
                 now,
-                agents_hire_without_approval
+                agents_hire_without_approval,
+                agents_use_all_connectors,
+                outside_calls_need_approval,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -334,6 +348,8 @@ impl CompanyDb {
             serde_json::json!({
                 "agents_edit_own_instructions": settings.agents_edit_own_instructions,
                 "agents_hire_without_approval": settings.agents_hire_without_approval,
+                "agents_use_all_connectors": settings.agents_use_all_connectors,
+                "outside_calls_need_approval": settings.outside_calls_need_approval,
             }),
             now,
         )?;
@@ -371,6 +387,65 @@ impl CompanyDb {
         self.get_agent(&agent.id)
     }
 
+    /// Updates an agent below `caller` inside one transaction (`agent_update`), recording
+    /// `agent.updated` with `caller` as actor. Refuses self, agents not below `caller`, and
+    /// archived or deleted agents, saying what `caller` reaches. Wakes nobody.
+    pub fn update_agent_by<E: From<StoreError>>(
+        &self,
+        caller: &AgentId,
+        target: &AgentId,
+        run_id: &RunId,
+        apply: impl FnOnce(&Agent, &mut Agent) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Agent, E> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        if target == caller {
+            return Err(StoreError::Invalid("You cannot update yourself.".into()).into());
+        }
+        let reach = teams::reach(&tx, caller)?;
+        if !reach.has_agent(target) {
+            let existing = teams::read_agent_opt(&tx, target)?;
+            if let Some(agent) = existing
+                .as_ref()
+                .filter(|a| a.archived_at.is_some() && reach.covers(a))
+            {
+                return Err(StoreError::Invalid(format!(
+                    "{} is archived, so it cannot be updated. {}",
+                    agent.name,
+                    reach.agent_words()
+                ))
+                .into());
+            }
+            let name = existing
+                .filter(|a| a.deleted_at.is_none())
+                .map_or_else(|| target.to_string(), |a| a.name);
+            return Err(StoreError::Invalid(format!(
+                "{name} is not below you. {}",
+                reach.agent_words()
+            ))
+            .into());
+        }
+        let mut agent = teams::read_agent(&tx, target)?;
+        apply(&reach.caller, &mut agent)?;
+        write_agent(&tx, &agent)?;
+        tasks::insert_activity(
+            &tx,
+            &Actor::Agent(caller.clone()),
+            "agent.updated",
+            "agent",
+            target.as_str(),
+            serde_json::json!({"run_id": run_id}),
+            now,
+        )
+        .map_err(StoreError::from)?;
+        let saved = teams::read_agent(&tx, target)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(saved)
+    }
+
     pub fn set_agent_status(&self, id: &AgentId, status: AgentStatus) -> Result<Agent> {
         self.conn().execute(
             "UPDATE agents SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -393,7 +468,9 @@ impl CompanyDb {
         let now = now_ms();
         let details = serde_json::json!({"runs_per_hour": runs_per_hour, "limited_until": until});
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
         let updated = tx.execute(
             "UPDATE agents SET limited_until = ?2, updated_at = ?3 WHERE id = ?1",
             params![id.as_str(), until, now],
@@ -587,15 +664,18 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire): (i64, i64) = conn.query_row(
-        "SELECT agents_edit_own_instructions, agents_hire_without_approval
+    let (edit, hire, all_connectors, outside_approval): (i64, i64, i64, i64) = conn.query_row(
+        "SELECT agents_edit_own_instructions, agents_hire_without_approval,
+                agents_use_all_connectors, outside_calls_need_approval
          FROM company_settings WHERE id = 1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
+        agents_use_all_connectors: all_connectors != 0,
+        outside_calls_need_approval: outside_approval != 0,
     })
 }
 
@@ -607,6 +687,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
              adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
              instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
              updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
+             use_all_connectors = ?16,
              heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
          WHERE id = ?1",
         params![
@@ -625,6 +706,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             now_ms(),
             agent.independent,
             agent.can_edit_own_instructions,
+            agent.use_all_connectors,
         ],
     )?;
     Ok(())
@@ -654,6 +736,9 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         independent: row.get::<_, i64>("independent")? != 0,
         can_edit_own_instructions: row
             .get::<_, Option<i64>>("can_edit_own_instructions")?
+            .map(|value| value != 0),
+        use_all_connectors: row
+            .get::<_, Option<i64>>("use_all_connectors")?
             .map(|value| value != 0),
         team_id: get_opt_id(row, "team_id")?,
         archived_at: row.get("archived_at")?,
@@ -761,6 +846,52 @@ pub(crate) mod tests {
         assert!(
             db.list_incidents().unwrap().is_empty(),
             "an incident still goes with its budget"
+        );
+    }
+
+    #[test]
+    fn upgrading_to_composio_direct_keeps_connectors_and_allows_multiple_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        let conn = db::open(&path, &MIGRATIONS[..22]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO connectors (id, kind, slug, name, url, auth, headers, enabled, approval,
+                     composio_toolkit, composio_version, composio_account_id, composio_account_status,
+                     created_at, updated_at)
+                 VALUES ('c1', 'composio', 'gmail', 'Gmail', '', '{\"type\":\"none\"}', '{}', 1,
+                         '{\"type\":\"always\"}', 'gmail', 'v1', 'ca_own', 'active', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        assert!(db.company_settings().unwrap().outside_calls_need_approval);
+        let first = db
+            .get_connector(&zerohead_core::ConnectorId::from("c1".to_owned()))
+            .unwrap();
+        let comp = first.composio.unwrap();
+        assert!(!comp.imported);
+        assert_eq!(comp.user_id, None);
+
+        let second = db
+            .create_composio_connector(crate::company::NewComposioConnector {
+                id: zerohead_core::ConnectorId::new(),
+                slug: "gmail2".into(),
+                name: "Gmail (work)".into(),
+                toolkit: "gmail".into(),
+                version: "v1".into(),
+                account_id: Some("ca_proj".into()),
+                account_status: zerohead_core::ComposioAccountStatus::Active,
+                auth_config_id: None,
+                user_id: Some("owner-work".into()),
+                imported: true,
+                approval: zerohead_core::ConnectorApproval::Always,
+            })
+            .unwrap();
+        assert!(second.composio.as_ref().unwrap().imported);
+        assert_eq!(
+            second.composio.as_ref().unwrap().user_id.as_deref(),
+            Some("owner-work")
         );
     }
 

@@ -74,6 +74,8 @@ import type {
   ComposioConnectParams,
   ComposioConnectResult,
   ComposioDisconnectParams,
+  ComposioImportParams,
+  ComposioImportResult,
   ComposioSetKeyParams,
   ComposioSetKeyResult,
   ComposioStatus,
@@ -1918,6 +1920,23 @@ export function useConnectComposio() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.composioAccountsAll(params.company_id),
       });
+    },
+  });
+}
+
+export function useImportComposio() {
+  const { client, activeCompanyId } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioImportResult, unknown, ComposioImportParams | undefined>({
+    mutationFn: async (params) => await client.rpc("composio.import", params ?? {}),
+    onSuccess: (_res, params) => {
+      const cid = params?.company_id ?? activeCompanyId;
+      if (cid) {
+        invalidateConnectors(queryClient, cid);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.composioAccountsAll(cid),
+        });
+      }
     },
   });
 }

@@ -295,6 +295,7 @@ pub(crate) async fn serve<T: Transport>(
                             | "composio.test_key"
                             | "composio.toolkits"
                             | "composio.connect"
+                            | "composio.import"
                             | "composio.accounts"
                             | "composio.disconnect"
                             | "composio.toolkit_tools"

@@ -168,6 +168,7 @@ pub struct Server {
     connect: JoinHandle<()>,
     updating: JoinHandle<()>,
     sweeping: JoinHandle<()>,
+    syncing_composio: JoinHandle<()>,
 }
 
 impl Server {
@@ -318,6 +319,7 @@ impl Server {
         };
         let updating = tokio::spawn(update::supervise(updates, on_trial));
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
+        let syncing_composio = tokio::spawn(composio::sync_accounts(state.clone()));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));
@@ -336,6 +338,7 @@ impl Server {
             connect,
             updating,
             sweeping,
+            syncing_composio,
         })
     }
 
@@ -408,6 +411,7 @@ impl Server {
         let _ = self.connect.await;
         let _ = self.updating.await;
         let _ = self.sweeping.await;
+        let _ = self.syncing_composio.await;
         self.state.engine.shutdown().await;
     }
 }

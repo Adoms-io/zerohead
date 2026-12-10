@@ -27,6 +27,7 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
+  hasAllConnectors,
   hasArchive,
   hasBlockTools,
   hasIndependentAgents,
@@ -621,6 +622,11 @@ export function AgentDetailPage() {
               ownInstructions={
                 hasOwnInstructions(connection.server)
                   ? { company: companySettings.data?.agents_edit_own_instructions }
+                  : undefined
+              }
+              useAllConnectors={
+                hasAllConnectors(connection.server)
+                  ? { company: companySettings.data?.agents_use_all_connectors }
                   : undefined
               }
               noInstructions={

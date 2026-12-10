@@ -577,6 +577,13 @@ fn render_agent_detail(
             palette,
         ));
     }
+    if let Some(company) = app.company_data.use_all_connectors_company {
+        lines.push(meta_pair(
+            "Uses every connector",
+            &own_instructions_words(agent.use_all_connectors, company),
+            palette,
+        ));
+    }
 
     // Budget
     lines.push(Line::raw(""));

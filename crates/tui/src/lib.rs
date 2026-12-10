@@ -403,7 +403,7 @@ async fn event_loop(
                                     .decide_approval(&params)
                                     .await
                                     .map_err(rpc_code_and_message);
-                                let _ = tx.send(ActionResult::DecideApproval(res));
+                                let _ = tx.send(ActionResult::DecideApproval(Box::new(res)));
                             });
                         }
                         KeyAction::AcknowledgeFault(params) => {

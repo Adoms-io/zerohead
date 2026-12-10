@@ -2,14 +2,15 @@ import { useRef, useState } from "react";
 import { KeyRound, Plug, Trash2 } from "lucide-react";
 import {
   useComposioStatus,
+  useImportComposio,
   useRemoveComposioKey,
   useSetComposioKey,
   useSetComposioTriggers,
   useTestComposioKey,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio, hasTriggers } from "../api/serverInfo";
-import { canChangeComposioKey } from "../lib/composio";
+import { hasComposio, hasComposioDirect, hasTriggers } from "../api/serverInfo";
+import { canChangeComposioKey, describeComposioImport } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
 import { Button, Card, Field, InlineAlert, Input } from "./ui";
@@ -20,11 +21,12 @@ import { Button, Card, Field, InlineAlert, Input } from "./ui";
  * remote (hosted or other-computer) sessions.
  */
 export function ComposioCard() {
-  const { connection, hosted, isRemote } = useApi();
+  const { activeCompanyId, connection, hosted, isRemote } = useApi();
   const statusQuery = useComposioStatus();
   const setKey = useSetComposioKey();
   const removeKey = useRemoveComposioKey();
   const testKey = useTestComposioKey();
+  const importComposio = useImportComposio();
   const setTriggers = useSetComposioTriggers();
 
   const [apiKey, setApiKey] = useState("");
@@ -41,7 +43,11 @@ export function ComposioCard() {
   const keySet = status?.key.set ?? false;
   const mayChange = canChangeComposioKey({ hosted, isRemote });
   const busy =
-    setKey.isPending || removeKey.isPending || testKey.isPending || setTriggers.isPending;
+    setKey.isPending ||
+    removeKey.isPending ||
+    testKey.isPending ||
+    importComposio.isPending ||
+    setTriggers.isPending;
   const triggers = hasTriggers(connection.server) && keySet ? status?.triggers : undefined;
 
   async function save(event: React.FormEvent) {
@@ -95,6 +101,23 @@ export function ComposioCard() {
       setProblem(
         formatErrorMessage(err, on ? "Could not turn on triggers." : "Could not turn off triggers."),
       );
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  async function runImport() {
+    if (lock.current) return;
+    lock.current = true;
+    setProblem(null);
+    setNotice(null);
+    try {
+      const res = await importComposio.mutateAsync(
+        activeCompanyId ? { company_id: activeCompanyId } : {},
+      );
+      setNotice(describeComposioImport(res));
+    } catch (err) {
+      setProblem(formatErrorMessage(err, "Could not import accounts from Composio."));
     } finally {
       lock.current = false;
     }
@@ -205,6 +228,16 @@ export function ComposioCard() {
             >
               {testKey.isPending ? "Testing…" : "Test key"}
             </Button>
+            {hasComposioDirect(connection.server) ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => void runImport()}
+              >
+                {importComposio.isPending ? "Importing…" : "Import from Composio"}
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="secondary"

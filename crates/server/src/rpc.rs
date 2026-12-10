@@ -347,6 +347,8 @@ fn companies_update_settings(
     let settings = db.update_company_settings(
         p.agents_edit_own_instructions,
         p.agents_hire_without_approval,
+        p.agents_use_all_connectors,
+        p.outside_calls_need_approval,
     )?;
     state
         .engine
@@ -693,6 +695,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(own) = p.can_edit_own_instructions {
         agent.can_edit_own_instructions = own;
+    }
+    if let Some(use_all) = p.use_all_connectors {
+        agent.use_all_connectors = use_all;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {

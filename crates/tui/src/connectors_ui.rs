@@ -397,6 +397,14 @@ fn detail(
     for row in wrap_plain(&describe_approval(&connector.approval), width) {
         lines.push(muted_line(row, palette));
     }
+    if app.company_data.outside_calls_need_approval_company == Some(false) {
+        for row in wrap_plain(
+            "Outside tool calls run without asking you for approval.",
+            width,
+        ) {
+            lines.push(muted_line(row, palette));
+        }
+    }
     let mut keys = vec![if connector.enabled {
         "o turns it off"
     } else {

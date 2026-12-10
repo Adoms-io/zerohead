@@ -14,4 +14,15 @@ agents_edit_own_instructions: boolean,
  * active and its introduction runs. Off by default (API level 25; an older computer leaves
  * it out, which reads as off).
  */
-agents_hire_without_approval: boolean, };
+agents_hire_without_approval: boolean, 
+/**
+ * Every agent may use every enabled connector without an explicit grant, unless the
+ * agent's own `use_all_connectors` turns it off (or an explicit grant narrows its scope).
+ * On by default in new companies (API level 26; an older computer leaves it out, which reads as off).
+ */
+agents_use_all_connectors: boolean, 
+/**
+ * Outside connector calls run only after approval when a tool rule asks for it.
+ * On by default (API level 27; an older computer leaves it out, which reads as on).
+ */
+outside_calls_need_approval: boolean, };

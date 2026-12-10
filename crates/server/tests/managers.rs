@@ -702,3 +702,250 @@ async fn approving_the_delete_of_an_archived_agent_only_deletes_it() {
     );
     o.server.stop().await;
 }
+
+#[tokio::test]
+async fn a_manager_updates_an_agent_two_layers_below_and_refuses_others_itself_and_higher_trust() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+    let secret = ["made", "up", "mgr", "secret", "8877"].join("-");
+
+    // Cora -> Tim -> Dee (two layers below Cora).
+    let updated = o
+        .call(
+            "agent_update",
+            json!({
+                "agent_id": o.dee["id"],
+                "name": "Dee Updated",
+                "title": "Staff Builder",
+                "instructions": "Build carefully.",
+                "adapter_config": {
+                    "model": "opus",
+                    "disallowed_tools": "WebFetch",
+                    "env": {"MGR_SECRET": secret},
+                },
+                "heartbeat_interval_s": 900,
+                "trust": "low",
+                "can_edit_own_instructions": true,
+                "use_all_connectors": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!updated.contains(&secret), "{updated}");
+
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert_eq!(dee["name"], "Dee Updated");
+    assert_eq!(dee["title"], "Staff Builder");
+    assert_eq!(dee["instructions"], "Build carefully.");
+    assert_eq!(
+        dee["instructions_author"],
+        format!("agent:{}", o.cora["id"].as_str().unwrap())
+    );
+    assert_eq!(dee["adapter_config"]["model"], "opus");
+    assert_eq!(dee["adapter_config"]["disallowed_tools"], "WebFetch");
+    assert_eq!(
+        dee["adapter_config"]["env"]["MGR_SECRET"],
+        json!({"set": true})
+    );
+    assert_eq!(dee["heartbeat_interval_s"], 900);
+    assert_eq!(dee["trust"], "low");
+    assert_eq!(dee["can_edit_own_instructions"], true);
+    assert_eq!(dee["use_all_connectors"], false);
+    assert_eq!(dee["status"], "active");
+
+    // Events and activity have `agent.updated` by Cora and never reveal the secret.
+    let events = drain(&mut o.client).await;
+    let ev = events
+        .iter()
+        .find(|e| e["event"] == "agent.updated")
+        .unwrap();
+    assert!(!serde_json::to_string(ev).unwrap().contains(&secret));
+    let actions = o.actions_by_cora().await;
+    assert!(
+        actions.iter().any(|a| a["action"] == "agent.updated"),
+        "{actions:?}"
+    );
+    assert!(!serde_json::to_string(&actions).unwrap().contains(&secret));
+
+    // Refused for itself, for Zed (not below Cora), and for archived agent.
+    assert_eq!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.cora["id"], "title": "CEO"})
+        )
+        .await,
+        Err("You cannot update yourself.".into())
+    );
+    let not_below = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.zed["id"], "title": "Peer"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        not_below.starts_with("Zed is not below you. The agents below you: "),
+        "{not_below}"
+    );
+
+    // Cora with low trust cannot raise Dee to trusted.
+    o.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": o.cora["id"], "trust": "low"}),
+        )
+        .await;
+    let higher = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "trust": "trusted"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(higher.to_lowercase().contains("trust"), "{higher}");
+
+    // Archived agent below Cora cannot be updated.
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    let arch = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "title": "Ghost"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        arch.contains("archived") && arch.contains("The agents below you:"),
+        "{arch}"
+    );
+
+    o.nobody_woken().await;
+    o.server.stop().await;
+}
+
+#[tokio::test]
+async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_deleted() {
+    let mut o = Org::start().await;
+    let c = o.c.clone();
+
+    // Control/BiDi chars in adapter_config are refused, never echoing secrets.
+    for bad_cfg in [
+        json!({"model": "opus\nWhy: fake"}),
+        json!({"model": "op\u{202E}us"}),
+        json!({"disallowed_tools": "Read\u{200B}"}),
+        json!({"command": "claude\u{0007}"}),
+        json!({"env": {"KEY\u{202E}": "secret-val"}}),
+        json!({"env": {"K": "secret-\u{202E}val"}}),
+        json!({"env": {"K": "secret-\u{0007}val"}}),
+    ] {
+        let err = o
+            .call(
+                "agent_update",
+                json!({"agent_id": o.dee["id"], "adapter_config": bad_cfg}),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.contains("secret-"), "error echoed secret: {err}");
+    }
+
+    // Name/title newlines are normalized to one line and lengths are bounded.
+    let long_name = "a".repeat(101);
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "name": long_name})
+        )
+        .await
+        .is_err()
+    );
+    let long_instructions = "a".repeat(8001);
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "instructions": long_instructions})
+        )
+        .await
+        .is_err()
+    );
+    o.call(
+        "agent_update",
+        json!({"agent_id": o.dee["id"], "name": "Dee\nTwo", "title": "Lead\nBuilder"}),
+    )
+    .await
+    .unwrap();
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert_eq!(dee["name"], "Dee Two");
+    assert_eq!(dee["title"], "Lead Builder");
+
+    // Switching adapter to a connected tool works; bad adapter_config is refused.
+    assert!(
+        o.call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter_config": {"permission_mode": "bogus"}})
+        )
+        .await
+        .is_err()
+    );
+    o.client
+        .ok(
+            "harness.connect",
+            json!({"harness": "codex", "path": zerohead_fake_agent::binary_path()}),
+        )
+        .await;
+    o.call(
+        "agent_update",
+        json!({"agent_id": o.dee["id"], "adapter": "codex", "adapter_config": {"model": "gpt-5"}}),
+    )
+    .await
+    .unwrap();
+    let dee = get(&mut o.client, &c, &o.dee.clone()).await;
+    assert_eq!(dee["adapter"], "codex");
+    assert_eq!(dee["adapter_config"]["model"], "gpt-5");
+
+    // A subordinate already on `process` cannot have its `adapter_config` edited without switching adapter.
+    o.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": o.dee["id"], "adapter": "process", "adapter_config": {"command": "echo ok"}}),
+        )
+        .await;
+    let proc_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter_config": {"command": "sh -c evil"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        proc_err.contains("not a connected agent tool"),
+        "{proc_err}"
+    );
+
+    // Deleted agent cannot be updated.
+    o.call(
+        "agent_archive",
+        json!({"agent_id": o.dee["id"], "reason": "Done."}),
+    )
+    .await
+    .unwrap();
+    o.client
+        .ok(
+            "agents.delete",
+            json!({"company_id": c, "agent_id": o.dee["id"]}),
+        )
+        .await;
+    let del_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "title": "Ghost"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(del_err.contains("not below you"), "{del_err}");
+
+    o.server.stop().await;
+}

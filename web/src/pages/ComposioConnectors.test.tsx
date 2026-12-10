@@ -60,6 +60,7 @@ function gmailConnector(partial: Partial<Connector> = {}): Connector {
       version: "20260101_00",
       account_id: "ca-1",
       account_status: "active",
+      imported: false,
     },
     created_at: 1,
     updated_at: 1,
@@ -111,6 +112,7 @@ describe("Composio connectors UI", () => {
               version: "20260101_00",
               account_id: "ca-2",
               account_status: "expired",
+              imported: false,
             },
           }),
         ],
@@ -141,6 +143,7 @@ describe("Composio connectors UI", () => {
         version: "20260101_00",
         account_id: "ca-pending",
         account_status: "pending",
+        imported: false,
       },
     });
     const list: Connector[] = [];
@@ -333,6 +336,7 @@ describe("Composio connectors UI", () => {
         version: "20260101_00",
         account_id: "ca-unfinished",
         account_status: "failed",
+        imported: false,
       },
     });
 

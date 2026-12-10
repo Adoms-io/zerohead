@@ -65,14 +65,18 @@ fn read_team(conn: &Connection, id: &TeamId) -> Result<Team> {
     .ok_or_else(|| StoreError::NotFound(format!("team {id}")))
 }
 
-fn read_agent(conn: &Connection, id: &AgentId) -> Result<Agent> {
-    conn.query_row(
-        "SELECT * FROM agents WHERE id = ?1",
-        [id.as_str()],
-        agent_from_row,
-    )
-    .optional()?
-    .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
+pub(super) fn read_agent(conn: &Connection, id: &AgentId) -> Result<Agent> {
+    read_agent_opt(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
+}
+
+pub(super) fn read_agent_opt(conn: &Connection, id: &AgentId) -> Result<Option<Agent>> {
+    Ok(conn
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [id.as_str()],
+            agent_from_row,
+        )
+        .optional()?)
 }
 
 /// Agents that are neither archived nor deleted.
@@ -979,7 +983,7 @@ fn actor_of(by: Option<&AgentId>) -> Actor {
 }
 
 /// Puts the agent in `team` (or out of any) and records it. Checked by [`settle`] afterwards.
-fn set_team(
+pub(super) fn set_team(
     tx: &Transaction<'_>,
     actor: &Actor,
     agent_id: &AgentId,

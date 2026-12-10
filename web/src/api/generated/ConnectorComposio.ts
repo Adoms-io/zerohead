@@ -16,4 +16,13 @@ version: string,
 /**
  * Composio connected account ID when connected or pending.
  */
-account_id?: string, account_status: ComposioAccountStatus, };
+account_id?: string, account_status: ComposioAccountStatus, 
+/**
+ * Composio `user_id` that owns this connected account (`zh-<company_id>` when signed in
+ * through zerohead, or the project account's own `user_id` when imported).
+ */
+user_id?: string, 
+/**
+ * True when this connector was imported from the owner's Composio project.
+ */
+imported: boolean, };

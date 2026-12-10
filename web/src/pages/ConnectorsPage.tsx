@@ -3,25 +3,32 @@ import { Link, useNavigate } from "react-router";
 import { Plug, Plus } from "lucide-react";
 import {
   useAgents,
+  useCompanySettings,
   useComposioAccounts,
   useComposioStatus,
   useConnectorGrants,
   useConnectorPresets,
   useConnectors,
+  useImportComposio,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio } from "../api/serverInfo";
+import { hasAllConnectors, hasComposio, hasComposioDirect } from "../api/serverInfo";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
   Button,
   EmptyState,
   ErrorState,
+  InlineAlert,
   LoadingState,
   OfflineState,
   PageHeader,
 } from "../components/ui";
-import { describeAccountStatus, describeMonthlyCalls } from "../lib/composio";
+import {
+  describeAccountStatus,
+  describeComposioImport,
+  describeMonthlyCalls,
+} from "../lib/composio";
 import { describeAuth } from "../lib/connectors";
 import { formatErrorMessage } from "../lib/errors";
 
@@ -33,17 +40,29 @@ export function ConnectorsPage() {
   const composioSupported = hasComposio(connection.server);
   const composioStatus = useComposioStatus();
   const composioAccounts = useComposioAccounts(activeCompanyId);
-  useAgents(activeCompanyId);
+  const importComposio = useImportComposio();
+  const agentsQuery = useAgents(activeCompanyId);
+  const settingsQuery = useCompanySettings(activeCompanyId);
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
 
-  const grantCounts = useMemo(() => {
-    const counts = new Map<string, number>();
+  const explicitByConnector = useMemo(() => {
+    const byConn = new Map<string, Set<string>>();
     for (const grant of grantsQuery.data ?? []) {
-      counts.set(grant.connector_id, (counts.get(grant.connector_id) ?? 0) + 1);
+      let set = byConn.get(grant.connector_id);
+      if (!set) {
+        set = new Set();
+        byConn.set(grant.connector_id, set);
+      }
+      set.add(grant.agent_id);
     }
-    return counts;
+    return byConn;
   }, [grantsQuery.data]);
+  const allConnectorsOn =
+    hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const agents = agentsQuery.data ?? [];
 
   const connectors = connectorsQuery.data ?? [];
   const offline =
@@ -57,23 +76,53 @@ export function ConnectorsPage() {
       connectors.some((c) => c.kind === "composio") ||
       composioAccounts.data.calls_this_month > 0);
 
+  const keySet = Boolean(composioStatus.data?.key.set);
+  const canImport = hasComposioDirect(connection.server) && keySet && Boolean(activeCompanyId);
+
+  async function runImport() {
+    if (!activeCompanyId || importComposio.isPending) return;
+    setImportNotice(null);
+    setImportError(null);
+    try {
+      const res = await importComposio.mutateAsync({ company_id: activeCompanyId });
+      setImportNotice(describeComposioImport(res));
+    } catch (err) {
+      setImportError(formatErrorMessage(err, "Could not import accounts from Composio."));
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Connectors"
         subtitle="Outside services your agents can use, only where you allow it."
         actions={
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!activeCompanyId}
-            onClick={() => setAdding(true)}
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Add connector
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canImport ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={importComposio.isPending}
+                onClick={() => void runImport()}
+              >
+                {importComposio.isPending ? "Importing…" : "Import from Composio"}
+              </Button>
+            ) : null}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!activeCompanyId}
+              onClick={() => setAdding(true)}
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Add connector
+            </Button>
+          </div>
         }
       />
+
+      {importError ? <InlineAlert>{importError}</InlineAlert> : null}
+      {importNotice ? <InlineAlert tone="success">{importNotice}</InlineAlert> : null}
 
       {showMonthlyCalls && composioAccounts.data ? (
         <p className="text-xs text-[var(--text-secondary)] tabular-nums" data-testid="composio-monthly-calls">
@@ -104,7 +153,29 @@ export function ConnectorsPage() {
       ) : (
         <ul className="space-y-2.5">
           {connectors.map((connector) => {
-            const granted = grantCounts.get(connector.id) ?? 0;
+            const explicitSet = explicitByConnector.get(connector.id);
+            const granted = explicitSet?.size ?? 0;
+            const accessText = (() => {
+              if (allConnectorsOn && connector.enabled) {
+                const excluded = agents.filter(
+                  (a) => a.use_all_connectors === false && !explicitSet?.has(a.id),
+                ).length;
+                if (agents.length > 0 && excluded === agents.length && granted === 0) {
+                  return "no agent may use it";
+                }
+                if (excluded === 0) return "every agent may use it";
+                return `every agent except ${excluded} may use it`;
+              }
+              const optedIn =
+                hasAllConnectors(connection.server) && connector.enabled
+                  ? agents.filter((a) => a.use_all_connectors === true && !explicitSet?.has(a.id))
+                      .length
+                  : 0;
+              const effective = granted + optedIn;
+              return effective === 0
+                ? "no agent may use it"
+                : `${effective} agent${effective === 1 ? "" : "s"} may use it`;
+            })();
             const composio = connector.kind === "composio" ? connector.composio : undefined;
             return (
               <li
@@ -159,11 +230,7 @@ export function ConnectorsPage() {
                 )}
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">
                   {composio ? (
-                    <>
-                      {granted === 0
-                        ? "no agent may use it"
-                        : `${granted} agent${granted === 1 ? "" : "s"} may use it`}
-                    </>
+                    <>{accessText}</>
                   ) : (
                     <>
                       {describeAuth(connector.auth)}
@@ -173,9 +240,7 @@ export function ConnectorsPage() {
                           : " · no credential"
                         : ""}
                       {" · "}
-                      {granted === 0
-                        ? "no agent may use it"
-                        : `${granted} agent${granted === 1 ? "" : "s"} may use it`}
+                      {accessText}
                     </>
                   )}
                 </p>

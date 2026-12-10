@@ -34,6 +34,8 @@ pub struct NewComposioConnector {
     pub account_id: Option<String>,
     pub account_status: ComposioAccountStatus,
     pub auth_config_id: Option<String>,
+    pub user_id: Option<String>,
+    pub imported: bool,
     pub approval: ConnectorApproval,
 }
 
@@ -44,6 +46,8 @@ pub struct ComposioConnectorPatch {
     pub account_id: Option<Option<String>>,
     pub account_status: Option<ComposioAccountStatus>,
     pub auth_config_id: Option<Option<String>>,
+    pub user_id: Option<Option<String>>,
+    pub imported: Option<bool>,
     pub retire_approvals: bool,
 }
 
@@ -146,6 +150,18 @@ impl CompanyDb {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(account_id) = new.account_id.as_deref() {
+            let account_taken: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_account_id = ?1)",
+                [account_id],
+                |row| row.get(0),
+            )?;
+            if account_taken {
+                return Err(StoreError::Conflict(format!(
+                    "this company already has a connector for Composio account `{account_id}`",
+                )));
+            }
+        }
         let taken: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM connectors WHERE slug = ?1)",
             [&new.slug],
@@ -157,24 +173,14 @@ impl CompanyDb {
                 new.slug
             )));
         }
-        let toolkit_taken: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_toolkit = ?1)",
-            [&new.toolkit],
-            |row| row.get(0),
-        )?;
-        if toolkit_taken {
-            return Err(StoreError::Conflict(format!(
-                "this company already has a Composio connector for `{}`",
-                new.toolkit
-            )));
-        }
         tx.execute(
             "INSERT INTO connectors (
                  id, kind, slug, name, url, auth, credential_sealed, headers, enabled, approval,
                  preset, composio_toolkit, composio_version, composio_account_id,
-                 composio_account_status, composio_auth_config_id, created_at, updated_at
+                 composio_account_status, composio_auth_config_id, composio_user_id,
+                 composio_imported, created_at, updated_at
              )
-             VALUES (?1, 'composio', ?2, ?3, '', ?4, NULL, '{}', 1, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+             VALUES (?1, 'composio', ?2, ?3, '', ?4, NULL, '{}', 1, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 new.id.as_str(),
                 new.slug,
@@ -186,6 +192,8 @@ impl CompanyDb {
                 new.account_id,
                 enum_str(&new.account_status),
                 new.auth_config_id,
+                new.user_id,
+                i64::from(new.imported),
                 now,
             ],
         )?;
@@ -194,17 +202,33 @@ impl CompanyDb {
         self.get_connector(&new.id)
     }
 
+    /// Finds zerohead's own (non-imported) Composio connector for a toolkit, if any.
     pub fn find_composio_connector_by_toolkit(
         &self,
         toolkit: &str,
     ) -> Result<Option<StoredConnector>> {
         self.conn()
             .query_row(
-                "SELECT * FROM connectors WHERE kind = 'composio' AND composio_toolkit = ?1",
+                "SELECT * FROM connectors
+                 WHERE kind = 'composio' AND composio_toolkit = ?1 AND composio_imported = 0
+                 ORDER BY id LIMIT 1",
                 [toolkit],
                 stored_from_row,
             )
             .optional()
+            .map_err(Into::into)
+    }
+
+    /// True if this company already stores a Composio connector for `account_id`.
+    pub fn has_composio_account(&self, account_id: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_account_id = ?1
+                 )",
+                [account_id],
+                |row| row.get(0),
+            )
             .map_err(Into::into)
     }
 
@@ -240,13 +264,21 @@ impl CompanyDb {
         if let Some(ac) = patch.auth_config_id {
             auth_config_id = ac;
         }
+        if let Some(user_id) = patch.user_id {
+            comp.user_id = user_id;
+        }
+        if let Some(imported) = patch.imported {
+            comp.imported = imported;
+        }
         tx.execute(
             "UPDATE connectors
              SET composio_version = ?2,
                  composio_account_id = ?3,
                  composio_account_status = ?4,
                  composio_auth_config_id = ?5,
-                 updated_at = ?6
+                 composio_user_id = ?6,
+                 composio_imported = ?7,
+                 updated_at = ?8
              WHERE id = ?1",
             params![
                 id.as_str(),
@@ -254,6 +286,8 @@ impl CompanyDb {
                 comp.account_id,
                 enum_str(&comp.account_status),
                 auth_config_id,
+                comp.user_id,
+                i64::from(comp.imported),
                 now,
             ],
         )?;
@@ -480,6 +514,82 @@ impl CompanyDb {
         Ok(grants.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every grant that decides what live agents may see and call: explicit grants for live
+    /// agents plus, when `agents_use_all_connectors` is effectively on for an agent, a
+    /// whole-connector grant for every enabled connector that agent has no explicit grant on (an
+    /// explicit grant, which may be narrower, wins for that connector). Archived and deleted
+    /// agents receive nothing.
+    pub fn effective_connector_grants(
+        &self,
+        agent_id: Option<&AgentId>,
+    ) -> Result<Vec<ConnectorGrant>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let company_on = super::company_settings(&tx)?.agents_use_all_connectors;
+        let agents: Vec<(AgentId, Option<bool>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, use_all_connectors FROM agents
+                 WHERE archived_at IS NULL AND deleted_at IS NULL
+                   AND (?1 IS NULL OR id = ?1)
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([agent_id.map(AgentId::as_str)], |row| {
+                Ok((
+                    get_id(row, "id")?,
+                    row.get::<_, Option<i64>>("use_all_connectors")?
+                        .map(|v| v != 0),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut grants: Vec<ConnectorGrant> = {
+            let mut stmt = tx.prepare(
+                "SELECT g.* FROM connector_grants g
+                 JOIN agents a ON a.id = g.agent_id
+                 JOIN connectors c ON c.id = g.connector_id
+                 WHERE a.archived_at IS NULL AND a.deleted_at IS NULL
+                   AND c.enabled = 1
+                   AND (?1 IS NULL OR g.agent_id = ?1)
+                 ORDER BY g.connector_id, g.agent_id",
+            )?;
+            let rows = stmt.query_map([agent_id.map(AgentId::as_str)], grant_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let explicit: std::collections::HashSet<(String, String)> = grants
+            .iter()
+            .map(|g| (g.agent_id.to_string(), g.connector_id.to_string()))
+            .collect();
+        if agents.iter().any(|(_, own)| own.unwrap_or(company_on)) {
+            let enabled_connectors: Vec<(ConnectorId, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, created_at FROM connectors WHERE enabled = 1 ORDER BY id",
+                )?;
+                let rows =
+                    stmt.query_map([], |row| Ok((get_id(row, "id")?, row.get("created_at")?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (agent_id, own) in &agents {
+                if !own.unwrap_or(company_on) {
+                    continue;
+                }
+                for (connector_id, created_at) in &enabled_connectors {
+                    if !explicit.contains(&(agent_id.to_string(), connector_id.to_string())) {
+                        grants.push(ConnectorGrant {
+                            agent_id: agent_id.clone(),
+                            connector_id: connector_id.clone(),
+                            scope: ConnectorGrantScope::Connector,
+                            created_at: *created_at,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(grants)
+    }
+
     // Calls
 
     /// Writes the record of a call and its `tool.<name>` activity row together.
@@ -624,11 +734,15 @@ fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
                 .ok_or_else(|| bad_value("composio_account_status", s))?,
             None => ComposioAccountStatus::Disconnected,
         };
+        let user_id: Option<String> = row.get("composio_user_id")?;
+        let imported = row.get::<_, i64>("composio_imported")? != 0;
         Some(ConnectorComposio {
             toolkit,
             version,
             account_id,
             account_status,
+            user_id,
+            imported,
         })
     } else {
         None
@@ -1126,6 +1240,8 @@ mod tests {
                 account_id: Some("ca_1".into()),
                 account_status: ComposioAccountStatus::Pending,
                 auth_config_id: Some("ac_1".into()),
+                user_id: None,
+                imported: false,
                 approval: ConnectorApproval::Always,
             })
             .unwrap();
@@ -1136,19 +1252,37 @@ mod tests {
             ComposioAccountStatus::Pending
         );
 
-        // One Composio connector per toolkit per company.
-        let dup = db.create_composio_connector(NewComposioConnector {
+        // Multiple accounts of one toolkit are allowed, but the same account ID cannot repeat.
+        let dup_account = db.create_composio_connector(NewComposioConnector {
             id: ConnectorId::new(),
             slug: "gmail2".into(),
-            name: "Gmail 2".into(),
+            name: "Gmail (second)".into(),
             toolkit: "gmail".into(),
             version: "20260101_00".into(),
-            account_id: None,
-            account_status: ComposioAccountStatus::Disconnected,
+            account_id: Some("ca_1".into()),
+            account_status: ComposioAccountStatus::Active,
             auth_config_id: None,
+            user_id: Some("owner-work".into()),
+            imported: true,
             approval: ConnectorApproval::Always,
         });
-        assert!(matches!(dup, Err(StoreError::Conflict(_))));
+        assert!(matches!(dup_account, Err(StoreError::Conflict(_))));
+        let second = db
+            .create_composio_connector(NewComposioConnector {
+                id: ConnectorId::new(),
+                slug: "gmail2".into(),
+                name: "Gmail (second)".into(),
+                toolkit: "gmail".into(),
+                version: "20260101_00".into(),
+                account_id: Some("ca_2".into()),
+                account_status: ComposioAccountStatus::Active,
+                auth_config_id: None,
+                user_id: Some("owner-work".into()),
+                imported: true,
+                approval: ConnectorApproval::Always,
+            })
+            .unwrap();
+        assert!(second.composio.as_ref().unwrap().imported);
 
         // Updating version with retire_approvals spends unused approvals.
         let (approval, _) = ask(&db, &agent, &run, &external(&c, &agent, "a"));
@@ -1173,5 +1307,134 @@ mod tests {
         assert_eq!(db.increment_composio_usage("2026-12").unwrap(), 2);
         assert_eq!(db.get_composio_usage("2026-12").unwrap(), 2);
         assert_eq!(db.get_composio_usage("2026-11").unwrap(), 0);
+    }
+
+    #[test]
+    fn effective_grants_follow_company_setting_agent_override_explicit_grants_and_live_state() {
+        let (_dir, db) = company_db();
+        assert!(db.company_settings().unwrap().agents_use_all_connectors);
+
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let mut bob = db.create_agent(new_agent("Bob", None)).unwrap();
+        bob.use_all_connectors = Some(false);
+        let bob = db.save_agent(&bob).unwrap();
+        let mut dan = db.create_agent(new_agent("Dan", None)).unwrap();
+        dan.use_all_connectors = Some(true);
+        let dan = db.save_agent(&dan).unwrap();
+        let carol = db.create_agent(new_agent("Carol", None)).unwrap();
+
+        let one = db.create_connector(new_connector("one")).unwrap();
+        let two = db.create_connector(new_connector("two")).unwrap();
+        let off = db
+            .create_connector(NewConnector {
+                enabled: false,
+                ..new_connector("off")
+            })
+            .unwrap();
+
+        let echo_only = ConnectorGrantScope::Tools(["echo".to_owned()].into());
+        let read_only = ConnectorGrantScope::Tools(["read".to_owned()].into());
+        db.set_connector_grant(&ada.id, &one.id, &echo_only)
+            .unwrap();
+        db.set_connector_grant(&bob.id, &two.id, &read_only)
+            .unwrap();
+        db.set_connector_grant(&carol.id, &one.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.archive_agent(&carol.id).unwrap();
+
+        // With company setting on: Ada gets narrower explicit on `one` + full on `two` (not `off`);
+        // Bob (off) gets only explicit on `two`; Dan gets full on `one` and `two`; Carol (archived) gets none.
+        let scope_of = |grants: &[ConnectorGrant], agent: &AgentId, conn: &ConnectorId| {
+            grants
+                .iter()
+                .find(|g| &g.agent_id == agent && &g.connector_id == conn)
+                .map(|g| g.scope.clone())
+        };
+        let all = db.effective_connector_grants(None).unwrap();
+        assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only.clone()));
+        assert_eq!(
+            scope_of(&all, &ada.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(scope_of(&all, &ada.id, &off.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &one.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &two.id), Some(read_only.clone()));
+        assert_eq!(
+            scope_of(&all, &dan.id, &one.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(
+            scope_of(&all, &dan.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert!(
+            db.effective_connector_grants(Some(&carol.id))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.effective_connector_grants(Some(&bob.id)).unwrap().len(),
+            1
+        );
+
+        // Turn company setting off: Ada keeps only explicit `one`, Bob keeps `two`, Dan (explicitly true) keeps `one` and `two`.
+        db.update_company_settings(None, None, Some(false), None)
+            .unwrap();
+        let all = db.effective_connector_grants(None).unwrap();
+        assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only));
+        assert_eq!(scope_of(&all, &ada.id, &two.id), None);
+        assert_eq!(scope_of(&all, &bob.id, &two.id), Some(read_only));
+        assert_eq!(
+            scope_of(&all, &dan.id, &one.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        assert_eq!(
+            scope_of(&all, &dan.id, &two.id),
+            Some(ConnectorGrantScope::Connector)
+        );
+        // `list_connector_grants` still returns only explicit grants.
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn effective_grants_exclude_disabled_connectors_with_explicit_grants_and_deleted_agents() {
+        let (_dir, db) = company_db();
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let bob = db.create_agent(new_agent("Bob", None)).unwrap();
+        let off = db
+            .create_connector(NewConnector {
+                enabled: false,
+                ..new_connector("off")
+            })
+            .unwrap();
+        let on = db.create_connector(new_connector("on")).unwrap();
+
+        db.set_connector_grant(&ada.id, &off.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.set_connector_grant(&bob.id, &on.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.archive_agent(&bob.id).unwrap();
+        db.delete_agent(&bob.id).unwrap();
+
+        // Explicit grant on disabled connector is never effective.
+        let ada_grants = db.effective_connector_grants(Some(&ada.id)).unwrap();
+        assert!(
+            !ada_grants.iter().any(|g| g.connector_id == off.id),
+            "disabled connector returned in effective grants: {ada_grants:?}"
+        );
+        let all = db.effective_connector_grants(None).unwrap();
+        assert!(
+            !all.iter().any(|g| g.connector_id == off.id),
+            "disabled connector returned in all effective grants: {all:?}"
+        );
+        // Deleted agent gets nothing.
+        assert!(
+            db.effective_connector_grants(Some(&bob.id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!all.iter().any(|g| g.agent_id == bob.id));
+        // `list_connector_grants` still keeps Ada's explicit grant on the disabled connector (Bob's was removed on delete).
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 1);
     }
 }

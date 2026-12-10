@@ -7,23 +7,23 @@
 //! sent once to Composio (provider key), and never appear in an answer, event, log, error or
 //! activity entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use zerohead_connectors as zc;
 use zerohead_core::{
     Actor, CompanyId, ComposioAccount, ComposioAccountStatus, ComposioAccountsParams,
     ComposioAccountsResult, ComposioConnectParams, ComposioConnectResult, ComposioDisconnectParams,
-    ComposioSetKeyResult, ComposioStatus, ComposioTestKeyResult, ComposioToolkit,
-    ComposioToolkitToolsParams, ComposioToolkitToolsResult, ComposioToolkitsParams,
-    ComposioToolkitsResult, ComposioUpdateVersionParams, ConnectorApproval, ConnectorId,
-    ConnectorKind, ConnectorResult, ConnectorSkippedTool, ConnectorToolInfo, Credential, Event,
-    RpcError, enum_str, now_ms,
+    ComposioImportParams, ComposioImportResult, ComposioSetKeyResult, ComposioStatus,
+    ComposioTestKeyResult, ComposioToolkit, ComposioToolkitToolsParams, ComposioToolkitToolsResult,
+    ComposioToolkitsParams, ComposioToolkitsResult, ComposioUpdateVersionParams, Connector,
+    ConnectorApproval, ConnectorId, ConnectorKind, ConnectorResult, ConnectorSkippedTool,
+    ConnectorToolInfo, Credential, Event, RpcError, enum_str, now_ms,
 };
 use zerohead_store::{ComposioConnectorPatch, NewComposioConnector, Store};
 
@@ -39,11 +39,14 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_MAX: Duration = Duration::from_secs(10 * 60);
 /// Refusal message shown to a remote session trying to change install-level Composio key state.
 const LOCAL_ONLY: &str = "Do this on the computer itself.";
+/// How often background import/expiry sync checks Composio's project connected accounts.
+const SYNC_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Install-level Composio runtime: broadcasts status changes and tracks active Connect Link polls.
 pub(crate) struct ComposioRuntime {
     changes: broadcast::Sender<ComposioStatus>,
     polls: StdMutex<HashMap<(CompanyId, ConnectorId), (u64, CancellationToken)>>,
+    import_lock: AsyncMutex<()>,
     next_poll_id: AtomicU64,
     poll_interval: Duration,
     poll_max: Duration,
@@ -69,6 +72,7 @@ impl ComposioRuntime {
         Self {
             changes,
             polls: StdMutex::new(HashMap::new()),
+            import_lock: AsyncMutex::new(()),
             next_poll_id: AtomicU64::new(1),
             poll_interval,
             poll_max,
@@ -234,6 +238,10 @@ pub(crate) async fn dispatch(
             let provider_key = take_api_key(&mut raw)?;
             let p: ComposioConnectParams = rpc::params(raw)?;
             rpc::result(connect(state, p, provider_key, cancel).await?)
+        }
+        "composio.import" => {
+            let p: ComposioImportParams = rpc::params(raw)?;
+            rpc::result(import_rpc(state, p, cancel).await?)
         }
         "composio.accounts" => {
             let p: ComposioAccountsParams = rpc::params(raw)?;
@@ -465,14 +473,36 @@ async fn connect(
     let api_key = require_key(state).await?;
     let client = state.connectors.gateway.composio_client();
 
-    // Ensure the company exists and check if this toolkit already has a Composio connector.
+    // Ensure the company exists and check if we are reconnecting an existing connector.
+    let req_connector_id = p.connector_id.clone();
     let (existing, existing_slugs) = {
         let store = state.store.clone();
         let company_id = p.company_id.clone();
         let toolkit = toolkit_slug.clone();
         blocking(move || {
             let db = store.company(&company_id)?;
-            let existing = db.find_composio_connector_by_toolkit(&toolkit)?;
+            let existing = if let Some(cid) = req_connector_id {
+                let stored = db.get_stored_connector(&cid)?;
+                if stored.connector.kind != ConnectorKind::Composio {
+                    return Err(
+                        RpcError::invalid("that connector is not a Composio toolkit").into(),
+                    );
+                }
+                if !stored
+                    .connector
+                    .composio
+                    .as_ref()
+                    .is_some_and(|c| c.toolkit.eq_ignore_ascii_case(&toolkit))
+                {
+                    return Err(RpcError::invalid(
+                        "that connector belongs to a different Composio toolkit",
+                    )
+                    .into());
+                }
+                Some(stored)
+            } else {
+                db.find_composio_connector_by_toolkit(&toolkit)?
+            };
             let slugs: Vec<String> = db.list_connectors()?.into_iter().map(|c| c.slug).collect();
             Ok((existing, slugs))
         })
@@ -488,7 +518,27 @@ async fn connect(
                 f.detail
             ))
         })?;
-    let user_id = user_id_for_company(&p.company_id);
+    let user_id = match existing
+        .as_ref()
+        .and_then(|s| s.connector.composio.as_ref())
+    {
+        Some(comp) => match comp
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(u) => u.to_owned(),
+            None if comp.imported => {
+                return Err(RpcError::invalid(
+                    "imported Composio connector is missing its account user_id",
+                )
+                .into());
+            }
+            None => user_id_for_company(&p.company_id),
+        },
+        None => user_id_for_company(&p.company_id),
+    };
 
     // Pin the version Composio actually reports; refuse cleanly if Composio reports none.
     let version = match existing
@@ -638,6 +688,8 @@ async fn connect(
                     account_id: Some(account_id),
                     account_status,
                     auth_config_id: Some(ac_id),
+                    user_id: None,
+                    imported: false,
                     approval: ConnectorApproval::Always,
                 })?;
                 let _ = db.add_activity(
@@ -891,11 +943,7 @@ async fn accounts(
         && let Ok(api_key) = require_key(state).await
     {
         let client = state.connectors.gateway.composio_client();
-        let user_id = user_id_for_company(&p.company_id);
-        if let Ok(remote_accounts) = client
-            .list_connected_accounts(&api_key, &user_id, cancel)
-            .await
-        {
+        if let Ok(remote_accounts) = client.list_all_connected_accounts(&api_key, cancel).await {
             for conn in &mut connectors {
                 let Some(comp) = conn.composio.as_ref() else {
                     continue;
@@ -1326,6 +1374,474 @@ pub(crate) async fn check_and_mark_expired(
             .engine
             .publish(company_id, Event::ConnectorUpdated { connector: updated });
     }
+}
+
+/// Runs once at server start and every hour while a Composio project key is set:
+/// imports any active project accounts and marks vanished/revoked accounts `expired`.
+/// Never starts, retries, or wakes an agent run.
+pub(crate) async fn sync_accounts(state: AppState) {
+    loop {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        let cancel = state.shutdown.child_token();
+        if let Err(err) = import_companies(&state, None, false, &cancel).await
+            && !state.shutdown.is_cancelled()
+        {
+            tracing::warn!(error = %err.0.message, "periodic Composio account sync could not finish");
+        }
+        tokio::select! {
+            () = state.shutdown.cancelled() => return,
+            () = tokio::time::sleep(SYNC_EVERY) => {}
+        }
+    }
+}
+
+async fn import_rpc(
+    state: &AppState,
+    p: ComposioImportParams,
+    cancel: &CancellationToken,
+) -> Outcome<ComposioImportResult> {
+    import_companies(state, p.company_id.as_ref(), true, cancel).await
+}
+
+fn account_suffix(id: &str, label: Option<&str>) -> String {
+    if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        return lbl.to_owned();
+    }
+    let stripped = id.strip_prefix("ca_").unwrap_or(id);
+    if stripped.chars().count() <= 12 {
+        return stripped.to_owned();
+    }
+    let chars: Vec<char> = stripped.chars().collect();
+    chars[chars.len().saturating_sub(8)..].iter().collect()
+}
+
+fn toolkit_version(tk: &zc::ComposioToolkitInfo) -> Option<String> {
+    tk.latest_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| tk.available_versions.last().cloned())
+}
+
+async fn import_companies(
+    state: &AppState,
+    target_company_id: Option<&CompanyId>,
+    require_key_err: bool,
+    cancel: &CancellationToken,
+) -> Outcome<ComposioImportResult> {
+    let _guard = tokio::select! {
+        g = state.composio.import_lock.lock() => g,
+        () = cancel.cancelled() => {
+            return Err(RpcError::invalid("cancelled").into());
+        }
+    };
+
+    let store = state.store.clone();
+    let connectors = state.connectors.clone();
+    let api_key = match blocking(move || Ok(open_api_key(&store, &connectors)?)).await? {
+        Some(k) => k,
+        None => {
+            if require_key_err {
+                return Err(
+                    RpcError::invalid("Save your Composio API key in Settings first.").into(),
+                );
+            }
+            return Ok(ComposioImportResult {
+                imported: Vec::new(),
+                expired: Vec::new(),
+                skipped: 0,
+            });
+        }
+    };
+
+    let store = state.store.clone();
+    let all_companies: Vec<CompanyId> =
+        blocking(move || Ok(store.list_companies()?.into_iter().map(|c| c.id).collect())).await?;
+
+    let target_companies: Vec<CompanyId> = match target_company_id {
+        Some(id) => {
+            if !all_companies.iter().any(|c| c == id) {
+                return Err(RpcError::not_found(format!("no company {id}")).into());
+            }
+            vec![id.clone()]
+        }
+        None => all_companies.clone(),
+    };
+    if target_companies.is_empty() {
+        return Ok(ComposioImportResult {
+            imported: Vec::new(),
+            expired: Vec::new(),
+            skipped: 0,
+        });
+    }
+
+    let client = state.connectors.gateway.composio_client();
+    let mut seen_ids = HashSet::new();
+    let mut remote_accounts = Vec::new();
+    for acct in client
+        .list_all_connected_accounts(&api_key, cancel)
+        .await
+        .map_err(|f| {
+            RpcError::invalid(format!(
+                "Could not list connected accounts from Composio: {}",
+                f.detail
+            ))
+        })?
+    {
+        if seen_ids.insert(acct.id.clone()) {
+            remote_accounts.push(acct);
+        }
+    }
+    let remote_by_id: HashMap<&str, &zc::ComposioAccountInfo> =
+        remote_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+
+    let mut toolkit_cache: HashMap<String, zc::ComposioToolkitInfo> = HashMap::new();
+    let mut imported_all = Vec::new();
+    let mut expired_all = Vec::new();
+    let mut skipped_all: i64 = 0;
+
+    for company_id in target_companies {
+        let existing: Vec<Connector> = {
+            let store = state.store.clone();
+            let cid = company_id.clone();
+            blocking(move || {
+                let db = store.company(&cid)?;
+                Ok(db
+                    .list_connectors()?
+                    .into_iter()
+                    .filter(|c| c.kind == ConnectorKind::Composio)
+                    .collect())
+            })
+            .await?
+        };
+
+        // 1. Update status for existing Composio connectors whose account changed or vanished.
+        for conn in &existing {
+            let Some(comp) = conn.composio.as_ref() else {
+                continue;
+            };
+            let Some(acct_id) = comp.account_id.as_deref() else {
+                continue;
+            };
+            let next_status = match remote_by_id.get(acct_id) {
+                Some(found) => {
+                    let mut st = map_account_status(&found.status);
+                    if st == ComposioAccountStatus::Expired
+                        && matches!(
+                            comp.account_status,
+                            ComposioAccountStatus::Pending | ComposioAccountStatus::Failed
+                        )
+                    {
+                        st = ComposioAccountStatus::Failed;
+                    }
+                    st
+                }
+                None => {
+                    if comp.account_status == ComposioAccountStatus::Active {
+                        ComposioAccountStatus::Expired
+                    } else {
+                        comp.account_status
+                    }
+                }
+            };
+            if next_status != comp.account_status {
+                let store = state.store.clone();
+                let cid = company_id.clone();
+                let kid = conn.id.clone();
+                let toolkit = comp.toolkit.clone();
+                let updated = blocking(move || {
+                    let db = store.company(&cid)?;
+                    let updated = db.update_composio_connector(
+                        &kid,
+                        ComposioConnectorPatch {
+                            account_status: Some(next_status),
+                            ..ComposioConnectorPatch::default()
+                        },
+                    )?;
+                    let _ = db.add_activity(
+                        &Actor::System,
+                        if next_status == ComposioAccountStatus::Expired {
+                            "composio.expired"
+                        } else {
+                            "composio.account_status"
+                        },
+                        "connector",
+                        updated.id.as_str(),
+                        json!({"toolkit": toolkit, "status": enum_str(&next_status)}),
+                    );
+                    Ok(updated)
+                })
+                .await?;
+                if next_status == ComposioAccountStatus::Expired {
+                    expired_all.push(updated.id.clone());
+                }
+                state
+                    .engine
+                    .publish(&company_id, Event::ConnectorUpdated { connector: updated });
+            }
+        }
+
+        // 2. Import active accounts not yet attached to any connector in this company.
+        let known_account_ids: HashSet<String> = existing
+            .iter()
+            .filter_map(|c| c.composio.as_ref()?.account_id.clone())
+            .collect();
+        let own_user_prefix = "zh-";
+        let candidates: Vec<&zc::ComposioAccountInfo> = remote_accounts
+            .iter()
+            .filter(|a| map_account_status(&a.status) == ComposioAccountStatus::Active)
+            .filter(|a| !a.toolkit_slug.trim().is_empty())
+            .filter(|a| !known_account_ids.contains(&a.id))
+            .filter(|a| {
+                // Leave another company's zerohead-created account to that company.
+                !a.user_id
+                    .strip_prefix(own_user_prefix)
+                    .is_some_and(|other| {
+                        other != company_id.as_str()
+                            && all_companies.iter().any(|c| c.as_str() == other)
+                    })
+            })
+            .collect();
+
+        let mut to_import = Vec::with_capacity(candidates.len());
+        for acct in candidates {
+            if acct.user_id.trim().is_empty() {
+                tracing::warn!(
+                    account_id = %acct.id,
+                    toolkit = %acct.toolkit_slug,
+                    "skipping imported Composio account: missing user_id"
+                );
+                skipped_all += 1;
+                continue;
+            }
+            to_import.push(acct);
+        }
+
+        if to_import.is_empty() {
+            continue;
+        }
+
+        for acct in &to_import {
+            if !toolkit_cache.contains_key(&acct.toolkit_slug) {
+                match client
+                    .get_toolkit(&api_key, &acct.toolkit_slug, cancel)
+                    .await
+                {
+                    Ok(info) => {
+                        toolkit_cache.insert(acct.toolkit_slug.clone(), info);
+                    }
+                    Err(f) => {
+                        tracing::warn!(
+                            toolkit = %acct.toolkit_slug,
+                            error = %f.detail,
+                            "skipping imported Composio account: could not read toolkit details"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
+        struct PendingImport {
+            toolkit_slug: String,
+            toolkit_name: String,
+            version: String,
+            account_id: String,
+            user_id: String,
+            auth_config_id: Option<String>,
+            label: Option<String>,
+        }
+        let mut ready = Vec::new();
+        for acct in to_import {
+            let Some(tk_info) = toolkit_cache.get(&acct.toolkit_slug) else {
+                skipped_all += 1;
+                continue;
+            };
+            let Some(version) = toolkit_version(tk_info) else {
+                tracing::warn!(
+                    toolkit = %acct.toolkit_slug,
+                    "skipping imported Composio account: toolkit reported no version"
+                );
+                skipped_all += 1;
+                continue;
+            };
+            let base_name = if tk_info.name.trim().is_empty() {
+                acct.toolkit_slug.clone()
+            } else {
+                tk_info.name.clone()
+            };
+            ready.push(PendingImport {
+                toolkit_slug: acct.toolkit_slug.clone(),
+                toolkit_name: base_name,
+                version,
+                account_id: acct.id.clone(),
+                user_id: acct.user_id.clone(),
+                auth_config_id: acct.auth_config_id.clone(),
+                label: acct.label.clone(),
+            });
+        }
+        if ready.is_empty() {
+            continue;
+        }
+
+        let (created_list, skipped_in_batch, batch_err): (Vec<Connector>, i64, Option<Failure>) = {
+            let store = state.store.clone();
+            let cid = company_id.clone();
+            blocking(move || {
+                let db = store.company(&cid)?;
+                let current = db.list_connectors()?;
+                let mut existing_slugs: Vec<String> =
+                    current.iter().map(|c| c.slug.clone()).collect();
+                let mut current_account_ids: HashSet<String> = current
+                    .iter()
+                    .filter_map(|c| c.composio.as_ref()?.account_id.clone())
+                    .collect();
+                let mut toolkit_counts: HashMap<String, usize> = HashMap::new();
+                for conn in &current {
+                    if let Some(comp) = conn.composio.as_ref() {
+                        *toolkit_counts.entry(comp.toolkit.clone()).or_default() += 1;
+                    }
+                }
+                let mut pending = Vec::with_capacity(ready.len());
+                let mut skipped: i64 = 0;
+                for item in ready {
+                    if current_account_ids.contains(&item.account_id) {
+                        skipped += 1;
+                        continue;
+                    }
+                    *toolkit_counts.entry(item.toolkit_slug.clone()).or_default() += 1;
+                    pending.push(item);
+                }
+
+                let mut created = Vec::with_capacity(pending.len());
+                let mut batch_err: Option<Failure> = None;
+                for item in pending {
+                    if current_account_ids.contains(&item.account_id) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let count = toolkit_counts.get(&item.toolkit_slug).copied().unwrap_or(1);
+                    let display_name = if count > 1 {
+                        format!(
+                            "{} ({})",
+                            item.toolkit_name,
+                            account_suffix(&item.account_id, item.label.as_deref())
+                        )
+                    } else {
+                        item.toolkit_name.clone()
+                    };
+                    let mut slug = match pick_unique_slug(None, &item.toolkit_slug, &existing_slugs)
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            batch_err = Some(err);
+                            break;
+                        }
+                    };
+                    let mut inserted = None;
+                    for attempt in 0..2 {
+                        let new_conn = NewComposioConnector {
+                            id: ConnectorId::new(),
+                            slug: slug.clone(),
+                            name: display_name.clone(),
+                            toolkit: item.toolkit_slug.clone(),
+                            version: item.version.clone(),
+                            account_id: Some(item.account_id.clone()),
+                            account_status: ComposioAccountStatus::Active,
+                            auth_config_id: item.auth_config_id.clone(),
+                            user_id: Some(item.user_id.clone()),
+                            imported: true,
+                            approval: ConnectorApproval::Always,
+                        };
+                        match db.create_composio_connector(new_conn) {
+                            Ok(conn) => {
+                                inserted = Some(conn);
+                                break;
+                            }
+                            Err(zerohead_store::StoreError::Conflict(msg)) => {
+                                if db.has_composio_account(&item.account_id)? {
+                                    tracing::warn!(
+                                        account_id = %item.account_id,
+                                        toolkit = %item.toolkit_slug,
+                                        "skipping imported Composio account: already connected"
+                                    );
+                                    skipped += 1;
+                                    break;
+                                }
+                                if attempt == 0 {
+                                    existing_slugs =
+                                        db.list_connectors()?.into_iter().map(|c| c.slug).collect();
+                                    slug = match pick_unique_slug(
+                                        None,
+                                        &item.toolkit_slug,
+                                        &existing_slugs,
+                                    ) {
+                                        Ok(s) => s,
+                                        Err(err) => {
+                                            batch_err = Some(err);
+                                            break;
+                                        }
+                                    };
+                                    continue;
+                                }
+                                tracing::warn!(
+                                    account_id = %item.account_id,
+                                    toolkit = %item.toolkit_slug,
+                                    error = %msg,
+                                    "skipping imported Composio account after conflict"
+                                );
+                                skipped += 1;
+                                break;
+                            }
+                            Err(err) => {
+                                batch_err = Some(err.into());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(conn) = inserted {
+                        existing_slugs.push(slug);
+                        current_account_ids.insert(item.account_id.clone());
+                        let _ = db.add_activity(
+                            &Actor::System,
+                            "composio.imported",
+                            "connector",
+                            conn.id.as_str(),
+                            json!({"toolkit": item.toolkit_slug, "account_id": item.account_id}),
+                        );
+                        created.push(conn);
+                    } else if batch_err.is_some() {
+                        break;
+                    }
+                }
+                Ok((created, skipped, batch_err))
+            })
+            .await?
+        };
+
+        for connector in created_list {
+            state.engine.publish(
+                &company_id,
+                Event::ConnectorCreated {
+                    connector: connector.clone(),
+                },
+            );
+            imported_all.push(connector);
+        }
+        skipped_all += skipped_in_batch;
+        if let Some(err) = batch_err {
+            return Err(err);
+        }
+    }
+
+    Ok(ComposioImportResult {
+        imported: imported_all,
+        expired: expired_all,
+        skipped: skipped_all,
+    })
 }
 
 #[cfg(test)]

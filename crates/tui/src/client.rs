@@ -868,6 +868,13 @@ impl RpcClient {
                 .await
         {
             data.own_instructions_company = Some(res.settings.agents_edit_own_instructions);
+            if api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
+                data.use_all_connectors_company = Some(res.settings.agents_use_all_connectors);
+            }
+            if api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
+                data.outside_calls_need_approval_company =
+                    Some(res.settings.outside_calls_need_approval);
+            }
         }
 
         // Load logs for currently running runs so Home can show each run's latest step.

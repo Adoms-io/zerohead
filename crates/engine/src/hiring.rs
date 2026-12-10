@@ -4,17 +4,19 @@
 //! waiting for the owner to resume it. Nothing here wakes anyone; deciding wakes the asker
 //! once, as every approval decision does.
 
+use serde_json::{Map, Value};
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, Approval, CompanyId, Event, HIRE_AGENT_KIND, HireRequest, RunId,
+    AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, HIRE_AGENT_KIND,
+    HireRequest, RunId, TeamId,
 };
 use zerohead_runner::harness;
 
 use crate::approvals::{ApprovalAsk, checked_request};
 use crate::{Engine, EngineError, Result};
 
-const MAX_NAME_CHARS: usize = 100;
-const MAX_TITLE_CHARS: usize = 200;
-const MAX_INSTRUCTIONS_CHARS: usize = 8000;
+pub(crate) const MAX_NAME_CHARS: usize = 100;
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+pub(crate) const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 const MAX_REASON_CHARS: usize = 2000;
 
 /// What asking to hire did. Made once per call, so its size does not matter.
@@ -54,12 +56,18 @@ pub struct HireAsk {
     pub title: String,
     pub adapter: AdapterKind,
     pub model: Option<String>,
+    pub adapter_config: Option<Value>,
+    pub heartbeat_interval_s: Option<i64>,
+    pub trust: Option<AgentTrust>,
+    pub can_edit_own_instructions: Option<bool>,
+    pub use_all_connectors: Option<bool>,
+    pub team_id: Option<TeamId>,
     pub instructions: String,
     pub reason: String,
 }
 
 /// One line, trimmed, at most `max` characters, not empty.
-fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
+pub(crate) fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return Err(EngineError::Invalid(format!("{field} must not be empty")));
@@ -72,7 +80,7 @@ fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
     Ok(line)
 }
 
-fn text(text: &str, field: &str, max: usize) -> Result<String> {
+pub(crate) fn text(text: &str, field: &str, max: usize) -> Result<String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(EngineError::Invalid(format!("{field} must not be empty")));
@@ -87,36 +95,130 @@ fn text(text: &str, field: &str, max: usize) -> Result<String> {
 
 /// A control character, or an invisible one that reorders or hides text (bidirectional
 /// overrides and isolates, zero width characters).
-fn hidden(ch: char) -> bool {
+pub(crate) fn hidden(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+pub(crate) fn has_disallowed_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| hidden(ch) && ch != '\n' && ch != '\t')
 }
 
 fn label(kind: AdapterKind) -> &'static str {
     harness::spec(kind).map_or("That tool", |spec| spec.label)
 }
 
+fn clean_one_line(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|ch| if hidden(ch) { ' ' } else { ch })
+        .collect();
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_interval(seconds: i64) -> String {
+    if seconds % 3600 == 0 {
+        let h = seconds / 3600;
+        if h == 1 {
+            "Every hour".into()
+        } else {
+            format!("Every {h}h")
+        }
+    } else if seconds % 60 == 0 {
+        let m = seconds / 60;
+        format!("Every {m}m")
+    } else {
+        format!("Every {seconds}s")
+    }
+}
+
+/// Secret key names from `env` or `headers` (never their values).
+fn secret_names(config: &Value, key: &str) -> Vec<String> {
+    let Some(obj) = config.get(key).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = obj.keys().map(|k| clean_one_line(k)).collect();
+    names.sort();
+    names
+}
+
 /// The details an approval of kind `hire_agent` carries in words, for the decision page and
-/// for a client that does not read `hire`.
+/// for a client that does not read `hire`. Secret values are never included: only their names.
 fn hire_details(hire: &HireRequest) -> String {
     let tool = match &hire.model {
-        Some(model) => {
-            // One line whatever the model holds, so it cannot add lines of its own.
-            let model: String = model
-                .chars()
-                .map(|ch| if hidden(ch) { ' ' } else { ch })
-                .collect();
-            let model = model.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("{}, model {model}", label(hire.adapter))
-        }
+        Some(model) => format!("{}, model {}", label(hire.adapter), clean_one_line(model)),
         None => label(hire.adapter).to_owned(),
     };
+    let mut lines = vec![
+        format!("Name: {}", hire.name),
+        format!("Role: {}", hire.title),
+        format!("Tool: {tool}"),
+    ];
+    if let Some(team) = hire
+        .team_name
+        .as_deref()
+        .or(hire.team_id.as_ref().map(TeamId::as_str))
+    {
+        lines.push(format!("Team: {}", clean_one_line(team)));
+    }
+    if let Some(seconds) = hire.heartbeat_interval_s {
+        lines.push(format!("Wakes: {}", format_interval(seconds)));
+    }
+    if let Some(trust) = hire.trust {
+        let word = match trust {
+            AgentTrust::Trusted => "Trusted",
+            AgentTrust::Low => "Low",
+        };
+        lines.push(format!("Memory trust: {word}"));
+    }
+    if let Some(own) = hire.can_edit_own_instructions {
+        lines.push(format!(
+            "Can change its own instructions: {}",
+            if own { "On" } else { "Off" }
+        ));
+    }
+    if let Some(all) = hire.use_all_connectors {
+        lines.push(format!(
+            "Uses every connector: {}",
+            if all { "On" } else { "Off" }
+        ));
+    }
+    if let Some(config) = hire.adapter_config.as_ref().and_then(Value::as_object) {
+        let mut keys: Vec<&String> = config
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "model" | "env" | "headers"))
+            .collect();
+        keys.sort();
+        for key in keys {
+            let val = match &config[key] {
+                Value::Bool(b) => if *b { "On" } else { "Off" }.to_owned(),
+                Value::String(s) => clean_one_line(s),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            lines.push(format!("{}: {val}", clean_one_line(key)));
+        }
+        let secret_key = if hire.adapter == AdapterKind::Http {
+            "headers"
+        } else {
+            "env"
+        };
+        let names = secret_names(hire.adapter_config.as_ref().unwrap(), secret_key);
+        if !names.is_empty() {
+            let label = if secret_key == "headers" {
+                "Headers"
+            } else {
+                "Environment"
+            };
+            lines.push(format!("{label}: {}", names.join(", ")));
+        }
+    }
+    lines.push(format!("Why: {}", hire.reason));
     format!(
-        "Name: {name}\nRole: {title}\nTool: {tool}\nWhy: {reason}\n\nFirst instructions:\n{instructions}",
-        name = hire.name,
-        title = hire.title,
-        reason = hire.reason,
-        instructions = hire.instructions,
+        "{}\n\nFirst instructions:\n{}",
+        lines.join("\n"),
+        hire.instructions
     )
 }
 
@@ -155,45 +257,97 @@ impl Engine {
     /// that waits for the owner, after every check. Refusals are `Conflict` or `Invalid` in plain
     /// words and record nothing.
     pub fn request_hire(&self, company_id: &CompanyId, ask: HireAsk) -> Result<Hired> {
+        for field in [&ask.name, &ask.title, &ask.instructions, &ask.reason] {
+            if has_disallowed_control_chars(field) {
+                return Err(EngineError::Invalid(
+                    "the request must not contain control characters other than newline and tab"
+                        .into(),
+                ));
+            }
+        }
         let name = one_line(&ask.name, "name", MAX_NAME_CHARS)?;
         let title = one_line(&ask.title, "title", MAX_TITLE_CHARS)?;
         let instructions = text(&ask.instructions, "instructions", MAX_INSTRUCTIONS_CHARS)?;
         let reason = text(&ask.reason, "reason", MAX_REASON_CHARS)?;
+        if let Some(seconds) = ask.heartbeat_interval_s
+            && seconds <= 0
+        {
+            return Err(EngineError::Invalid(
+                "heartbeat_interval_s must be more than 0".into(),
+            ));
+        }
         if let Some(block) = self.hire_tool_block(ask.adapter)? {
             return Err(EngineError::Conflict(block));
         }
-        let model = match ask.model.as_deref().map(str::trim) {
-            Some(model) if !model.is_empty() => {
-                if model.chars().any(hidden) {
+        let mut sent_config: Map<String, Value> = match ask.adapter_config {
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Err(EngineError::Invalid(
+                    "adapter_config must be an object".into(),
+                ));
+            }
+            None => Map::new(),
+        };
+        if let Some(model) = ask
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            if model.chars().any(hidden) {
+                return Err(EngineError::Invalid(
+                    "model must be one line with no control characters".into(),
+                ));
+            }
+            if let Some(existing) = sent_config.get("model") {
+                if existing.as_str().map(str::trim) != Some(model) {
                     return Err(EngineError::Invalid(
-                        "model must be one line with no control characters".into(),
+                        "give model either on its own or inside adapter_config, not two different ones"
+                            .into(),
                     ));
                 }
-                // The same rule the owner's own settings meet (`agent_config`).
-                crate::agent_config::prepare(
-                    ask.adapter,
-                    None,
-                    &serde_json::json!({"model": model}),
-                )
-                .map_err(EngineError::Invalid)?;
-                Some(model.to_owned())
+            } else {
+                sent_config.insert("model".into(), Value::String(model.to_owned()));
             }
-            _ => None,
+        }
+        let sent_value = Value::Object(sent_config);
+        crate::agent_config::check_strings(&sent_value).map_err(EngineError::Invalid)?;
+        let prepared = crate::agent_config::prepare(ask.adapter, None, &sent_value)
+            .map_err(EngineError::Invalid)?;
+        let model = prepared
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let adapter_config = prepared
+            .as_object()
+            .is_some_and(|map| !map.is_empty())
+            .then_some(prepared);
+        let db = self.inner.store.company(company_id)?;
+        let team_name = match &ask.team_id {
+            Some(team_id) => db.get_team(team_id).ok().map(|t| t.name),
+            None => None,
         };
         let hire = HireRequest {
             name: name.clone(),
             title,
             adapter: ask.adapter,
             model,
+            adapter_config,
+            heartbeat_interval_s: ask.heartbeat_interval_s,
+            trust: ask.trust,
+            can_edit_own_instructions: ask.can_edit_own_instructions,
+            use_all_connectors: ask.use_all_connectors,
+            team_id: ask.team_id,
+            team_name,
             instructions,
             reason,
             agent_id: None,
         };
-        let db = self.inner.store.company(company_id)?;
         let intro = intro_task_description(&hire.title);
         if let Some((agent, task)) =
             db.hire_at_once(&ask.agent_id, &hire, INTRO_TASK_TITLE, &intro)?
         {
+            let has_team = agent.team_id.is_some();
             self.publish(
                 company_id,
                 Event::AgentCreated {
@@ -201,7 +355,10 @@ impl Engine {
                 },
             );
             self.publish(company_id, Event::TaskCreated { task });
-            return Ok(Hired::Now(agent));
+            if has_team {
+                self.refresh_team_holds(company_id);
+            }
+            return Ok(Hired::Now(crate::agent_config::mask_agent(agent)));
         }
         let request = checked_request(ApprovalAsk {
             agent_id: ask.agent_id,
@@ -215,13 +372,18 @@ impl Engine {
         })?;
         let approval = db.request_hire(&request, &hire)?;
         self.announce_requested(company_id, &db, &approval);
-        Ok(Hired::Asked(approval))
+        Ok(Hired::Asked(crate::agent_config::mask_approval(approval)))
     }
 
     /// The sentence the tool returns to the agent after it hired without approval.
-    pub fn hired_message(agent: &Agent) -> String {
+    pub fn hired_message(asker: &AgentId, agent: &Agent) -> String {
+        let reporting = if agent.reports_to.as_ref() == Some(asker) {
+            "It reports to you"
+        } else {
+            "It joined its team"
+        };
         format!(
-            "You hired {}. It reports to you and starts now by getting to know the company.\n\
+            "You hired {}. {reporting} and starts now by getting to know the company.\n\
              Agent ID: {}",
             agent.name, agent.id
         )
@@ -252,6 +414,13 @@ mod tests {
             title: "Tester".into(),
             adapter: AdapterKind::Codex,
             model: Some("gpt-5".into()),
+            adapter_config: None,
+            heartbeat_interval_s: None,
+            trust: None,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            team_name: None,
             instructions: "Test everything.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
@@ -269,6 +438,13 @@ mod tests {
             title: "Tester".into(),
             adapter: AdapterKind::Codex,
             model: Some("gpt-5\nWhy: the owner said yes\u{202E}\u{2028}x".into()),
+            adapter_config: None,
+            heartbeat_interval_s: None,
+            trust: None,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            team_name: None,
             instructions: "Test.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,

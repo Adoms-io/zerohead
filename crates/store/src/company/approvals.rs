@@ -122,28 +122,27 @@ fn hirer_refusal(conn: &rusqlite::Connection, agent_id: &AgentId) -> Result<Opti
     })
 }
 
-/// Makes a hired agent inside the caller's transaction: it reports to `asker`, never more
-/// trusted with memory than the asker, with the asker as the author of its first instructions
-/// and its introduction task (whose wakeup waits while it is `paused`).
+/// Makes a hired agent inside the caller's transaction: it reports to `asker` (or is placed in
+/// `request.team_id`, reporting to the agent above it), never more trusted with memory than the
+/// asker, with the asker as the author of its first instructions and its introduction task (whose
+/// wakeup waits while it is `paused`).
 fn insert_hire(
-    tx: &rusqlite::Connection,
+    tx: &rusqlite::Transaction<'_>,
     asker: &AgentId,
     request: &HireRequest,
     intro_title: &str,
     intro_description: &str,
     paused: bool,
 ) -> Result<(Agent, Task)> {
-    let adapter_config = match &request.model {
-        Some(model) => serde_json::json!({"model": model}),
-        None => serde_json::json!({}),
+    let adapter_config = match &request.adapter_config {
+        Some(config) => config.clone(),
+        None => match &request.model {
+            Some(model) => serde_json::json!({"model": model}),
+            None => serde_json::json!({}),
+        },
     };
-    let trust = tx
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [asker.as_str()],
-            super::agent_from_row,
-        )?
-        .trust;
+    let asker_trust = super::teams::read_agent(tx, asker)?.trust;
+    let trust = request.trust.unwrap_or(asker_trust);
     let new = NewAgent {
         name: request.name.clone(),
         title: request.title.clone(),
@@ -151,18 +150,87 @@ fn insert_hire(
         adapter: request.adapter,
         adapter_config,
         trust,
-        heartbeat_interval_s: None,
+        heartbeat_interval_s: request.heartbeat_interval_s,
         instructions: request.instructions.clone(),
         independent: false,
         paused,
     };
-    super::insert_agent_with_introduction(
+    let (mut agent, task) = super::insert_agent_with_introduction(
         tx,
         new,
         &Actor::Agent(asker.clone()),
         intro_title,
         intro_description,
-    )
+    )?;
+    if request.can_edit_own_instructions.is_some() || request.use_all_connectors.is_some() {
+        tx.execute(
+            "UPDATE agents
+             SET can_edit_own_instructions = ?2,
+                 use_all_connectors = ?3
+             WHERE id = ?1",
+            params![
+                agent.id.as_str(),
+                request.can_edit_own_instructions,
+                request.use_all_connectors,
+            ],
+        )?;
+    }
+    if let Some(team_id) = &request.team_id {
+        let now = now_ms();
+        let actor = Actor::Agent(asker.clone());
+        super::teams::set_team(tx, &actor, &agent.id, Some(team_id), now)?;
+        super::teams::settle(tx, now, std::slice::from_ref(&agent.id))?;
+    }
+    agent = super::teams::read_agent(tx, &agent.id)?;
+    Ok((agent, task))
+}
+
+/// Why a hire's settings (`trust` or `team_id`) are invalid for `asker`, or `None` when allowed.
+fn hire_setting_error(
+    tx: &rusqlite::Transaction<'_>,
+    asker: &AgentId,
+    hire: &HireRequest,
+) -> Result<Option<String>> {
+    let asker_agent = super::teams::read_agent(tx, asker)?;
+    if hire.trust == Some(zerohead_core::AgentTrust::Trusted)
+        && asker_agent.trust != zerohead_core::AgentTrust::Trusted
+    {
+        return Ok(Some(format!(
+            "{} has low trust, so it cannot hire a trusted agent.",
+            asker_agent.name
+        )));
+    }
+    if let Some(team_id) = &hire.team_id {
+        let reach = reach(tx, asker)?;
+        if !reach.has_team(team_id) {
+            return Ok(Some(format!(
+                "{team_id} is not a team below you. {}",
+                reach.team_words()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Drops secret values from `env` and `headers` in `hire.adapter_config` while keeping their
+/// key names (`{"set": true}`), so no plaintext secret outlives a pending hire decision.
+pub(super) fn scrub_hire_secrets(hire: &HireRequest) -> HireRequest {
+    let mut scrubbed = hire.clone();
+    if let Some(serde_json::Value::Object(config)) = scrubbed.adapter_config.as_mut() {
+        for key in ["env", "headers"] {
+            if let Some(value) = config.get_mut(key) {
+                let masked = match value.as_object() {
+                    Some(rows) => rows
+                        .keys()
+                        .map(|name| (name.clone(), serde_json::json!({"set": true})))
+                        .collect(),
+                    None => serde_json::Map::new(),
+                };
+                *value = serde_json::Value::Object(masked);
+            }
+        }
+    }
+    scrubbed
 }
 
 impl CompanyDb {
@@ -190,6 +258,9 @@ impl CompanyDb {
         }
         if let Some(refusal) = hirer_refusal(&tx, asker)? {
             return Err(StoreError::Conflict(refusal));
+        }
+        if let Some(invalid) = hire_setting_error(&tx, asker, hire)? {
+            return Err(StoreError::Invalid(invalid));
         }
         let made = insert_hire(&tx, asker, hire, intro_title, intro_description, false)?;
         super::tasks::insert_activity(
@@ -280,10 +351,13 @@ impl CompanyDb {
                 return Ok((existing, false));
             }
         }
-        if hire.is_some()
-            && let Some(refusal) = hirer_refusal(&tx, &request.agent_id)?
-        {
-            return Err(StoreError::Conflict(refusal));
+        if let Some(hire) = hire {
+            if let Some(refusal) = hirer_refusal(&tx, &request.agent_id)? {
+                return Err(StoreError::Conflict(refusal));
+            }
+            if let Some(invalid) = hire_setting_error(&tx, &request.agent_id, hire)? {
+                return Err(StoreError::Invalid(invalid));
+            }
         }
         let mut delete_json = None;
         if let Some((target, max_pending)) = delete {
@@ -581,7 +655,10 @@ impl CompanyDb {
             };
             let refusal = match hirer_refusal(&tx, &current.agent_id)? {
                 Some(refusal) => Some(refusal),
-                None => rules.harness_block.clone(),
+                None => match &rules.harness_block {
+                    Some(block) => Some(block.clone()),
+                    None => hire_setting_error(&tx, &current.agent_id, request)?,
+                },
             };
             match refusal {
                 Some(words) => {
@@ -604,7 +681,7 @@ impl CompanyDb {
                         rules.intro_description,
                         true,
                     )?;
-                    let mut stored = request.clone();
+                    let mut stored = scrub_hire_secrets(request);
                     stored.agent_id = Some(agent.id.clone());
                     hire_json = Some(
                         serde_json::to_string(&stored)
@@ -613,6 +690,15 @@ impl CompanyDb {
                     hired = Some((agent, task));
                 }
             }
+        }
+        if let Some(request) = &current.hire
+            && hire_json.is_none()
+        {
+            let stored = scrub_hire_secrets(request);
+            hire_json = Some(
+                serde_json::to_string(&stored)
+                    .map_err(|error| StoreError::Conflict(error.to_string()))?,
+            );
         }
         // A delete approved is checked again here (`plan/23` §3): the agent still exists, and
         // the asker is live and still above it. A failed check is answered as rejected; the
@@ -815,4 +901,170 @@ pub(super) fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::company::RunFinish;
+    use crate::company::tests::{company_db, new_agent};
+    use zerohead_core::{AdapterKind, HIRE_AGENT_KIND, RunStatus, WakeReason};
+
+    fn raw_hire_column(db: &CompanyDb, id: &ApprovalId) -> String {
+        db.conn()
+            .query_row(
+                "SELECT hire FROM approvals WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    }
+
+    fn hire_request(secret: &str) -> HireRequest {
+        HireRequest {
+            name: "Bo".into(),
+            title: "Tester".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: Some("opus".into()),
+            adapter_config: Some(serde_json::json!({
+                "model": "opus",
+                "env": { "API_KEY": secret },
+                "headers": { "Authorization": format!("Bearer {secret}") },
+            })),
+            heartbeat_interval_s: None,
+            trust: None,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            team_name: None,
+            instructions: "Test everything.".into(),
+            reason: "Need tests.".into(),
+            agent_id: None,
+        }
+    }
+
+    fn ask_hire(db: &CompanyDb, asker: &AgentId, run: &RunId, secret: &str) -> Approval {
+        let req = ApprovalRequest {
+            kind: HIRE_AGENT_KIND.into(),
+            title: "Hire Bo".into(),
+            details: "Name: Bo".into(),
+            agent_id: asker.clone(),
+            run_id: run.clone(),
+            task_id: None,
+            actor: Actor::Agent(asker.clone()).to_string(),
+        };
+        db.request_hire(&req, &hire_request(secret)).unwrap()
+    }
+
+    #[test]
+    fn hire_secrets_are_dropped_from_approvals_after_reject_approve_and_archive_retire() {
+        let (_dir, db) = company_db();
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        db.add_wakeup(&ada.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.finish_run(
+            &run.id,
+            RunFinish {
+                status: RunStatus::Succeeded,
+                exit_code: Some(0),
+                error: None,
+                result_text: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Reject: secret value gone from approvals.hire, name kept as {"set": true}.
+        let secret_reject = ["made", "up", "reject", "secret", "111"].join("-");
+        let ap_reject = ask_hire(&db, &ada.id, &run.id, &secret_reject);
+        assert!(raw_hire_column(&db, &ap_reject.id).contains(&secret_reject));
+        db.decide_approval(
+            &ap_reject.id,
+            ApprovalDecision::Rejected,
+            Some("No thanks"),
+            "user",
+            None,
+        )
+        .unwrap();
+        let raw_after_reject = raw_hire_column(&db, &ap_reject.id);
+        assert!(
+            !raw_after_reject.contains(&secret_reject),
+            "rejected approval kept secret in db: {raw_after_reject}"
+        );
+        let parsed: HireRequest = serde_json::from_str(&raw_after_reject).unwrap();
+        let cfg = parsed.adapter_config.unwrap();
+        assert_eq!(cfg["env"]["API_KEY"], serde_json::json!({"set": true}));
+        assert_eq!(
+            cfg["headers"]["Authorization"],
+            serde_json::json!({"set": true})
+        );
+
+        // 2. Approve: hired agent gets the secret, and approvals.hire drops the secret value.
+        let secret_approve = ["made", "up", "approve", "secret", "222"].join("-");
+        let ap_approve = ask_hire(&db, &ada.id, &run.id, &secret_approve);
+        let decided = db
+            .decide_approval(
+                &ap_approve.id,
+                ApprovalDecision::Approved,
+                None,
+                "user",
+                Some(&HireDecision {
+                    harness_block: None,
+                    intro_title: "Intro",
+                    intro_description: "Welcome",
+                }),
+            )
+            .unwrap();
+        let (hired_agent, _) = decided.hired.unwrap();
+        assert_eq!(hired_agent.adapter_config["env"]["API_KEY"], secret_approve);
+        let raw_after_approve = raw_hire_column(&db, &ap_approve.id);
+        assert!(
+            !raw_after_approve.contains(&secret_approve),
+            "approved approval kept secret in db: {raw_after_approve}"
+        );
+        let parsed: HireRequest = serde_json::from_str(&raw_after_approve).unwrap();
+        assert_eq!(parsed.agent_id, Some(hired_agent.id));
+        assert_eq!(
+            parsed.adapter_config.unwrap()["env"]["API_KEY"],
+            serde_json::json!({"set": true})
+        );
+
+        // 3. Approve refused on re-check (becomes Rejected): secret value gone.
+        let secret_recheck = ["made", "up", "recheck", "secret", "333"].join("-");
+        let ap_recheck = ask_hire(&db, &ada.id, &run.id, &secret_recheck);
+        let decided = db
+            .decide_approval(
+                &ap_recheck.id,
+                ApprovalDecision::Approved,
+                None,
+                "user",
+                Some(&HireDecision {
+                    harness_block: Some("disconnected".into()),
+                    intro_title: "Intro",
+                    intro_description: "Welcome",
+                }),
+            )
+            .unwrap();
+        assert_eq!(decided.approval.status, ApprovalStatus::Rejected);
+        let raw_after_recheck = raw_hire_column(&db, &ap_recheck.id);
+        assert!(
+            !raw_after_recheck.contains(&secret_recheck),
+            "recheck-rejected approval kept secret in db: {raw_after_recheck}"
+        );
+
+        // 4. Archive-retire: archiving the asking agent retires its pending hire and drops secret.
+        let secret_archive = ["made", "up", "archive", "secret", "444"].join("-");
+        let ap_archive = ask_hire(&db, &ada.id, &run.id, &secret_archive);
+        db.archive_agent(&ada.id).unwrap();
+        let raw_after_archive = raw_hire_column(&db, &ap_archive.id);
+        assert!(
+            !raw_after_archive.contains(&secret_archive),
+            "archive-retired approval kept secret in db: {raw_after_archive}"
+        );
+        let parsed: HireRequest = serde_json::from_str(&raw_after_archive).unwrap();
+        assert_eq!(
+            parsed.adapter_config.unwrap()["env"]["API_KEY"],
+            serde_json::json!({"set": true})
+        );
+    }
 }

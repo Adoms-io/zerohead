@@ -31,7 +31,7 @@ pub struct DeleteRequest {
 /// The agent an approval of kind `hire_agent` asks to hire. Nothing is created until the owner
 /// approves it; then the agent is made paused, reporting to the agent that asked, with an
 /// introduction that waits for the owner to resume it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct HireRequest {
     pub name: String,
@@ -40,6 +40,28 @@ pub struct HireRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub model: Option<String>,
+    /// Adapter settings (`adapter_config`), with secrets masked as `{"set": true}` on clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub adapter_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub heartbeat_interval_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trust: Option<crate::model::AgentTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub can_edit_own_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub use_all_connectors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub team_id: Option<TeamId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub team_name: Option<String>,
     /// The first draft of the new agent's instructions.
     pub instructions: String,
     /// Why the agent that asked needs it.
@@ -244,7 +266,7 @@ impl ApprovalDecision {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Approval {
     pub id: ApprovalId,
@@ -424,7 +446,7 @@ pub struct ApprovalsListParams {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApprovalsListResult {
     pub approvals: Vec<Approval>,
@@ -437,7 +459,7 @@ pub struct ApprovalsGetParams {
     pub approval_id: ApprovalId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApprovalResult {
     pub approval: Approval,

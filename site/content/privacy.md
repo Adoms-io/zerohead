@@ -3,7 +3,7 @@ title: Privacy policy
 description: What zerohead, this website and zerohead Connect keep about you, and why.
 ---
 
-Effective 9 December 2026.
+Effective 10 December 2026.
 
 zerohead runs on your own computer. Your companies, agents, tasks, memory and keys stay there, and we cannot see them. This page says what reaches us and what you can do about it.
 
@@ -53,7 +53,7 @@ To stop, untick the box in Settings at connect.zerohead.app, or use the unsubscr
 
 ## Services you choose to use
 
-zerohead can work with outside services you turn on: the AI tools your agents run on (such as Claude Code, Codex or Cursor), OpenRouter, Composio and the connectors you add. Your computer talks to them directly, with your own accounts and keys. What you send them is covered by their own privacy policies, not this one.
+zerohead can work with outside services you turn on: the AI tools your agents run on (such as Claude Code, Codex or Cursor), OpenRouter, Composio and the connectors you add. Your computer talks to them directly, with your own accounts and keys. With a Composio key saved, your computer reads the list of accounts connected in your Composio project when zerohead starts, once an hour, and when you press **Import from Composio**, so they appear as connectors. Their IDs and states are kept in your company's database on your computer, and nowhere else. What you send outside services is covered by their own privacy policies, not this one.
 
 ## What we don't do
 

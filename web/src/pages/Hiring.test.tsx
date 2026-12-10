@@ -102,6 +102,53 @@ describe("a hire in Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Confirm approval" }));
     expect(await screen.findByText(/Not hired: Claude Code is not a connected agent tool\. Nothing was made\./)).toBeInTheDocument();
   });
+
+  it("shows full settings on the hire card, with env secrets as names only", async () => {
+    const full = hire({
+      hire: {
+        name: "Bo",
+        title: "Tester",
+        adapter: "claude_code",
+        model: "opus",
+        adapter_config: {
+          model: "opus",
+          permission_mode: "acceptEdits",
+          disallowed_tools: "WebSearch",
+          env: { API_TOKEN: { set: true }, EXTRA_KEY: { set: true } },
+        },
+        heartbeat_interval_s: 300,
+        trust: "low",
+        can_edit_own_instructions: true,
+        use_all_connectors: false,
+        team_id: "team-qa",
+        team_name: "QA",
+        instructions: "Test every change.",
+        reason: "Nobody tests our work.",
+      },
+    });
+    await renderInShell({
+      entry: "/approvals/ap-hire",
+      routes: ROUTES,
+      serverApiLevel: 26,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: ADA }),
+        "approvals.list": () => ({ approvals: [full] }),
+        "approvals.get": () => ({ approval: full }),
+      },
+    });
+    const card = await screen.findByTestId("hire-request");
+    expect(card).toHaveTextContent("QA");
+    expect(card).toHaveTextContent("Every 5m");
+    expect(card).toHaveTextContent("Low");
+    expect(card).toHaveTextContent("acceptEdits");
+    expect(card).toHaveTextContent("WebSearch");
+    expect(card).toHaveTextContent("API_TOKEN");
+    expect(card).toHaveTextContent("EXTRA_KEY");
+    expect(card).toHaveTextContent("Can change its own instructions");
+    expect(card).toHaveTextContent("Uses every connector");
+    expect(card).not.toHaveTextContent('"set":true');
+  });
 });
 
 describe("hiring without approval", () => {

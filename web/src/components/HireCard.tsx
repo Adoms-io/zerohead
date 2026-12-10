@@ -40,8 +40,9 @@ export function HireCard({ hire, askedBy }: { hire: HireRequest; askedBy: string
           </Link>
         ) : (
           <p className="text-xs text-[var(--text-muted)]">
-            Approving makes {hire.name} paused, reporting to {askedBy}. Its introduction starts
-            when you resume it.
+            {hire.team_id
+              ? `Approving makes ${hire.name} paused, in ${hire.team_name ?? hire.team_id}. Its introduction starts when you resume it.`
+              : `Approving makes ${hire.name} paused, reporting to ${askedBy}. Its introduction starts when you resume it.`}
           </p>
         )}
       </Card>

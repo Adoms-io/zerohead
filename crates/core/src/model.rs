@@ -177,8 +177,12 @@ pub struct Company {
     pub updated_at: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// A company's own settings, kept in its database (`companies.settings`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CompanySettings {
     /// Agents may change their own instructions in any run, not only during their
@@ -189,6 +193,26 @@ pub struct CompanySettings {
     /// it out, which reads as off).
     #[serde(default)]
     pub agents_hire_without_approval: bool,
+    /// Every agent may use every enabled connector without an explicit grant, unless the
+    /// agent's own `use_all_connectors` turns it off (or an explicit grant narrows its scope).
+    /// On by default in new companies (API level 26; an older computer leaves it out, which reads as off).
+    #[serde(default)]
+    pub agents_use_all_connectors: bool,
+    /// Outside connector calls run only after approval when a tool rule asks for it.
+    /// On by default (API level 27; an older computer leaves it out, which reads as on).
+    #[serde(default = "default_true")]
+    pub outside_calls_need_approval: bool,
+}
+
+impl Default for CompanySettings {
+    fn default() -> Self {
+        Self {
+            agents_edit_own_instructions: false,
+            agents_hire_without_approval: false,
+            agents_use_all_connectors: false,
+            outside_calls_need_approval: true,
+        }
+    }
 }
 
 /// A paired device (a browser or phone holding a device token).
@@ -271,6 +295,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub can_edit_own_instructions: Option<bool>,
+    /// Whether this agent may use every enabled connector without an explicit grant: `true` or
+    /// `false` for this agent, left out to follow the company's setting
+    /// ([`CompanySettings::agents_use_all_connectors`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub use_all_connectors: Option<bool>,
     /// The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
     /// above that team, worked out by the computer. Left out when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

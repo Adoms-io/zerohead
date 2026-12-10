@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import {
   useAgents,
+  useCompanySettings,
   useComposioAccounts,
   useComposioToolkitTools,
   useConnectComposio,
@@ -40,7 +41,7 @@ import type {
 } from "../api/types";
 import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
 import { TriggersCard } from "../components/TriggersCard";
-import { hasTriggers } from "../api/serverInfo";
+import { hasAllConnectors, hasComposioDirect, hasTriggers } from "../api/serverInfo";
 import {
   Button,
   Card,
@@ -221,6 +222,7 @@ function ComposioHeader({
       const res = await connect.mutateAsync({
         company_id: companyId,
         toolkit: composio.toolkit,
+        connector_id: connector.id,
         name: connector.name,
       });
       if (res.redirect_url) {
@@ -283,6 +285,11 @@ function ComposioHeader({
         <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
           Composio
         </span>
+        {composio.imported ? (
+          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+            From your Composio project
+          </span>
+        ) : null}
         <span
           data-testid="composio-account-status"
           className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
@@ -457,6 +464,10 @@ function ComposioToolsCard({
   connector: Connector;
   toolsQuery: ReturnType<typeof useComposioToolkitTools>;
 }) {
+  const { connection } = useApi();
+  const settingsQuery = useCompanySettings(companyId);
+  const outsideCallsOff =
+    hasComposioDirect(connection.server) && settingsQuery.data?.outside_calls_need_approval === false;
   const setApproval = useSetToolApproval();
   const update = useUpdateConnector();
   const [filter, setFilter] = useState("");
@@ -569,11 +580,13 @@ function ComposioToolsCard({
                           role="switch"
                           className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
                           aria-label={`Needs my approval: ${tool.name}`}
-                          checked={needs}
-                          disabled={setApproval.isPending}
+                          checked={outsideCallsOff ? false : needs}
+                          disabled={setApproval.isPending || outsideCallsOff}
                           onChange={(event) => void toggle(tool.name, event.target.checked)}
                         />
-                        Needs my approval
+                        {outsideCallsOff
+                          ? "Off for every tool while Ask me before outside tool calls is off"
+                          : "Needs my approval"}
                       </label>
                     </div>
                     <p className="text-xs break-words text-[var(--text-muted)]">
@@ -751,6 +764,10 @@ function Header({ companyId, connector }: { companyId: CompanyId; connector: Con
 
 function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
   const test = useTestConnector();
+  const { connection } = useApi();
+  const settingsQuery = useCompanySettings(companyId);
+  const outsideCallsOff =
+    hasComposioDirect(connection.server) && settingsQuery.data?.outside_calls_need_approval === false;
   const setApproval = useSetToolApproval();
   const update = useUpdateConnector();
   const [error, setError] = useState<string | null>(null);
@@ -847,11 +864,13 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
                           role="switch"
                           className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
                           aria-label={`Needs my approval: ${tool.name}`}
-                          checked={needs}
-                          disabled={setApproval.isPending}
+                          checked={outsideCallsOff ? false : needs}
+                          disabled={setApproval.isPending || outsideCallsOff}
                           onChange={(event) => void toggle(tool.name, event.target.checked)}
                         />
-                        Needs my approval
+                        {outsideCallsOff
+                          ? "Off for every tool while Ask me before outside tool calls is off"
+                          : "Needs my approval"}
                       </label>
                     </div>
                     <p className="text-xs break-words text-[var(--text-muted)]">
@@ -888,6 +907,8 @@ function AccessCard({
   availableTools?: readonly ConnectorToolInfo[] | undefined;
 }) {
   const isComposio = connector.kind === "composio";
+  const { connection } = useApi();
+  const settingsQuery = useCompanySettings(companyId);
   const agentsQuery = useAgents(companyId);
   const grantsQuery = useConnectorGrants(companyId, { connector_id: connector.id });
   const grant = useGrantConnector();
@@ -972,15 +993,46 @@ function AccessCard({
   }
 
   const grants = grantsQuery.data ?? [];
+  const supportsAllConnectors = hasAllConnectors(connection.server);
+  const allConnectorsOn =
+    supportsAllConnectors && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const explicitIds = new Set(grants.map((g) => g.agent_id));
+  const excluded = allConnectorsOn
+    ? agents.filter((a) => a.use_all_connectors === false && !explicitIds.has(a.id))
+    : [];
+  const optedIn =
+    supportsAllConnectors && !allConnectorsOn
+      ? agents.filter((a) => a.use_all_connectors === true && !explicitIds.has(a.id))
+      : [];
   return (
     <Card className="space-y-3 p-4">
       <h2 className="text-sm font-semibold text-[var(--text)]">Who may use it</h2>
-      <p className="text-xs text-[var(--text-muted)]">
-        An agent sees and can call nothing from a connector until you grant it.
-      </p>
+      {allConnectorsOn ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          {connector.enabled
+            ? "Every agent can use it (company setting)"
+            : "Switched off. When on, every agent can use it (company setting)"}
+          {excluded.length > 0 ? `, except: ${excluded.map((a) => a.name).join(", ")}` : ""}.
+        </p>
+      ) : optedIn.length > 0 ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          {connector.enabled
+            ? "Agents that can use every connector: "
+            : "Switched off. When on, agents that can use every connector: "}
+          {optedIn.map((a) => a.name).join(", ")}.
+        </p>
+      ) : (
+        <p className="text-xs text-[var(--text-muted)]">
+          An agent sees and can call nothing from a connector until you grant it.
+        </p>
+      )}
       {error ? <InlineAlert>{error}</InlineAlert> : null}
       {grants.length === 0 ? (
-        <p className="text-sm text-[var(--text-secondary)]">No agent may use this connector.</p>
+        <p className="text-sm text-[var(--text-secondary)]">
+          {allConnectorsOn || optedIn.length > 0
+            ? "No explicit grants."
+            : "No agent may use this connector."}
+        </p>
       ) : (
         <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]">
           {grants.map((g) => (

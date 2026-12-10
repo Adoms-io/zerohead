@@ -321,7 +321,7 @@ impl Gateway {
                 if !access.allows(agent_id, &config.id, &tool.name) {
                     continue;
                 }
-                let Some(tool) = expose(config, tool) else {
+                let Some(tool) = expose(config, tool, access.outside_calls_need_approval()) else {
                     continue;
                 };
                 if listing.tools.len() < self.limits.max_tools_per_agent {
@@ -500,7 +500,10 @@ impl Gateway {
                 "the arguments repeat a connector's credential",
             )));
         }
-        if !call.approved && config.approval.needs_approval(call.tool) {
+        if !call.approved
+            && access.outside_calls_need_approval()
+            && config.approval.needs_approval(call.tool)
+        {
             let request = ApprovalRequest {
                 agent_id: call.agent_id.to_owned(),
                 connector_id: config.id.clone(),

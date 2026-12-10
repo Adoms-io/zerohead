@@ -132,6 +132,7 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Use Gmail through Composio.");
   await dialog.getByLabel("Assignee", { exact: true }).selectOption({ label: "Ada — Ops Lead" });
+  await dialog.getByText("More options").click();
   await dialog.getByLabel("Project", { exact: true }).selectOption({ label: "Ops" });
   await dialog.getByRole("button", { name: "Create task" }).click();
   await expect(dialog).toBeHidden();
@@ -283,6 +284,31 @@ test("Composio key, Connect Link, tool picker, approval-gated execution, version
     await page.getByRole("button", { name: "Disconnect" }).click();
     await page.getByRole("button", { name: "Confirm disconnect" }).click();
     await expect(page.getByTestId("composio-account-status")).toHaveText("Disconnected");
+
+    // 8. Import from Composio picks up project accounts directly, and Outside tools switch toggles.
+    const addAcctRes = await fetch(`${standin.url}/_test/add_account`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ca_e2e_proj",
+        user_id: "proj-owner",
+        toolkit_slug: "slack",
+        status: "ACTIVE",
+        label: "team@example.com",
+      }),
+    });
+    expect(addAcctRes.ok).toBe(true);
+    await openSection(page, vp.isPhone, "Connectors");
+    await page.getByRole("button", { name: "Import from Composio" }).click();
+    await expect(page.getByText(/Imported 1: Slack\./)).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("link", { name: "Slack" }).click();
+    await expect(page.getByText("From your Composio project")).toBeVisible();
+
+    await openSection(page, vp.isPhone, "Settings");
+    const outsideSwitch = page.getByRole("switch", { name: "Ask me before outside tool calls" });
+    await expect(outsideSwitch).toBeChecked();
+    await outsideSwitch.click();
+    await expect(outsideSwitch).not.toBeChecked();
 
     // Key never appeared in any websocket frame or page.
     await noSecretInPage(page);

@@ -346,6 +346,10 @@ fn render_approval(
         ));
         lines.push(text_line(external.arguments_summary.clone(), palette));
         lines.push(text_line(EXTERNAL_ONCE_ONLY, palette));
+    } else if let Some(hire) = &approval.hire {
+        for line in crate::actions::hire_approval_words(hire).split('\n') {
+            lines.push(text_line(line, palette));
+        }
     } else if let Some(gone) = &approval.delete {
         lines.push(text_line(crate::actions::delete_words(gone), palette));
         lines.push(text_line(
@@ -807,4 +811,125 @@ fn inset(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use zerohead_core::AdapterKind;
+    use zerohead_core::governance::HireRequest;
+
+    fn hire_approval() -> Approval {
+        Approval {
+            id: "ap-hire".into(),
+            kind: "hire_agent".into(),
+            title: "Hire Bo".into(),
+            details: "Name: Bo".into(),
+            agent_id: "ada".into(),
+            run_id: "run-1".into(),
+            task_id: None,
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            hire: Some(HireRequest {
+                name: "Bo".into(),
+                title: "Tester".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("opus".into()),
+                adapter_config: Some(
+                    serde_json::json!({"model": "opus", "permission_mode": "acceptEdits"}),
+                ),
+                heartbeat_interval_s: Some(300),
+                trust: Some(zerohead_core::AgentTrust::Low),
+                can_edit_own_instructions: Some(true),
+                use_all_connectors: Some(false),
+                team_id: None,
+                team_name: None,
+                instructions: "Line one.\nLine two.\nLine three.".into(),
+                reason: "Need tests.".into(),
+                agent_id: None,
+            }),
+            delete: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn hire_approval_renders_line_by_line_and_scrolls_accurately() {
+        let approval = hire_approval();
+        let mut app = AppState {
+            screen: Screen::Approvals,
+            ..AppState::default()
+        };
+        app.follow.open_approval = Some(approval.id.to_string());
+        app.company_data.approvals = vec![approval];
+        let palette = Palette::for_state(crate::theme::ColorMode::Plain, None);
+
+        let backend = TestBackend::new(60, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &app, 1000, &palette);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered_rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..60)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        let name_row = rendered_rows
+            .iter()
+            .position(|r| r == "Name: Bo")
+            .expect("Name: Bo on its own row");
+        let role_row = rendered_rows
+            .iter()
+            .position(|r| r == "Role: Tester")
+            .expect("Role: Tester on its own row");
+        let tool_row = rendered_rows
+            .iter()
+            .position(|r| r == "Tool: Claude Code, model opus")
+            .expect("Tool on its own row");
+        assert_eq!(role_row, name_row + 1);
+        assert_eq!(tool_row, role_row + 1);
+
+        // With a short viewport and scroll > 0, later lines become visible and scroll_rows is accurate.
+        app.tail_follow = false;
+        app.scroll = 15;
+        let small_backend = TestBackend::new(60, 10);
+        let mut small_terminal = Terminal::new(small_backend).unwrap();
+        small_terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &app, 1000, &palette);
+            })
+            .unwrap();
+        let small_buf = small_terminal.backend().buffer();
+        let small_text: String = (0..10)
+            .map(|y| {
+                (0..60)
+                    .map(|x| small_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            app.scroll_rows.get() > 8,
+            "expected multi-line scroll_rows > 8, got {}",
+            app.scroll_rows.get()
+        );
+        assert!(
+            small_text.contains("Line three."),
+            "scrolling did not reach bottom lines:\n{small_text}"
+        );
+    }
 }

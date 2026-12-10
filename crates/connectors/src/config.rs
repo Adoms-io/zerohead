@@ -363,10 +363,21 @@ pub struct Grant {
 
 /// One company's connectors and grants as they are right now. The server builds this from
 /// its database for every request, so a change the owner makes applies to the next call.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Access {
     connectors: Vec<Connector>,
     grants: Vec<Grant>,
+    outside_calls_need_approval: bool,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            connectors: Vec::new(),
+            grants: Vec::new(),
+            outside_calls_need_approval: true,
+        }
+    }
 }
 
 impl Access {
@@ -382,7 +393,23 @@ impl Access {
                 return Err(ConfigError::DuplicateSlug(config.slug.clone()));
             }
         }
-        Ok(Self { connectors, grants })
+        Ok(Self {
+            connectors,
+            grants,
+            outside_calls_need_approval: true,
+        })
+    }
+
+    /// Sets whether outside calls marked as needing approval must stop for the owner (`true`,
+    /// default) or run right away (`false`).
+    pub fn with_approval_required(mut self, required: bool) -> Self {
+        self.outside_calls_need_approval = required;
+        self
+    }
+
+    /// Whether connector approval rules ask the owner before calling.
+    pub fn outside_calls_need_approval(&self) -> bool {
+        self.outside_calls_need_approval
     }
 
     pub fn connectors(&self) -> &[Connector] {
@@ -515,9 +542,9 @@ impl Default for Limits {
             connect_timeout: Duration::from_secs(15),
             list_timeout: Duration::from_secs(15),
             call_timeout: Duration::from_secs(60),
-            max_tools: 128,
-            max_tools_per_agent: 256,
-            max_list_pages: 16,
+            max_tools: 5_000,
+            max_tools_per_agent: 5_000,
+            max_list_pages: 100,
             max_description_bytes: 1024,
             max_schema_bytes: 16 * 1024,
             max_result_bytes: 64 * 1024,

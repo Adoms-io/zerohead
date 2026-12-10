@@ -178,17 +178,19 @@ pub fn sort_tools_read_only_first(tools: &[ConnectorToolInfo]) -> Vec<ConnectorT
     sorted
 }
 
-/// The apps shown before a search: the featured ones, or all when none is featured.
+pub const COMPOSIO_DIRECT_API_LEVEL: u32 = 27;
+
+/// The apps shown in Add connector: featured first, then the rest (`plan/26`).
 pub fn shown_toolkits<'a>(
     toolkits: &'a [ComposioToolkit],
     search: &str,
 ) -> Vec<&'a ComposioToolkit> {
-    let featured: Vec<_> = toolkits.iter().filter(|t| t.featured).collect();
-    if search.trim().is_empty() && !featured.is_empty() {
-        featured
-    } else {
-        toolkits.iter().collect()
-    }
+    let _ = search;
+    toolkits
+        .iter()
+        .filter(|t| t.featured)
+        .chain(toolkits.iter().filter(|t| !t.featured))
+        .collect()
 }
 
 /// "Set", "Not set", or "Checking…" before the first answer.
@@ -301,11 +303,11 @@ mod tests {
     #[test]
     fn featured_apps_come_first_and_a_search_shows_every_answer() {
         let list = vec![
-            toolkit("gmail", true, &[], &[]),
             toolkit("zoho", false, &[], &[]),
+            toolkit("gmail", true, &[], &[]),
         ];
         let shown: Vec<_> = shown_toolkits(&list, "").iter().map(|t| &t.slug).collect();
-        assert_eq!(shown, ["gmail"]);
+        assert_eq!(shown, ["gmail", "zoho"]);
         assert_eq!(shown_toolkits(&list, "zo").len(), 2);
         let plain = vec![toolkit("zoho", false, &[], &[])];
         assert_eq!(shown_toolkits(&plain, "").len(), 1);

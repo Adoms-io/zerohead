@@ -96,7 +96,7 @@ pub enum NeedItem {
         runs: HashMap<AgentId, u32>,
     },
     Approval {
-        approval: Approval,
+        approval: Box<Approval>,
     },
     /// A Composio app whose account Composio says has expired (`plan/11`).
     ComposioExpired {
@@ -297,6 +297,12 @@ pub struct CompanyData {
     /// The company's "Agents can change their own instructions" (`companies.settings`, API level
     /// 18). `None` below that level or when the call failed.
     pub own_instructions_company: Option<bool>,
+    /// The company's "Every agent can use every connector" (`companies.settings`, API level 26).
+    /// `None` below that level or when the call failed.
+    pub use_all_connectors_company: Option<bool>,
+    /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
+    /// `None` below that level or when the call failed.
+    pub outside_calls_need_approval_company: Option<bool>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -358,6 +364,8 @@ impl Default for CompanyData {
             connectors: Vec::new(),
             triggers: Vec::new(),
             own_instructions_company: None,
+            use_all_connectors_company: None,
+            outside_calls_need_approval_company: None,
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -436,7 +444,7 @@ pub enum KeyAction {
 #[derive(Debug, Clone)]
 pub enum ActionResult {
     CreateCompany(Result<Company, String>),
-    DecideApproval(Result<Approval, (Option<ErrorCode>, String)>),
+    DecideApproval(Box<Result<Approval, (Option<ErrorCode>, String)>>),
     AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
     SetBudget(Result<Budget, String>),
     CreateTask(Result<Task, String>),
@@ -809,7 +817,7 @@ pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
     pending_approvals.sort_by_key(|a| a.created_at);
     for approval in pending_approvals {
         needs.push(NeedItem::Approval {
-            approval: approval.clone(),
+            approval: Box::new(approval.clone()),
         });
     }
 
@@ -1829,23 +1837,25 @@ impl AppState {
                 self.first_company.fail(msg);
                 ActionPostEffect::None
             }
-            ActionResult::DecideApproval(Ok(approval)) => {
-                let notice = match &self.dialog {
-                    Some(Dialog::Approve(d)) => Some(d.decided_message(&approval)),
-                    _ => None,
-                };
-                self.dialog = None;
-                self.note_decided(approval);
-                self.status_notice = notice;
-                self.clamp_selected_need();
-                ActionPostEffect::None
-            }
-            ActionResult::DecideApproval(Err((code, msg))) => {
-                if let Some(Dialog::Approve(d)) = self.dialog.as_mut() {
-                    d.fail(code, &msg);
+            ActionResult::DecideApproval(res) => match *res {
+                Ok(approval) => {
+                    let notice = match &self.dialog {
+                        Some(Dialog::Approve(d)) => Some(d.decided_message(&approval)),
+                        _ => None,
+                    };
+                    self.dialog = None;
+                    self.note_decided(approval);
+                    self.status_notice = notice;
+                    self.clamp_selected_need();
+                    ActionPostEffect::None
                 }
-                ActionPostEffect::None
-            }
+                Err((code, msg)) => {
+                    if let Some(Dialog::Approve(d)) = self.dialog.as_mut() {
+                        d.fail(code, &msg);
+                    }
+                    ActionPostEffect::None
+                }
+            },
             ActionResult::AcknowledgeFault(Ok(())) => {
                 self.dialog = None;
                 self.company_data.budgets.fault = None;
@@ -2934,7 +2944,7 @@ impl AppState {
 
     fn open_approve_dialog(&mut self) {
         if let Some(NeedItem::Approval { approval }) = self.selected_visible_need() {
-            self.open_approve_for(approval);
+            self.open_approve_for(*approval);
             return;
         }
         let Some(res) = self.agents_state() else {
@@ -2945,7 +2955,7 @@ impl AppState {
             .into_iter()
             .find(|item| matches!(item, NeedItem::Approval { .. }))
         {
-            self.open_approve_for(approval);
+            self.open_approve_for(*approval);
         }
     }
 
@@ -3158,7 +3168,7 @@ impl AppState {
                 KeyAction::None
             }
             NeedItem::Approval { approval } => {
-                self.open_approve_for(approval);
+                self.open_approve_for(*approval);
                 KeyAction::None
             }
             NeedItem::ToolNotConnected { .. } => {
@@ -3976,6 +3986,14 @@ impl AppState {
             Event::CompanySettingsUpdated { settings } => {
                 self.company_data.own_instructions_company =
                     Some(settings.agents_edit_own_instructions);
+                if self.api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
+                    self.company_data.use_all_connectors_company =
+                        Some(settings.agents_use_all_connectors);
+                }
+                if self.api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
+                    self.company_data.outside_calls_need_approval_company =
+                        Some(settings.outside_calls_need_approval);
+                }
                 EventSideEffect::None
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
@@ -4390,6 +4408,7 @@ mod tests {
             instructions_updated_at: None,
             independent: false,
             can_edit_own_instructions: None,
+            use_all_connectors: None,
             team_id: None,
             archived_at: None,
             deleted_at: None,
@@ -4629,7 +4648,7 @@ mod tests {
             stopped_by: None,
             needs: vec![
                 NeedItem::Approval {
-                    approval: make_approval("ap1", "a1", "Run migration"),
+                    approval: Box::new(make_approval("ap1", "a1", "Run migration")),
                 },
                 NeedItem::FailedRun {
                     run: make_run("r2", "a1", RunStatus::Failed),
@@ -5102,7 +5121,7 @@ mod tests {
         let mut decided = approval;
         decided.status = ApprovalStatus::Approved;
         decided.decided_by = Some("user".into());
-        app.apply_action_result(ActionResult::DecideApproval(Ok(decided)));
+        app.apply_action_result(ActionResult::DecideApproval(Box::new(Ok(decided))));
         assert!(app.follow.open_approval.is_none());
         assert!(app.company_data.approvals.is_empty());
         let stored = app.company_data.decided.as_ref().expect("decision kept");
@@ -5571,7 +5590,7 @@ mod tests {
         let mut approved = ap1.clone();
         approved.status = ApprovalStatus::Approved;
         approved.decided_by = Some("user".into());
-        app.apply_action_result(ActionResult::DecideApproval(Ok(approved)));
+        app.apply_action_result(ActionResult::DecideApproval(Box::new(Ok(approved))));
         assert!(app.company_data.approvals.is_empty());
 
         // Visiting Approvals must still ask the server for the historical decided list.

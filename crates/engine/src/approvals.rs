@@ -74,11 +74,16 @@ impl Engine {
             .inner
             .store
             .company(company_id)?
-            .list_approvals(status, limit)?)
+            .list_approvals(status, limit)?
+            .into_iter()
+            .map(crate::agent_config::mask_approval)
+            .collect())
     }
 
     pub fn get_approval(&self, company_id: &CompanyId, id: &ApprovalId) -> Result<Approval> {
-        Ok(self.inner.store.company(company_id)?.get_approval(id)?)
+        Ok(crate::agent_config::mask_approval(
+            self.inner.store.company(company_id)?.get_approval(id)?,
+        ))
     }
 
     /// Records an approval for the run that asked, and blocks that run's task when it has one.
@@ -249,8 +254,12 @@ impl Engine {
             self.announce_deleted(company_id, &db, deleted, budget);
         }
         if let Some((agent, task)) = decided.hired {
+            let has_team = agent.team_id.is_some();
             self.publish(company_id, Event::AgentCreated { agent });
             self.publish(company_id, Event::TaskCreated { task });
+            if has_team {
+                self.refresh_team_holds(company_id);
+            }
         }
         self.publish(
             company_id,
@@ -265,7 +274,7 @@ impl Engine {
             self.publish(company_id, Event::TaskUpdated { task });
         }
         self.write_decision_page(company_id, &db, &approval);
-        Ok(approval)
+        Ok(crate::agent_config::mask_approval(approval))
     }
 
     fn write_decision_page(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {

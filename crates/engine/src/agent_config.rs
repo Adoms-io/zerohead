@@ -14,6 +14,75 @@ pub fn marker() -> Value {
     json!({"set": true})
 }
 
+/// Checks that no string inside `config` contains disallowed control or invisible formatting
+/// characters (for `hire_agent` and `agent_update`).
+///
+/// Non-secret keys and values must be single-line with no control or formatting characters.
+/// Inside `env` and `headers`, keys follow the same rule and values reject control characters
+/// other than newline and tab as well as formatting characters, never echoing secret values.
+pub fn check_strings(config: &Value) -> Result<(), String> {
+    let Some(obj) = config.as_object() else {
+        return Err("adapter_config must be an object".to_owned());
+    };
+    for (key, value) in obj {
+        if key.chars().any(crate::hiring::hidden) {
+            return Err("adapter_config keys must not contain control characters".to_owned());
+        }
+        if matches!(key.as_str(), "env" | "headers") {
+            if let Some(rows) = value.as_object() {
+                for (name, entry) in rows {
+                    if name.chars().any(crate::hiring::hidden) {
+                        return Err(format!(
+                            "adapter_config.{key} names must be one line with no control characters"
+                        ));
+                    }
+                    if let Some(text) = entry.as_str()
+                        && crate::hiring::has_disallowed_control_chars(text)
+                    {
+                        return Err(format!(
+                            "adapter_config.{key}.{name}: must not contain control characters other than newline and tab"
+                        ));
+                    }
+                }
+            } else {
+                check_value_strings(key, value)?;
+            }
+        } else {
+            check_value_strings(key, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_value_strings(key: &str, value: &Value) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            if text.chars().any(crate::hiring::hidden) {
+                return Err(format!(
+                    "adapter_config.{key} must be one line with no control characters"
+                ));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_value_strings(key, item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (sub, item) in map {
+                if sub.chars().any(crate::hiring::hidden) {
+                    return Err(format!(
+                        "adapter_config.{key} must be one line with no control characters"
+                    ));
+                }
+                check_value_strings(key, item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Secrets shorter than this are not redacted from run output (same rule as the runner).
 const MIN_REDACTED: usize = 8;
 const MAX_ROWS: usize = 100;
@@ -182,6 +251,16 @@ pub fn mask_agent(mut agent: Agent) -> Agent {
     agent
 }
 
+/// The approval as any client may see it: any hire's `adapter_config` has its secrets masked.
+pub fn mask_approval(mut approval: zerohead_core::Approval) -> zerohead_core::Approval {
+    if let Some(hire) = approval.hire.as_mut()
+        && let Some(config) = hire.adapter_config.as_mut()
+    {
+        *config = mask(hire.adapter, config);
+    }
+    approval
+}
+
 /// The event as any client may see it. Every event goes through here before it is sent.
 pub fn mask_event(event: Event) -> Event {
     match event {
@@ -190,6 +269,12 @@ pub fn mask_event(event: Event) -> Event {
         },
         Event::AgentUpdated { agent } => Event::AgentUpdated {
             agent: mask_agent(agent),
+        },
+        Event::ApprovalRequested { approval } => Event::ApprovalRequested {
+            approval: mask_approval(approval),
+        },
+        Event::ApprovalDecided { approval } => Event::ApprovalDecided {
+            approval: mask_approval(approval),
         },
         other => other,
     }

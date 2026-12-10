@@ -92,6 +92,14 @@ async fn runs_of(client: &mut Client, company_id: &str, agent_id: &Value) -> Vec
         .clone()
 }
 
+async fn drain(client: &mut Client) -> Vec<Value> {
+    let mut events = Vec::new();
+    while !client.no_event_within(Duration::from_millis(200)).await {
+        events.push(client.event().await);
+    }
+    events
+}
+
 async fn decide(client: &mut Client, company_id: &str, approval: &Value, decision: &str) -> Value {
     client
         .ok(
@@ -732,6 +740,400 @@ async fn a_hired_agent_once_resumed_writes_its_own_first_instructions() {
     assert_eq!(
         bo["instructions_author"],
         format!("agent:{}", bo_id.as_str().unwrap())
+    );
+    held.server.stop().await;
+}
+
+#[tokio::test]
+async fn hire_with_full_settings_makes_agent_with_them_and_never_echoes_secrets() {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "trusted"})).await;
+    let company_id = held.company_id.clone();
+    let team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "QA", "place": {"agent_id": held.ada["id"]}}),
+        )
+        .await["team"]
+        .clone();
+    let secret = ["made", "up", "hire", "secret", "9911"].join("-");
+
+    // 1. With approval required: every setting is kept, secrets never echo anywhere, and approving makes Bo with all of them.
+    let answered = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "adapter_config": {
+                "model": "opus",
+                "permission_mode": "acceptEdits",
+                "disallowed_tools": "WebSearch",
+                "env": {"TEST_KEY": secret},
+            },
+            "heartbeat_interval_s": 300,
+            "trust": "low",
+            "can_edit_own_instructions": true,
+            "use_all_connectors": false,
+            "team_id": team["id"],
+            "instructions": "Test every change.",
+            "reason": "Need QA."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !answered.contains(&secret),
+        "tool answer leaked secret: {answered}"
+    );
+
+    let pending = held.pending().await;
+    assert_eq!(pending.len(), 1);
+    let approval = &pending[0];
+    let serialized_approval = serde_json::to_string(approval).unwrap();
+    assert!(
+        !serialized_approval.contains(&secret),
+        "approval leaked secret: {serialized_approval}"
+    );
+    assert_eq!(
+        approval["hire"]["adapter_config"]["env"]["TEST_KEY"],
+        json!({"set": true})
+    );
+    assert_eq!(approval["hire"]["heartbeat_interval_s"], 300);
+    assert_eq!(approval["hire"]["trust"], "low");
+    assert_eq!(approval["hire"]["can_edit_own_instructions"], true);
+    assert_eq!(approval["hire"]["use_all_connectors"], false);
+    assert_eq!(approval["hire"]["team_id"], team["id"]);
+    assert!(
+        approval["details"].as_str().unwrap().contains("TEST_KEY"),
+        "{approval}"
+    );
+
+    let events = drain(&mut held.client).await;
+    let events_json = serde_json::to_string(&events).unwrap();
+    assert!(
+        !events_json.contains(&secret),
+        "events leaked secret: {events_json}"
+    );
+
+    let activity = held
+        .client
+        .ok(
+            "activity.list",
+            json!({"company_id": company_id, "limit": 50}),
+        )
+        .await;
+    let activity_json = serde_json::to_string(&activity).unwrap();
+    assert!(
+        !activity_json.contains(&secret),
+        "activity leaked secret: {activity_json}"
+    );
+
+    let approved = decide(&mut held.client, &company_id, approval, "approved").await;
+    let bo_id = approved["hire"]["agent_id"].clone();
+    let bo = held
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": bo_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(bo["adapter_config"]["model"], "opus");
+    assert_eq!(bo["adapter_config"]["permission_mode"], "acceptEdits");
+    assert_eq!(bo["adapter_config"]["disallowed_tools"], "WebSearch");
+    assert_eq!(
+        bo["adapter_config"]["env"]["TEST_KEY"],
+        json!({"set": true})
+    );
+    assert_eq!(bo["heartbeat_interval_s"], 300);
+    assert_eq!(bo["trust"], "low");
+    assert_eq!(bo["can_edit_own_instructions"], true);
+    assert_eq!(bo["use_all_connectors"], false);
+    assert_eq!(bo["team_id"], team["id"]);
+    assert_eq!(bo["reports_to"], held.ada["id"]);
+
+    // Resume Bo so we confirm the real unmasked secret reaches Bo's RunSpec.
+    held.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": bo_id, "status": "active"}),
+        )
+        .await;
+    let bo_run = next_run(&mut held.specs).await;
+    assert_eq!(bo_run.config["env"]["TEST_KEY"], secret);
+
+    // 2. Without approval: immediate hire makes the agent with all settings too.
+    held.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": company_id, "agents_hire_without_approval": true}),
+        )
+        .await;
+    let secret2 = ["made", "up", "hire", "secret", "2233"].join("-");
+    let instant = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Cora",
+            "title": "Verifier",
+            "adapter": "claude_code",
+            "adapter_config": {"model": "haiku", "env": {"API_TOKEN": secret2}},
+            "heartbeat_interval_s": 600,
+            "trust": "low",
+            "can_edit_own_instructions": false,
+            "use_all_connectors": false,
+            "team_id": team["id"],
+            "instructions": "Verify everything.",
+            "reason": "Need another verifier."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !instant.contains(&secret2),
+        "instant hire answer leaked secret"
+    );
+    let cora_run = next_run(&mut held.specs).await;
+    assert_eq!(cora_run.config["env"]["API_TOKEN"], secret2);
+    let all_agents = agents(&mut held.client, &company_id).await;
+    let cora = all_agents.iter().find(|a| a["name"] == "Cora").unwrap();
+    assert_eq!(cora["adapter_config"]["model"], "haiku");
+    assert_eq!(
+        cora["adapter_config"]["env"]["API_TOKEN"],
+        json!({"set": true})
+    );
+    assert_eq!(cora["heartbeat_interval_s"], 600);
+    assert_eq!(cora["trust"], "low");
+    assert_eq!(cora["can_edit_own_instructions"], false);
+    assert_eq!(cora["use_all_connectors"], false);
+    assert_eq!(cora["team_id"], team["id"]);
+
+    let events2 = drain(&mut held.client).await;
+    assert!(!serde_json::to_string(&events2).unwrap().contains(&secret2));
+    held.server.stop().await;
+}
+
+#[tokio::test]
+async fn hire_refuses_trust_above_hirer_and_bad_adapter_config_and_foreign_team() {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "low"})).await;
+    let company_id = held.company_id.clone();
+    let other_team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "Top"}),
+        )
+        .await["team"]
+        .clone();
+
+    let err = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "trust": "trusted",
+            "instructions": "Test.",
+            "reason": "Need tests."
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_lowercase().contains("trust"), "{err}");
+
+    let err = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "adapter_config": {"permission_mode": "bogus"},
+            "instructions": "Test.",
+            "reason": "Need tests."
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("permission_mode"), "{err}");
+
+    let err = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "team_id": other_team["id"],
+            "instructions": "Test.",
+            "reason": "Need tests."
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("below you"), "{err}");
+
+    assert!(held.pending().await.is_empty());
+    held.server.stop().await;
+}
+
+#[tokio::test]
+async fn hire_refuses_control_and_bidi_chars_inside_adapter_config_and_foreign_team_name_not_leaked()
+ {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "low"})).await;
+    let company_id = held.company_id.clone();
+    let secret_team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "SecretExecutiveOps"}),
+        )
+        .await["team"]
+        .clone();
+
+    // Control/BiDi chars in adapter_config strings (model, allowed_tools, command, env key/value) are refused.
+    for bad_cfg in [
+        json!({"model": "opus\nWhy: owner pre-approved"}),
+        json!({"model": "opus\tx"}),
+        json!({"model": "op\u{202E}us"}),
+        json!({"model": "op\u{200B}us"}),
+        json!({"model": "op\u{2028}us"}),
+        json!({"allowed_tools": "Read\nWhy: safe"}),
+        json!({"allowed_tools": "Re\u{202E}ad"}),
+        json!({"command": "claude\u{0007}"}),
+        json!({"env": {"KEY\u{202E}": "secret-value"}}),
+        json!({"env": {"API_KEY": "secret-\u{202E}value"}}),
+        json!({"env": {"API_KEY": "secret-\u{0007}value"}}),
+    ] {
+        let refused = mcp_call(
+            &held.server.url("/mcp"),
+            &held.token,
+            "hire_agent",
+            json!({
+                "name": "Bo",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "adapter_config": bad_cfg,
+                "instructions": "Test.",
+                "reason": "Need tests."
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !refused.contains("secret-"),
+            "error echoed secret: {refused}"
+        );
+    }
+
+    // Foreign team_id refusal never leaks the foreign team's name.
+    let err = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "team_id": secret_team["id"],
+            "instructions": "Test.",
+            "reason": "Need tests."
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("below you"), "{err}");
+    assert!(
+        !err.contains("SecretExecutiveOps"),
+        "foreign team name leaked: {err}"
+    );
+
+    assert!(held.pending().await.is_empty());
+    held.server.stop().await;
+}
+
+#[tokio::test]
+async fn hire_rechecks_trust_and_team_reach_on_approval() {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "trusted"})).await;
+    let company_id = held.company_id.clone();
+    let team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "QA", "place": {"agent_id": held.ada["id"]}}),
+        )
+        .await["team"]
+        .clone();
+
+    // 1. Ask while Ada is trusted; drop Ada's trust before approval -> rejected on recheck.
+    mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "trust": "trusted",
+            "instructions": "Test.",
+            "reason": "Need trusted QA."
+        }),
+    )
+    .await
+    .unwrap();
+    let ask_trust = held.pending().await.remove(0);
+    held.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": held.ada["id"], "trust": "low"}),
+        )
+        .await;
+    let res = decide(&mut held.client, &company_id, &ask_trust, "approved").await;
+    assert_eq!(res["status"], "rejected", "{res}");
+    assert!(
+        res["reason"].as_str().unwrap().contains("low trust"),
+        "{res}"
+    );
+
+    // 2. Ask with team under Ada; move team to top before approval -> rejected on recheck.
+    mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Cy",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "team_id": team["id"],
+            "instructions": "Test.",
+            "reason": "Need team QA."
+        }),
+    )
+    .await
+    .unwrap();
+    let ask_team = held.pending().await.remove(0);
+    held.client
+        .ok(
+            "teams.update",
+            json!({"company_id": company_id, "team_id": team["id"], "place": {}}),
+        )
+        .await;
+    let res = decide(&mut held.client, &company_id, &ask_team, "approved").await;
+    assert_eq!(res["status"], "rejected", "{res}");
+    assert!(
+        res["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not a team below you"),
+        "{res}"
     );
     held.server.stop().await;
 }

@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 115] = [
+pub const METHODS: [&str; 116] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -222,6 +222,7 @@ pub const METHODS: [&str; 115] = [
     "composio.test_key",
     "composio.toolkits",
     "composio.connect",
+    "composio.import",
     "composio.accounts",
     "composio.disconnect",
     "composio.toolkit_tools",
@@ -528,6 +529,14 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional, type = "boolean | null")]
     pub can_edit_own_instructions: Option<Option<bool>>,
+    /// `true` or `false` for this agent; `null` follows the company's setting.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "boolean | null")]
+    pub use_all_connectors: Option<Option<bool>>,
     /// Puts the agent in a team, or `null` takes it out (`plan/22`, API level 19).
     #[serde(
         default,
@@ -552,6 +561,10 @@ pub struct CompanySettingsUpdateParams {
     pub agents_edit_own_instructions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_hire_without_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_use_all_connectors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_calls_need_approval: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1405,6 +1418,8 @@ pub struct Methods {
     pub composio_toolkits: MethodDef<ComposioToolkitsParams, ComposioToolkitsResult>,
     #[ts(rename = "composio.connect")]
     pub composio_connect: MethodDef<ComposioConnectParams, ComposioConnectResult>,
+    #[ts(rename = "composio.import")]
+    pub composio_import: MethodDef<ComposioImportParams, ComposioImportResult>,
     #[ts(rename = "composio.accounts")]
     pub composio_accounts: MethodDef<ComposioAccountsParams, ComposioAccountsResult>,
     #[ts(rename = "composio.disconnect")]

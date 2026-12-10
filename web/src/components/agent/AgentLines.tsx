@@ -698,6 +698,9 @@ export interface AgentLinesProps {
   /** The computer is at `OWN_INSTRUCTIONS_API_LEVEL`: the company's setting (undefined while
    * not known). Left out, the line "Can change its own instructions" is not drawn. */
   ownInstructions?: { company: boolean | undefined } | undefined;
+  /** The computer is at `ALL_CONNECTORS_API_LEVEL`: the company's setting (undefined while
+   * not known). Left out, the line "Uses every connector" is not drawn. */
+  useAllConnectors?: { company: boolean | undefined } | undefined;
   /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
    * is drawn and Reports to is a line to change, as before. */
   teams?: Team[] | undefined;
@@ -717,6 +720,7 @@ export function AgentLines({
   writtenBy,
   budget,
   ownInstructions,
+  useAllConnectors,
   teams,
 }: AgentLinesProps) {
   const editor = useLineEditor(readOnly);
@@ -1202,6 +1206,35 @@ export function AgentLines({
                   : `Off: ${agent.name} writes its instructions only during its introduction, and never over yours.`
               }
               save={(value) => onUpdate({ can_edit_own_instructions: ownInstructionsChoice(value) })}
+            />
+          ) : null}
+          {useAllConnectors && useAllConnectors.company !== undefined ? (
+            <Line<OwnInstructionsChoice>
+              {...line}
+              id="use-all-connectors"
+              label="Uses every connector"
+              shown={ownInstructionsWords(agent.use_all_connectors, useAllConnectors.company)}
+              saved={ownInstructionsCurrent(agent.use_all_connectors)}
+              field={({ draft, set, id, busy }) => (
+                <Pick
+                  id={id}
+                  value={draft}
+                  onChange={(e) => set(e.target.value as OwnInstructionsChoice)}
+                  disabled={busy}
+                >
+                  <option value="company">
+                    {ownInstructionsWords(null, useAllConnectors.company ?? false)}
+                  </option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </Pick>
+              )}
+              hint={(draft) =>
+                (ownInstructionsChoice(draft) ?? useAllConnectors.company)
+                  ? `On: ${agent.name} can use every enabled connector without an explicit grant (explicit grants still narrow scope; per-call approvals still ask).`
+                  : `Off: ${agent.name} sees and can call only the connectors you explicitly grant it.`
+              }
+              save={(value) => onUpdate({ use_all_connectors: ownInstructionsChoice(value) })}
             />
           ) : null}
           <li className="line">

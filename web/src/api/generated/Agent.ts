@@ -55,6 +55,12 @@ independent?: boolean,
  */
 can_edit_own_instructions?: boolean, 
 /**
+ * Whether this agent may use every enabled connector without an explicit grant: `true` or
+ * `false` for this agent, left out to follow the company's setting
+ * ([`CompanySettings::agents_use_all_connectors`]).
+ */
+use_all_connectors?: boolean, 
+/**
  * The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
  * above that team, worked out by the computer. Left out when none.
  */
