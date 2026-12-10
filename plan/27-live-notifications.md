@@ -33,7 +33,7 @@ One live notification per device per company, tag `live:<company id>`.
   - what needs the owner, counted: "1 approval, 1 question waiting";
   - "+2 more" when it does not fit.
 - **Tap**: Home, or the one task when only one thing is going on.
-- **When everything is quiet**: the notification closes. Optionally, setting B in §5, it is replaced once by "All done · 4 tasks finished today" and closed on the next tap or after a while.
+- **When everything is quiet**: the notification closes. Nothing replaces it.
 
 Phones cut the body to two to four lines, so the server orders the lines by what matters: needs first, then the agents working. Each line is cut to its width.
 
@@ -45,33 +45,17 @@ The live notification never wakes, starts or retries anything (AGENTS.md "Spendi
 
 ## 5. More kinds of notification
 
-These are separate notifications, as today: each one alerts once, beside the live one. Each is a choice per device (§6):
+Kept small, so the phone does not become noisy. Beside today's pushes, only three new ones, because each is a thing the owner must act on:
 
-| Kind | Today | Proposed |
-|---|---|---|
-| Approval requested (outside call, hire, delete, agent's own) | yes | yes, with the hire's or delete's words |
-| Run failed or timed out | yes, at most one per agent per hour | yes |
-| Budget incident, usage limit, spend fault | yes | yes |
-| An agent blocked a task with a question for you | no | yes ("Ada asks: …"), opens the task |
-| A task is done or in review | no | optional, off by default; one per task |
-| A team's task waits for you to pick an agent | no | yes |
-| A Composio account expired, a trigger held at its cap | no | yes |
-| A tool is not connected, or the OpenRouter key is missing, while work waits | no | yes, once per cause |
-| A memory proposal waits for review | no | optional |
-| An agent hired or deleted without asking (the company settings) | no | optional, so the owner hears about it |
-| An update waits for a restart (notify mode) | no | yes |
+- **An agent blocked a task with a question for you** ("Ada asks: …"), which opens the task;
+- **A team's task waits for you to pick an agent**;
+- **A Composio account expired**, while an agent needs it.
 
-Most of these are the same "needs you" list Home and the favicon already use (`needs` in `web/src/lib/agentsState.ts`). The server needs that list itself to push it, so the rules move to (or are mirrored in) Rust, with one fixture-based test keeping the words in both in step. This is the same approach as the event fixtures `whatHappened.ts` already uses.
+Everything else (tasks done, proposals, hires made without asking, held triggers) stays in the live notification's count and on Home, with no alert of its own. Each new kind fires once per cause, never again for the same task or account.
 
 ## 6. Settings
 
-Settings → Notifications (`NotificationsCard.tsx`), per device, since a phone and a laptop want different things:
-
-- **Live status**: on or off. Recommended on for a phone and off for a desktop with the app open; the default is on.
-- **Alert me about**: the kinds in §5, ticked by default as the "Proposed" column says.
-- Stored with the push subscription (`push_subscriptions` gains a `prefs` column). The server filters before it sends, so a muted kind is never sent at all.
-
-A remote device through Connect gets the same choices; its pushes go through `POST /v1/push/send` encrypted as today (`plan/05` §9), so the service still sees no text.
+One switch per device in Settings → Notifications (`NotificationsCard.tsx`): **Live status**, on for a phone and off for a desktop, where the tab already shows the state. It is stored with the push subscription (`push_subscriptions` gains a column). There is no list of kinds to tick. The alerts in §5 are few enough to leave on.
 
 ## 7. Privacy
 
@@ -81,12 +65,12 @@ The live notification carries agent names, task titles and the live step, all of
 
 1. **Server summary**: the live summary in Rust (Home's sentence, the needs list and the working steps), its words tested against the app's with fixtures; the coalescing listener; the plain payload with `tag`, `silent` and `renotify: false`; closing when quiet. A fake `PushTransport` test checks that a burst of steps makes one push per 30 seconds, that a quiet company sends nothing, and that nothing is woken.
 2. **Service worker**: `push-sw.js` handles the live payload (show, replace, close), keeps the declarative path for everything else, and opens Home or the task on a tap. Test it on Android Chrome, iOS from the Home Screen, and desktop Chrome, Edge and Safari.
-3. **More kinds** (§5), each with its own rule for when it fires once and its test.
-4. **Settings** (§6): the `prefs` column (migration), the switches, and the server's filter.
+3. **The three new alerts** (§5), each firing once per cause, with a test.
+4. **The switch** (§6): its column (migration) and the server's filter.
 5. **Docs**: the site's notifications page and the privacy page.
 
-## 9. Open questions for the owner
+## 9. Defaults chosen (the owner can change them)
 
-1. Should the live notification also show on desktop, where the tab already shows the state? Recommended: on for phones, off by default on desktop.
-2. Is "All done" (§3) wanted, or should the notification just disappear when work ends? Recommended: just disappear.
-3. Should "task done or in review" be on by default? Recommended: off, since agents finish many tasks.
+1. The live notification is on for phones and off for desktops.
+2. It closes when work ends, with no "All done" message.
+3. There are no alerts for finished tasks: the live notification's count covers them.
