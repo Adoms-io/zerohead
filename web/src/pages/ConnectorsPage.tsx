@@ -24,7 +24,11 @@ import {
   OfflineState,
   PageHeader,
 } from "../components/ui";
-import { describeAccountStatus, describeMonthlyCalls } from "../lib/composio";
+import {
+  describeAccountStatus,
+  describeComposioImport,
+  describeMonthlyCalls,
+} from "../lib/composio";
 import { describeAuth } from "../lib/connectors";
 import { formatErrorMessage } from "../lib/errors";
 
@@ -81,15 +85,7 @@ export function ConnectorsPage() {
     setImportError(null);
     try {
       const res = await importComposio.mutateAsync({ company_id: activeCompanyId });
-      if (res.imported.length > 0) {
-        setImportNotice(
-          `Imported ${res.imported.length}: ${res.imported.map((c) => c.name).join(", ")}.`,
-        );
-      } else if (res.expired.length > 0) {
-        setImportNotice(`Marked ${res.expired.length} vanished or revoked account(s) expired.`);
-      } else {
-        setImportNotice("No new active accounts found in your Composio project.");
-      }
+      setImportNotice(describeComposioImport(res));
     } catch (err) {
       setImportError(formatErrorMessage(err, "Could not import accounts from Composio."));
     }

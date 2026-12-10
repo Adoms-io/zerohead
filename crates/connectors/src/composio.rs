@@ -31,6 +31,7 @@
 //!   `arguments`): `{ successful, data, error }`.
 //! - Trigger and webhook shapes live at the top of `crates/connectors/src/composio/triggers.rs`.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -222,6 +223,7 @@ impl ComposioClient {
         let redactor = Redactor::new([api_key]);
         let mut collected = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..self.limits.max_list_pages {
             let mut url = reqwest::Url::parse(&format!("{}/api/v3/toolkits", self.base_url))
                 .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
@@ -253,19 +255,19 @@ impl ComposioClient {
                     .iter()
                     .filter_map(|item| parse_toolkit(item, &redactor)),
             );
-            cursor = next_cursor_from(&body);
-            if cursor.is_none() {
-                break;
-            }
-            if page + 1 == self.limits.max_list_pages {
-                return Err(Failure::new_pub(
-                    FailureKind::TooLarge,
-                    Stage::List,
-                    format!(
-                        "Composio's toolkit list did not end within {} pages",
-                        self.limits.max_list_pages
-                    ),
-                ));
+            match advance_cursor(&body, &mut seen_cursors, page, self.limits.max_list_pages) {
+                PageStep::Done => break,
+                PageStep::Next(next) => cursor = Some(next),
+                PageStep::TooManyPages => {
+                    return Err(Failure::new_pub(
+                        FailureKind::TooLarge,
+                        Stage::List,
+                        format!(
+                            "Composio's toolkit list did not end within {} pages",
+                            self.limits.max_list_pages
+                        ),
+                    ));
+                }
             }
         }
         Ok(collected)
@@ -564,6 +566,7 @@ impl ComposioClient {
         let redactor = Redactor::new([api_key]);
         let mut collected = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..self.limits.max_list_pages {
             let mut url =
                 reqwest::Url::parse(&format!("{}/api/v3/connected_accounts", self.base_url))
@@ -590,19 +593,19 @@ impl ComposioClient {
                 .await?;
             let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             collected.extend(items.iter().filter_map(parse_account));
-            cursor = next_cursor_from(&body);
-            if cursor.is_none() {
-                break;
-            }
-            if page + 1 == self.limits.max_list_pages {
-                return Err(Failure::new_pub(
-                    FailureKind::TooLarge,
-                    Stage::List,
-                    format!(
-                        "Composio's connected account list did not end within {} pages",
-                        self.limits.max_list_pages
-                    ),
-                ));
+            match advance_cursor(&body, &mut seen_cursors, page, self.limits.max_list_pages) {
+                PageStep::Done => break,
+                PageStep::Next(next) => cursor = Some(next),
+                PageStep::TooManyPages => {
+                    return Err(Failure::new_pub(
+                        FailureKind::TooLarge,
+                        Stage::List,
+                        format!(
+                            "Composio's connected account list did not end within {} pages",
+                            self.limits.max_list_pages
+                        ),
+                    ));
+                }
             }
         }
         Ok(collected)
@@ -649,6 +652,7 @@ impl ComposioClient {
     ) -> Result<Vec<Value>, Failure> {
         let mut collected = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         for page in 0..self.limits.max_list_pages {
             let mut url = reqwest::Url::parse(&format!("{}/api/v3/tools", self.base_url))
                 .map_err(|_| Failure::protocol(Stage::List, "invalid Composio address"))?;
@@ -683,19 +687,41 @@ impl ComposioClient {
                 .await?;
             let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             collected.extend(items.iter().cloned());
-            cursor = next_cursor_from(&body);
-            if cursor.is_none() || collected.len() >= self.limits.max_tools {
-                break;
-            }
-            if page + 1 == self.limits.max_list_pages {
-                return Err(Failure::new_pub(
-                    FailureKind::TooLarge,
-                    Stage::List,
-                    format!(
-                        "Composio's tool list did not end within {} pages",
-                        self.limits.max_list_pages
-                    ),
-                ));
+            match advance_cursor(&body, &mut seen_cursors, page, self.limits.max_list_pages) {
+                PageStep::Done => break,
+                PageStep::Next(next) => {
+                    if collected.len() >= self.limits.max_tools {
+                        return Err(Failure::new_pub(
+                            FailureKind::TooLarge,
+                            Stage::List,
+                            format!(
+                                "Composio's tool list exceeded {} tools",
+                                self.limits.max_tools
+                            ),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                PageStep::TooManyPages => {
+                    if collected.len() >= self.limits.max_tools {
+                        return Err(Failure::new_pub(
+                            FailureKind::TooLarge,
+                            Stage::List,
+                            format!(
+                                "Composio's tool list exceeded {} tools",
+                                self.limits.max_tools
+                            ),
+                        ));
+                    }
+                    return Err(Failure::new_pub(
+                        FailureKind::TooLarge,
+                        Stage::List,
+                        format!(
+                            "Composio's tool list did not end within {} pages",
+                            self.limits.max_list_pages
+                        ),
+                    ));
+                }
             }
         }
         Ok(collected)
@@ -1054,11 +1080,37 @@ fn parse_toolkit(raw: &Value, redactor: &Redactor) -> Option<ComposioToolkitInfo
     })
 }
 
+enum PageStep {
+    Done,
+    Next(String),
+    TooManyPages,
+}
+
+fn advance_cursor(
+    body: &Value,
+    seen: &mut HashSet<String>,
+    page: usize,
+    max_pages: usize,
+) -> PageStep {
+    let Some(next) = next_cursor_from(body) else {
+        return PageStep::Done;
+    };
+    if !seen.insert(next.clone()) {
+        return PageStep::Done;
+    }
+    if page + 1 == max_pages {
+        return PageStep::TooManyPages;
+    }
+    PageStep::Next(next)
+}
+
 fn next_cursor_from(body: &Value) -> Option<String> {
-    body["next_cursor"]
-        .as_str()
-        .or_else(|| body["cursor"].as_str())
-        .map(str::trim)
+    let raw = if let Some(nc) = body.get("next_cursor") {
+        nc.as_str()
+    } else {
+        body.get("cursor").and_then(|c| c.as_str())
+    };
+    raw.map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_owned)
 }

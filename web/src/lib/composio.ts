@@ -1,4 +1,9 @@
-import type { ComposioAccountStatus, ComposioToolkit, ConnectorToolInfo } from "../api/types";
+import type {
+  ComposioAccountStatus,
+  ComposioImportResult,
+  ComposioToolkit,
+  ConnectorToolInfo,
+} from "../api/types";
 
 export function describeAccountStatus(status: ComposioAccountStatus): string {
   switch (status) {
@@ -52,4 +57,19 @@ export function sortToolsReadOnlyFirst(tools: readonly ConnectorToolInfo[]): Con
     if (aRead !== bRead) return bRead - aRead;
     return a.name.localeCompare(b.name);
   });
+}
+
+export function describeComposioImport(res: ComposioImportResult): string {
+  const skipped = res.skipped ?? 0;
+  const skippedNote = skipped > 0 ? ` (${skipped} skipped)` : "";
+  if (res.imported.length > 0) {
+    return `Imported ${res.imported.length}: ${res.imported.map((c) => c.name).join(", ")}${skippedNote}.`;
+  }
+  if (res.expired.length > 0) {
+    return `Marked ${res.expired.length} vanished or revoked account(s) expired${skippedNote}.`;
+  }
+  if (skipped > 0) {
+    return `No new active accounts imported (${skipped} skipped).`;
+  }
+  return "No new active accounts found in your Composio project.";
 }

@@ -10,7 +10,7 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasComposio, hasComposioDirect, hasTriggers } from "../api/serverInfo";
-import { canChangeComposioKey } from "../lib/composio";
+import { canChangeComposioKey, describeComposioImport } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
 import { Button, Card, Field, InlineAlert, Input } from "./ui";
@@ -115,15 +115,7 @@ export function ComposioCard() {
       const res = await importComposio.mutateAsync(
         activeCompanyId ? { company_id: activeCompanyId } : {},
       );
-      if (res.imported.length > 0) {
-        setNotice(
-          `Imported ${res.imported.length}: ${res.imported.map((c) => c.name).join(", ")}.`,
-        );
-      } else if (res.expired.length > 0) {
-        setNotice(`Marked ${res.expired.length} vanished or revoked account(s) expired.`);
-      } else {
-        setNotice("No new active accounts found in your Composio project.");
-      }
+      setNotice(describeComposioImport(res));
     } catch (err) {
       setProblem(formatErrorMessage(err, "Could not import accounts from Composio."));
     } finally {

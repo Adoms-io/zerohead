@@ -16,7 +16,9 @@ use zerohead_connectors::{
     presets,
 };
 
-use composio_standin::{ComposioStandin, ExecuteMode, FakeAccount, FakeTool, FakeToolkit};
+use composio_standin::{
+    ComposioStandin, CursorTrick, ExecuteMode, FakeAccount, FakeTool, FakeToolkit,
+};
 
 fn made_up_key() -> String {
     ["made", "up", "composio", "project", "key", "98765"].join("-")
@@ -976,4 +978,176 @@ async fn outside_calls_need_approval_false_runs_approval_tool_immediately() {
         .await;
     assert_eq!(report.record.status, CallStatus::Ok, "{report:?}");
     assert_eq!(standin.executions().len(), 1);
+}
+
+#[tokio::test]
+async fn pagination_stops_on_null_next_cursor_and_repeated_cursor_and_reports_limits() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    standin.set_page_size(2);
+    for i in 0..5 {
+        standin.add_account(FakeAccount {
+            id: format!("ca_pg_{i}"),
+            user_id: format!("user_{i}"),
+            toolkit_slug: "gmail".into(),
+            auth_config_id: "ac_project".into(),
+            auth_scheme: "OAUTH2".into(),
+            status: "ACTIVE".into(),
+            api_key: None,
+            label: None,
+        });
+    }
+    let four_tools: Vec<FakeTool> = (0..4)
+        .map(|i| FakeTool {
+            slug: format!("FOUR_TOOL_{i}"),
+            name: format!("Four tool {i}"),
+            description: "Tool".into(),
+            input_parameters: json!({"type": "object", "properties": {}}),
+            read_only: true,
+        })
+        .collect();
+    let five_tools: Vec<FakeTool> = (0..5)
+        .map(|i| FakeTool {
+            slug: format!("FIVE_TOOL_{i}"),
+            name: format!("Five tool {i}"),
+            description: "Tool".into(),
+            input_parameters: json!({"type": "object", "properties": {}}),
+            read_only: true,
+        })
+        .collect();
+    standin.add_toolkit(FakeToolkit {
+        slug: "fourapp".into(),
+        name: "Four App".into(),
+        description: "Exact cap".into(),
+        auth_schemes: vec!["OAUTH2".into()],
+        managed_auth_schemes: vec!["OAUTH2".into()],
+        versions: vec!["v1".into()],
+        tools_by_version: [("v1".into(), four_tools)].into_iter().collect(),
+    });
+    standin.add_toolkit(FakeToolkit {
+        slug: "fiveapp".into(),
+        name: "Five App".into(),
+        description: "Over cap across pages".into(),
+        auth_schemes: vec!["OAUTH2".into()],
+        managed_auth_schemes: vec!["OAUTH2".into()],
+        versions: vec!["v1".into()],
+        tools_by_version: [("v1".into(), five_tools)].into_iter().collect(),
+    });
+
+    let limits = Limits {
+        max_tools: 4,
+        max_list_pages: 10,
+        ..Limits::default()
+    };
+    let client = ComposioClient::for_test(standin.url.clone(), limits.clone()).unwrap();
+    let gateway = Gateway::with_composio_base_url(limits, standin.url.clone()).unwrap();
+    let secret = Secret::new(&key);
+    let cancel = CancellationToken::new();
+
+    // 1. Explicit `"next_cursor": null` alongside `"cursor"` ends all three loops cleanly.
+    standin.set_cursor_trick(Some(CursorTrick::EchoCursorWithNullNext));
+    standin.clear_requests_count();
+    let tks = client.list_toolkits(&secret, None, &cancel).await.unwrap();
+    assert!(tks.len() >= 6, "expected toolkits, got {}", tks.len());
+    let tk_reqs = standin.requests_count();
+    assert!(
+        tk_reqs < 10,
+        "expected < 10 toolkit requests, got {tk_reqs}"
+    );
+
+    standin.clear_requests_count();
+    let accts = client
+        .list_all_connected_accounts(&secret, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(accts.len(), 5);
+    assert_eq!(standin.requests_count(), 3);
+
+    let four_conn = composio_connector(
+        "con_four",
+        "fourapp",
+        "Four App",
+        "fourapp",
+        "v1",
+        Some("ca_pg_0"),
+        ApprovalRule::Never,
+        &key,
+    );
+    standin.clear_requests_count();
+    let catalog = gateway.inspect(&four_conn, &cancel).await.unwrap();
+    assert_eq!(catalog.tools.len(), 4);
+    assert_eq!(catalog.skipped_total, 0);
+    assert_eq!(standin.requests_count(), 2);
+
+    // 2. A repeated cursor stops all three paging loops after 2 requests.
+    standin.set_cursor_trick(Some(CursorTrick::StuckCursor("stuck_cur".into())));
+    standin.clear_requests_count();
+    let stuck_tks = client.list_toolkits(&secret, None, &cancel).await.unwrap();
+    assert_eq!(stuck_tks.len(), 4);
+    assert_eq!(standin.requests_count(), 2);
+
+    standin.clear_requests_count();
+    let stuck_accts = client
+        .list_all_connected_accounts(&secret, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(stuck_accts.len(), 4);
+    assert_eq!(standin.requests_count(), 2);
+
+    standin.clear_requests_count();
+    let stuck_catalog = gateway.inspect(&four_conn, &cancel).await.unwrap();
+    assert_eq!(stuck_catalog.tools.len(), 2);
+    assert_eq!(stuck_catalog.skipped_total, 2);
+    assert_eq!(standin.requests_count(), 2);
+
+    // 3. Reaching `max_tools` across pages while more pages remain returns TooLarge (no silent cut).
+    standin.set_cursor_trick(None);
+    let five_conn = composio_connector(
+        "con_five",
+        "fiveapp",
+        "Five App",
+        "fiveapp",
+        "v1",
+        Some("ca_pg_0"),
+        ApprovalRule::Never,
+        &key,
+    );
+    let err = gateway.inspect(&five_conn, &cancel).await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::TooLarge);
+
+    // 4. Exceeding `max_list_pages` returns TooLarge for toolkits, accounts, and tools.
+    let two_page_limits = Limits {
+        max_tools: 100,
+        max_list_pages: 2,
+        ..Limits::default()
+    };
+    let tight_client =
+        ComposioClient::for_test(standin.url.clone(), two_page_limits.clone()).unwrap();
+    let tight_gateway =
+        Gateway::with_composio_base_url(two_page_limits, standin.url.clone()).unwrap();
+
+    assert_eq!(
+        tight_client
+            .list_toolkits(&secret, None, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::TooLarge
+    );
+    assert_eq!(
+        tight_client
+            .list_all_connected_accounts(&secret, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::TooLarge
+    );
+    assert_eq!(
+        tight_gateway
+            .inspect(&five_conn, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::TooLarge
+    );
 }

@@ -174,6 +174,10 @@ pub struct ComposioImportResult {
     pub imported: Vec<Connector>,
     /// Existing connectors whose Composio account vanished or was revoked and was marked `expired`.
     pub expired: Vec<ConnectorId>,
+    /// Active remote accounts skipped during import (for example missing a `user_id` or
+    /// conflicting with an existing connector).
+    #[serde(default)]
+    pub skipped: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -273,5 +277,12 @@ mod tests {
             api_key: Credential::new(secret.clone()),
         };
         assert!(!format!("{params:?}").contains(&secret));
+    }
+
+    #[test]
+    fn composio_import_result_defaults_skipped_to_zero() {
+        let decoded: ComposioImportResult =
+            serde_json::from_value(serde_json::json!({"imported": [], "expired": []})).unwrap();
+        assert_eq!(decoded.skipped, 0);
     }
 }

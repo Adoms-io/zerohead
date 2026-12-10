@@ -30,6 +30,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
@@ -123,6 +124,15 @@ pub enum Fault {
     UnreadableJson,
 }
 
+/// Pagination fault injection for testing cursor termination in `ComposioClient`.
+#[derive(Debug, Clone)]
+pub enum CursorTrick {
+    /// Returns `"next_cursor": null` alongside `"cursor": "<current>"` on the final page.
+    EchoCursorWithNullNext,
+    /// Always returns this same `next_cursor` on every page.
+    StuckCursor(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct FakeTriggerInstance {
     pub id: String,
@@ -150,8 +160,12 @@ struct Shared {
     executions: Vec<RecordedExecution>,
     execute_mode: ExecuteMode,
     toolkits_fault: Option<Fault>,
+    accounts_list_fault: Option<Fault>,
     account_get_fault: Option<Fault>,
     delete_account_fault: Option<Fault>,
+    cursor_trick: Option<CursorTrick>,
+    duplicate_accounts_across_pages: bool,
+    toolkit_get_pause: Option<(String, Arc<Notify>, Arc<Notify>)>,
     /// Refuse the next webhook subscription with a 404 that quotes the address it was given.
     refuse_subscription: bool,
     account_get_count: usize,
@@ -177,8 +191,12 @@ impl Shared {
             executions: Vec::new(),
             execute_mode: ExecuteMode::Normal,
             toolkits_fault: None,
+            accounts_list_fault: None,
             account_get_fault: None,
             delete_account_fault: None,
+            cursor_trick: None,
+            duplicate_accounts_across_pages: false,
+            toolkit_get_pause: None,
             refuse_subscription: false,
             account_get_count: 0,
             next_id: 1,
@@ -281,6 +299,27 @@ impl ComposioStandin {
         self.shared.lock().unwrap().toolkits_fault = fault;
     }
 
+    pub fn set_accounts_list_fault(&self, fault: Option<Fault>) {
+        self.shared.lock().unwrap().accounts_list_fault = fault;
+    }
+
+    pub fn set_cursor_trick(&self, trick: Option<CursorTrick>) {
+        self.shared.lock().unwrap().cursor_trick = trick;
+    }
+
+    pub fn set_duplicate_accounts_across_pages(&self, on: bool) {
+        self.shared.lock().unwrap().duplicate_accounts_across_pages = on;
+    }
+
+    /// One-shot pause when `GET /api/v3/toolkits/{slug}` runs; returns `(entered, release)`.
+    pub fn pause_next_get_toolkit(&self, slug: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        self.shared.lock().unwrap().toolkit_get_pause =
+            Some((slug.to_ascii_lowercase(), entered.clone(), release.clone()));
+        (entered, release)
+    }
+
     pub fn set_account_get_fault(&self, fault: Option<Fault>) {
         self.shared.lock().unwrap().account_get_fault = fault;
     }
@@ -349,6 +388,10 @@ impl ComposioStandin {
 
     pub fn requests_count(&self) -> usize {
         self.shared.lock().unwrap().requests_count
+    }
+
+    pub fn clear_requests_count(&self) {
+        self.shared.lock().unwrap().requests_count = 0;
     }
 
     pub fn trigger_instances(&self) -> Vec<FakeTriggerInstance> {
@@ -536,11 +579,13 @@ async fn list_toolkits(
         Vec::new()
     };
     let next_cursor = (end < total).then(|| end.to_string());
-    (
-        StatusCode::OK,
-        Json(json!({ "items": items, "next_cursor": next_cursor })),
-    )
-        .into_response()
+    let body = page_json(
+        items,
+        next_cursor,
+        params.get("cursor").map(String::as_str),
+        guard.cursor_trick.as_ref(),
+    );
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn get_toolkit(
@@ -548,11 +593,27 @@ async fn get_toolkit(
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
-    let mut guard = shared.lock().unwrap();
-    if let Err(err) = check_auth(&headers, &mut guard) {
-        return err.into_response();
-    }
     let key = slug.to_ascii_lowercase();
+    let pause = {
+        let mut guard = shared.lock().unwrap();
+        if let Err(err) = check_auth(&headers, &mut guard) {
+            return err.into_response();
+        }
+        if guard
+            .toolkit_get_pause
+            .as_ref()
+            .is_some_and(|(target, _, _)| target == &key)
+        {
+            guard.toolkit_get_pause.take().map(|(_, e, r)| (e, r))
+        } else {
+            None
+        }
+    };
+    if let Some((entered, release)) = pause {
+        entered.notify_one();
+        release.notified().await;
+    }
+    let guard = shared.lock().unwrap();
     match guard.toolkits.get(&key) {
         Some(tk) => (StatusCode::OK, Json(toolkit_json(tk))).into_response(),
         None => (
@@ -771,10 +832,24 @@ async fn list_connected_accounts(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let mut guard = shared.lock().unwrap();
-    if let Err(err) = check_auth(&headers, &mut guard) {
-        return err.into_response();
+    let fault = {
+        let mut guard = shared.lock().unwrap();
+        if let Err(err) = check_auth(&headers, &mut guard) {
+            return err.into_response();
+        }
+        guard
+            .accounts_list_fault
+            .clone()
+            .map(|f| (f, guard.api_key.clone()))
+    };
+    if let Some((fault, api_key)) = fault {
+        if let Fault::DelayMs(ms) = fault {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        } else {
+            return fault_response(fault, &api_key);
+        }
     }
+    let guard = shared.lock().unwrap();
     let user_filter = params.get("user_ids").cloned();
     let toolkit_filter = params.get("toolkit_slugs").map(|s| s.to_ascii_lowercase());
     let status_filter = params.get("statuses").map(|s| s.to_ascii_uppercase());
@@ -806,7 +881,7 @@ async fn list_connected_accounts(
     all_accounts.sort_by(|a, b| a.id.cmp(&b.id));
     let total = all_accounts.len();
     let end = (cursor + page_size).min(total);
-    let items: Vec<Value> = if cursor < total {
+    let mut items: Vec<Value> = if cursor < total {
         all_accounts[cursor..end]
             .iter()
             .copied()
@@ -815,12 +890,17 @@ async fn list_connected_accounts(
     } else {
         Vec::new()
     };
+    if guard.duplicate_accounts_across_pages && cursor > 0 && !all_accounts.is_empty() {
+        items.insert(0, account_json(all_accounts[0]));
+    }
     let next_cursor = (end < total).then(|| end.to_string());
-    (
-        StatusCode::OK,
-        Json(json!({ "items": items, "next_cursor": next_cursor })),
-    )
-        .into_response()
+    let body = page_json(
+        items,
+        next_cursor,
+        params.get("cursor").map(String::as_str),
+        guard.cursor_trick.as_ref(),
+    );
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn get_connected_account(
@@ -1003,11 +1083,33 @@ async fn list_tools(
         })
         .collect();
 
-    (
-        StatusCode::OK,
-        Json(json!({ "items": items, "next_cursor": next_cursor })),
-    )
-        .into_response()
+    let body = page_json(
+        items,
+        next_cursor,
+        params.get("cursor").map(String::as_str),
+        guard.cursor_trick.as_ref(),
+    );
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn page_json(
+    items: Vec<Value>,
+    next_cursor: Option<String>,
+    req_cursor: Option<&str>,
+    trick: Option<&CursorTrick>,
+) -> Value {
+    match trick {
+        Some(CursorTrick::EchoCursorWithNullNext) if next_cursor.is_none() => json!({
+            "items": items,
+            "next_cursor": null,
+            "cursor": req_cursor.unwrap_or("echo_cur"),
+        }),
+        Some(CursorTrick::StuckCursor(stuck)) => json!({
+            "items": items,
+            "next_cursor": stuck,
+        }),
+        _ => json!({ "items": items, "next_cursor": next_cursor }),
+    }
 }
 
 async fn execute_tool(

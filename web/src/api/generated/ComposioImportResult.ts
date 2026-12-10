@@ -10,4 +10,9 @@ imported: Array<Connector>,
 /**
  * Existing connectors whose Composio account vanished or was revoked and was marked `expired`.
  */
-expired: Array<ConnectorId>, };
+expired: Array<ConnectorId>, 
+/**
+ * Active remote accounts skipped during import (for example missing a `user_id` or
+ * conflicting with an existing connector).
+ */
+skipped: number, };

@@ -150,17 +150,6 @@ impl CompanyDb {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let taken: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM connectors WHERE slug = ?1)",
-            [&new.slug],
-            |row| row.get(0),
-        )?;
-        if taken {
-            return Err(StoreError::Conflict(format!(
-                "another connector already uses the short name `{}`",
-                new.slug
-            )));
-        }
         if let Some(account_id) = new.account_id.as_deref() {
             let account_taken: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_account_id = ?1)",
@@ -172,6 +161,17 @@ impl CompanyDb {
                     "this company already has a connector for Composio account `{account_id}`",
                 )));
             }
+        }
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connectors WHERE slug = ?1)",
+            [&new.slug],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict(format!(
+                "another connector already uses the short name `{}`",
+                new.slug
+            )));
         }
         tx.execute(
             "INSERT INTO connectors (
@@ -216,6 +216,19 @@ impl CompanyDb {
                 stored_from_row,
             )
             .optional()
+            .map_err(Into::into)
+    }
+
+    /// True if this company already stores a Composio connector for `account_id`.
+    pub fn has_composio_account(&self, account_id: &str) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_account_id = ?1
+                 )",
+                [account_id],
+                |row| row.get(0),
+            )
             .map_err(Into::into)
     }
 

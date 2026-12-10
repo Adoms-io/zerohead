@@ -121,14 +121,24 @@ impl ConnectorRuntime {
             let api_key = crate::composio::open_api_key(store, self)
                 .map_err(|e| e.message)?
                 .ok_or_else(|| "no Composio API key is set".to_owned())?;
+            let user_id = match comp
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(u) => u.to_owned(),
+                None if comp.imported => {
+                    return Err(
+                        "imported Composio connector is missing its account user_id".to_owned()
+                    );
+                }
+                None => crate::composio::user_id_for_company(company_id),
+            };
             let target = zc::ComposioTarget {
                 toolkit: comp.toolkit.clone(),
                 version: comp.version.clone(),
-                user_id: comp
-                    .user_id
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| crate::composio::user_id_for_company(company_id)),
+                user_id,
                 connected_account_id: comp.account_id.clone(),
             };
             return zc::Connector::new_composio(crate_config(connector), target, api_key)

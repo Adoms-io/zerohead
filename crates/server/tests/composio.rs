@@ -14,9 +14,11 @@ use composio_standin::{ComposioStandin, ExecuteMode, FakeAccount, FakeTool, Fake
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zerohead_connectors::Limits;
+use zerohead_core::{CompanyId, ComposioAccountStatus, ConnectorApproval, ConnectorId};
 use zerohead_engine::EngineConfig;
 use zerohead_runner::RunSpec;
 use zerohead_server::{Config, PushMessage, PushTransport, Server};
+use zerohead_store::NewComposioConnector;
 
 struct NoPush;
 
@@ -1563,4 +1565,356 @@ async fn import_from_composio_adds_project_accounts_is_idempotent_executes_and_m
         )
         .await;
     assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn import_dedupes_accounts_skips_missing_user_id_races_safely_and_validates_reconnect_toolkit()
+ {
+    let mut rig = Rig::new().await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    // Duplicate across pages (`set_duplicate_accounts_across_pages`) + missing user_id + valid slack.
+    rig.standin.set_page_size(1);
+    rig.standin.set_duplicate_accounts_across_pages(true);
+    rig.standin.add_account(FakeAccount {
+        id: "ca_slack_only".into(),
+        user_id: "owner-slack".into(),
+        toolkit_slug: "slack".into(),
+        auth_config_id: "ac_slack".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_no_user".into(),
+        user_id: "   ".into(),
+        toolkit_slug: "slack".into(),
+        auth_config_id: "ac_slack".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+
+    let first = rig
+        .client
+        .ok("composio.import", json!({"company_id": rig.company_id}))
+        .await;
+    // Empty `user_id` is skipped and reported in `skipped`; duplicate `ca_slack_only` is deduped,
+    // so the single Slack account keeps the clean name "Slack" rather than "Slack (...)".
+    assert_eq!(first["skipped"], 1, "{first}");
+    let imported = first["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 1, "{first}");
+    assert_eq!(imported[0]["composio"]["account_id"], "ca_slack_only");
+    assert_eq!(imported[0]["name"], "Slack");
+    let slack_id = imported[0]["id"].as_str().unwrap().to_owned();
+
+    let created_ev = rig.client.event_named("connector.created").await;
+    assert_eq!(created_ev["data"]["connector"]["id"], slack_id.as_str());
+    assert!(rig.client.no_event_within(Duration::from_millis(80)).await);
+
+    // Reconnecting by `connector_id` refuses when `toolkit` differs from the stored connector's.
+    let mismatch = rig
+        .client
+        .call(
+            "composio.connect",
+            json!({
+                "company_id": rig.company_id,
+                "toolkit": "gmail",
+                "connector_id": slack_id,
+            }),
+        )
+        .await
+        .expect_err("mismatched toolkit on reconnect must be refused");
+    assert_eq!(zerohead_core::enum_str(&mismatch.code), "invalid");
+
+    // An imported connector stored without a user_id never falls back to `zh-<company_id>`.
+    let bad_id = ConnectorId::new();
+    {
+        let db = rig
+            .server
+            .server
+            .store()
+            .company(&CompanyId::from(rig.company_id.clone()))
+            .unwrap();
+        db.create_composio_connector(NewComposioConnector {
+            id: bad_id.clone(),
+            slug: "badimp".into(),
+            name: "Bad Imported".into(),
+            toolkit: "gmail".into(),
+            version: "20260101_00".into(),
+            account_id: Some("ca_bad_no_uid".into()),
+            account_status: ComposioAccountStatus::Active,
+            auth_config_id: None,
+            user_id: None,
+            imported: true,
+            approval: ConnectorApproval::Never,
+        })
+        .unwrap();
+    }
+    let ada = rig.create_agent("Ada").await;
+    rig.client
+        .ok(
+            "connectors.grant",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": bad_id.as_str(),
+                "agent_id": ada,
+                "scope": {"type": "connector"},
+            }),
+        )
+        .await;
+    let spec = rig.start_run(&ada).await;
+    let call_bad = rig
+        .call_tool(&spec, "x_badimp_GMAIL_SEND_EMAIL", json!({"to": "a@b.com"}))
+        .await;
+    assert_eq!(call_bad["result"]["isError"], true, "{call_bad}");
+    assert!(rig.standin.executions().is_empty());
+    rig.end_run(&spec).await;
+
+    // Concurrent race with `composio.connect`: `composio.connect` on serpapi allocates `ca_1`
+    // while `composio.import` is paused inside `get_toolkit("gmail")`.
+    rig.standin.set_duplicate_accounts_across_pages(false);
+    rig.standin.set_page_size(50);
+    rig.standin.add_account(FakeAccount {
+        id: "ca_2".into(),
+        user_id: "owner-serp".into(),
+        toolkit_slug: "serpapi".into(),
+        auth_config_id: "ac_serp".into(),
+        auth_scheme: "API_KEY".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_gmail_after_race".into(),
+        user_id: "owner-gmail".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+
+    let (entered, release) = rig.standin.pause_next_get_toolkit("gmail");
+    let mut importer = rig.server.client().await;
+    let cid = rig.company_id.clone();
+    let import_task = tokio::spawn(async move {
+        importer
+            .ok("composio.import", json!({"company_id": cid}))
+            .await
+    });
+
+    entered.notified().await;
+    let connected = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({
+                "company_id": rig.company_id,
+                "toolkit": "serpapi",
+                "api_key": made_up_serp_key(),
+            }),
+        )
+        .await;
+    assert_eq!(connected["connected_account_id"], "ca_2");
+    release.notify_one();
+
+    let raced = import_task.await.unwrap();
+    // `ca_2` conflicted and was skipped + counted; `ca_gmail_after_race` succeeded cleanly and
+    // emitted its `connector.created` event (together with `ca_no_user`, total skipped = 2).
+    assert_eq!(raced["skipped"], 2, "{raced}");
+    let raced_imported = raced["imported"].as_array().unwrap();
+    assert_eq!(raced_imported.len(), 1, "{raced}");
+    assert_eq!(
+        raced_imported[0]["composio"]["account_id"],
+        "ca_gmail_after_race"
+    );
+    let gmail_id = raced_imported[0]["id"].as_str().unwrap().to_owned();
+
+    // Both `ca_1` (from composio.connect) and `ca_gmail_after_race` (from import) emitted events.
+    let mut seen_created = Vec::new();
+    for _ in 0..2 {
+        let ev = rig.client.event_named("connector.created").await;
+        seen_created.push(ev["data"]["connector"]["id"].as_str().unwrap().to_owned());
+    }
+    assert!(seen_created.contains(&gmail_id), "{seen_created:?}");
+}
+
+#[tokio::test]
+async fn import_isolates_companies_and_transient_errors_do_not_expire_active_accounts() {
+    let mut rig = Rig::with_options(
+        Limits {
+            connect_timeout: Duration::from_secs(5),
+            list_timeout: Duration::from_millis(120),
+            call_timeout: Duration::from_secs(5),
+            ..Limits::default()
+        },
+        Duration::from_millis(40),
+        None,
+    )
+    .await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    let company_b = rig
+        .client
+        .ok("companies.create", json!({"name": "Beta"}))
+        .await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Company A connects SerpApi (`user_id: zh-<company_a>`), plus accounts for Company B and an
+    // external owner user.
+    let serp = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({
+                "company_id": rig.company_id,
+                "toolkit": "serpapi",
+                "api_key": made_up_serp_key(),
+            }),
+        )
+        .await;
+    let ca_a = serp["connected_account_id"].as_str().unwrap().to_owned();
+    rig.standin.add_account(FakeAccount {
+        id: "ca_b_zh".into(),
+        user_id: format!("zh-{company_b}"),
+        toolkit_slug: "slack".into(),
+        auth_config_id: "ac_slack".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    rig.standin.add_account(FakeAccount {
+        id: "ca_ext".into(),
+        user_id: "owner-personal".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+
+    // Importing Company A only takes `ca_ext` (skips `zh-<company_b>`).
+    let imp_a = rig
+        .client
+        .ok("composio.import", json!({"company_id": rig.company_id}))
+        .await;
+    let a_accts: Vec<&str> = imp_a["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["composio"]["account_id"].as_str())
+        .collect();
+    assert_eq!(a_accts, vec!["ca_ext"]);
+    assert_eq!(imp_a["skipped"], 0);
+
+    // Importing Company B takes `ca_b_zh` and `ca_ext`, never Company A's `zh-<company_a>`.
+    let imp_b = rig
+        .client
+        .ok("composio.import", json!({"company_id": company_b}))
+        .await;
+    let b_accts: Vec<&str> = imp_b["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["composio"]["account_id"].as_str())
+        .collect();
+    assert!(b_accts.contains(&"ca_b_zh"), "{b_accts:?}");
+    assert!(b_accts.contains(&"ca_ext"), "{b_accts:?}");
+    assert!(!b_accts.contains(&ca_a.as_str()), "{b_accts:?}");
+
+    // Transient errors (429, 500, timeout) fail import cleanly and keep active connectors active.
+    for fault in [
+        Fault::RateLimited,
+        Fault::ServerError(500),
+        Fault::DelayMs(300),
+    ] {
+        rig.standin.set_accounts_list_fault(Some(fault));
+        let err = rig
+            .client
+            .call("composio.import", json!({"company_id": rig.company_id}))
+            .await
+            .expect_err("transient fault must fail composio.import");
+        assert_eq!(zerohead_core::enum_str(&err.code), "invalid");
+        let list = rig
+            .client
+            .ok("connectors.list", json!({"company_id": rig.company_id}))
+            .await;
+        for conn in list["connectors"].as_array().unwrap() {
+            assert_eq!(conn["composio"]["account_status"], "active", "{conn}");
+        }
+    }
+    rig.standin.set_accounts_list_fault(None);
+}
+
+#[tokio::test]
+async fn server_shutdown_joins_in_flight_composio_account_sync() {
+    let api_key = made_up_key();
+    let standin = ComposioStandin::start(&api_key).await;
+    standin.add_account(FakeAccount {
+        id: "ca_startup".into(),
+        user_id: "owner-1".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+
+    // First boot: save a Composio key and create a company, then shut down.
+    {
+        let mut cfg = config(&dir);
+        let _specs = HoldingAdapter::install(&mut cfg);
+        let server = Server::start_with_composio_for_test(
+            cfg,
+            Limits::default(),
+            standin.url.clone(),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        let ts = TestServer {
+            server,
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let mut client = ts.client().await;
+        client.ok("companies.create", json!({"name": "Sync"})).await;
+        client
+            .ok("composio.set_key", json!({"api_key": api_key}))
+            .await;
+        ts.stop().await;
+    }
+
+    // Second boot: pause `GET /api/v3/toolkits/gmail` during startup `sync_accounts`, then call
+    // `Server::shutdown` without releasing the pause — shutdown cancels and joins it promptly.
+    let (entered, _release) = standin.pause_next_get_toolkit("gmail");
+    let mut cfg = config(&dir);
+    let _specs = HoldingAdapter::install(&mut cfg);
+    let server = Server::start_with_composio_for_test(
+        cfg,
+        Limits::default(),
+        standin.url.clone(),
+        Duration::from_millis(40),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(PATIENCE, entered.notified())
+        .await
+        .expect("startup sync_accounts never reached get_toolkit");
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("server.shutdown did not cancel and join composio::sync_accounts");
 }

@@ -82,7 +82,7 @@ describe("Composio direct and outside calls approval (Build 119)", () => {
         "composio.accounts": () => ({ accounts: [], calls_this_month: 0 }),
         "composio.import": () => {
           connectors = [IMPORTED_GMAIL];
-          return { imported: [IMPORTED_GMAIL], expired: [] };
+          return { imported: [IMPORTED_GMAIL], expired: [], skipped: 0 };
         },
         "companies.settings": () => ({
           settings: {
@@ -194,9 +194,11 @@ describe("Composio direct and outside calls approval (Build 119)", () => {
         }),
       },
     });
+    expect(await screen.findByRole("button", { name: "Test key" })).toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: "Ask me before outside tool calls" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Import from Composio" })).toBeNull();
 
+    cleanup();
     await renderInShell({
       entry: "/connectors",
       routes: ROUTES,
@@ -212,6 +214,39 @@ describe("Composio direct and outside calls approval (Build 119)", () => {
         "composio.accounts": () => ({ accounts: [], calls_this_month: 0 }),
       },
     });
+    expect(await screen.findByText("No connectors yet")).toBeInTheDocument();
+    expect(await screen.findByTestId("composio-monthly-calls")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Import from Composio" })).toBeNull();
+  });
+
+  it("mentions skipped accounts in the import notice", async () => {
+    await renderInShell({
+      entry: "/connectors",
+      routes: ROUTES,
+      serverApiLevel: LEVEL,
+      handlers: {
+        "connectors.list": () => ({ connectors: [] }),
+        "connectors.grants": () => ({ grants: [] }),
+        "connectors.presets": () => ({ presets: [] }),
+        "composio.status": () => ({
+          key: { set: true, last_checked_at: null, error: null },
+          triggers: { linked: false, on: false },
+        }),
+        "composio.accounts": () => ({ accounts: [], calls_this_month: 0 }),
+        "composio.import": () => ({ imported: [], expired: [], skipped: 2 }),
+        "companies.settings": () => ({
+          settings: {
+            agents_edit_own_instructions: false,
+            agents_hire_without_approval: false,
+            agents_use_all_connectors: true,
+            outside_calls_need_approval: true,
+          },
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    const btn = await screen.findByRole("button", { name: "Import from Composio" });
+    await user.click(btn);
+    expect(await screen.findByText("No new active accounts imported (2 skipped).")).toBeInTheDocument();
   });
 });
