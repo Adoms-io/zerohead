@@ -409,6 +409,7 @@ out="$(ZEROHEAD_PORT="$port" ZEROHEAD_HOME="$data" ZEROHEAD_DOWNLOAD_URL="$(url 
 rc=$?
 echo "$out" | sed 's/^/  | /'
 check "install: succeeds" [ "$rc" -eq 0 ]
+check "install: a piped run does not ask about Composio" bash -c '! grep -q "Also install Composio" <<<"$1"' _ "$out"
 check "install: the program is in ~/.local/bin" [ -x "$bin" ]
 check "install: the program runs" [ "$("$bin" --version)" = "zerohead $version" ]
 check "install: says how to add ~/.local/bin to PATH" has "is not on your PATH" "$out"

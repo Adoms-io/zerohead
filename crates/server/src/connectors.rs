@@ -118,6 +118,16 @@ impl ConnectorRuntime {
                 .composio
                 .as_ref()
                 .ok_or_else(|| "missing Composio toolkit details".to_owned())?;
+            if comp.user_id.as_deref() == Some(zc::CLI_USER_ID) {
+                let target = zc::ComposioTarget {
+                    toolkit: comp.toolkit.clone(),
+                    version: comp.version.clone(),
+                    user_id: zc::CLI_USER_ID.to_owned(),
+                    connected_account_id: comp.account_id.clone(),
+                };
+                return zc::Connector::new_composio_cli(crate_config(connector), target)
+                    .map_err(|error| error.to_string());
+            }
             let api_key = crate::composio::open_api_key(store, self)
                 .map_err(|e| e.message)?
                 .ok_or_else(|| "no Composio API key is set".to_owned())?;
@@ -671,55 +681,66 @@ pub(crate) fn delete(state: &AppState, p: ConnectorsDeleteParams) -> Outcome<Emp
             .as_ref()
             .and_then(|c| c.account_id.clone())
         {
-            match crate::composio::open_api_key(&state.store, &state.connectors) {
-                Ok(Some(api_key)) => {
-                    let client = state.connectors.gateway.composio_client();
-                    let cancel = state.shutdown.child_token();
-                    let store = state.store.clone();
-                    let company_id = p.company_id.clone();
-                    let connector_id = p.connector_id.clone();
-                    let slug = connector.slug.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = client
-                            .delete_connected_account(&api_key, &account_id, &cancel)
-                            .await
-                        {
-                            tracing::warn!(
-                                connector = %connector_id,
-                                kind = %enum_str(&err.kind),
-                                detail = %err.detail,
-                                "could not delete connected account at Composio when removing connector"
-                            );
-                            let detail = err.detail;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(db) = store.company(&company_id) {
-                                    let _ = db.add_activity(
-                                        &Actor::System,
-                                        "composio.remote_delete_failed",
-                                        "connector",
-                                        connector_id.as_str(),
-                                        json!({"slug": slug, "error": detail}),
-                                    );
-                                }
-                            })
-                            .await;
-                        }
-                    });
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        connector = %p.connector_id,
-                        "no Composio API key set; skipped deleting connected account at Composio when removing connector"
-                    );
-                    remote_delete_skipped = Some("no Composio API key is set");
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        connector = %p.connector_id,
-                        detail = %err.message,
-                        "could not open Composio API key; skipped deleting connected account at Composio when removing connector"
-                    );
-                    remote_delete_skipped = Some("Composio API key could not be opened");
+            if crate::composio_cli::is_cli_connector(&connector) {
+                let program = crate::composio_cli::program_of(state);
+                let cancel = state.shutdown.child_token();
+                tokio::spawn(async move {
+                    if let Some(program) = program {
+                        let cli = zc::ComposioCli::new(program);
+                        let _ = cli.delete_account(&account_id, &cancel).await;
+                    }
+                });
+            } else {
+                match crate::composio::open_api_key(&state.store, &state.connectors) {
+                    Ok(Some(api_key)) => {
+                        let client = state.connectors.gateway.composio_client();
+                        let cancel = state.shutdown.child_token();
+                        let store = state.store.clone();
+                        let company_id = p.company_id.clone();
+                        let connector_id = p.connector_id.clone();
+                        let slug = connector.slug.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = client
+                                .delete_connected_account(&api_key, &account_id, &cancel)
+                                .await
+                            {
+                                tracing::warn!(
+                                    connector = %connector_id,
+                                    kind = %enum_str(&err.kind),
+                                    detail = %err.detail,
+                                    "could not delete connected account at Composio when removing connector"
+                                );
+                                let detail = err.detail;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(db) = store.company(&company_id) {
+                                        let _ = db.add_activity(
+                                            &Actor::System,
+                                            "composio.remote_delete_failed",
+                                            "connector",
+                                            connector_id.as_str(),
+                                            json!({"slug": slug, "error": detail}),
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
+                        });
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            connector = %p.connector_id,
+                            "no Composio API key set; skipped deleting connected account at Composio when removing connector"
+                        );
+                        remote_delete_skipped = Some("no Composio API key is set");
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            connector = %p.connector_id,
+                            detail = %err.message,
+                            "could not open Composio API key; skipped deleting connected account at Composio when removing connector"
+                        );
+                        remote_delete_skipped = Some("Composio API key could not be opened");
+                    }
                 }
             }
         }

@@ -20,6 +20,10 @@ pub struct StoredComposioConfig {
     pub webhook_subscription_id: Option<String>,
     /// The subscription's signing secret, sealed. Never sent to a client.
     pub webhook_secret_sealed: Option<String>,
+    /// `cli` or `key`: which path link, listings and tool calls use. Null keeps a stored key.
+    pub calls_via: Option<String>,
+    /// The email `composio whoami` named. Not a key.
+    pub cli_email: Option<String>,
 }
 
 impl StoredComposioConfig {
@@ -47,7 +51,7 @@ impl Store {
             .conn()
             .query_row(
                 "SELECT api_key_sealed, key_verified_at, key_error, triggers_on, triggers_since,
-                        webhook_subscription_id, webhook_secret_sealed
+                        webhook_subscription_id, webhook_secret_sealed, calls_via, cli_email
                  FROM composio_config WHERE id = 1",
                 [],
                 |row| {
@@ -59,6 +63,8 @@ impl Store {
                         triggers_since: row.get(4)?,
                         webhook_subscription_id: row.get(5)?,
                         webhook_secret_sealed: row.get(6)?,
+                        calls_via: row.get(7)?,
+                        cli_email: row.get(8)?,
                     })
                 },
             )
@@ -70,12 +76,15 @@ impl Store {
     pub fn set_composio_key(&self, sealed: String, verified_at: i64) -> Result<ComposioStatus> {
         let now = now_ms();
         self.conn().execute(
-            "INSERT INTO composio_config (id, api_key_sealed, key_verified_at, key_error, updated_at)
-             VALUES (1, ?1, ?2, NULL, ?3)
+            "INSERT INTO composio_config (
+                 id, api_key_sealed, key_verified_at, key_error, calls_via, updated_at
+             )
+             VALUES (1, ?1, ?2, NULL, 'key', ?3)
              ON CONFLICT (id) DO UPDATE SET
                  api_key_sealed = excluded.api_key_sealed,
                  key_verified_at = excluded.key_verified_at,
                  key_error = NULL,
+                 calls_via = 'key',
                  updated_at = excluded.updated_at",
             params![sealed, verified_at, now],
         )?;
@@ -116,6 +125,33 @@ impl Store {
                  webhook_secret_sealed = NULL,
                  updated_at = excluded.updated_at",
             params![now],
+        )?;
+        // A CLI sign-in that is still stored becomes the path for calls once the key is gone.
+        self.conn().execute(
+            "UPDATE composio_config
+             SET calls_via = CASE WHEN cli_email IS NOT NULL THEN 'cli' ELSE NULL END
+             WHERE id = 1",
+            [],
+        )?;
+        Ok(self.get_composio_config()?.to_status())
+    }
+
+    /// Records which path Composio calls use, and the email the CLI named. `via` is `cli`, `key`
+    /// or none. The email is cleared by passing none.
+    pub fn set_composio_calls(
+        &self,
+        via: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<ComposioStatus> {
+        let now = now_ms();
+        self.conn().execute(
+            "INSERT INTO composio_config (id, calls_via, cli_email, updated_at)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET
+                 calls_via = ?1,
+                 cli_email = ?2,
+                 updated_at = ?3",
+            params![via, email, now],
         )?;
         Ok(self.get_composio_config()?.to_status())
     }

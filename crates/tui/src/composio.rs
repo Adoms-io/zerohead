@@ -9,8 +9,8 @@
 //! triggers only from level 12.
 
 use zerohead_core::composio::{
-    ComposioAccountStatus, ComposioSetKeyParams, ComposioSetKeyResult, ComposioStatus,
-    ComposioTestKeyResult, ComposioToolkit,
+    ComposioAccountStatus, ComposioCliInstallParams, ComposioCliStatus, ComposioSetKeyParams,
+    ComposioSetKeyResult, ComposioStatus, ComposioTestKeyResult, ComposioToolkit,
 };
 use zerohead_core::connectors::{ConnectorToolInfo, Credential};
 use zerohead_core::rpc::Empty;
@@ -22,6 +22,8 @@ use crate::client::RpcClient;
 pub const COMPOSIO_API_LEVEL: u32 = 11;
 /// From this level a computer has triggers (`TRIGGERS_API_LEVEL` in the app).
 pub const TRIGGERS_API_LEVEL: u32 = 12;
+/// From this level a computer can sign in through Composio's CLI (`plan/28`).
+pub const COMPOSIO_CLI_API_LEVEL: u32 = 30;
 
 // ---- Calls -----------------------------------------------------------------------
 
@@ -35,6 +37,14 @@ pub enum ComposioCall {
     Remove,
     /// `composio.set_triggers` (API level 12).
     SetTriggers(bool),
+    /// `composio.cli_status` (API level 30).
+    CliLoad,
+    /// `composio.cli_login`.
+    CliLogin,
+    /// `composio.cli_logout`. Also cancels a sign-in that is waiting.
+    CliLogout,
+    /// `composio.cli_install`. `confirm` is the command that was shown.
+    CliInstall(String),
 }
 
 /// What a call was, without the key, for its answer.
@@ -45,6 +55,10 @@ pub enum ComposioAsked {
     Test,
     Remove,
     SetTriggers(bool),
+    CliLoad,
+    CliLogin,
+    CliLogout,
+    CliInstall,
 }
 
 impl ComposioCall {
@@ -55,6 +69,10 @@ impl ComposioCall {
             ComposioCall::Test => ComposioAsked::Test,
             ComposioCall::Remove => ComposioAsked::Remove,
             ComposioCall::SetTriggers(on) => ComposioAsked::SetTriggers(*on),
+            ComposioCall::CliLoad => ComposioAsked::CliLoad,
+            ComposioCall::CliLogin => ComposioAsked::CliLogin,
+            ComposioCall::CliLogout => ComposioAsked::CliLogout,
+            ComposioCall::CliInstall(_) => ComposioAsked::CliInstall,
         }
     }
 }
@@ -64,12 +82,19 @@ impl ComposioCall {
 pub struct ComposioAnswer {
     pub status: ComposioStatus,
     pub test_ok: Option<bool>,
+    pub cli: Option<Box<ComposioCliStatus>>,
 }
 
 pub async fn execute(client: &RpcClient, call: ComposioCall) -> Result<ComposioAnswer, String> {
     let plain = |status: ComposioStatus| ComposioAnswer {
         status,
         test_ok: None,
+        cli: None,
+    };
+    let cli_answer = |cli: ComposioCliStatus| ComposioAnswer {
+        status: ComposioStatus::default(),
+        test_ok: None,
+        cli: Some(Box::new(cli)),
     };
     let answer = match call {
         ComposioCall::Load => client.call("composio.status", &Empty {}).await.map(plain),
@@ -83,6 +108,7 @@ pub async fn execute(client: &RpcClient, call: ComposioCall) -> Result<ComposioA
             .map(|r| ComposioAnswer {
                 status: r.status,
                 test_ok: Some(r.ok),
+                cli: None,
             }),
         ComposioCall::Remove => client
             .call("composio.remove_key", &Empty {})
@@ -92,6 +118,25 @@ pub async fn execute(client: &RpcClient, call: ComposioCall) -> Result<ComposioA
             .call("composio.set_triggers", &TriggersSetParams { on })
             .await
             .map(plain),
+        ComposioCall::CliLoad => client
+            .call("composio.cli_status", &Empty {})
+            .await
+            .map(cli_answer),
+        ComposioCall::CliLogin => client
+            .call("composio.cli_login", &Empty {})
+            .await
+            .map(cli_answer),
+        ComposioCall::CliLogout => client
+            .call("composio.cli_logout", &Empty {})
+            .await
+            .map(cli_answer),
+        ComposioCall::CliInstall(confirm) => client
+            .call(
+                "composio.cli_install",
+                &ComposioCliInstallParams { confirm },
+            )
+            .await
+            .map(cli_answer),
     };
     answer.map_err(crate::format_tui_error)
 }

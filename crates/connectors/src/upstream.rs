@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{Catalog, catalog, catalog_composio};
 use crate::composio::{COMPOSIO_BASE_URL, ComposioClient, normalize_composio_tool};
+use crate::composio_cli::{self, Cli as ComposioCli};
 use crate::config::{Connector, Limits};
 use crate::secret::{Redactor, Shape};
 
@@ -165,6 +166,8 @@ struct Inner {
     http: reqwest::Client,
     limits: Limits,
     composio_base_url: String,
+    /// The `composio` program, when the server has found one. Empty: look on `PATH`.
+    cli_program: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Drop for Inner {
@@ -250,8 +253,18 @@ impl Upstream {
                 http,
                 limits,
                 composio_base_url,
+                cli_program: Mutex::new(None),
             }),
         })
+    }
+
+    /// The `composio` program tool calls use when a connector has no project key (`plan/28`).
+    pub(crate) fn set_composio_cli_program(&self, path: std::path::PathBuf) {
+        *self
+            .inner
+            .cli_program
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
     }
 
     /// A Composio client sharing this gateway's HTTP client, limits and base address.
@@ -316,10 +329,17 @@ impl Upstream {
             if let Some(target) = connector.composio() {
                 progress.enter(Stage::List);
                 let Some(api_key) = connector.credential() else {
-                    return Err(Failure::new(
-                        FailureKind::Unauthorized,
-                        Stage::Connect,
-                        "no Composio API key is set",
+                    let cli = checked_cli(&inner, &cancel).await?;
+                    let raw = cli
+                        .tools(&target.toolkit, search.as_deref(), &cancel)
+                        .await
+                        .map_err(cli_failure)?;
+                    let normalized: Vec<Value> = raw.iter().map(normalize_composio_tool).collect();
+                    return Ok(catalog_composio(
+                        &connector.config().slug,
+                        &normalized,
+                        &inner.limits,
+                        &redactor,
                     ));
                 };
                 let client = ComposioClient::with_http_and_base(
@@ -371,11 +391,10 @@ impl Upstream {
         self.quietly(|progress| async move {
             if let Some(target) = connector.composio() {
                 let Some(api_key) = connector.credential() else {
-                    return Err(Failure::new(
-                        FailureKind::Unauthorized,
-                        Stage::Connect,
-                        "no Composio API key is set",
-                    ));
+                    return cli_call(
+                        &inner, &connector, target, &tool, arguments, &redactor, &cancel, &progress,
+                    )
+                    .await;
                 };
                 let client = ComposioClient::with_http_and_base(
                     inner.http.clone(),
@@ -426,6 +445,84 @@ impl Upstream {
         })
         .await
     }
+}
+
+fn cli_failure(error: composio_cli::CliError) -> Failure {
+    Failure::new_pub(FailureKind::Unreachable, Stage::Call, error.message)
+}
+
+fn composio_program(inner: &Inner) -> Result<ComposioCli, Failure> {
+    let set = inner
+        .cli_program
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let path = set.or_else(|| {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        composio_cli::locate(home.as_deref())
+    });
+    path.map(ComposioCli::new).ok_or_else(|| {
+        Failure::new(
+            FailureKind::Unauthorized,
+            Stage::Connect,
+            "Composio's CLI is not installed.",
+        )
+    })
+}
+
+async fn checked_cli(inner: &Inner, cancel: &CancellationToken) -> Result<ComposioCli, Failure> {
+    let cli = composio_program(inner)?;
+    let version = cli.version(cancel).await.map_err(cli_failure)?;
+    if composio_cli::version_ok(&version) {
+        Ok(cli)
+    } else {
+        Err(Failure::new_pub(
+            FailureKind::Unsupported,
+            Stage::Connect,
+            composio_cli::version_words(&version),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cli_call(
+    inner: &Inner,
+    connector: &Connector,
+    target: &crate::composio::ComposioTarget,
+    tool: &str,
+    arguments: Map<String, Value>,
+    redactor: &crate::secret::Redactor,
+    cancel: &CancellationToken,
+    progress: &Progress,
+) -> Result<Option<Value>, Failure> {
+    let cli = checked_cli(inner, cancel).await?;
+    progress.enter(Stage::List);
+    let raw = cli
+        .tools(&target.toolkit, None, cancel)
+        .await
+        .map_err(cli_failure)?;
+    let normalized: Vec<Value> = raw.iter().map(normalize_composio_tool).collect();
+    let listed = catalog_composio(
+        &connector.config().slug,
+        &normalized,
+        &inner.limits,
+        redactor,
+    );
+    if !listed.tools.iter().any(|t| t.name == tool) {
+        return Ok(None);
+    }
+    let Some(account_id) = target.connected_account_id.as_deref() else {
+        return Err(Failure::new(
+            FailureKind::Unauthorized,
+            Stage::Connect,
+            "this toolkit is not signed in; connect or reconnect it in Connectors",
+        ));
+    };
+    progress.enter(Stage::Call);
+    cli.execute(tool, account_id, &arguments, cancel)
+        .await
+        .map(Some)
+        .map_err(cli_failure)
 }
 
 impl Inner {

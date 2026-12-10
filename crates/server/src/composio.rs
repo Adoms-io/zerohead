@@ -50,6 +50,7 @@ pub(crate) struct ComposioRuntime {
     next_poll_id: AtomicU64,
     poll_interval: Duration,
     poll_max: Duration,
+    pub(crate) cli: crate::composio_cli::CliSession,
 }
 
 impl ComposioRuntime {
@@ -76,6 +77,7 @@ impl ComposioRuntime {
             next_poll_id: AtomicU64::new(1),
             poll_interval,
             poll_max,
+            cli: crate::composio_cli::CliSession::default(),
         }
     }
 
@@ -100,6 +102,23 @@ impl ComposioRuntime {
     }
 
     /// Removes the poll entry only if it still belongs to `poll_id`.
+    pub(crate) fn register_poll_public(
+        &self,
+        company_id: &CompanyId,
+        connector_id: &ConnectorId,
+    ) -> (u64, CancellationToken) {
+        self.register_poll(company_id, connector_id, &CancellationToken::new())
+    }
+
+    pub(crate) fn clear_poll_public(
+        &self,
+        company_id: &CompanyId,
+        connector_id: &ConnectorId,
+        poll_id: u64,
+    ) {
+        self.clear_poll(company_id, connector_id, poll_id);
+    }
+
     fn clear_poll(&self, company_id: &CompanyId, connector_id: &ConnectorId, poll_id: u64) {
         let mut guard = self.polls.lock().unwrap_or_else(|p| p.into_inner());
         let key = (company_id.clone(), connector_id.clone());
@@ -190,6 +209,10 @@ pub(crate) fn open_api_key(
     Ok(Some(secret))
 }
 
+pub(crate) fn map_status(raw: &str) -> ComposioAccountStatus {
+    map_account_status(raw)
+}
+
 fn map_account_status(raw: &str) -> ComposioAccountStatus {
     match raw.trim().to_ascii_uppercase().as_str() {
         "ACTIVE" => ComposioAccountStatus::Active,
@@ -259,6 +282,16 @@ pub(crate) async fn dispatch(
             let p: ComposioUpdateVersionParams = rpc::params(raw)?;
             rpc::result(update_version(state, p, cancel).await?)
         }
+        "composio.cli_status" => rpc::result(crate::composio_cli::status(state).await?),
+        "composio.cli_login" => rpc::result(crate::composio_cli::login(state, remote).await?),
+        "composio.cli_logout" => rpc::result(crate::composio_cli::logout(state, remote).await?),
+        "composio.cli_install" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            let p: zerohead_core::ComposioCliInstallParams = rpc::params(raw)?;
+            rpc::result(crate::composio_cli::install(state, &p.confirm, remote).await?)
+        }
         m if m == "composio.set_triggers" || m.starts_with("triggers.") => {
             crate::triggers::dispatch(state, method, raw, remote, cancel).await
         }
@@ -275,7 +308,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
     })?
 }
 
-async fn status(state: &AppState) -> Outcome<ComposioStatus> {
+pub(crate) async fn status(state: &AppState) -> Outcome<ComposioStatus> {
     let store = state.store.clone();
     let status = blocking(move || Ok(store.get_composio_config()?.to_status())).await?;
     Ok(crate::triggers::with_link(state, status))
@@ -417,6 +450,9 @@ async fn toolkits(
     p: ComposioToolkitsParams,
     cancel: &CancellationToken,
 ) -> Outcome<ComposioToolkitsResult> {
+    if crate::composio_cli::calls_use_cli(state).await? {
+        return crate::composio_cli::toolkits(state, p, cancel).await;
+    }
     let api_key = require_key(state).await?;
     let client = state.connectors.gateway.composio_client();
     let search = p.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -469,6 +505,9 @@ async fn connect(
     let toolkit_slug = p.toolkit.trim().to_ascii_lowercase();
     if toolkit_slug.is_empty() {
         return Err(RpcError::invalid("choose a toolkit first").into());
+    }
+    if provider_key.is_none() && crate::composio_cli::calls_use_cli(state).await? {
+        return crate::composio_cli::connect(state, p, cancel).await;
     }
     let api_key = require_key(state).await?;
     let client = state.connectors.gateway.composio_client();
@@ -738,7 +777,7 @@ async fn connect(
     })
 }
 
-fn pick_unique_slug(
+pub(crate) fn pick_unique_slug(
     requested: Option<&str>,
     toolkit: &str,
     existing_slugs: &[String],
@@ -938,6 +977,11 @@ async fn accounts(
     };
 
     let mut latest_versions: HashMap<String, String> = HashMap::new();
+    if p.refresh == Some(true) && crate::composio_cli::calls_use_cli(state).await? {
+        let _ =
+            crate::composio_cli::refresh_accounts(state, &p.company_id, &mut connectors, cancel)
+                .await;
+    }
     if p.refresh == Some(true)
         && !connectors.is_empty()
         && let Ok(api_key) = require_key(state).await
@@ -945,6 +989,9 @@ async fn accounts(
         let client = state.connectors.gateway.composio_client();
         if let Ok(remote_accounts) = client.list_all_connected_accounts(&api_key, cancel).await {
             for conn in &mut connectors {
+                if crate::composio_cli::is_cli_connector(conn) {
+                    continue;
+                }
                 let Some(comp) = conn.composio.as_ref() else {
                     continue;
                 };
@@ -1523,6 +1570,9 @@ async fn import_companies(
             let Some(comp) = conn.composio.as_ref() else {
                 continue;
             };
+            if comp.user_id.as_deref() == Some(zc::CLI_USER_ID) {
+                continue;
+            }
             let Some(acct_id) = comp.account_id.as_deref() else {
                 continue;
             };

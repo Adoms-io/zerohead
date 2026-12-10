@@ -139,6 +139,33 @@ main() {
     say ""
     fail "zerohead is installed, but its service did not start (see above). You can start it yourself with: $install_dir/zerohead serve"
   fi
+  offer_composio_cli
+}
+
+# Asks, only on a terminal, whether to install Composio's CLI as well. The default is no.
+# Without a terminal (a piped install) it asks nothing. Uninstall does not remove the CLI:
+# it is Composio's program. Windows uses install.ps1, which does not ask.
+offer_composio_cli() {
+  if [ ! -t 0 ]; then
+    return
+  fi
+  printf '%s' "Also install Composio's CLI, to connect apps like Gmail and Slack? [y/N] "
+  read -r answer || return
+  case "$answer" in
+    y|Y|yes|YES)
+      say "Installing Composio's CLI. Sign in later in the app, under Settings, Composio."
+      if [ -n "${ZEROHEAD_COMPOSIO_INSTALL:-}" ]; then
+        # A test stands in for Composio's installer. The published command does not set this.
+        # shellcheck disable=SC2086
+        sh -c "$ZEROHEAD_COMPOSIO_INSTALL" || say "Composio's CLI was not installed. You can turn it on later in the app."
+      else
+        curl -fsSL https://composio.dev/install | COMPOSIO_INSTALL_VERSION=0.6.6 COMPOSIO_INSTALL_PLUGINS=0 sh || say "Composio's CLI was not installed. You can turn it on later in the app."
+      fi
+      ;;
+    *)
+      say "Skipped Composio's CLI. You can turn it on later in the app."
+      ;;
+  esac
 }
 
 uninstall() {

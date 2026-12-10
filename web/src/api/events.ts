@@ -124,6 +124,7 @@ export const queryKeys = {
   harnesses: () => ["harnesses"] as const,
   updateStatus: () => ["update-status"] as const,
   composioStatus: () => ["composio-status"] as const,
+  composioCli: () => ["composio-cli"] as const,
   composioToolkits: (search?: string) => ["composio-toolkits", search ?? ""] as const,
   composioAccountsAll: (companyId: CompanyId) => ["composio-accounts", companyId] as const,
   composioAccounts: (companyId: CompanyId, refresh = false) =>

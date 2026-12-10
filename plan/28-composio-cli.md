@@ -1,6 +1,6 @@
 # 28. Composio without an API key: sign in through Composio's CLI
 
-Planned 2026-12-10 at the owner's request, with the owner's answers in §8. Not built.
+Planned 2026-12-10 at the owner's request, with the owner's answers in §8. Built 2026-12-10 (API level 30). Decisions in §9. Not tried against a real Composio account.
 
 ## 1. Why
 
@@ -66,3 +66,14 @@ Nothing here wakes or starts a run. Tool calls still go through the grants, the 
 
 1. **Both.** `install.sh` asks at its end (default no, only with a terminal, not on Windows), and the app's **Turn on Composio** installs the CLI with one press as planned (§4).
 2. **The project key stays** as **Use a project key instead**, for triggers, Windows, and owners who already have one.
+
+## 9. Decisions while building (2026-12-10)
+
+Milestone 0 did not sign in to a real Composio account. The contract is Composio's CLI source on `next` at `@composio/cli@0.6.6` (released 2026-12-08), the install docs, and a stand-in program. Nothing in the tests runs the real CLI or opens a network connection to Composio.
+
+1. **Which project.** `composio login` is a user session (`scope: 'user'`). `-y` skips the organisation picker and keeps the session's organisation and project. `composio link --no-wait` labels that project `project_type: CONSUMER`. A pasted project key (`ak_`) is a different project, so accounts connected with it do not appear after a CLI sign-in. When both are stored and calls go through the CLI, the app says: "Sign-in through Composio's CLI uses your consumer project. Apps you connected with a project key are not in this list. Use a project key instead to see those."
+2. **Triggers stay on the project key.** CLI 0.6.6 can list and create triggers and can `dev listen` locally. zerohead's triggers register a project webhook, sealed through Connect (`plan/11`). That path was not shown to work with a user key, so triggers stay on **Use a project key instead**.
+3. **Windows keeps the key.** The CLI is still marked experimental on Windows. `composio.cli_login` is refused there. `install.ps1` does not ask. `install.sh` asks only on a terminal.
+4. **Version.** Pinned to `0.6.6`. The install command is `curl -fsSL https://composio.dev/install | COMPOSIO_INSTALL_VERSION=0.6.6 COMPOSIO_INSTALL_PLUGINS=0 sh`. Any other `composio --version` is refused: "Composio's CLI is <found>. zerohead needs 0.6.6."
+5. **What the CLI prints, and what zerohead reads.** `login --no-wait` prints prose with the address in `?cliKey=`. Older JSON `{login_url, cli_key}` is still accepted. `whoami` prints `{account_type, email, current_org_name, enhanced_controls_enabled}` and no key. `link --no-wait` prints `{status, connected_account_id, redirect_url, toolkit, project_type}`. `toolkits list` and `tools list` and `connected-accounts list` print JSON items. `execute` prints `{successful, data, error}`; arguments go on stdin (`-d -`), not on the command line. The session key is an argument of `login --key` and is not stored, logged or put in an error. A `uak_` or `ak_` in CLI output is stripped before any text is shown.
+6. **Which path calls use.** Saving a project key sets calls to the key, which is how an existing install keeps working. A finished CLI sign-in sets calls to the CLI and leaves the key in place for triggers. Connectors made through the CLI are marked with user id `composio-cli`, so a project import does not mark them expired. Agents never run `composio`. Nothing here wakes a run. `outside_calls_need_approval` is unchanged.

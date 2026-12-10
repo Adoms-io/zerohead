@@ -821,6 +821,9 @@ pub struct Settings {
     /// `composio.status` of the computer on show (API level 11), kept current by
     /// `composio.changed`. Connectors reads it too (whether a key is set, triggers on).
     pub composio: Load<ComposioStatus>,
+    /// Composio's CLI (`plan/28`), from API level 30.
+    pub composio_cli: Option<zerohead_core::ComposioCliStatus>,
+    composio_cli_asked: bool,
     /// A `composio.*` change is going: the next press waits for its answer.
     pub composio_busy: bool,
     /// Tools already looked at once on open. A failed check is never asked again.
@@ -850,6 +853,8 @@ impl Default for Settings {
             openrouter: Load::default(),
             openrouter_busy: false,
             composio: Load::default(),
+            composio_cli: None,
+            composio_cli_asked: false,
             composio_busy: false,
             checked: HashSet::new(),
             overlay: None,
@@ -968,6 +973,7 @@ impl Settings {
             return None;
         }
         self.composio.asked = false;
+        self.composio_cli_asked = false;
         self.composio_load(api_level)
     }
 
@@ -989,6 +995,7 @@ impl Settings {
             view.api_level >= UPDATE_API_LEVEL,
             view.api_level >= OPENROUTER_API_LEVEL,
             view.api_level >= COMPOSIO_API_LEVEL,
+            view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL,
         )
     }
 
@@ -996,7 +1003,7 @@ impl Settings {
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false, false, false, false)
+        self.open_calls_for(self.section, false, false, false, false, false)
     }
 
     fn open_calls_for(
@@ -1006,6 +1013,7 @@ impl Settings {
         updates_ok: bool,
         openrouter_ok: bool,
         composio_ok: bool,
+        cli_ok: bool,
     ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
@@ -1040,6 +1048,10 @@ impl Settings {
             self.composio.begin();
             calls.push(SettingsCall::Composio(ComposioCall::Load));
         }
+        if wants_composio && cli_ok && !self.composio_cli_asked {
+            self.composio_cli_asked = true;
+            calls.push(SettingsCall::Composio(ComposioCall::CliLoad));
+        }
         calls
     }
 
@@ -1051,6 +1063,7 @@ impl Settings {
         self.updates.asked = false;
         self.openrouter.asked = false;
         self.composio.asked = false;
+        self.composio_cli_asked = false;
         self.open_calls(self.section, view)
     }
 
@@ -1282,22 +1295,30 @@ impl Settings {
                         if !matches!(asked, ComposioAsked::Load | ComposioAsked::Test) {
                             self.close_overlay();
                         }
-                        applied.notice =
-                            match asked {
-                                ComposioAsked::SetKey => {
-                                    Some("Key saved and verified with Composio.".into())
-                                }
-                                ComposioAsked::Remove => Some("Composio key removed.".into()),
-                                ComposioAsked::Test if answer.test_ok == Some(true) => {
-                                    Some("Key is working.".into())
-                                }
-                                ComposioAsked::Test => {
-                                    Some(answer.status.error.clone().unwrap_or_else(|| {
+                        applied.notice = match asked {
+                            ComposioAsked::SetKey => {
+                                Some("Key saved and verified with Composio.".into())
+                            }
+                            ComposioAsked::Remove => Some("Composio key removed.".into()),
+                            ComposioAsked::Test if answer.test_ok == Some(true) => {
+                                Some("Key is working.".into())
+                            }
+                            ComposioAsked::Test => {
+                                Some(
+                                    answer.status.error.clone().unwrap_or_else(|| {
                                         "Composio rejected the saved key.".into()
-                                    }))
-                                }
-                                ComposioAsked::Load | ComposioAsked::SetTriggers(_) => None,
-                            };
+                                    }),
+                                )
+                            }
+                            ComposioAsked::Load | ComposioAsked::SetTriggers(_) => None,
+                            ComposioAsked::CliLoad => None,
+                            ComposioAsked::CliLogin => Some("Waiting for you to sign in…".into()),
+                            ComposioAsked::CliLogout => Some("Signed out of Composio.".into()),
+                            ComposioAsked::CliInstall => Some("Installing Composio's CLI.".into()),
+                        };
+                        if let Some(cli) = &answer.cli {
+                            self.composio_cli = Some((**cli).clone());
+                        }
                         self.note_composio_status(&answer.status);
                     }
                     (ComposioAsked::Load, Err(message)) => {
@@ -1314,6 +1335,15 @@ impl Settings {
                     }
                     (ComposioAsked::SetTriggers(true), Err(message)) => {
                         applied.notice = Some(or_words(message, "Could not turn on triggers."));
+                    }
+                    (
+                        ComposioAsked::CliLoad
+                        | ComposioAsked::CliLogin
+                        | ComposioAsked::CliLogout
+                        | ComposioAsked::CliInstall,
+                        Err(message),
+                    ) => {
+                        applied.notice = Some(message);
                     }
                     (ComposioAsked::Test, Err(message)) => {
                         applied.notice =
@@ -1837,7 +1867,7 @@ impl Settings {
     /// level 12 `g` turns triggers on, or off behind a question (`ComposioCard.tsx`). Enter and
     /// Space do nothing here. A remembered computer shows the state only.
     fn composio_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
-        let KeyCode::Char(ch @ ('s' | 't' | 'x' | 'g')) = key.code else {
+        let KeyCode::Char(ch @ ('s' | 't' | 'x' | 'g' | 'l' | 'o' | 'i')) = key.code else {
             return None;
         };
         if view.remote {
@@ -1848,7 +1878,40 @@ impl Settings {
         if self.composio_busy {
             return Some(SettingsEffect::Handled);
         }
+        if view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL {
+            if ch == 'l' {
+                self.composio_busy = true;
+                self.latch = Some(key.code);
+                return Some(SettingsEffect::Calls(vec![SettingsCall::Composio(
+                    ComposioCall::CliLogin,
+                )]));
+            }
+            if ch == 'o' {
+                self.composio_busy = true;
+                self.latch = Some(key.code);
+                return Some(SettingsEffect::Calls(vec![SettingsCall::Composio(
+                    ComposioCall::CliLogout,
+                )]));
+            }
+            if ch == 'i' {
+                let Some(command) = self
+                    .composio_cli
+                    .as_ref()
+                    .and_then(|cli| cli.install.command.clone())
+                else {
+                    return Some(SettingsEffect::Notice(
+                        "Composio's CLI has no install command on this computer.".into(),
+                    ));
+                };
+                self.composio_busy = true;
+                self.latch = Some(key.code);
+                return Some(SettingsEffect::Calls(vec![SettingsCall::Composio(
+                    ComposioCall::CliInstall(command),
+                )]));
+            }
+        }
         match ch {
+            'l' | 'o' | 'i' => None,
             's' => {
                 self.overlay = Some(Overlay::Form(Box::new(composio_form(set))));
                 Some(SettingsEffect::Handled)
@@ -3595,6 +3658,7 @@ mod tests {
             Ok(ComposioAnswer {
                 status: composio_open(true, false, false).composio.data.unwrap(),
                 test_ok: None,
+                cli: None,
             }),
         ));
         assert!(s.overlay.is_none());
@@ -3622,6 +3686,7 @@ mod tests {
             Ok(ComposioAnswer {
                 status: status.clone(),
                 test_ok: Some(true),
+                cli: None,
             }),
         ));
         assert_eq!(applied.notice.as_deref(), Some("Key is working."));
@@ -3630,6 +3695,7 @@ mod tests {
             Ok(ComposioAnswer {
                 status,
                 test_ok: Some(false),
+                cli: None,
             }),
         ));
         assert_eq!(

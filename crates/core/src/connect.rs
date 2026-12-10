@@ -73,7 +73,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// `agents_delete_without_approval` on `CompanySettings` and `companies.update_settings`).
 /// 29: live notifications (`plan/27`): `live` on `push.subscribe`, `push.set_live`, and
 /// `{live}` on both answers. The live notification itself is a push, not a method.
-pub const API_LEVEL: u32 = 29;
+/// 30: Composio through its CLI (`composio.cli_status`, `cli_login`, `cli_logout`, `cli_install`;
+/// `plan/28`). The project key remains for triggers, Windows, and **Use a project key instead**.
+pub const API_LEVEL: u32 = 30;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

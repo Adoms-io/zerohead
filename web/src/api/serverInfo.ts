@@ -94,6 +94,17 @@ export function hasComposio(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer can sign in to Composio through its CLI
+ * (`composio.cli_status`, `cli_login`, `cli_logout`, `cli_install`; `plan/28`).
+ */
+export const COMPOSIO_CLI_API_LEVEL = 30;
+
+/** Whether the computer offers Composio's CLI as well as a project key. */
+export function hasComposioCli(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= COMPOSIO_CLI_API_LEVEL;
+}
+
+/**
  * From this level the computer supports Composio triggers (`composio.set_triggers`,
  * `triggers.*`, the `trigger.*` events and `triggers` on the Composio status, `plan/11` §6).
  * Below it the app shows no Triggers section and calls none of those methods.

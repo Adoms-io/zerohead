@@ -2,13 +2,14 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { ExternalLink, Hourglass, KeyRound, Plug, Search } from "lucide-react";
 import {
+  useComposioCliStatus,
   useComposioStatus,
   useComposioToolkits,
   useConnectComposio,
   useCreateConnector,
 } from "../../api/hooks";
 import { useApi } from "../../api/provider";
-import { hasComposio } from "../../api/serverInfo";
+import { hasComposio, hasComposioCli } from "../../api/serverInfo";
 import type {
   CompanyId,
   ComposioToolkit,
@@ -47,9 +48,15 @@ export function AddConnectorForm({
   const { connection } = useApi();
   const composioSupported = hasComposio(connection.server);
   const composioStatus = useComposioStatus();
+  const cliStatus = useComposioCliStatus();
   const keySet = composioSupported && Boolean(composioStatus.data?.key.set);
+  const cliReady =
+    hasComposioCli(connection.server) &&
+    cliStatus.data?.phase === "signed_in" &&
+    cliStatus.data.calls === "cli";
+  const composioReady = keySet || cliReady;
   const [search, setSearch] = useState("");
-  const toolkitsQuery = useComposioToolkits(search, keySet);
+  const toolkitsQuery = useComposioToolkits(search, composioReady);
   const connectComposio = useConnectComposio();
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectingSlug, setConnectingSlug] = useState<string | null>(null);
@@ -100,13 +107,14 @@ export function AddConnectorForm({
               </Link>
             </div>
             {connectError ? <InlineAlert>{connectError}</InlineAlert> : null}
-            {!composioStatus.data ? (
-              <p className="text-xs text-[var(--text-muted)]">Checking Composio key…</p>
-            ) : !keySet ? (
+            {!composioStatus.data && !cliStatus.data ? (
+              <p className="text-xs text-[var(--text-muted)]">Checking Composio…</p>
+            ) : !composioReady ? (
               <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps
-                  through your own Composio project. Save your Composio API key in Settings first.
+                  {hasComposioCli(connection.server)
+                    ? "Turn on Composio in Settings and sign in. Or use a project key instead."
+                    : "Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps through your own Composio project. Save your Composio API key in Settings first."}
                 </p>
                 <Link
                   to="/settings"

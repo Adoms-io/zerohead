@@ -17,6 +17,7 @@
 
 mod catalog;
 mod composio;
+mod composio_cli;
 mod config;
 mod gateway;
 mod openrouter;
@@ -36,6 +37,11 @@ pub use composio::{
     ComposioTriggerType, ComposioWebhookSubscription, FEATURED_TOOLKITS, WEBHOOK_MAX_AGE_MS,
     WEBHOOK_TOLERANCE_MS, parse_composio_event, suggest_composio_slug, validate_composio_key,
     verify_composio_webhook, webhook_timestamp_fits,
+};
+pub use composio_cli::{
+    CLI_INSTALL_COMMAND, CLI_USER_ID, Cli as ComposioCli, CliError, LOGIN_WAIT, LoginStart,
+    PINNED_CLI_VERSION, locate as locate_composio_cli, platform_name, redact as redact_cli,
+    sign_in_offered, version_ok, version_words,
 };
 pub use config::{
     Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,

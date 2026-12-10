@@ -1,6 +1,10 @@
 import { useRef, useState } from "react";
 import { KeyRound, Plug, Trash2 } from "lucide-react";
 import {
+  useComposioCliInstall,
+  useComposioCliLogin,
+  useComposioCliLogout,
+  useComposioCliStatus,
   useComposioStatus,
   useImportComposio,
   useRemoveComposioKey,
@@ -9,7 +13,7 @@ import {
   useTestComposioKey,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio, hasComposioDirect, hasTriggers } from "../api/serverInfo";
+import { hasComposio, hasComposioCli, hasComposioDirect, hasTriggers } from "../api/serverInfo";
 import { canChangeComposioKey, describeComposioImport } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
@@ -23,6 +27,10 @@ import { Button, Card, Field, InlineAlert, Input } from "./ui";
 export function ComposioCard() {
   const { activeCompanyId, connection, hosted, isRemote } = useApi();
   const statusQuery = useComposioStatus();
+  const cliQuery = useComposioCliStatus();
+  const cliLogin = useComposioCliLogin();
+  const cliLogout = useComposioCliLogout();
+  const cliInstall = useComposioCliInstall();
   const setKey = useSetComposioKey();
   const removeKey = useRemoveComposioKey();
   const testKey = useTestComposioKey();
@@ -35,11 +43,15 @@ export function ComposioCard() {
   const [confirmOff, setConfirmOff] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showKey, setShowKey] = useState(false);
   const lock = useRef(false);
 
   if (!hasComposio(connection.server)) return null;
 
   const status = statusQuery.data;
+  const cli = hasComposioCli(connection.server) ? cliQuery.data : undefined;
+  const cliOffered = Boolean(cli?.offered);
+  const signedIn = cli?.phase === "signed_in";
   const keySet = status?.key.set ?? false;
   const mayChange = canChangeComposioKey({ hosted, isRemote });
   const busy =
@@ -47,7 +59,10 @@ export function ComposioCard() {
     removeKey.isPending ||
     testKey.isPending ||
     importComposio.isPending ||
-    setTriggers.isPending;
+    setTriggers.isPending ||
+    cliLogin.isPending ||
+    cliLogout.isPending ||
+    cliInstall.isPending;
   const triggers = hasTriggers(connection.server) && keySet ? status?.triggers : undefined;
 
   async function save(event: React.FormEvent) {
@@ -155,15 +170,98 @@ export function ComposioCard() {
               : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
           }`}
         >
-          {status ? (keySet ? "Set" : "Not set") : "Checking…"}
+          {signedIn ? "Signed in" : status || cli ? (keySet ? "Set" : "Not set") : "Checking…"}
         </span>
       </div>
 
       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-        Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps through your
-        own Composio project. zerohead seals your project key on this computer and never sends it
-        back to the app.
+        {cliOffered
+          ? "Connect Gmail, Slack and other apps by signing in to Composio on this computer. zerohead runs Composio's CLI here and does not keep a key."
+          : "Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps through your own Composio project. zerohead seals your project key on this computer and never sends it back to the app."}
       </p>
+
+      {cliOffered && cli ? (
+        <div className="space-y-2" data-testid="composio-cli">
+          {cli.phase === "signed_in" ? (
+            <p className="text-xs text-[var(--text)]">Signed in as {cli.email ?? "your Composio account"}.</p>
+          ) : null}
+          {cli.phase === "waiting" ? (
+            <p className="text-xs text-[var(--text)]">Waiting for you to sign in…</p>
+          ) : null}
+          {cli.consumer_notice ? (
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{cli.consumer_notice}</p>
+          ) : null}
+          {cli.error ? <InlineAlert>{cli.error}</InlineAlert> : null}
+          {cli.install.command && cli.phase === "missing" ? (
+            <p className="font-mono text-xs break-all text-[var(--text-secondary)]">{cli.install.command}</p>
+          ) : null}
+          {mayChange ? (
+            <div className="flex flex-wrap gap-2">
+              {cli.phase === "missing" && cli.install.command ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() =>
+                    void cliInstall
+                      .mutateAsync({ confirm: cli.install.command ?? "" })
+                      .catch((err) =>
+                        setProblem(formatErrorMessage(err, "Could not install Composio's CLI.")),
+                      )
+                  }
+                >
+                  {cliInstall.isPending ? "Installing…" : "Install"}
+                </Button>
+              ) : null}
+              {cli.phase === "signed_out" || cli.phase === "wrong_version" ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || cli.phase === "wrong_version"}
+                  onClick={() =>
+                    void cliLogin
+                      .mutateAsync()
+                      .catch((err) => setProblem(formatErrorMessage(err, "Could not start sign-in.")))
+                  }
+                >
+                  Sign in
+                </Button>
+              ) : null}
+              {cli.phase === "waiting" && cli.login_url ? (
+                <a
+                  className="inline-flex min-h-8 items-center text-xs font-medium text-[var(--accent-text)] underline underline-offset-2"
+                  href={cli.login_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Open the sign-in page
+                </a>
+              ) : null}
+              {cli.phase === "waiting" || cli.phase === "signed_in" ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() =>
+                    void cliLogout
+                      .mutateAsync()
+                      .catch((err) => setProblem(formatErrorMessage(err, "Could not sign out.")))
+                  }
+                >
+                  {cli.phase === "waiting" ? "Cancel" : "Sign out"}
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <p className="text-xs text-[var(--text-secondary)]">Do this on the computer itself.</p>
+          )}
+        </div>
+      ) : null}
+      {cli && !cli.offered ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          On Windows, Composio uses a project key.
+        </p>
+      ) : null}
 
       {status?.verified_at ? (
         <p className="text-xs text-[var(--text-muted)] tabular-nums">
@@ -175,12 +273,18 @@ export function ComposioCard() {
       {problem ? <InlineAlert>{problem}</InlineAlert> : null}
       {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
 
+      {cliOffered && mayChange && !keySet && !replacing && !showKey ? (
+        <Button size="sm" variant="ghost" onClick={() => setShowKey(true)}>
+          Use a project key instead
+        </Button>
+      ) : null}
+
       {!mayChange ? (
         <p className="text-xs text-[var(--text-secondary)]">
           Do this on the computer itself. You can see whether a key is set from here, and not
           change it.
         </p>
-      ) : !keySet || replacing ? (
+      ) : (cliOffered && !keySet && !replacing && !showKey) ? null : !keySet || replacing ? (
         <form onSubmit={(event) => void save(event)} className="space-y-3">
           <Field
             label="Composio API key"

@@ -774,8 +774,64 @@ fn composio(
         lines.push(text_line("t  Test key", palette));
         lines.push(text_line("s  Replace key", palette));
         lines.push(text_line("x  Remove key. You are asked first.", palette));
+    } else if view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL
+        && s.composio_cli.as_ref().is_some_and(|cli| cli.offered)
+    {
+        lines.push(text_line("s  Use a project key instead", palette));
     } else {
         lines.push(text_line("s  Add your Composio API key", palette));
+    }
+    if view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL
+        && let Some(cli) = &s.composio_cli
+    {
+        lines.push(Line::raw(""));
+        let line = match cli.phase {
+            zerohead_core::ComposioCliPhase::SignedIn => {
+                format!(
+                    "Signed in as {}.",
+                    cli.email.as_deref().unwrap_or("your Composio account")
+                )
+            }
+            zerohead_core::ComposioCliPhase::Waiting => "Waiting for you to sign in…".to_owned(),
+            zerohead_core::ComposioCliPhase::Missing => {
+                "Composio's CLI is not installed.".to_owned()
+            }
+            zerohead_core::ComposioCliPhase::WrongVersion => cli
+                .error
+                .clone()
+                .unwrap_or_else(|| "Composio's CLI is the wrong version.".to_owned()),
+            zerohead_core::ComposioCliPhase::Unsupported => {
+                "On Windows, Composio uses a project key.".to_owned()
+            }
+            zerohead_core::ComposioCliPhase::Installing => "Installing Composio's CLI.".to_owned(),
+            zerohead_core::ComposioCliPhase::SignedOut => "Not signed in to Composio.".to_owned(),
+        };
+        for part in wrap_plain(&line, width.max(1)) {
+            lines.push(text_line(part, palette));
+        }
+        if let Some(notice) = &cli.consumer_notice {
+            for part in wrap_plain(notice, width.max(1)) {
+                lines.push(muted_line(part, palette));
+            }
+        }
+        if !view.remote && cli.offered {
+            if cli.phase == zerohead_core::ComposioCliPhase::Missing {
+                lines.push(text_line("i  Turn on Composio", palette));
+            }
+            if matches!(
+                cli.phase,
+                zerohead_core::ComposioCliPhase::SignedOut
+                    | zerohead_core::ComposioCliPhase::WrongVersion
+            ) {
+                lines.push(text_line("l  Sign in", palette));
+            }
+            if cli.phase == zerohead_core::ComposioCliPhase::Waiting {
+                lines.push(text_line("o  Cancel", palette));
+            }
+            if cli.phase == zerohead_core::ComposioCliPhase::SignedIn {
+                lines.push(text_line("o  Sign out", palette));
+            }
+        }
     }
     if view.api_level >= TRIGGERS_API_LEVEL && status.key.set {
         let triggers = &status.triggers;

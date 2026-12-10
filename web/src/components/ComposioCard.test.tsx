@@ -1,7 +1,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { COMPOSIO_API_LEVEL, TRIGGERS_API_LEVEL } from "../api/serverInfo";
+import { COMPOSIO_API_LEVEL, COMPOSIO_CLI_API_LEVEL, TRIGGERS_API_LEVEL } from "../api/serverInfo";
 import type { ComposioStatus } from "../api/types";
 import { mountHosted } from "../test/hostedHarness";
 import { renderInShell, type RpcHandlers } from "../test/harness";
@@ -116,5 +116,53 @@ describe("Settings → Composio", () => {
     });
     expect(screen.getByText(/Do this on the computer itself/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Save|Remove|Test key/i })).toBeNull();
+  });
+
+  it("signs in through the CLI and keeps the project key as an alternative", async () => {
+    const user = userEvent.setup();
+    let phase = "signed_out";
+    const { calls } = await renderCard(
+      {
+        "composio.status": () => ({ key: { set: false }, triggers: { on: false, linked: false } }),
+        "composio.cli_status": () => ({
+          platform: "linux",
+          offered: true,
+          found: true,
+          version: "0.6.6",
+          version_ok: true,
+          needed_version: "0.6.6",
+          phase,
+          calls: phase === "signed_in" ? "cli" : "none",
+          key: { set: false },
+          email: phase === "signed_in" ? "ada@example.com" : undefined,
+          install: {},
+        }),
+        "composio.cli_login": () => {
+          phase = "waiting";
+          return {
+            platform: "linux",
+            offered: true,
+            found: true,
+            version_ok: true,
+            needed_version: "0.6.6",
+            phase: "waiting",
+            calls: "none",
+            key: { set: false },
+            login_url: "https://dashboard.composio.dev/?cliKey=sess_test",
+            install: {},
+          };
+        },
+      },
+      COMPOSIO_CLI_API_LEVEL,
+    );
+    await user.click(await screen.findByRole("button", { name: "Sign in" }));
+    expect(calls.some((call) => call.method === "composio.cli_login")).toBe(true);
+    expect(await screen.findByText("Waiting for you to sign in…")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open the sign-in page" })).toHaveAttribute(
+      "href",
+      "https://dashboard.composio.dev/?cliKey=sess_test",
+    );
+    await user.click(screen.getByRole("button", { name: "Use a project key instead" }));
+    expect(screen.getByLabelText("Composio API key")).toBeInTheDocument();
   });
 });

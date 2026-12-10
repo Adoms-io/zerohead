@@ -2,6 +2,7 @@
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
 mod composio;
+mod composio_cli;
 mod connect;
 mod connectors;
 mod governance;
@@ -75,7 +76,11 @@ pub struct Config {
     pub harness: harness::HarnessOptions,
     /// Checking for and fetching updates (`plan/10`). The default updates nothing.
     pub update: update::UpdateOptions,
+    /// Composio's CLI: a test stand-in, or the defaults (search `PATH`, Composio's installer).
+    pub composio_cli: ComposioCliOptions,
 }
+
+pub use composio_cli::ComposioCliOptions;
 
 /// Where a computer that is not linked yet signs in when the owner pairs a device from the app.
 pub const DEFAULT_CONNECT_URL: &str = "https://connect.zerohead.app";
@@ -243,6 +248,10 @@ impl Server {
         connectors: Arc<connectors::ConnectorRuntime>,
         composio: Arc<composio::ComposioRuntime>,
     ) -> Result<Self, ServerError> {
+        composio.cli.configure(config.composio_cli.clone());
+        if let Some(path) = config.composio_cli.program.clone() {
+            connectors.gateway.set_composio_cli_program(path);
+        }
         let store = Arc::new(Store::open(&config.home)?);
         let requested = SocketAddr::new(config.bind, config.port);
         let bind_error = |source| ServerError::Bind {
