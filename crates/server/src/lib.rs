@@ -8,6 +8,7 @@ mod connectors;
 mod governance;
 pub mod harness;
 mod http;
+mod live;
 mod mcp;
 mod openrouter;
 mod push;
@@ -268,6 +269,7 @@ impl Server {
         let engine = Engine::new(store.clone(), engine_config);
         engine.recover()?;
         let events = engine.subscribe();
+        let live_events = engine.subscribe();
         let harnesses = Arc::new(harness::Harnesses::new(
             store.clone(),
             config.harness.clone(),
@@ -331,6 +333,8 @@ impl Server {
         let syncing_composio = tokio::spawn(composio::sync_accounts(state.clone()));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
+        let live_state = state.clone();
+        tokio::spawn(async move { live::listen(live_state, live_events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));
         let app = router(state.clone(), config.web_dir.as_deref());
         let stop = state.shutdown.clone();

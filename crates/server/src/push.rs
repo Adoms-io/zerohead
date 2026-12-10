@@ -91,10 +91,11 @@ impl PushTransport for UreqPush {
     }
 }
 
-struct Notice {
-    title: String,
-    body: String,
-    navigate: String,
+#[derive(Clone)]
+pub(crate) struct Notice {
+    pub title: String,
+    pub body: String,
+    pub navigate: String,
 }
 
 pub(crate) async fn listen(state: AppState, mut events: broadcast::Receiver<Published>) {
@@ -245,8 +246,70 @@ fn usage_fingerprint(label: &str, used_pct: f32, resets_at: &Option<i64>) -> Str
     }
 }
 
+/// An alert (approval, failure, question, …) goes to every subscription. The live notification
+/// goes only to devices that asked for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    Everyone,
+    LiveOnly,
+}
+
 /// Sends `notice` to every subscription, or only `only_device` when set.
 fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
+    let payload = json!({
+        "web_push": 8030,
+        "notification": {
+            "title": short(&notice.title),
+            "body": short(&notice.body),
+            "navigate": notice.navigate,
+        }
+    })
+    .to_string();
+    deliver_payload(state, &payload, Audience::Everyone, only_device);
+}
+
+/// The live notification (`plan/27`): a plain payload the service worker shows, replaces or
+/// closes. `silent` and `renotify: false` keep the replacement quiet. It never wakes a run.
+pub(crate) fn deliver_live(
+    state: &AppState,
+    company_id: &zerohead_core::CompanyId,
+    close: bool,
+    title: &str,
+    body: &str,
+    navigate: &str,
+) {
+    let tag = format!("live:{company_id}");
+    let payload = if close {
+        json!({ "live": true, "tag": tag, "close": true }).to_string()
+    } else {
+        json!({
+            "live": true,
+            "tag": tag,
+            "silent": true,
+            "renotify": false,
+            "notification": {
+                "title": short_to(title, MAX_NOTICE_CHARS),
+                "body": short_to(body, 600),
+                "navigate": navigate,
+            }
+        })
+        .to_string()
+    };
+    deliver_payload(state, &payload, Audience::LiveOnly, None);
+}
+
+/// One alert, to every subscription. A failed send is logged and changes nothing.
+pub(crate) fn send_notice(state: &AppState, notice: &Notice) {
+    deliver(state, notice, None);
+}
+
+/// Sends `payload` to the subscriptions in `audience`.
+fn deliver_payload(
+    state: &AppState,
+    payload: &str,
+    audience: Audience,
+    only_device: Option<&DeviceId>,
+) {
     let subscriptions = match state.store.list_push_subscriptions() {
         Ok(subscriptions) => subscriptions,
         Err(error) => {
@@ -257,6 +320,7 @@ fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
     let subscriptions: Vec<_> = subscriptions
         .into_iter()
         .filter(|subscription| only_device.is_none_or(|device| subscription.device_id == *device))
+        .filter(|subscription| audience != Audience::LiveOnly || subscription.live)
         .collect();
     if subscriptions.is_empty() {
         return;
@@ -268,15 +332,6 @@ fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
             return;
         }
     };
-    let payload = json!({
-        "web_push": 8030,
-        "notification": {
-            "title": short(&notice.title),
-            "body": short(&notice.body),
-            "navigate": notice.navigate,
-        }
-    })
-    .to_string();
     // Fail closed: without knowing which devices are Connect devices, a Connect device's
     // subscription (whose endpoint the computer never checked) could go to the direct sender.
     let connect_devices = match crate::connect::connect_device_ids(state) {
@@ -333,14 +388,14 @@ pub(crate) fn subscribe(
     state: &AppState,
     device: &DeviceId,
     params: zerohead_core::PushSubscribeParams,
-) -> rpc::Outcome<zerohead_core::rpc::Empty> {
+) -> rpc::Outcome<zerohead_core::PushLiveResult> {
     let subscription = params.subscription;
     if let Some(checked) = crate::connect::check_push_subscription(state, device, &subscription) {
         checked?;
         state
             .store
-            .upsert_push_subscription(device, &subscription)?;
-        return Ok(zerohead_core::rpc::Empty {});
+            .upsert_push_subscription(device, &subscription, params.live)?;
+        return Ok(live_result(state, &subscription.endpoint));
     }
     if !subscription.endpoint.starts_with("https://") {
         return Err(zerohead_core::RpcError::invalid("a push endpoint must use https").into());
@@ -372,6 +427,7 @@ pub(crate) fn subscribe(
         endpoint: subscription.endpoint.clone(),
         p256dh: subscription.keys.p256dh.clone(),
         auth: subscription.keys.auth.clone(),
+        live: false,
     };
     build_message(&private_key, &stored, b"{}").map_err(|_| {
         Failure(zerohead_core::RpcError::invalid(
@@ -380,8 +436,32 @@ pub(crate) fn subscribe(
     })?;
     state
         .store
-        .upsert_push_subscription(device, &subscription)?;
-    Ok(zerohead_core::rpc::Empty {})
+        .upsert_push_subscription(device, &subscription, params.live)?;
+    Ok(live_result(state, &subscription.endpoint))
+}
+
+pub(crate) fn set_live(
+    state: &AppState,
+    device: &DeviceId,
+    params: zerohead_core::PushSetLiveParams,
+) -> rpc::Outcome<zerohead_core::PushLiveResult> {
+    let changed = state.store.set_device_push_live(device, params.live)?;
+    if changed == 0 {
+        return Err(
+            zerohead_core::RpcError::invalid("this device has no push subscription").into(),
+        );
+    }
+    Ok(zerohead_core::PushLiveResult { live: params.live })
+}
+
+fn live_result(state: &AppState, endpoint: &str) -> zerohead_core::PushLiveResult {
+    let live = state
+        .store
+        .list_push_subscriptions()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|row| row.endpoint == endpoint))
+        .is_some_and(|row| row.live);
+    zerohead_core::PushLiveResult { live }
 }
 
 pub(crate) fn unsubscribe(

@@ -1,6 +1,6 @@
 # 28. Composio without an API key: sign in through Composio's CLI
 
-Planned 2026-12-10 at the owner's request, with the owner's answers in §8. Built 2026-12-10 (API level 29). Decisions in §9. Not tried against a real Composio account.
+Planned 2026-12-10 at the owner's request, with the owner's answers in §8. Built 2026-12-10 (API level 30). Decisions in §9. Not tried against a real Composio account.
 
 ## 1. Why
 

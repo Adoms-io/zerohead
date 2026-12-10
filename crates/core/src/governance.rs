@@ -483,9 +483,28 @@ pub struct PushPublicKeyResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct PushSubscribeParams {
     pub subscription: PushSubscription,
+    /// Whether this device shows the live notification (`plan/27`). Left out, the stored choice
+    /// stays; a new subscription is off until `push.set_live`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
+}
+
+/// `push.set_live`, and the answer of `push.subscribe`: whether this device shows the live
+/// notification. Alerts are not affected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushLiveResult {
+    pub live: bool,
+}
+
+/// `push.set_live`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushSetLiveParams {
+    pub live: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -821,7 +821,7 @@ pub struct Settings {
     /// `composio.status` of the computer on show (API level 11), kept current by
     /// `composio.changed`. Connectors reads it too (whether a key is set, triggers on).
     pub composio: Load<ComposioStatus>,
-    /// Composio's CLI (`plan/28`), from API level 29.
+    /// Composio's CLI (`plan/28`), from API level 30.
     pub composio_cli: Option<zerohead_core::ComposioCliStatus>,
     composio_cli_asked: bool,
     /// A `composio.*` change is going: the next press waits for its answer.

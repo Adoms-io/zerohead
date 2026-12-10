@@ -16,10 +16,12 @@ export function hostedPushServer(
 ): PushServer {
   return {
     publicKey: vapidPublicKey,
-    subscribe: async (subscription) => {
+    subscribe: async (subscription, options) => {
       await device.setPushSubscription(deviceId, subscription.endpoint);
       try {
-        await client.rpc("push.subscribe", { subscription });
+        const params =
+          options?.live === undefined ? { subscription } : { subscription, live: options.live };
+        return await client.rpc("push.subscribe", params);
       } catch (error) {
         // The computer cannot encrypt for it, so the service should not hold an endpoint either.
         await removePushSubscription(deviceId).catch(() => undefined);
@@ -42,5 +44,6 @@ export function hostedPushServer(
     test: async () => {
       await client.rpc("push.test");
     },
+    setLive: async (live) => client.rpc("push.set_live", { live }),
   };
 }

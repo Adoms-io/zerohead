@@ -23,7 +23,7 @@ pub const COMPOSIO_API_LEVEL: u32 = 11;
 /// From this level a computer has triggers (`TRIGGERS_API_LEVEL` in the app).
 pub const TRIGGERS_API_LEVEL: u32 = 12;
 /// From this level a computer can sign in through Composio's CLI (`plan/28`).
-pub const COMPOSIO_CLI_API_LEVEL: u32 = 29;
+pub const COMPOSIO_CLI_API_LEVEL: u32 = 30;
 
 // ---- Calls -----------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ pub enum ComposioCall {
     Remove,
     /// `composio.set_triggers` (API level 12).
     SetTriggers(bool),
-    /// `composio.cli_status` (API level 29).
+    /// `composio.cli_status` (API level 30).
     CliLoad,
     /// `composio.cli_login`.
     CliLogin,

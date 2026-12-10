@@ -21,7 +21,7 @@ interface FakeClient {
   postMessage: ReturnType<typeof vi.fn>;
 }
 
-function loadServiceWorkerScript(options: { windows?: FakeClient[] } = {}) {
+function loadServiceWorkerScript(options: { windows?: FakeClient[]; open?: Array<{ tag: string; close: ReturnType<typeof vi.fn> }> } = {}) {
   const listeners = new Map<string, Listener>();
   const shown: Array<{ title: string; options: Record<string, unknown> }> = [];
   const opened: string[] = [];
@@ -32,6 +32,7 @@ function loadServiceWorkerScript(options: { windows?: FakeClient[] } = {}) {
       showNotification: vi.fn(async (title: string, opts: Record<string, unknown>) => {
         shown.push({ title, options: opts });
       }),
+      getNotifications: vi.fn(async () => options.open ?? []),
     },
     clients: {
       matchAll: vi.fn(async () => options.windows ?? []),
@@ -161,6 +162,54 @@ describe("service worker push handler (public/push-sw.js)", () => {
     expect(sw.shown).toHaveLength(2);
     expect(sw.shown[0]!.options.tag).toBeUndefined();
     expect(sw.shown[1]!.options.tag).toBeUndefined();
+  });
+
+  it("replaces the live notification in place and closes it when told", async () => {
+    const sw = loadServiceWorkerScript();
+    const company = "018f6b6b-7c8a-7b2e-8c3d-9e4f5a6b7c8d";
+    const first = pushEvent({
+      live: true,
+      tag: `live:${company}`,
+      silent: true,
+      renotify: false,
+      notification: { title: "One agent is at work", body: "Ada · Editing landing.md", navigate: "/tasks/t1" },
+    });
+    sw.listeners.get("push")!(first.event);
+    await first.settled();
+    expect(sw.shown).toHaveLength(1);
+    expect(sw.shown[0]!.options).toMatchObject({
+      tag: `live:${company}`,
+      silent: true,
+      renotify: false,
+      body: "Ada · Editing landing.md",
+      data: { navigate: "/tasks/t1" },
+    });
+
+    const next = pushEvent({
+      live: true,
+      tag: `live:${company}`,
+      notification: { title: "Two agents are at work", body: "Ada · Editing landing.md\nBo · Reading memory", navigate: "/" },
+    });
+    sw.listeners.get("push")!(next.event);
+    await next.settled();
+    expect(sw.shown[1]!.options.tag).toBe(`live:${company}`);
+    expect(sw.shown[1]!.options.body).toBe("Ada · Editing landing.md\nBo · Reading memory");
+
+    const close = vi.fn();
+    const closing = loadServiceWorkerScript({ open: [{ tag: `live:${company}`, close }] });
+    const shut = pushEvent({ live: true, tag: `live:${company}`, close: true });
+    closing.listeners.get("push")!(shut.event);
+    await shut.settled();
+    expect(close).toHaveBeenCalled();
+    expect(closing.shown).toHaveLength(0);
+  });
+
+  it("ignores a live payload whose tag is not a company", async () => {
+    const sw = loadServiceWorkerScript();
+    const { event, settled } = pushEvent({ live: true, tag: "not-live", notification: { title: "no" } });
+    sw.listeners.get("push")!(event);
+    await settled();
+    expect(sw.shown).toHaveLength(0);
   });
 });
 

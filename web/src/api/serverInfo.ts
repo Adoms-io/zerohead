@@ -97,7 +97,7 @@ export function hasComposio(server: ServerInfo | null): boolean {
  * From this level the computer can sign in to Composio through its CLI
  * (`composio.cli_status`, `cli_login`, `cli_logout`, `cli_install`; `plan/28`).
  */
-export const COMPOSIO_CLI_API_LEVEL = 29;
+export const COMPOSIO_CLI_API_LEVEL = 30;
 
 /** Whether the computer offers Composio's CLI as well as a project key. */
 export function hasComposioCli(server: ServerInfo | null): boolean {
@@ -312,6 +312,17 @@ export function versionProblem(info: ServerInfo): "server_outdated" | "app_outda
   if (info.apiLevel < MIN_SERVER_API_LEVEL) return "server_outdated";
   if (APP_LEVEL < info.minAppLevel) return "app_outdated";
   return null;
+}
+
+/**
+ * From this level the computer has the live notification (`live` on `push.subscribe`,
+ * `push.set_live`; plan/27). Below it the switch is hidden and `live` is not sent.
+ */
+export const LIVE_API_LEVEL = 29;
+
+/** Whether this computer can show one notification that follows the agents. */
+export function hasLiveNotifications(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= LIVE_API_LEVEL;
 }
 
 /** The level at which managers may delete without the owner's approval (`agents_delete_without_approval`). */

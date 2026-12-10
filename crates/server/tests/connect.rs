@@ -1181,6 +1181,7 @@ async fn a_connect_device_notification_is_not_sent_when_the_device_list_cannot_b
                     auth: b64(&[3u8; 16]),
                 },
             },
+            None,
         )
         .unwrap();
     // Make the device list unreadable while the subscriptions still are.

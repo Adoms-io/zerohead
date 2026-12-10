@@ -17,6 +17,8 @@ pub struct RunFilter {
     pub task_id: Option<TaskId>,
     /// Only failed runs the owner has not opened yet: the ones that need them.
     pub unseen_failed: bool,
+    /// Only runs in this status. Left out, every status.
+    pub status: Option<RunStatus>,
 }
 
 /// How a run ended.
@@ -139,14 +141,17 @@ impl CompanyDb {
             "SELECT * FROM runs
              WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR task_id = ?2)
                AND (?4 = 0 OR (status = 'failed' AND seen_at IS NULL))
+               AND (?5 IS NULL OR status = ?5)
              ORDER BY id DESC LIMIT ?3",
         )?;
+        let status = filter.status.map(|status| enum_str(&status).to_owned());
         let runs = statement.query_map(
             params![
                 filter.agent_id.as_ref().map(AgentId::as_str),
                 filter.task_id.as_ref().map(TaskId::as_str),
                 limit,
                 filter.unseen_failed,
+                status,
             ],
             run_from_row,
         )?;

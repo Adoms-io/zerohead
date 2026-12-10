@@ -72,9 +72,9 @@ function mount(
       ws.onSend = (frame, socket) => {
         const params = (frame.params ?? {}) as Record<string, unknown>;
         calls.push({ method: frame.method, params });
+        if (respond(frame.method, params, socket, frame.id)) return;
         if (frame.method === "auth.login") return socket.replyOk(frame.id, { device: SAMPLE_DEVICE });
         if (frame.method === "events.subscribe") return socket.replyOk(frame.id, {});
-        if (respond(frame.method, params, socket, frame.id)) return;
         if (frame.method === "push.public_key") return socket.replyOk(frame.id, { public_key: "BAEC_w" });
         if (frame.method === "devices.list") return socket.replyOk(frame.id, { devices: [SAMPLE_DEVICE] });
         socket.replyOk(frame.id, {});
@@ -239,6 +239,37 @@ describe("Notifications on this device", () => {
     await view.open();
     await waitFor(() => expect(attempts).toBe(1));
     await waitFor(() => expect(attempts).toBe(2), { timeout: 3000 });
+  });
+
+  it("on a computer that has it, a desktop starts with live status off and the switch saves", async () => {
+    const user = userEvent.setup();
+    const { browser } = standInBrowser();
+    const view = mount(browser, (method, params, ws, id) => {
+      if (method === "auth.login") {
+        ws.replyOk(id, {
+          device: SAMPLE_DEVICE,
+          server: { version: "0.12.0", api_level: 29, min_app_level: 1 },
+        });
+        return true;
+      }
+      if (method === "push.subscribe") {
+        ws.replyOk(id, { live: params.live === true });
+        return true;
+      }
+      if (method === "push.set_live") {
+        ws.replyOk(id, { live: params.live });
+        return true;
+      }
+    });
+    await view.open();
+    await user.click(await screen.findByRole("button", { name: "Turn on notifications" }));
+    await waitFor(() => expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "on"));
+    expect(view.calls.find((call) => call.method === "push.subscribe")!.params.live).toBe(false);
+    const live = await screen.findByRole("switch", { name: "Live status" });
+    expect(live).not.toBeChecked();
+    await user.click(live);
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Live status" })).toBeChecked());
+    expect(view.calls.find((call) => call.method === "push.set_live")!.params).toEqual({ live: true });
   });
 
   it("mentions spend-recording faults in the notification explanation", async () => {
