@@ -5,8 +5,8 @@
 
 use serde_json::Value;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, DELETE_AGENT_KIND, Event,
-    RunId, Team, TeamId, TeamPlace, now_ms,
+    Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId,
+    DELETE_AGENT_KIND, Event, RunId, Team, TeamId, TeamPlace, now_ms,
 };
 
 use crate::approvals::{ApprovalAsk, checked_request};
@@ -52,6 +52,15 @@ pub struct AgentUpdate {
     pub can_edit_own_instructions: Option<Option<bool>>,
     pub use_all_connectors: Option<Option<bool>>,
 }
+/// What a manager's `delete_agent` call did.
+#[allow(clippy::large_enum_variant)]
+pub enum DeleteOutcome {
+    /// The company lets managers delete without approval: the agent was deleted at once.
+    Now(Agent),
+    /// The delete waits for the owner's approval.
+    Asked(Approval),
+}
+
 /// What an agent asks for with `delete_agent`.
 pub struct DeleteAsk {
     pub agent_id: AgentId,
@@ -180,13 +189,73 @@ impl Engine {
                 }
                 Ok(())
             })?;
+        Ok(self.announce_agent_updated(
+            company_id,
+            updated,
+            zerohead_store::TeamsChanged::default(),
+        ))
+    }
+
+    /// Announces an updated agent (with secrets masked) and any team/manager/hold changes.
+    pub fn announce_agent_updated(
+        &self,
+        company_id: &CompanyId,
+        agent: Agent,
+        others: zerohead_store::TeamsChanged,
+    ) -> Agent {
+        let masked = crate::agent_config::mask_agent(agent);
         self.publish(
             company_id,
             Event::AgentUpdated {
-                agent: updated.clone(),
+                agent: masked.clone(),
             },
         );
-        Ok(crate::agent_config::mask_agent(updated))
+        self.announce_teams(company_id, others);
+        masked
+    }
+
+    /// Changes an agent's status (`paused` or `active`) as the owner, sharing the status-change
+    /// path with manager `agent_pause` / `agent_resume`.
+    pub fn set_agent_status(
+        &self,
+        company_id: &CompanyId,
+        target: &AgentId,
+        status: AgentStatus,
+    ) -> Result<Agent> {
+        self.set_agent_status_as(company_id, None, target, status, None)
+    }
+
+    /// `agent_pause` / `agent_resume`: `caller` pauses or resumes a live agent below it (never
+    /// itself), optionally with a reason in the activity log. Shares the owner's status-change
+    /// and announcement path.
+    pub fn set_agent_status_by(
+        &self,
+        company_id: &CompanyId,
+        caller: &AgentId,
+        run_id: &RunId,
+        target: &AgentId,
+        status: AgentStatus,
+        reason: Option<&str>,
+    ) -> Result<Agent> {
+        self.set_agent_status_as(company_id, Some((caller, run_id)), target, status, reason)
+    }
+
+    fn set_agent_status_as(
+        &self,
+        company_id: &CompanyId,
+        by: Option<(&AgentId, &RunId)>,
+        target: &AgentId,
+        status: AgentStatus,
+        reason: Option<&str>,
+    ) -> Result<Agent> {
+        let reason = reason.map(checked_reason).transpose()?;
+        let db = self.inner.store.company(company_id)?;
+        let updated = db.set_agent_status_as(by, target, status, reason.as_deref())?;
+        Ok(self.announce_agent_updated(
+            company_id,
+            updated,
+            zerohead_store::TeamsChanged::default(),
+        ))
     }
     /// The owner's `teams.create`, or an agent's `team_create` when `by` is set.
     pub fn create_team(
@@ -286,11 +355,21 @@ impl Engine {
         Ok(agent)
     }
 
-    /// `delete_agent`: records an approval of kind `delete_agent` that waits for the owner. It
-    /// has no task, so it blocks none. Refusals record nothing.
-    pub fn request_delete(&self, company_id: &CompanyId, ask: DeleteAsk) -> Result<Approval> {
+    /// `delete_agent`: deletes at once when `agents_delete_without_approval` is on (archive if live
+    /// then delete in one transaction), otherwise records an approval of kind `delete_agent` that
+    /// waits for the owner. Refusals record nothing.
+    pub fn request_delete(&self, company_id: &CompanyId, ask: DeleteAsk) -> Result<DeleteOutcome> {
         let reason = checked_reason(&ask.reason)?;
         let db = self.inner.store.company(company_id)?;
+        let budget = crate::archive::agent_budget(&db, &ask.target)?;
+        if let Some((archived, deleted)) = db.delete_at_once(&ask.agent_id, &ask.target, &reason)? {
+            let agent = crate::agent_config::mask_agent(deleted.agent.clone());
+            if let Some(archived) = archived {
+                self.announce_archived(company_id, &db, archived);
+            }
+            self.announce_deleted(company_id, &db, deleted, budget);
+            return Ok(DeleteOutcome::Now(agent));
+        }
         let name = db
             .get_agent(&ask.target)
             .ok()
@@ -306,7 +385,7 @@ impl Engine {
         })?;
         let approval = db.request_delete(&request, &ask.target, MAX_PENDING_DELETES)?;
         self.announce_requested(company_id, &db, &approval);
-        Ok(approval)
+        Ok(DeleteOutcome::Asked(approval))
     }
 
     /// The sentence the tool returns after a delete is asked for.

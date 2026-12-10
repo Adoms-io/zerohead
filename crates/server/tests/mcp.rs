@@ -209,6 +209,8 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "team_create",
             "team_update",
             "team_delete",
+            "agent_pause",
+            "agent_resume",
             "agent_archive",
             "agent_restore",
             "delete_agent",

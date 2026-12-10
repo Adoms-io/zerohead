@@ -25,4 +25,10 @@ agents_use_all_connectors: boolean,
  * Outside connector calls run only after approval when a tool rule asks for it.
  * On by default (API level 27; an older computer leaves it out, which reads as on).
  */
-outside_calls_need_approval: boolean, };
+outside_calls_need_approval: boolean, 
+/**
+ * Managers delete agents below them with `delete_agent` at once, without the owner's
+ * approval. Off by default (API level 28; an older computer leaves it out, which reads as
+ * off).
+ */
+agents_delete_without_approval: boolean, };

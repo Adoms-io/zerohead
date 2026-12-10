@@ -202,6 +202,11 @@ pub struct CompanySettings {
     /// On by default (API level 27; an older computer leaves it out, which reads as on).
     #[serde(default = "default_true")]
     pub outside_calls_need_approval: bool,
+    /// Managers delete agents below them with `delete_agent` at once, without the owner's
+    /// approval. Off by default (API level 28; an older computer leaves it out, which reads as
+    /// off).
+    #[serde(default)]
+    pub agents_delete_without_approval: bool,
 }
 
 impl Default for CompanySettings {
@@ -211,6 +216,7 @@ impl Default for CompanySettings {
             agents_hire_without_approval: false,
             agents_use_all_connectors: false,
             outside_calls_need_approval: true,
+            agents_delete_without_approval: false,
         }
     }
 }

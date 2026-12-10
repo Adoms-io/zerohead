@@ -507,14 +507,21 @@ impl Engine {
         // The teams it is the agent above of (`plan/22`), so it knows whom it may move. Read
         // once per run; a failure leaves the section out, never fails the run.
         let teams = team_briefs(db, &agent.id).unwrap_or_default();
+        let has_reports = if teams.is_empty() {
+            db.agents_below(&agent.id)
+                .is_ok_and(|below| !below.is_empty())
+        } else {
+            true
+        };
         Ok((
-            prompt::build_with(
+            prompt::build_with_managing(
                 agent,
                 brief.as_ref(),
                 approvals,
                 memory.as_ref(),
                 connectors,
                 &teams,
+                has_reports,
             ),
             cwd,
         ))

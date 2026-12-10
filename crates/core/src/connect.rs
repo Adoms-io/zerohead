@@ -69,7 +69,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 27: Composio accounts read directly (`composio.import`, `user_id` and `imported` on
 /// `ConnectorComposio`, multiple accounts per toolkit, all apps/tools paged) and
 /// `outside_calls_need_approval` on `CompanySettings` and `companies.update_settings`.
-pub const API_LEVEL: u32 = 27;
+/// 28: managers pause, resume and delete (`agent_pause`, `agent_resume`, and
+/// `agents_delete_without_approval` on `CompanySettings` and `companies.update_settings`).
+pub const API_LEVEL: u32 = 28;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

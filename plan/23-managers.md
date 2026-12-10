@@ -96,3 +96,12 @@ Nothing here starts a run.
 13. **The fake agent's scenario `move_team`** calls `move_to_team` once with the agent and team from its environment (`crates/server/tests/managers.rs` moves an agent two layers down with it).
 14. **"What happened"** says a `delete_agent` call as "Asked you to delete an agent." in the app and the terminal UI. The other new tools are said as an unknown tool is, as `move_to_team` was.
 15. **Approve on the delete of a working agent** is refused as `invalid` ("Dee is working. Cancel its run or wait for it to end. Then approve again."), not `conflict`: the app and the terminal UI read a `conflict` on `approvals.decide` as "already decided". The request stays pending, and nothing is archived. The terminal UI's approve dialog and the approval's page say what a delete removes, as Home's line does.
+
+## 9. Build 120: pause, resume, and delete without asking (API level 28)
+
+The owner asked on 2026-12-10 for managers to pause, resume, archive and delete the agents below them.
+
+1. **`agent_pause` and `agent_resume`** take `agent_id` and an optional `reason`. They work on a live agent in the caller's `reach.below`, never on the caller itself. The owner's status-only `agents.update` and these tools go through one path (`CompanyDb::set_agent_status_as`, `Engine::set_agent_status` / `set_agent_status_by`). The tools log `agent.paused` and `agent.resumed` with the actor `agent:<id>`. Neither tool starts a run. After a resume, pending work runs as it does after the owner's resume. The refusals: "You cannot pause yourself.", "Tim is already paused.", "Dee is archived. Restore it first.", "Zed is not below you. …".
+2. **`agents_delete_without_approval`** is a company setting, off by default (migration `0024_delete_without_approval.sql`). With it on, `delete_agent` archives the agent if it is live and deletes it, in one transaction. This is the same path as Approve on a delete request (`archive_and_delete_in`). The activity records the reason and `without_approval`. With the setting off, a delete is a request for the owner, as before.
+3. The switch sits in Settings → Hiring as "Managers delete agents below them without asking you", shown only at level 28. The terminal UI shows neither company switch.
+4. The prompt names the new tools to every agent with agents below it, even one with no teams: "Pause or archive only when the work calls for it; delete only an agent that will never be needed again."

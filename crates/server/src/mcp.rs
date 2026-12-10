@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
-    TaskStatus, TeamId, TeamPlace, enum_str, parse_enum,
+    Actor, Agent, AgentId, AgentStatus, AgentTrust, Event, RpcError, Task, TaskId, TaskKind,
+    TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 22] = [
+const TOOLS: [Tool; 24] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -309,6 +309,21 @@ const TOOLS: [Tool; 22] = [
         required: &["team_id"],
     },
     Tool {
+        name: "agent_pause",
+        description: "Pause a live agent below you (at any depth, never yourself), optionally \
+                      with your reason. It starts no new runs until resumed. Pause only when the \
+                      work calls for it. It wakes nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "agent_resume",
+        description: "Resume a paused live agent below you (at any depth, never yourself), \
+                      optionally with your reason. Pending work can run again.",
+        properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
         name: "agent_archive",
         description: "Archive an agent below you, with your reason. It stops, its open tasks \
                       are unassigned, the agents below it move up to its manager and its \
@@ -326,9 +341,10 @@ const TOOLS: [Tool; 22] = [
     },
     Tool {
         name: "delete_agent",
-        description: "Ask the owner to delete an agent below you for good (archived or not), \
-                      with your reason. Nothing changes until the owner approves. You do not \
-                      need to stop: you are run again when the owner decides.",
+        description: "Delete an agent below you for good (archived or not), with your reason. \
+                      Unless the company lets managers delete without approval, nothing changes \
+                      until the owner approves and you are run again when the owner decides. \
+                      Delete only an agent that will never be needed again.",
         properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["agent_id", "reason"],
     },
@@ -391,6 +407,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "team_create" => parse(arguments).and_then(|args| caller.team_create(args)),
         "team_update" => parse(arguments).and_then(|args| caller.team_update(args)),
         "team_delete" => parse(arguments).and_then(|args| caller.team_delete(args)),
+        "agent_pause" => parse(arguments).and_then(|args| caller.agent_pause(args)),
+        "agent_resume" => parse(arguments).and_then(|args| caller.agent_resume(args)),
         "agent_archive" => parse(arguments).and_then(|args| caller.agent_archive(args)),
         "agent_restore" => parse(arguments).and_then(|args| caller.agent_restore(args)),
         "delete_agent" => parse(arguments).and_then(|args| caller.delete_agent(args)),
@@ -424,6 +442,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "team_create"
                 | "team_update"
                 | "team_delete"
+                | "agent_pause"
+                | "agent_resume"
                 | "agent_archive"
                 | "agent_restore"
                 | "delete_agent"
@@ -604,6 +624,13 @@ struct TeamArgs {
 struct AgentReasonArgs {
     agent_id: AgentId,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct AgentOptionalReasonArgs {
+    agent_id: AgentId,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -909,6 +936,38 @@ impl Caller<'_> {
         Ok(format!("Deleted {}.", team.name))
     }
 
+    fn agent_pause(&self, args: AgentOptionalReasonArgs) -> ToolOutcome {
+        let agent = self
+            .state
+            .engine
+            .set_agent_status_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &self.context.run_id,
+                &args.agent_id,
+                AgentStatus::Paused,
+                args.reason.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Paused {}.", agent.name))
+    }
+
+    fn agent_resume(&self, args: AgentOptionalReasonArgs) -> ToolOutcome {
+        let agent = self
+            .state
+            .engine
+            .set_agent_status_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &self.context.run_id,
+                &args.agent_id,
+                AgentStatus::Active,
+                args.reason.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!("Resumed {}.", agent.name))
+    }
+
     fn agent_archive(&self, args: AgentReasonArgs) -> ToolOutcome {
         let agent = self
             .state
@@ -944,7 +1003,7 @@ impl Caller<'_> {
     }
 
     fn delete_agent(&self, args: AgentReasonArgs) -> ToolOutcome {
-        let approval = self
+        let outcome = self
             .state
             .engine
             .request_delete(
@@ -957,7 +1016,12 @@ impl Caller<'_> {
                 },
             )
             .map_err(|error| error.to_string())?;
-        Ok(zerohead_engine::Engine::delete_wait_message(&approval))
+        Ok(match outcome {
+            zerohead_engine::DeleteOutcome::Now(agent) => format!("Deleted {}.", agent.name),
+            zerohead_engine::DeleteOutcome::Asked(approval) => {
+                zerohead_engine::Engine::delete_wait_message(&approval)
+            }
+        })
     }
 
     /// The caller and every agent below it in the tree.
@@ -1499,6 +1563,8 @@ mod tests {
                 "team_create",
                 "team_update",
                 "team_delete",
+                "agent_pause",
+                "agent_resume",
                 "agent_archive",
                 "agent_restore",
                 "delete_agent",

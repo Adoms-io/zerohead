@@ -178,6 +178,41 @@ describe("hiring without approval", () => {
     ]);
   });
 
+  it("the delete switch sends its setting once, and is drawn only at level 28", async () => {
+    let on = false;
+    const settings = () => ({
+      settings: { agents_edit_own_instructions: false, agents_hire_without_approval: false, agents_delete_without_approval: on },
+    });
+    const { calls } = await renderInShell({
+      entry: "/hiring",
+      routes: ROUTES,
+      serverApiLevel: 28,
+      handlers: {
+        "companies.settings": settings,
+        "companies.update_settings": (p) => {
+          on = p.agents_delete_without_approval as boolean;
+          return settings();
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const name = "Managers delete agents below them without asking you";
+    const toggle = await screen.findByRole("switch", { name });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(calls.filter((c) => c.method === "companies.update_settings").map((c) => c.params)).toEqual([
+      { company_id: "comp-1", agents_delete_without_approval: true },
+    ]);
+  });
+
+  it("the delete switch is not drawn below level 28", async () => {
+    await renderInShell({ entry: "/hiring", routes: ROUTES, serverApiLevel: 27, handlers: {} });
+    await screen.findByRole("switch", { name: "Agents hire without asking you" });
+    expect(screen.queryByRole("switch", { name: "Managers delete agents below them without asking you" })).toBeNull();
+  });
+
   it("the switch is not drawn below level 25", async () => {
     await renderInShell({ entry: "/hiring", routes: ROUTES, serverApiLevel: 24, handlers: {} });
     expect(screen.queryByRole("switch", { name: "Agents hire without asking you" })).toBeNull();

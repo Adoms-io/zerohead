@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0021_hire_without_approval.sql"),
     include_str!("../../migrations/company/0022_use_all_connectors.sql"),
     include_str!("../../migrations/company/0023_composio_direct.sql"),
+    include_str!("../../migrations/company/0024_delete_without_approval.sql"),
 ];
 
 pub struct CompanyDb {
@@ -316,6 +317,7 @@ impl CompanyDb {
         agents_hire_without_approval: Option<bool>,
         agents_use_all_connectors: Option<bool>,
         outside_calls_need_approval: Option<bool>,
+        agents_delete_without_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -328,6 +330,7 @@ impl CompanyDb {
                  agents_hire_without_approval = COALESCE(?3, agents_hire_without_approval),
                  agents_use_all_connectors = COALESCE(?4, agents_use_all_connectors),
                  outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
+                 agents_delete_without_approval = COALESCE(?6, agents_delete_without_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -336,6 +339,7 @@ impl CompanyDb {
                 agents_hire_without_approval,
                 agents_use_all_connectors,
                 outside_calls_need_approval,
+                agents_delete_without_approval,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -350,6 +354,7 @@ impl CompanyDb {
                 "agents_hire_without_approval": settings.agents_hire_without_approval,
                 "agents_use_all_connectors": settings.agents_use_all_connectors,
                 "outside_calls_need_approval": settings.outside_calls_need_approval,
+                "agents_delete_without_approval": settings.agents_delete_without_approval,
             }),
             now,
         )?;
@@ -443,6 +448,100 @@ impl CompanyDb {
         .map_err(StoreError::from)?;
         let saved = teams::read_agent(&tx, target)?;
         tx.commit().map_err(StoreError::from)?;
+        Ok(saved)
+    }
+
+    /// Changes a live agent's status (`active` or `paused`) in one transaction with its
+    /// activity entry. When `by` is `Some((caller, run_id))`, enforces that `target` is a live
+    /// agent below `caller` (never `caller` itself) and is not already in `status`, and records
+    /// `agent.paused` or `agent.resumed` with `agent:<caller>` and optional `reason`. When `by`
+    /// is `None` (the owner), records `agent.updated` with `Actor::User`.
+    pub fn set_agent_status_as(
+        &self,
+        by: Option<(&AgentId, &RunId)>,
+        target: &AgentId,
+        status: AgentStatus,
+        reason: Option<&str>,
+    ) -> Result<Agent> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let (actor, action, details) = if let Some((caller, run_id)) = by {
+            let verb = if status == AgentStatus::Paused {
+                "pause"
+            } else {
+                "resume"
+            };
+            if target == caller {
+                return Err(StoreError::Invalid(format!("You cannot {verb} yourself.")));
+            }
+            let reach = teams::reach(&tx, caller)?;
+            if !reach.has_agent(target) {
+                let existing = teams::read_agent_opt(&tx, target)?;
+                if let Some(agent) = existing
+                    .as_ref()
+                    .filter(|a| a.archived_at.is_some() && reach.covers(a))
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "{} is archived. Restore it first.",
+                        agent.name
+                    )));
+                }
+                let name = existing
+                    .filter(|a| a.deleted_at.is_none())
+                    .map_or_else(|| target.to_string(), |a| a.name);
+                return Err(StoreError::Invalid(format!(
+                    "{name} is not below you. {}",
+                    reach.agent_words()
+                )));
+            }
+            let agent = teams::read_agent(&tx, target)?;
+            if agent.status == status {
+                let state_word = if status == AgentStatus::Paused {
+                    "paused"
+                } else {
+                    "active"
+                };
+                return Err(StoreError::Conflict(format!(
+                    "{} is already {state_word}.",
+                    agent.name
+                )));
+            }
+            let action = if status == AgentStatus::Paused {
+                "agent.paused"
+            } else {
+                "agent.resumed"
+            };
+            let mut details = serde_json::json!({
+                "name": agent.name,
+                "run_id": run_id,
+            });
+            if let Some(reason) = reason {
+                details["reason"] = serde_json::json!(reason);
+            }
+            (Actor::Agent(caller.clone()), action, details)
+        } else {
+            let agent = teams::read_agent_opt(&tx, target)?
+                .ok_or_else(|| StoreError::NotFound(format!("agent {target}")))?;
+            if agent.deleted_at.is_some() {
+                return Err(StoreError::NotFound(format!("agent {target}")));
+            }
+            if agent.archived_at.is_some() {
+                return Err(StoreError::Conflict(format!(
+                    "{} is archived. Restore it first.",
+                    agent.name
+                )));
+            }
+            (Actor::User, "agent.updated", serde_json::json!({}))
+        };
+        let mut agent = teams::read_agent(&tx, target)?;
+        agent.status = status;
+        write_agent(&tx, &agent)?;
+        tasks::insert_activity(&tx, &actor, action, "agent", target.as_str(), details, now)?;
+        let saved = teams::read_agent(&tx, target)?;
+        tx.commit()?;
         Ok(saved)
     }
 
@@ -664,18 +763,29 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors, outside_approval): (i64, i64, i64, i64) = conn.query_row(
-        "SELECT agents_edit_own_instructions, agents_hire_without_approval,
-                agents_use_all_connectors, outside_calls_need_approval
-         FROM company_settings WHERE id = 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let (edit, hire, all_connectors, outside_approval, delete): (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT agents_edit_own_instructions, agents_hire_without_approval,
+                    agents_use_all_connectors, outside_calls_need_approval,
+                    agents_delete_without_approval
+             FROM company_settings WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
         agents_use_all_connectors: all_connectors != 0,
         outside_calls_need_approval: outside_approval != 0,
+        agents_delete_without_approval: delete != 0,
     })
 }
 
