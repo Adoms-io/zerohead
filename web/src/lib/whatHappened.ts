@@ -1620,27 +1620,34 @@ export function whatHappened(input: WhatHappenedInput): WhatHappened {
 
 // ---- What the agent needs from you (plan/24 §3) --------------------------------------
 
-/** A heading that names the asks: "What I need from you", "Your asks", "To do". */
-const ASKS_HEADING = /\b(needs? from you|asks?|to do)\b/i;
+/** A heading that names the asks: "What I need from you", "Your asks", "To do", "Question". */
+const ASKS_HEADING = /\b(needs? from you|asks?|to do|questions?)\b/i;
 const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,3}[.)])\s+(.*)$/;
 
-/** A line's words when it is a heading: a markdown heading, or a line that is all bold. */
-function headingText(line: string): string | null {
+/**
+ * A line's words when it is a heading: a markdown heading, a line that is all bold, or a bold
+ * label that starts a line ("**Question:** how do you want me to reach it?"), whose words after
+ * the label are the question.
+ */
+function headingText(line: string): { heading: string; question: string | null } | null {
   const hash = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
-  if (hash) return hash[1]!;
+  if (hash) return { heading: hash[1]!, question: null };
   const bold = /^\s{0,3}(\*\*|__)(.+?)\1\s*:?\s*$/.exec(line);
-  return bold ? bold[2]! : null;
+  if (bold) return { heading: bold[2]!, question: null };
+  const label = /^\s{0,3}(\*\*|__)([^*_]+?):?\1:?\s+(\S.*)$/.exec(line);
+  return label ? { heading: label[2]!, question: label[3]!.trim() } : null;
 }
 
 /**
  * The asks of an answer: the list right under a heading that names them. `rest` is the answer
- * without that heading and list. `null` when there is no such heading or no list under it.
+ * without that heading and list; `question` the words after a bold label such as "**Question:**".
+ * `null` when there is no such heading or no list under it.
  */
-export function needsFromYou(text: string): { asks: string[]; rest: string } | null {
+export function needsFromYou(text: string): { asks: string[]; rest: string; question: string | null } | null {
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
-    const heading = headingText(lines[i]!);
-    if (heading === null || !ASKS_HEADING.test(heading)) continue;
+    const found = headingText(lines[i]!);
+    if (found === null || !ASKS_HEADING.test(found.heading)) continue;
     let j = i + 1;
     while (j < lines.length && !lines[j]!.trim()) j += 1;
     const asks: string[] = [];
@@ -1663,7 +1670,7 @@ export function needsFromYou(text: string): { asks: string[]; rest: string } | n
     }
     if (asks.length === 0) continue;
     const rest = [...lines.slice(0, i), ...lines.slice(j)].join("\n").replace(/\n{3,}/g, "\n\n").trim();
-    return { asks, rest };
+    return { asks, rest, question: found.question };
   }
   return null;
 }
