@@ -17,15 +17,15 @@ Built in build 118 (API level 26, company migration `0022_use_all_connectors.sql
 ### 2. Single store rule (`CompanyDb::effective_connector_grants`)
 
 - `CompanyDb::effective_connector_grants(agent_id: Option<&AgentId>)` returns:
-  - for a live (not archived, not deleted) agent whose `use_all_connectors.unwrap_or(settings.agents_use_all_connectors)` is `true`: all explicit grants on that agent plus a synthetic `ConnectorGrant { scope: ConnectorGrantScope::Connector, .. }` for every enabled connector where the agent has no explicit grant;
-  - otherwise: explicit grants only (for a live agent);
+  - for a live (not archived, not deleted) agent whose `use_all_connectors.unwrap_or(settings.agents_use_all_connectors)` is `true`: all explicit grants on enabled connectors for that agent plus a synthetic `ConnectorGrant { scope: ConnectorGrantScope::Connector, .. }` for every enabled connector where the agent has no explicit grant;
+  - otherwise: explicit grants on enabled connectors only (for a live agent);
   - for an archived or deleted agent: nothing;
-  - when `agent_id` is `None`: explicit grants only.
+  - when `agent_id` is `None`: effective grants for all live agents (applying each live agent's `use_all_connectors` and explicit grants on enabled connectors).
 - Explicit narrower grants (`Tools`) always win over the synthetic all-tools grant because synthetic grants are only added for connectors where the agent holds no explicit grant.
 - `connectors.grants` still returns explicit grants only.
 - Every place that turns grants into agent access uses `effective_connector_grants`:
   - the MCP gateway (`tools/list`, `tools/call`, and per-call approval resolution),
-  - the run scheduler (deciding whether the agent needs a run-scoped MCP token).
+  - the run scheduler (deciding whether to include the connectors prompt line).
 - Per-call approval rules (`auto`, `always_ask`, `auto_readonly`) are unchanged: a synthetic connector grant uses the connector's own `approval_mode`.
 
 ### 3. Clients
@@ -42,7 +42,7 @@ Built in build 118 (API level 26, company migration `0022_use_all_connectors.sql
 ### 1. `hire_agent` takes all optional agent settings
 
 - `HireAsk` and `HireRequest` carry optional `adapter_config`, `heartbeat_interval_s`, `trust`, `can_edit_own_instructions`, `use_all_connectors`, `team_id`, and a snapshot `team_name` (while keeping `model` working).
-- `adapter_config` is merged with `model` and checked by `agent_config::prepare` before inserting the approval or hiring at once (conflicting `model` in both places is refused). Env secrets (`adapter_config.env`) are allowed, stored inside `approvals.hire` in SQLite so the agent gets them on approval, and never returned or logged anywhere else:
+- `adapter_config` is merged with `model` and checked by `agent_config::prepare` (and control/BiDi character checks on every string inside `adapter_config`) before inserting the approval or hiring at once (conflicting `model` in both places is refused). Env secrets (`adapter_config.env`) are allowed, stored inside `approvals.hire` in SQLite while `pending` so the agent gets them on approval, scrubbed down to key names (`{"set": true}`) once decided or retired, and never returned or logged anywhere else:
   - `hire_details` writes only env key names (never secret values) into `approval.details`.
   - `agent_config::mask_approval` and `mask_event` mask `HireRequest.adapter_config` as `{"env": {"KEY": {"set": true}}}` on every `Approval` returned from `engine` (`approvals.list`, `approvals.get`, `approvals.decide`) and every `ApprovalRequested` / `ApprovalDecided` event.
 - `trust` can never exceed the hiring agent's own trust (checked when asking and re-checked on Approve).
@@ -52,15 +52,15 @@ Built in build 118 (API level 26, company migration `0022_use_all_connectors.sql
 ### 2. Manager `agent_update` tool
 
 - Managers (`plan/23` `reach`) can update any live agent in `reach.below` in one transaction (`CompanyDb::update_agent_by` + `Engine::update_agent_by`):
-  - allowed fields: `name`, `title`, `instructions` (sets `instructions_author` to `agent:<caller>`), `adapter`, `adapter_config` (prepared and validated via `agent_config::prepare`), `heartbeat_interval_s` (`Option<Option<u64>>`), `trust` (never higher than caller's own trust), `can_edit_own_instructions`, `use_all_connectors`;
+  - allowed fields: `name`, `title`, `instructions` (sets `instructions_author` to `agent:<caller>`), `adapter`, `adapter_config` (checked for control/BiDi characters and validated via `agent_config::prepare`), `heartbeat_interval_s` (`Option<Option<i64>>`), `trust` (never higher than caller's own trust), `can_edit_own_instructions`, `use_all_connectors`;
   - never changes `status`, `reports_to`, `team_id`, or independence;
-  - if `adapter` changes, checks `hire_tool_block` so agents can only switch to connected CLI harnesses;
+  - if `adapter` changes (or `adapter_config` is sent without changing `adapter`), checks `hire_tool_block` so agents can only configure connected CLI harnesses (not `http`/`process`);
   - refuses self, agents outside `reach.below`, archived agents, or deleted agents in plain words naming the manager's reach;
   - records activity `agent.updated` by `agent:<caller>` and emits `AgentUpdated` (masked) without waking anyone.
 
 ## Decided while building
 
-- `agent_update` validates new `adapter` values against connected CLI harnesses (`hire_tool_block`) rather than allowing `http`/`process`, matching `hire_agent` so an agent cannot configure arbitrary URLs or shell commands for a subordinate.
+- `agent_update` restricts `adapter` and `adapter_config` updates to connected CLI agent tools (`hire_tool_block`) rather than allowing `http`/`process`, matching `hire_agent` and the UI's agent-creation flow.
 - `hire_agent` stores a `team_name` snapshot on `HireRequest` at request time so approval cards render the team name cleanly without needing an extra lookup or breaking if the team is later renamed/deleted before approval.
 - `ConnectorsForAgentsCard` is a separate card in Settings (with a `Plug` icon, matching `OwnInstructionsCard` and `HiringCard`) rather than folded into another section.
 - `AgentConnectorsCard` adds a plain note when every enabled connector is open to the agent and keeps the explicit per-connector grants list below it so narrower tool-level grants remain visible and editable.

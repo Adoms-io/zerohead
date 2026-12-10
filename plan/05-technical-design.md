@@ -254,7 +254,7 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 |---|---|
 | `projects` | `id`, `name`, `path` (working folder), `environment` (`local` for now) |
 | `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `trust` (`trusted` or `low`), `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `budget_blocked`, `usage_limited_until`, `hold_reason`, `holds` (JSON array of typed `AgentHold` entries: `budget_reached`, `budget_reserved`, `spend_fault`, `usage_exhausted`), `instructions`, `intro_task_id` (internal, references `tasks(id)`), `instructions_author` (actor or null), `instructions_updated_at` (Unix ms or null), `can_edit_own_instructions` (null = company setting, 0/1), `use_all_connectors` (null = company setting, 0/1, level 26) |
-| `company_settings` | One row (`id` 1): `agents_can_edit_own_instructions` (default 0), `agents_hire_without_approval` (default 0, level 25), `agents_use_all_connectors` (default 1, level 26) |
+| `company_settings` | One row (`id` 1): `agents_edit_own_instructions` (default 0), `agents_hire_without_approval` (default 0, level 25), `agents_use_all_connectors` (default 1, level 26) |
 | `tasks` | `id`, `number` (1, 2, 3 … per company), `title`, `description`, `status`, `kind`, `priority`, `project_id`, `assignee_agent_id`, `assignee_team_id` (never with `assignee_agent_id`, level 21), `asked_agent_id` (the agent above woken to pick, cleared when its run ends), `parent_task_id`, `created_by` (actor), `checkout_run_id`, `status_version` |
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |

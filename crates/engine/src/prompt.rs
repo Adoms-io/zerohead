@@ -307,9 +307,14 @@ fn approval_section(prompt: &mut String, approvals: &[Approval]) {
             }
         }
         if let (ApprovalStatus::Approved, Some(hire)) = (approval.status, &approval.hire) {
+            let where_line = match &hire.team_name {
+                Some(team) => format!("It is in {}.", one_line(team)),
+                None if hire.team_id.is_some() => "It joined its team.".to_owned(),
+                None => "It now reports to you.".to_owned(),
+            };
             let _ = writeln!(
                 prompt,
-                "The agent you asked to hire, quoted:\n> {}\nIt now reports to you. It is paused \
+                "The agent you asked to hire, quoted:\n> {}\n{where_line} It is paused \
                  until the owner resumes it, and then it starts by getting to know the company.",
                 one_line(&hire.name)
             );

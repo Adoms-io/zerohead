@@ -964,8 +964,8 @@ fn push_need_card(
             } else if let Some(hire) = &approval.hire {
                 format!(
                     "Wants to hire {}, {}, on {}. ",
-                    hire.name,
-                    hire.title,
+                    crate::actions::clean_one_line(&hire.name),
+                    crate::actions::clean_one_line(&hire.title),
                     crate::team::adapter_label(hire.adapter)
                 )
             } else if let Some(gone) = &approval.delete {

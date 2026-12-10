@@ -993,12 +993,17 @@ function AccessCard({
   }
 
   const grants = grantsQuery.data ?? [];
+  const supportsAllConnectors = hasAllConnectors(connection.server);
   const allConnectorsOn =
-    hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
+    supportsAllConnectors && Boolean(settingsQuery.data?.agents_use_all_connectors);
   const explicitIds = new Set(grants.map((g) => g.agent_id));
   const excluded = allConnectorsOn
     ? agents.filter((a) => a.use_all_connectors === false && !explicitIds.has(a.id))
     : [];
+  const optedIn =
+    supportsAllConnectors && !allConnectorsOn
+      ? agents.filter((a) => a.use_all_connectors === true && !explicitIds.has(a.id))
+      : [];
   return (
     <Card className="space-y-3 p-4">
       <h2 className="text-sm font-semibold text-[var(--text)]">Who may use it</h2>
@@ -1009,6 +1014,13 @@ function AccessCard({
             : "Switched off. When on, every agent can use it (company setting)"}
           {excluded.length > 0 ? `, except: ${excluded.map((a) => a.name).join(", ")}` : ""}.
         </p>
+      ) : optedIn.length > 0 ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          {connector.enabled
+            ? "Agents that can use every connector: "
+            : "Switched off. When on, agents that can use every connector: "}
+          {optedIn.map((a) => a.name).join(", ")}.
+        </p>
       ) : (
         <p className="text-xs text-[var(--text-muted)]">
           An agent sees and can call nothing from a connector until you grant it.
@@ -1017,7 +1029,9 @@ function AccessCard({
       {error ? <InlineAlert>{error}</InlineAlert> : null}
       {grants.length === 0 ? (
         <p className="text-sm text-[var(--text-secondary)]">
-          {allConnectorsOn ? "No explicit grants." : "No agent may use this connector."}
+          {allConnectorsOn || optedIn.length > 0
+            ? "No explicit grants."
+            : "No agent may use this connector."}
         </p>
       ) : (
         <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]">

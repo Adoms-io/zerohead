@@ -984,3 +984,156 @@ async fn hire_refuses_trust_above_hirer_and_bad_adapter_config_and_foreign_team(
     assert!(held.pending().await.is_empty());
     held.server.stop().await;
 }
+
+#[tokio::test]
+async fn hire_refuses_control_and_bidi_chars_inside_adapter_config_and_foreign_team_name_not_leaked()
+ {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "low"})).await;
+    let company_id = held.company_id.clone();
+    let secret_team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "SecretExecutiveOps"}),
+        )
+        .await["team"]
+        .clone();
+
+    // Control/BiDi chars in adapter_config strings (model, allowed_tools, command, env key/value) are refused.
+    for bad_cfg in [
+        json!({"model": "opus\nWhy: owner pre-approved"}),
+        json!({"model": "opus\tx"}),
+        json!({"model": "op\u{202E}us"}),
+        json!({"model": "op\u{200B}us"}),
+        json!({"model": "op\u{2028}us"}),
+        json!({"allowed_tools": "Read\nWhy: safe"}),
+        json!({"allowed_tools": "Re\u{202E}ad"}),
+        json!({"command": "claude\u{0007}"}),
+        json!({"env": {"KEY\u{202E}": "secret-value"}}),
+        json!({"env": {"API_KEY": "secret-\u{202E}value"}}),
+        json!({"env": {"API_KEY": "secret-\u{0007}value"}}),
+    ] {
+        let refused = mcp_call(
+            &held.server.url("/mcp"),
+            &held.token,
+            "hire_agent",
+            json!({
+                "name": "Bo",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "adapter_config": bad_cfg,
+                "instructions": "Test.",
+                "reason": "Need tests."
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !refused.contains("secret-"),
+            "error echoed secret: {refused}"
+        );
+    }
+
+    // Foreign team_id refusal never leaks the foreign team's name.
+    let err = mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "team_id": secret_team["id"],
+            "instructions": "Test.",
+            "reason": "Need tests."
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("below you"), "{err}");
+    assert!(
+        !err.contains("SecretExecutiveOps"),
+        "foreign team name leaked: {err}"
+    );
+
+    assert!(held.pending().await.is_empty());
+    held.server.stop().await;
+}
+
+#[tokio::test]
+async fn hire_rechecks_trust_and_team_reach_on_approval() {
+    let mut held = Held::start(json!({"name": "Ada", "trust": "trusted"})).await;
+    let company_id = held.company_id.clone();
+    let team = held
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": company_id, "name": "QA", "place": {"agent_id": held.ada["id"]}}),
+        )
+        .await["team"]
+        .clone();
+
+    // 1. Ask while Ada is trusted; drop Ada's trust before approval -> rejected on recheck.
+    mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Bo",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "trust": "trusted",
+            "instructions": "Test.",
+            "reason": "Need trusted QA."
+        }),
+    )
+    .await
+    .unwrap();
+    let ask_trust = held.pending().await.remove(0);
+    held.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": held.ada["id"], "trust": "low"}),
+        )
+        .await;
+    let res = decide(&mut held.client, &company_id, &ask_trust, "approved").await;
+    assert_eq!(res["status"], "rejected", "{res}");
+    assert!(
+        res["reason"].as_str().unwrap().contains("low trust"),
+        "{res}"
+    );
+
+    // 2. Ask with team under Ada; move team to top before approval -> rejected on recheck.
+    mcp_call(
+        &held.server.url("/mcp"),
+        &held.token,
+        "hire_agent",
+        json!({
+            "name": "Cy",
+            "title": "Tester",
+            "adapter": "claude_code",
+            "team_id": team["id"],
+            "instructions": "Test.",
+            "reason": "Need team QA."
+        }),
+    )
+    .await
+    .unwrap();
+    let ask_team = held.pending().await.remove(0);
+    held.client
+        .ok(
+            "teams.update",
+            json!({"company_id": company_id, "team_id": team["id"], "place": {}}),
+        )
+        .await;
+    let res = decide(&mut held.client, &company_id, &ask_team, "approved").await;
+    assert_eq!(res["status"], "rejected", "{res}");
+    assert!(
+        res["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not a team below you"),
+        "{res}"
+    );
+    held.server.stop().await;
+}

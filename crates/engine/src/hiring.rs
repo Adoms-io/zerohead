@@ -14,9 +14,9 @@ use zerohead_runner::harness;
 use crate::approvals::{ApprovalAsk, checked_request};
 use crate::{Engine, EngineError, Result};
 
-const MAX_NAME_CHARS: usize = 100;
-const MAX_TITLE_CHARS: usize = 200;
-const MAX_INSTRUCTIONS_CHARS: usize = 8000;
+pub(crate) const MAX_NAME_CHARS: usize = 100;
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+pub(crate) const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 const MAX_REASON_CHARS: usize = 2000;
 
 /// What asking to hire did. Made once per call, so its size does not matter.
@@ -67,7 +67,7 @@ pub struct HireAsk {
 }
 
 /// One line, trimmed, at most `max` characters, not empty.
-fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
+pub(crate) fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return Err(EngineError::Invalid(format!("{field} must not be empty")));
@@ -80,7 +80,7 @@ fn one_line(text: &str, field: &str, max: usize) -> Result<String> {
     Ok(line)
 }
 
-fn text(text: &str, field: &str, max: usize) -> Result<String> {
+pub(crate) fn text(text: &str, field: &str, max: usize) -> Result<String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(EngineError::Invalid(format!("{field} must not be empty")));
@@ -95,9 +95,14 @@ fn text(text: &str, field: &str, max: usize) -> Result<String> {
 
 /// A control character, or an invisible one that reorders or hides text (bidirectional
 /// overrides and isolates, zero width characters).
-fn hidden(ch: char) -> bool {
+pub(crate) fn hidden(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+pub(crate) fn has_disallowed_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| hidden(ch) && ch != '\n' && ch != '\t')
 }
 
 fn label(kind: AdapterKind) -> &'static str {
@@ -252,6 +257,14 @@ impl Engine {
     /// that waits for the owner, after every check. Refusals are `Conflict` or `Invalid` in plain
     /// words and record nothing.
     pub fn request_hire(&self, company_id: &CompanyId, ask: HireAsk) -> Result<Hired> {
+        for field in [&ask.name, &ask.title, &ask.instructions, &ask.reason] {
+            if has_disallowed_control_chars(field) {
+                return Err(EngineError::Invalid(
+                    "the request must not contain control characters other than newline and tab"
+                        .into(),
+                ));
+            }
+        }
         let name = one_line(&ask.name, "name", MAX_NAME_CHARS)?;
         let title = one_line(&ask.title, "title", MAX_TITLE_CHARS)?;
         let instructions = text(&ask.instructions, "instructions", MAX_INSTRUCTIONS_CHARS)?;
@@ -297,7 +310,9 @@ impl Engine {
                 sent_config.insert("model".into(), Value::String(model.to_owned()));
             }
         }
-        let prepared = crate::agent_config::prepare(ask.adapter, None, &Value::Object(sent_config))
+        let sent_value = Value::Object(sent_config);
+        crate::agent_config::check_strings(&sent_value).map_err(EngineError::Invalid)?;
+        let prepared = crate::agent_config::prepare(ask.adapter, None, &sent_value)
             .map_err(EngineError::Invalid)?;
         let model = prepared
             .get("model")
@@ -361,9 +376,14 @@ impl Engine {
     }
 
     /// The sentence the tool returns to the agent after it hired without approval.
-    pub fn hired_message(agent: &Agent) -> String {
+    pub fn hired_message(asker: &AgentId, agent: &Agent) -> String {
+        let reporting = if agent.reports_to.as_ref() == Some(asker) {
+            "It reports to you"
+        } else {
+            "It joined its team"
+        };
         format!(
-            "You hired {}. It reports to you and starts now by getting to know the company.\n\
+            "You hired {}. {reporting} and starts now by getting to know the company.\n\
              Agent ID: {}",
             agent.name, agent.id
         )

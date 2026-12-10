@@ -536,7 +536,9 @@ impl CompanyDb {
             let mut stmt = tx.prepare(
                 "SELECT g.* FROM connector_grants g
                  JOIN agents a ON a.id = g.agent_id
+                 JOIN connectors c ON c.id = g.connector_id
                  WHERE a.archived_at IS NULL AND a.deleted_at IS NULL
+                   AND c.enabled = 1
                    AND (?1 IS NULL OR g.agent_id = ?1)
                  ORDER BY g.connector_id, g.agent_id",
             )?;
@@ -1379,5 +1381,47 @@ mod tests {
         );
         // `list_connector_grants` still returns only explicit grants.
         assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn effective_grants_exclude_disabled_connectors_with_explicit_grants_and_deleted_agents() {
+        let (_dir, db) = company_db();
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let bob = db.create_agent(new_agent("Bob", None)).unwrap();
+        let off = db
+            .create_connector(NewConnector {
+                enabled: false,
+                ..new_connector("off")
+            })
+            .unwrap();
+        let on = db.create_connector(new_connector("on")).unwrap();
+
+        db.set_connector_grant(&ada.id, &off.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.set_connector_grant(&bob.id, &on.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.archive_agent(&bob.id).unwrap();
+        db.delete_agent(&bob.id).unwrap();
+
+        // Explicit grant on disabled connector is never effective.
+        let ada_grants = db.effective_connector_grants(Some(&ada.id)).unwrap();
+        assert!(
+            !ada_grants.iter().any(|g| g.connector_id == off.id),
+            "disabled connector returned in effective grants: {ada_grants:?}"
+        );
+        let all = db.effective_connector_grants(None).unwrap();
+        assert!(
+            !all.iter().any(|g| g.connector_id == off.id),
+            "disabled connector returned in all effective grants: {all:?}"
+        );
+        // Deleted agent gets nothing.
+        assert!(
+            db.effective_connector_grants(Some(&bob.id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!all.iter().any(|g| g.agent_id == bob.id));
+        // `list_connector_grants` still keeps Ada's explicit grant on the disabled connector (Bob's was removed on delete).
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 1);
     }
 }
