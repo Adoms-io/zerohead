@@ -1,0 +1,67 @@
+# 28. Composio without an API key: sign in through Composio's CLI
+
+Planned 2026-12-10 at the owner's request. Not built.
+
+## 1. Why
+
+Setting up Composio today means opening Composio's dashboard, finding Settings → Project Settings → API Keys, copying the `ak_…` project key and pasting it into Settings → Composio (`plan/11`; `plan/26` reads the accounts with it). That is how a developer sets up an SDK, not how an owner turns on an app. Most owners will not do it.
+
+The owner asked for Composio through its CLI, installed with zerohead, so that turning it on is one button and a browser sign-in.
+
+## 2. What Composio's CLI gives us
+
+Read from Composio's docs and its CLI's source (`composiohq/composio`, `ts/packages/cli`, MIT) on 2026-12-10. Confirm each line again in milestone 0 against the version we install.
+
+- **Install**: `curl -fsSL https://composio.dev/install | sh` on Linux and macOS; Windows is marked experimental. One program, `composio`, placed in `~/.local/bin`. The installer verifies the release and also offers plugins for coding agents, which we skip.
+- **Sign-in without a terminal**: `composio login --no-wait` prints the sign-in address and a session key as JSON, then exits. `composio login --key <session key>` waits until the person has signed in in a browser, then stores the login. A pending sign-in expires after ten minutes. `-y` skips the organisation and project picker, and `--no-skill-install` skips its Claude Code skill.
+- **What it stores**: a *user* API key (`uak_…`), with the organisation and project, in `~/.composio/user_data.json` (mode `0600`) or the system keyring. `composio whoami` says who is signed in, without the key.
+- **What a user key reaches**: Composio's REST API takes it as `x-user-api-key`, which covers "sessions and consumer routes". The CLI uses those to run tools (`composio execute`), connect an app (`composio link`), list toolkits and tools, and list connected accounts. A user key is not a project key: sent as `x-api-key` it is refused. The CLI's own tool calls and links go to the person's *consumer* project, which may not be the developer project whose key they pasted before.
+
+## 3. Choices
+
+**A. Drive the CLI.** zerohead installs `composio`, signs in through it, and makes every Composio call by running it: `link` to connect an app, the account and tool listings, and `execute` for a tool call. Each call prints JSON, which zerohead reads. zerohead never holds a key. Its grants, approvals, call records and monthly counts stay in front of every call, as today.
+- Good: no key at all, and it is what the owner asked for.
+- Costs: a process per tool call (a fraction of a second), the CLI's JSON output as a contract that can change, and Windows marked experimental.
+
+**B. Reuse the CLI's sign-in, call the API ourselves.** zerohead runs only `composio login` through the CLI, then reads the stored user key, with the owner's consent, and calls the consumer routes over HTTPS as it does now.
+- Good: fast, and the existing client stays mostly the same.
+- Costs: it reads another program's credential file, its keyring path differs per system, and the routes differ from the project routes the client uses today.
+
+**C. Keep the key.** Make pasting easier with a direct link to the right dashboard page and a clearer explanation. This doesn't meet the request.
+
+**Recommendation: A.** It is the owner's request taken literally, it keeps every secret inside Composio's own program, and zerohead's controls still apply to every call. Keep today's project key as **Use a project key instead** for owners who already have one, and for triggers (§5).
+
+## 4. What the owner sees
+
+Settings → Composio, and the first Composio app in New connector:
+
+1. **Turn on Composio**. When `composio` is missing, zerohead shows the install command first and installs it on Install, exactly as for an agent tool. This is the same flow as Settings → Agent tools (`crates/server/src/harness.rs`; the CLI is found and checked the same way). Composio's CLI is a harness-like program here, not an agent: it runs no agents.
+2. **Sign in to Composio**. zerohead runs `composio login --no-wait -y --no-skill-install` and shows the address as a button. On a phone through Connect, the button opens the address on the phone. zerohead then waits with `composio login --key …` for up to ten minutes, showing "Waiting for you to sign in…", and Cancel stops waiting.
+3. **Signed in as <email>**, from `composio whoami`. Each app then connects with `composio link <toolkit>`, whose address opens the same way. The accounts and the apps list come from the CLI.
+
+The install command of zerohead itself (`install.sh`, `install.ps1`) does not install Composio's CLI. Installing third-party software is a choice the owner makes in the app, one press, never a side effect of installing zerohead. If "install with zerohead" was meant literally, the alternative is a question at the end of `install.sh` ("Also install Composio's CLI? [y/N]"), off unless answered yes.
+
+## 5. Limits to settle in milestone 0
+
+- **Which project?** A CLI login acts in the account's consumer project. Accounts connected earlier under a developer project's key would not show. Find out, and say so in the app if they differ.
+- **Triggers** (`plan/11` §6) set a webhook on a project with the project key. Check whether the CLI (`composio listen`, `manage triggers`) or a user key can do the same. If not, triggers stay with **Use a project key instead**.
+- **Windows**: the CLI is experimental there. Offer the CLI sign-in only on Linux and macOS until Composio calls Windows stable; Windows keeps the key.
+- **The CLI's output**: pin the CLI version zerohead installs and checks (`composio --version`), test its JSON against captured fixtures as the runner does for agent CLIs (`crates/runner/tests/fixtures/`), and refuse a version it does not know, saying which one it needs.
+- **No keys in logs or prompts**: the CLI's output is read apart from the run log. Agents never run `composio` themselves through zerohead, and the CLI's own Claude Code skill is not installed.
+
+## 6. Spending safety and privacy
+
+Nothing here wakes or starts a run. Tool calls still go through the grants, the per-call approvals and `outside_calls_need_approval`. The privacy page says that zerohead uses Composio's CLI on the owner's computer, signed in to the owner's Composio account, and that nothing goes through zerohead's services.
+
+## 7. Milestones
+
+0. **Spike**, a day: install the CLI in a temporary home. Sign in with `--no-wait` and `--key`, then run `whoami`, `link`, the account and tool listings, and `execute` with `--help` and real output. Capture the JSON as fixtures, and answer §5. This needs the owner's Composio account once, and only when the owner asks.
+1. **Install and sign-in**: Composio's CLI in the harness machinery (find, check, install after showing the command, version pin), and `composio.cli_login` / `cli_status` / `cli_logout` with the waiting state. Tests run a stand-in `composio` program, as the fake agent stands in for agent CLIs. No test runs the real CLI or contacts Composio.
+2. **Calls through the CLI**: a second Composio backend behind the same connector code (`crates/connectors/src/composio.rs`), chosen per install. Link, accounts, toolkits, tools and execute each go through it, under the same limits and error words ("Composio could not be reached. Try again later.").
+3. **The app and the terminal UI**: Turn on Composio, Sign in, Signed in as, and **Use a project key instead**.
+4. **Docs**: the site's Composio page leads with the sign-in; the privacy page too.
+
+## 8. Questions for the owner
+
+1. "Install with zerohead": is one press in the app enough (recommended), or should `install.sh` ask too?
+2. Should the project-key path stay for triggers and Windows (recommended), or should it go?
