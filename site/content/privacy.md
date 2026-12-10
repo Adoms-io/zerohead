@@ -53,7 +53,7 @@ To stop, untick the box in Settings at connect.zerohead.app, or use the unsubscr
 
 ## Services you choose to use
 
-zerohead can work with outside services you turn on: the AI tools your agents run on (such as Claude Code, Codex or Cursor), OpenRouter, Composio and the connectors you add. Your computer talks to them directly, with your own accounts and keys. When your Composio key is saved, zerohead reads your Composio project's list of connected accounts at start, once an hour, and when you choose **Import from Composio** so those accounts appear as connectors on your computer; account IDs and statuses stay in your company database on your computer. What you send outside services is covered by their own privacy policies, not this one.
+zerohead can work with outside services you turn on: the AI tools your agents run on (such as Claude Code, Codex or Cursor), OpenRouter, Composio and the connectors you add. Your computer talks to them directly, with your own accounts and keys. With a Composio key saved, your computer reads the list of accounts connected in your Composio project when zerohead starts, once an hour, and when you press **Import from Composio**, so they appear as connectors. Their IDs and states are kept in your company's database on your computer, and nowhere else. What you send outside services is covered by their own privacy policies, not this one.
 
 ## What we don't do
 
