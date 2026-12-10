@@ -225,6 +225,7 @@ pub(crate) fn dispatch(
         "push.subscribe" => call(raw, |p| crate::push::subscribe(state, device, p)),
         "push.unsubscribe" => call(raw, |p| crate::push::unsubscribe(state, device, p)),
         "push.test" => call(raw, |_: Empty| crate::push::test(state, device)),
+        "push.set_live" => call(raw, |p| crate::push::set_live(state, device, p)),
         "connect.status" => call(raw, |_: Empty| crate::connect::status(state)),
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
@@ -975,6 +976,7 @@ fn runs_list(state: &AppState, p: RunsListParams) -> Outcome<RunsListResult> {
         agent_id: p.agent_id,
         task_id: p.task_id,
         unseen_failed: p.unseen_failed.unwrap_or(false),
+        status: None,
     };
     Ok(RunsListResult {
         runs: state

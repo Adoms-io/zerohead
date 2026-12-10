@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, BellOff, BellRing } from "lucide-react";
 import { useApi } from "../api/provider";
+import { hasLiveNotifications } from "../api/serverInfo";
 import { useHosted } from "../hosted/context";
 import {
   browserPushEnv,
   disablePush,
   enablePush,
+  prefersLiveStatus,
   readPushState,
   reregisterPush,
   type PushBrowser,
@@ -39,8 +41,10 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
     () =>
       hosted?.pushServer ?? {
         publicKey: async () => (await client.rpc("push.public_key")).public_key,
-        subscribe: async (subscription) => {
-          await client.rpc("push.subscribe", { subscription });
+        subscribe: async (subscription, options) => {
+          const params =
+            options?.live === undefined ? { subscription } : { subscription, live: options.live };
+          return client.rpc("push.subscribe", params);
         },
         unsubscribe: async (endpoint) => {
           await client.rpc("push.unsubscribe", endpoint ? { endpoint } : {});
@@ -48,6 +52,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
         test: async () => {
           await client.rpc("push.test");
         },
+        setLive: async (live) => client.rpc("push.set_live", { live }),
       },
     [client, hosted],
   );
@@ -56,6 +61,8 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [live, setLive] = useState<boolean | null>(null);
+  const liveKnown = hasLiveNotifications(connection.server);
 
   const refresh = useCallback(async () => {
     setState(await readPushState(browser));
@@ -85,10 +92,15 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
 
     const attempt = () => {
       attempts += 1;
-      void reregisterPush(browser, server).catch(() => {
-        if (cancelled || attempts >= 3) return;
-        timer = setTimeout(attempt, attempts * 1500);
-      });
+      void reregisterPush(browser, server)
+        .then((registered) => {
+          if (cancelled) return;
+          if (registered && typeof registered.live === "boolean") setLive(registered.live);
+        })
+        .catch(() => {
+          if (cancelled || attempts >= 3) return;
+          timer = setTimeout(attempt, attempts * 1500);
+        });
     };
 
     attempt();
@@ -150,7 +162,9 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
       </p>
       <p className="text-xs text-[var(--text-muted)]">
         You get one when an agent asks for an approval, a run fails, a budget warning or stop
-        happens, spend cannot be recorded, or a subscription window fills.
+        happens, spend cannot be recorded, or a subscription window fills. Also when an agent
+        asks you a question, a team's task is waiting for you to pick an agent, or a Composio
+        account an agent needs has expired.
       </p>
 
       {error ? <InlineAlert>{error}</InlineAlert> : null}
@@ -164,7 +178,11 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  const result = await enablePush(browser, server);
+                  const result = await enablePush(
+                    browser,
+                    server,
+                    liveKnown ? { live: prefersLiveStatus() } : undefined,
+                  );
                   if (result.kind === "blocked") {
                     setState({ kind: "blocked" });
                   } else if (result.kind === "dismissed") {
@@ -172,6 +190,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
                     await refresh();
                   } else {
                     setState({ kind: "on" });
+                    setLive(result.live ?? (liveKnown ? prefersLiveStatus() : null));
                     setNotice("Notifications are on for this device.");
                   }
                 }, "Could not turn notifications on.")
@@ -213,6 +232,38 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
             </>
           )}
         </div>
+      ) : null}
+
+      {state.kind === "on" && liveKnown && live !== null ? (
+        <>
+          <label className="line-switch" htmlFor="live-status-switch">
+            <input
+              id="live-status-switch"
+              type="checkbox"
+              role="switch"
+              aria-label="Live status"
+              checked={live}
+              disabled={busy || !server.setLive}
+              onChange={(event) => {
+                const next = event.target.checked;
+                if (!server.setLive) return;
+                void run(async () => {
+                  const saved = await server.setLive!(next);
+                  setLive(saved.live);
+                  setNotice(saved.live ? "Live status is on for this device." : "Live status is off for this device.");
+                }, "Could not save live status.");
+              }}
+            />
+            <span className="line-track" aria-hidden="true" />
+            <span className="text-sm text-[var(--text)]">Live status</span>
+          </label>
+          <p className="text-xs text-[var(--text-muted)]">
+            {live
+              ? "On for this device. One notification stays and updates as the agents work, and closes when they are quiet."
+              : "Off for this device. The tab still shows what the agents are doing."}{" "}
+            Alerts still arrive either way. A phone starts with this on, a desktop with it off.
+          </p>
+        </>
       ) : null}
     </Card>
   );

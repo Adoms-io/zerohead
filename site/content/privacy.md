@@ -29,7 +29,7 @@ Connect is the optional service that lets you reach your computer from another d
 - **Your sessions:** when you sign in, the IP address and browser you signed in from, so a session can be checked and ended.
 - **Your computers and devices:** their names, their public keys, and when each was last connected. A computer is first named by its system's host name when you link it; you can rename it in the list of your computers.
 - **Pairing codes:** only as a hash. A code works for 10 minutes and its record is deleted a day later. To stop someone guessing a code, Connect counts wrong codes by a hash of the address they came from. Its logs record that a code was made, used or refused, with the computer's and device's IDs.
-- **Notifications:** the address your browser gives for push notifications. The message itself is encrypted on your computer, and Connect cannot read it.
+- **Notifications:** the address your browser gives for push notifications. The message itself is encrypted on your computer, and Connect cannot read it. That includes a live notification, which names the agents and what they are doing and is replaced in place until they are quiet. It goes straight from your computer to the push service, or encrypted through Connect. Connect keeps the address, not the message.
 - **News by email:** whether you asked for news about zerohead by email, and the date you last changed that. See "Email from us" below.
 
 Everything that passes between your devices and your computer through Connect is encrypted end to end. Connect carries it and cannot read it.

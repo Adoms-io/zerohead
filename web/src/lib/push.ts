@@ -32,10 +32,15 @@ export interface PushBrowser {
 /** The server calls this module needs. */
 export interface PushServer {
   publicKey(): Promise<string>;
-  subscribe(subscription: {
-    endpoint: string;
-    keys: { p256dh: string; auth: string };
-  }): Promise<void>;
+  subscribe(
+    subscription: {
+      endpoint: string;
+      keys: { p256dh: string; auth: string };
+    },
+    options?: { live?: boolean },
+  ): Promise<{ live?: boolean } | void>;
+  /** This device's live notification. Absent on a computer that does not have it. */
+  setLive?(live: boolean): Promise<{ live: boolean }>;
   /** `computerTold: false` when the subscription is gone at the service but the computer could not be told. */
   unsubscribe(endpoint?: string): Promise<void | { computerTold: boolean }>;
   test(): Promise<void>;
@@ -115,12 +120,28 @@ function toServerSubscription(subscription: PushSubscriptionLike) {
   return { endpoint, keys: { p256dh, auth } };
 }
 
-export type EnableResult = { kind: "on" } | { kind: "blocked" } | { kind: "dismissed" };
+export type EnableResult =
+  | { kind: "on"; live?: boolean }
+  | { kind: "blocked" }
+  | { kind: "dismissed" };
+
+/**
+ * A phone shows the live notification; a desktop does not, because the tab already shows the
+ * state. The owner can change it afterwards.
+ */
+export function prefersLiveStatus(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return (
+    window.matchMedia("(pointer: coarse)").matches &&
+    window.matchMedia("(max-width: 820px)").matches
+  );
+}
 
 /** Asks permission, subscribes with the server's public key, and registers the result. */
 export async function enablePush(
   browser: PushBrowser,
   server: PushServer,
+  options?: { live?: boolean },
 ): Promise<EnableResult> {
   const permission = await browser.requestPermission();
   if (permission === "denied") return { kind: "blocked" };
@@ -133,13 +154,18 @@ export async function enablePush(
     applicationServerKey: base64UrlToBytes(publicKey),
   });
   try {
-    await server.subscribe(toServerSubscription(subscription));
+    const registered = options
+      ? await server.subscribe(toServerSubscription(subscription), options)
+      : await server.subscribe(toServerSubscription(subscription));
+    return {
+      kind: "on",
+      ...(registered && typeof registered.live === "boolean" ? { live: registered.live } : {}),
+    };
   } catch (error) {
     // Do not leave a browser subscription the server does not know about.
     await subscription.unsubscribe().catch(() => false);
     throw error;
   }
-  return { kind: "on" };
 }
 
 /** Drops this device's subscription on the server first, then in the browser. */
@@ -161,9 +187,10 @@ export async function disablePush(
 export async function reregisterPush(
   browser: PushBrowser,
   server: PushServer,
-): Promise<void> {
+): Promise<{ live?: boolean } | void> {
   const registration = await browser.registration();
   const subscription = await registration.pushManager.getSubscription();
   if (!subscription) return;
-  await server.subscribe(toServerSubscription(subscription));
+  // Omit `live`, so registering again does not change the owner's choice.
+  return server.subscribe(toServerSubscription(subscription));
 }
