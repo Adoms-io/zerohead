@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-11
+
 ### Added
-- Signed release notes (`notes.json` and `notes.json.signed`) shown before and after updating across the web app, TUI, and CLI.
-- Automatic fallback model chains for subscription usage limits, sign-outs, and transient overload errors.
-- Personal Assistants: ongoing 1-on-1 chat threads for independent agents in the web app and TUI.
-- Local model and tier discovery across connected agent tools and OpenRouter, plus unified effort levels.
+- Model discovery and unified effort: proper model names, per-model effort levels, and zero-token local model/tier discovery across connected harnesses and OpenRouter.
+- Personal Assistants: ongoing 1-on-1 chat threads for independent agents in the web app and TUI, with one-click promotion to tracked tasks.
+- Automatic fallback models: ordered per-agent and company default fallback chains for subscription usage windows, sign-outs, and transient overload errors.
+- Company Skills and learning loop: structured Markdown skills in company, team, and agent memory, progressive disclosure in prompts, run feedback (`👍`/`👎`), and read-only external skill folder import/link.
+- Per-task Git worktrees and optional sandboxes: isolated branches per task with diff/merge/PR/discard actions, plus optional Docker and SSH execution sandboxes.
+- Chat-app bridge: optional Telegram, Slack, WhatsApp, and voice-note bridge for Inbox mirroring, approvals, replies, and quick tasks under a strict single-owner allowlist.
+- Company starter templates and portable export/import: built-in templates and secret-stripped company bundles for exporting and importing setups paused-first.
+- Antigravity (`agy`) agent harness: first-class Antigravity support with model/effort discovery and quota fallback.
+- Signed release notes ("What's new") displayed before and after updating across the web app, TUI, and CLI.
 
 ## [0.14.0] - 2026-12-11
 
