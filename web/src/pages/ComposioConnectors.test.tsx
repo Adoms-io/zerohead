@@ -359,4 +359,47 @@ describe("Composio connectors UI", () => {
     );
     expect(screen.getByRole("button", { name: "Start sign-in again" })).toBeInTheDocument();
   });
+
+  it("collapses large Composio tool lists behind Show all and still filters every tool", async () => {
+    const user = userEvent.setup();
+    const manyTools: ComposioToolkitToolsResult = {
+      ...GMAIL_TOOLS,
+      tools: Array.from({ length: 9 }, (_, i) => ({
+        name: `GMAIL_TOOL_${i + 1}`,
+        exposed_name: `x_gmail_GMAIL_TOOL_${i + 1}`,
+        description: `Tool description ${i + 1}`,
+        needs_approval: true,
+        read_only: i < 2,
+      })),
+    };
+
+    await renderInShell({
+      entry: "/connectors/conn-gmail",
+      routes: ROUTES,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "connectors.list": () => ({ connectors: [gmailConnector()] }),
+        "connectors.grants": () => ({ grants: [] }),
+        "composio.status": () => ({ key: { set: true } }),
+        "composio.accounts": () => ({ accounts: [], month: "2026-12", calls_this_month: 2 }),
+        "composio.toolkit_tools": () => manyTools,
+      },
+    });
+
+    // Only the first 6 tools render initially, with a button to expand all 9.
+    expect(await screen.findAllByTestId("connector-tool")).toHaveLength(6);
+    expect(screen.getByRole("button", { name: "Show all 9 tools" })).toBeInTheDocument();
+
+    // Filtering matches tools beyond the initial 6 immediately.
+    const filterInput = screen.getByLabelText("Filter toolkit tools");
+    await user.type(filterInput, "TOOL_9");
+    expect(screen.getAllByTestId("connector-tool")).toHaveLength(1);
+    expect(screen.getByTestId("connector-tool")).toHaveTextContent("GMAIL_TOOL_9");
+
+    // Clearing filter and expanding reveals all 9 tools.
+    await user.clear(filterInput);
+    await user.click(screen.getByRole("button", { name: "Show all 9 tools" }));
+    expect(screen.getAllByTestId("connector-tool")).toHaveLength(9);
+  });
 });

@@ -3,11 +3,15 @@ import type { Trigger, TriggerEvent } from "../api/types";
 import {
   buildTriggerConfig,
   configFields,
+  defaultConfigValues,
   describeHold,
   describeOutcome,
   describeRule,
   describeToday,
+  describeTriggerDefaults,
   heldTriggerSentence,
+  parseTriggerCap,
+  partitionConfigFields,
 } from "./triggers";
 
 const base: Trigger = {
@@ -163,5 +167,48 @@ describe("trigger config form", () => {
       missing: ["interval"],
       config: { labelIds: "INBOX" },
     });
+  });
+
+  it("partitions required-without-default fields from optional/defaulted ones and summarizes defaults", () => {
+    const fields = configFields({
+      type: "object",
+      required: ["channel_id", "labelIds"],
+      properties: {
+        channel_id: { type: "string", title: "Channel" },
+        labelIds: { type: "string", title: "Label", default: "INBOX" },
+        interval: { type: "integer", default: 1 },
+      },
+    });
+    const { essential, optional } = partitionConfigFields(fields);
+    expect(essential.map((f) => f.name)).toEqual(["channel_id"]);
+    expect(optional.map((f) => f.name)).toEqual(["labelIds", "interval"]);
+
+    const values = defaultConfigValues(fields);
+    expect(values).toEqual({ channel_id: "", labelIds: "INBOX", interval: "1" });
+    expect(
+      describeTriggerDefaults({
+        rule: "create_task",
+        perHour: "6",
+        perDay: "30",
+        resume: "owner",
+        optionalFields: optional,
+        values,
+      }),
+    ).toBe("Defaults: up to 6/hr, 30/day · pauses for you at cap · using default trigger settings.");
+    expect(
+      describeTriggerDefaults({
+        rule: "record",
+        perHour: "6",
+        perDay: "30",
+        resume: "owner",
+        optionalFields: [],
+        values: {},
+      }),
+    ).toBe("");
+    expect(parseTriggerCap("6")).toBe(6);
+    expect(parseTriggerCap("60")).toBe(60);
+    expect(parseTriggerCap("61")).toBeNull();
+    expect(parseTriggerCap("1.5")).toBeNull();
+    expect(parseTriggerCap("")).toBeNull();
   });
 });
