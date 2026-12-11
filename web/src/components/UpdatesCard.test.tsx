@@ -179,4 +179,67 @@ describe("Settings → Updates", () => {
     expect(screen.getByText(/Notify/)).toBeInTheDocument();
     expect(screen.getByText(/Do this on the computer itself/)).toBeInTheDocument();
   });
+
+  it("shows pre-update and post-update What's new disclosures and confirmation preview at level 35", async () => {
+    const user = userEvent.setup();
+    const withNotes = {
+      ...AVAILABLE,
+      running: "0.14.0",
+      available: "0.15.0",
+      result: "0.15.0 is available.",
+      available_notes: [
+        {
+          version: "0.15.0",
+          date: "2026-12-11",
+          notes: "### Added\n- Pre-update feature.\n\n[Click](javascript:alert(1)) ![Img](https://evil.example/a.png)",
+        },
+        {
+          version: "0.14.0",
+          date: "2026-12-10",
+          notes: "### Fixed\n- Intermediate fix.",
+        },
+      ],
+      installed_notes: [
+        {
+          version: "0.14.0",
+          date: "2026-12-10",
+          notes: "### Added\n- Current version summary.",
+        },
+      ],
+      whats_new_unseen: false,
+    };
+    const { calls } = await card(
+      {
+        "update.status": () => withNotes,
+        "update.apply": () => ({ ...withNotes, phase: { state: "checking" } }),
+      },
+      35,
+    );
+
+    // Pre-update disclosure
+    const preToggle = await screen.findByRole("button", { name: "What's new in 0.14.0–0.15.0" });
+    expect(preToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(preToggle);
+    const prePanel = await screen.findByTestId("updates-available-notes");
+    expect(prePanel).toHaveTextContent("Pre-update feature.");
+    expect(prePanel).toHaveTextContent("Intermediate fix.");
+    expect(prePanel.querySelector("img")).toBeNull();
+    expect(prePanel.querySelector("a[href^='javascript:']")).toBeNull();
+
+    // Post-update persistent disclosure
+    const postToggle = screen.getByRole("button", { name: "What's new in 0.14.0" });
+    await user.click(postToggle);
+    expect(await screen.findByTestId("updates-installed-notes")).toHaveTextContent(
+      "Current version summary.",
+    );
+
+    // Pressing Update now opens confirmation sheet with preview instead of applying immediately.
+    await user.click(screen.getByRole("button", { name: "Update now" }));
+    expect(callsOf(calls, "update.apply")).toBe(0);
+    const dialog = await screen.findByRole("dialog", { name: "Update zerohead to 0.15.0?" });
+    expect(within(dialog).getByTestId("updates-confirm-notes")).toHaveTextContent("Pre-update feature.");
+    expect(within(dialog).getByRole("button", { name: "Go back" })).toHaveFocus();
+    await user.click(within(dialog).getByRole("button", { name: "Update now" }));
+    expect(callsOf(calls, "update.apply")).toBe(1);
+  });
 });

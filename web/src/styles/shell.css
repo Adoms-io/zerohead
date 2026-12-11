@@ -633,6 +633,71 @@
   margin-top: 2px;
 }
 
+.whats-new {
+  margin-top: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--surface-subtle);
+}
+.whats-new-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+}
+.whats-new-title {
+  font-size: 13.5px;
+  color: var(--text);
+}
+.whats-new-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border-radius: var(--rounded-control);
+  color: var(--text-secondary);
+  font-weight: 500;
+  cursor: pointer;
+}
+.whats-new-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.whats-new-chevron {
+  width: 14px;
+  height: 14px;
+}
+.whats-new-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--rounded-control);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.whats-new-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.whats-new-body {
+  max-height: 280px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  padding: 12px 14px;
+}
+@media (max-width: 600px) {
+  .whats-new-toggle,
+  .whats-new-dismiss {
+    min-height: 44px;
+  }
+  .whats-new-dismiss {
+    width: 44px;
+  }
+}
+
 .label {
   margin: 26px 0 6px;
   font-size: 13px;

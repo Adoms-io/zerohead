@@ -16,7 +16,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
-use crate::update::{UpdateSetModeParams, UpdateStatus};
+use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 
 /// `{"id":"7","method":"tasks.create","params":{…}}`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 134] = [
+pub const METHODS: [&str; 135] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -266,6 +266,7 @@ pub const METHODS: [&str; 134] = [
     "assistants.promote_to_task",
     "fallback.cooldowns",
     "fallback.clear_cooldown",
+    "update.dismiss_notes",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1453,6 +1454,8 @@ pub struct Methods {
     pub update_apply: MethodDef<Empty, UpdateStatus>,
     #[ts(rename = "update.set_mode")]
     pub update_set_mode: MethodDef<UpdateSetModeParams, UpdateStatus>,
+    #[ts(rename = "update.dismiss_notes")]
+    pub update_dismiss_notes: MethodDef<UpdateDismissNotesParams, UpdateStatus>,
     #[ts(rename = "composio.status")]
     pub composio_status: MethodDef<Empty, ComposioStatus>,
     #[ts(rename = "composio.set_key")]

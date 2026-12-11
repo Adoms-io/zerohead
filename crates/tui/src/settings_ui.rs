@@ -105,6 +105,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
     match s.overlay.as_ref() {
         Some(Overlay::Confirm(confirm)) => crate::confirm::render(frame, confirm, palette),
         Some(Overlay::Form(form)) => render_form(frame, form, palette),
+        Some(Overlay::NotesPopup(popup)) => {
+            crate::updates::render_notes_popup(frame, popup, palette)
+        }
         None => {}
     }
 }
@@ -127,6 +130,7 @@ pub fn keybar(app: &AppState) -> String {
     match s.overlay.as_ref() {
         Some(Overlay::Confirm(_)) => return "Tab Move  Enter Press  Esc Go back".into(),
         Some(Overlay::Form(_)) => return "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into(),
+        Some(Overlay::NotesPopup(_)) => return "j/k Scroll  PgUp/PgDn Page  Esc Close".into(),
         None => {}
     }
     match s.section {
@@ -142,7 +146,17 @@ pub fn keybar(app: &AppState) -> String {
                 .into()
         }
         Section::Updates => {
-            "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            let has_notes = s
+                .updates
+                .data
+                .as_ref()
+                .and_then(|st| crate::updates::settings_whats_new(st, app.api_level))
+                .is_some();
+            if has_notes {
+                "w What's new  c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            } else {
+                "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            }
         }
         // The key is set, tested and removed only on the computer itself.
         Section::OpenRouter if app.computers.is_remote() => "r Reload  Esc Back".into(),
@@ -642,6 +656,9 @@ fn updates(
         ));
     }
     lines.push(Line::raw(""));
+    if let Some((heading, _)) = crate::updates::settings_whats_new(status, view.api_level) {
+        lines.push(text_line(format!("w  {heading}"), palette));
+    }
     if view.remote {
         lines.push(muted_line(ON_THE_COMPUTER, palette));
     } else if crate::updates::in_progress(status) || s.update_busy {

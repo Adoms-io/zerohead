@@ -4,12 +4,19 @@ import {
   canApply,
   canChangeUpdates,
   dismissedVersion,
+  dismissLocalWhatsNew,
   dismissVersion,
+  formatReleaseNotesMarkdown,
   holdSentence,
+  localDismissedWhatsNew,
   noticeFor,
   NOTICE_DISMISSED_KEY,
+  POST_UPDATE_DISMISSED_KEY,
+  shouldShowPostUpdateBanner,
   updateLine,
+  whatsNewHeading,
 } from "./updates";
+import { UPDATE_NOTES_API_LEVEL } from "../api/serverInfo";
 
 const NOW = Date.UTC(2026, 11, 7, 12, 0, 0);
 
@@ -261,5 +268,50 @@ describe("who may change updates", () => {
     expect(canChangeUpdates({ hosted: false, isRemote: false })).toBe(true);
     expect(canChangeUpdates({ hosted: true, isRemote: false })).toBe(false);
     expect(canChangeUpdates({ hosted: false, isRemote: true })).toBe(false);
+  });
+});
+
+describe("release notes helpers (plan/37)", () => {
+  it("builds headings for one or multiple versions", () => {
+    expect(whatsNewHeading([{ version: "0.15.0", notes: "Hi" }])).toBe("What's new in 0.15.0");
+    expect(
+      whatsNewHeading([
+        { version: "0.15.0", notes: "A" },
+        { version: "0.14.0", notes: "B" },
+        { version: "0.13.0", notes: "C" },
+      ]),
+    ).toBe("What's new in 0.13.0–0.15.0");
+  });
+
+  it("appends Earlier releases omitted when 10 releases are bundled", () => {
+    const ten = Array.from({ length: 10 }, (_, i) => ({
+      version: `0.${10 - i}.0`,
+      notes: `- Item ${i}`,
+    }));
+    expect(formatReleaseNotesMarkdown(ten)).toContain("Earlier releases omitted.");
+    expect(formatReleaseNotesMarkdown(ten.slice(0, 2))).not.toContain("Earlier releases omitted.");
+  });
+
+  it("gates Home post-update banner on API level 35, phase, unseen flag, and local dismissal", () => {
+    const server35 = { version: "0.15.0", apiLevel: UPDATE_NOTES_API_LEVEL, minAppLevel: 1 };
+    const server34 = { version: "0.14.0", apiLevel: 34, minAppLevel: 1 };
+    const ready = status({
+      running: "0.15.0",
+      phase: { state: "done", version: "0.15.0" },
+      installed_notes: [{ version: "0.15.0", notes: "### Added\n- Notes" }],
+      whats_new_unseen: true,
+    });
+    expect(shouldShowPostUpdateBanner(ready, server35, null)).toBe(true);
+    expect(shouldShowPostUpdateBanner(ready, server34, null)).toBe(false);
+    expect(shouldShowPostUpdateBanner(ready, server35, "0.15.0")).toBe(false);
+    expect(shouldShowPostUpdateBanner({ ...ready, whats_new_unseen: false }, server35, null)).toBe(false);
+    expect(
+      shouldShowPostUpdateBanner({ ...ready, phase: { state: "trial", version: "0.15.0" } }, server35, null),
+    ).toBe(false);
+    window.localStorage.clear();
+    dismissLocalWhatsNew("0.15.0");
+    expect(window.localStorage.getItem(POST_UPDATE_DISMISSED_KEY)).toBe("0.15.0");
+    expect(localDismissedWhatsNew()).toBe("0.15.0");
+    window.localStorage.clear();
   });
 });

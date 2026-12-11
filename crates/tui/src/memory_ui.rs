@@ -1229,8 +1229,15 @@ pub(crate) fn confirm_popup(
     let area = frame.area();
     let w = area.width.saturating_sub(4).min(64);
     let inner_w = usize::from(w.saturating_sub(4)).max(1);
-    let mut lines: Vec<Line<'static>> = wrap_plain(body, inner_w)
-        .into_iter()
+    let mut lines: Vec<Line<'static>> = body
+        .split('\n')
+        .flat_map(|para| {
+            if para.is_empty() {
+                vec![String::new()]
+            } else {
+                wrap_plain(para, inner_w)
+            }
+        })
         .map(|row| muted_line(row, palette))
         .collect();
     lines.push(Line::raw(""));

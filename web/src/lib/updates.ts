@@ -1,4 +1,5 @@
-import type { UpdateStatus } from "../api/types";
+import type { ReleaseNoteEntry, UpdateStatus } from "../api/types";
+import { hasUpdateNotes, type ServerInfo } from "../api/serverInfo";
 import { readStorage, writeStorage } from "../api/storage";
 import { agoWords } from "./agentsState";
 
@@ -158,4 +159,61 @@ export function noticeFor(
   if (!status.can_update || updateInProgress(status)) return null;
   if (dismissed === status.available) return null;
   return { version: status.available, text: `zerohead ${status.available} is available.` };
+}
+
+export const POST_UPDATE_DISMISSED_KEY = "zerohead.whats_new_dismissed";
+const MAX_BUNDLED_RELEASES = 10;
+
+export function localDismissedWhatsNew(): string | null {
+  return readStorage(POST_UPDATE_DISMISSED_KEY);
+}
+
+export function dismissLocalWhatsNew(version: string): void {
+  writeStorage(POST_UPDATE_DISMISSED_KEY, version);
+}
+
+/** Label for a "What's new" disclosure button (`plan/37` §3.1.2). */
+export function whatsNewHeading(entries: ReleaseNoteEntry[], fallbackVersion?: string): string {
+  if (entries.length === 1) {
+    return `What's new in ${entries[0]!.version}`;
+  }
+  if (entries.length > 1) {
+    const newest = entries[0]!.version;
+    const oldest = entries[entries.length - 1]!.version;
+    return `What's new in ${oldest}–${newest}`;
+  }
+  return fallbackVersion ? `What's new in ${fallbackVersion}` : "What's new";
+}
+
+/** Formats verified `ReleaseNoteEntry[]` into Markdown for `SafeMarkdown`. */
+export function formatReleaseNotesMarkdown(entries: ReleaseNoteEntry[]): string {
+  if (entries.length === 0) return "";
+  const sections =
+    entries.length === 1
+      ? [
+          entries[0]!.date
+            ? `*Released ${entries[0]!.date}*\n\n${entries[0]!.notes}`
+            : entries[0]!.notes,
+        ]
+      : entries.map((entry) => {
+          const title = entry.date ? `${entry.version} (${entry.date})` : entry.version;
+          return `#### ${title}\n\n${entry.notes}`;
+        });
+  if (entries.length >= MAX_BUNDLED_RELEASES) {
+    sections.push("*Earlier releases omitted.*");
+  }
+  return sections.join("\n\n");
+}
+
+/** Whether Home should show the quiet post-update "What's new" banner (`plan/37` §3.2). */
+export function shouldShowPostUpdateBanner(
+  status: UpdateStatus | undefined,
+  server: ServerInfo | null,
+  localDismissed: string | null,
+): boolean {
+  if (!hasUpdateNotes(server) || !status) return false;
+  if (status.phase.state !== "done" && status.phase.state !== "idle") return false;
+  if (!status.installed_notes || status.installed_notes.length === 0) return false;
+  if (status.whats_new_unseen !== true) return false;
+  return localDismissed !== status.running;
 }

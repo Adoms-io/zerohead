@@ -186,6 +186,36 @@ out="$(PATH="$tmp/bin:$PATH" BUCKET_DIR="$bucket" "$upload" "$six" 0.1.5 2>&1)"
 rc=$?
 check "without the keys nothing is uploaded" [ "$rc" = 1 -a ! -e "$(archive 0.1.5)" ]
 
+# Release notes upload (`plan/37`).
+with_notes="$(build 0.1.7)"
+printf '[{"version":"0.1.7","date":"2026-12-11","notes":"### Added\\n- Notes."}]\n' >"$with_notes/releases/0.1.7/notes.json"
+notes_sum="$(sha256sum "$with_notes/releases/0.1.7/notes.json" | cut -d' ' -f1)"
+printf 'zerohead release notes\nkey=0123456789abcdef\nversion=0.1.7\nfile=notes.json\nsha256=%s\nsignature=notesig\n' \
+  "$notes_sum" >"$with_notes/releases/0.1.7/notes.json.signed"
+run "$with_notes" 0.1.7
+check "a release with notes.json uploads notes.json.signed and notes.json before latest/" \
+  [ "$rc" = 0 -a -f "$bucket/releases/0.1.7/notes.json" -a -f "$bucket/releases/0.1.7/notes.json.signed" ]
+check "notes.json is uploaded before latest/" \
+  [ "$(grep -n 'notes.json$' "$tmp/writes" | cut -d: -f1)" -lt "$(grep -n 'latest/linux-x86_64$' "$tmp/writes" | cut -d: -f1)" ]
+
+run "$(build 0.1.7 rebuilt-notes)" 0.1.7
+check "re-running 0.1.7 keeps the already-uploaded notes.json" \
+  [ "$rc" = 0 -a "$(wrote)" = 0 ]
+
+unsigned_notes="$(build 0.1.8)"
+printf '[]\n' >"$unsigned_notes/releases/0.1.8/notes.json"
+run "$unsigned_notes" 0.1.8
+check "notes.json without notes.json.signed uploads nothing" \
+  [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.8)" ]
+
+bad_notes_sum="$(build 0.1.9)"
+printf '[]\n' >"$bad_notes_sum/releases/0.1.9/notes.json"
+printf 'zerohead release notes\nkey=0123456789abcdef\nversion=0.1.9\nfile=notes.json\nsha256=%s\nsignature=notesig\n' \
+  "0000000000000000000000000000000000000000000000000000000000000000" >"$bad_notes_sum/releases/0.1.9/notes.json.signed"
+run "$bad_notes_sum" 0.1.9
+check "notes.json.signed with a mismatched sha256 uploads nothing" \
+  [ "$rc" = 1 -a "$(wrote)" = 0 -a ! -e "$(archive 0.1.9)" ]
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed."
   exit 1

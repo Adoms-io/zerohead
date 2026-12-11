@@ -76,6 +76,22 @@ for p in "${platforms[@]}"; do
     fail "the signed statement in $dist does not name $p, ${file[$p]} and checksum ${sum[$p]}; nothing uploaded"
 done
 
+notes_file="$dist/releases/$version/notes.json"
+notes_signed="$dist/releases/$version/notes.json.signed"
+has_notes=0
+if [ -f "$notes_file" ] || [ -f "$notes_signed" ]; then
+  [ -f "$notes_file" ] || fail "$dist has notes.json.signed without notes.json; nothing uploaded"
+  [ -f "$notes_signed" ] || fail "$dist has notes.json without notes.json.signed (scripts/release-sign.sh); nothing uploaded"
+  [ "$(wc -c <"$notes_file")" -le 65536 ] || fail "$notes_file exceeds 64 KiB; nothing uploaded"
+  notes_sum="$(sha256sum "$notes_file" | cut -d' ' -f1)"
+  [ "$(sed -n '1p' "$notes_signed")" = "zerohead release notes" ] &&
+    [ "$(sed -n 's/^version=//p' "$notes_signed")" = "$version" ] &&
+    [ "$(sed -n 's/^file=//p' "$notes_signed")" = "notes.json" ] &&
+    [ "$(sed -n 's/^sha256=//p' "$notes_signed")" = "$notes_sum" ] ||
+    fail "the signed notes statement in $dist does not name version $version and checksum $notes_sum; nothing uploaded"
+  has_notes=1
+fi
+
 s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
 # Whether an object is in the bucket: 0 when it is, 1 when it is not. Any other answer ends the
 # upload, so that a failed question never looks like "not there".
@@ -131,6 +147,19 @@ for p in "${platforms[@]}"; do
   immutable "$archive" "$key" "${type[$p]}"
   published[$p]="${sum[$p]}"
 done
+
+if [ "$has_notes" -eq 1 ]; then
+  notes_key="releases/$version/notes.json"
+  notes_signed_key="$notes_key.signed"
+  if there "$notes_key"; then
+    echo "$notes_key was uploaded before; it is kept."
+  else
+    if ! there "$notes_signed_key"; then
+      immutable "$notes_signed" "$notes_signed_key" "text/plain; charset=utf-8"
+    fi
+    immutable "$notes_file" "$notes_key" "application/json; charset=utf-8"
+  fi
+fi
 
 # Then latest/, for every platform, from what is published.
 for p in "${platforms[@]}"; do
