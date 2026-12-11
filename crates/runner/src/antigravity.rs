@@ -1,22 +1,22 @@
-//! The Antigravity (`agy`) adapter: print mode, streamed JSON on stdout, the prompt on stdin,
-//! and per-run zerohead `/mcp` wired through a private `0600` `--settings` JSON file.
+//! The Antigravity (`agy`) adapter: `--input-format stream-json --output-format stream-json`,
+//! sending one NDJSON user turn on stdin and wiring zerohead's `/mcp` through a static,
+//! secret-free `stdio` entry in `~/.gemini/config/mcp_config.json` (`zerohead agent mcp-stdio`)
+//! backed by the run's private `0600` `ZEROHEAD_AGENT_SESSION` file.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::EffortLevel;
 
+use crate::antigravity_config;
 use crate::antigravity_stream::Parser;
 use crate::codex::prompt_text;
 use crate::platform;
 use crate::redact::for_run;
-use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, agent_session,
-    mcp_file, process,
-};
+use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, agent_session, process};
 
 const HINT: &str = "Install Antigravity CLI so `agy` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
@@ -37,6 +37,9 @@ const EFFORTS: &[EffortLevel] = &[
     EffortLevel::Xhigh,
     EffortLevel::Max,
 ];
+
+/// Effort suffixes that `agy models` prints on variant IDs and that conflict with `--effort=...`.
+const EFFORT_SUFFIXES: &[&str] = &["-low", "-medium", "-high", "-xhigh", "-max", "-none"];
 
 pub struct Antigravity;
 
@@ -74,40 +77,39 @@ impl AgentAdapter for Antigravity {
         let config = parse_config(&spec.config)?;
         validate_resume_id(spec.resume_session.as_deref())?;
         let program = config.command.as_deref().unwrap_or("agy");
-        // Reject the config and resolve the executable before creating any temp file.
+        // Reject the config and resolve the executable before touching settings or temp files.
         let mut command = platform::command(program, HINT)?;
-        let settings_file = match &spec.mcp {
-            Some(mcp) => Some(
-                mcp_file::write_named(
-                    "zerohead-agy-",
-                    None,
-                    "settings",
-                    ".json",
-                    &mcp_settings(mcp),
-                )
-                .map_err(|error| {
-                    RunnerError::InvalidConfig(format!(
-                        "could not create the private Antigravity MCP settings file: {error}"
-                    ))
-                })?,
-            ),
-            None => None,
-        };
-        let settings_path = settings_file.as_ref().map(|file| file.path().to_path_buf());
         command
-            .args(arguments(&spec, &config, settings_path.as_deref())?)
+            .args(arguments(&spec, &config)?)
             .current_dir(&spec.cwd)
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         let secrets = for_run(&spec, &config.secrets);
+        if spec.mcp.is_some() {
+            let home = home_of(&config, &spec).ok_or_else(|| {
+                RunnerError::Refused(
+                    "could not find the home folder, so Antigravity's settings cannot be found. \
+                     The run was not started"
+                        .to_owned(),
+                )
+            })?;
+            tokio::task::spawn_blocking(move || {
+                let dir = home.join(".gemini").join("config");
+                antigravity_config::guard(&dir)?;
+                antigravity_config::ensure_entry(&dir).map(drop)
+            })
+            .await
+            .map_err(|error| RunnerError::Refused(format!("settings check failed: {error}")))?
+            .map_err(RunnerError::Refused)?;
+        }
         let session = agent_session::add(&mut command, &spec)?;
         process::start(
             command,
-            prompt_text(&spec),
+            prompt_stdin(&spec),
             spec.timeout,
             Parser::default(),
             secrets,
-            settings_file.into_iter().chain(session).collect(),
+            session.into_iter().collect(),
         )
     }
 }
@@ -127,7 +129,7 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     if let Some(model) = config.model.as_deref()
         && let Some(problem) = crate::cursor::model_problem(model)
     {
-        return Err(RunnerError::InvalidConfig(format!("model {problem}")));
+        return Err(RunnerError::InvalidConfig(problem.to_owned()));
     }
     if let Some(effort) = config.effort.as_deref() {
         agy_effort_arg(effort)?;
@@ -170,6 +172,20 @@ fn agy_effort_arg(raw: &str) -> Result<&'static str, RunnerError> {
     })
 }
 
+/// Strips a trailing effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-none`) when
+/// `--effort` is explicitly passed, so `agy` does not exit 1 with
+/// `--model ... conflicts with --effort=...`.
+fn strip_effort_suffix(model: &str) -> &str {
+    for suffix in EFFORT_SUFFIXES {
+        if let Some(base) = model.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return base;
+        }
+    }
+    model
+}
+
 fn validate_resume_id(session: Option<&str>) -> Result<(), RunnerError> {
     let Some(id) = session else {
         return Ok(());
@@ -188,13 +204,21 @@ fn validate_resume_id(session: Option<&str>) -> Result<(), RunnerError> {
     Ok(())
 }
 
-fn arguments(
-    spec: &RunSpec,
-    config: &Config,
-    settings_path: Option<&Path>,
-) -> Result<Vec<String>, RunnerError> {
+/// Formats the run prompt as one NDJSON `user` message for `agy --input-format stream-json`.
+fn prompt_stdin(spec: &RunSpec) -> String {
+    let mut line = json!({
+        "event": "user",
+        "message": { "content": prompt_text(spec) },
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError> {
     let mut args = vec![
-        "-p".to_owned(),
+        "--input-format".to_owned(),
+        "stream-json".to_owned(),
         "--output-format".to_owned(),
         "stream-json".to_owned(),
         "--mode".to_owned(),
@@ -210,7 +234,12 @@ fn arguments(
         args.push("--disable-slash-commands".to_owned());
     }
     if let Some(model) = &config.model {
-        args.extend(["--model".to_owned(), model.clone()]);
+        let model_arg = if config.effort.is_some() {
+            strip_effort_suffix(model)
+        } else {
+            model.as_str()
+        };
+        args.extend(["--model".to_owned(), model_arg.to_owned()]);
     }
     if let Some(effort) = &config.effort {
         args.extend(["--effort".to_owned(), agy_effort_arg(effort)?.to_owned()]);
@@ -218,24 +247,34 @@ fn arguments(
     if let Some(session) = &spec.resume_session {
         args.extend(["--resume".to_owned(), session.clone()]);
     }
-    if let Some(path) = settings_path {
-        args.extend(["--settings".to_owned(), path.to_string_lossy().into_owned()]);
-    }
     Ok(args)
 }
 
-fn mcp_settings(mcp: &McpEndpoint) -> String {
-    json!({
-        "mcpServers": {
-            "zerohead": {
-                "url": mcp.url,
-                "headers": {
-                    "Authorization": format!("Bearer {}", mcp.token),
-                },
-            }
-        }
-    })
-    .to_string()
+fn home_of(config: &Config, spec: &RunSpec) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    spec.env
+        .iter()
+        .rev()
+        .find(|(key, _)| key_is(key, name))
+        .map(|(_, value)| value.as_str())
+        .or_else(|| {
+            config
+                .env
+                .iter()
+                .find(|(key, _)| key_is(key, name))
+                .map(|(_, value)| value.as_str())
+        })
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+}
+
+fn key_is(key: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
 }
 
 #[cfg(test)]
@@ -265,14 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn default_arguments_match_expected_flags() {
+    fn default_arguments_use_stream_json_input_and_output_without_dash_p() {
         let s = spec();
         let cfg = parse_config(&json!({})).unwrap();
-        let args = arguments(&s, &cfg, None).unwrap();
+        let args = arguments(&s, &cfg).unwrap();
         assert_eq!(
             args,
             vec![
-                "-p",
+                "--input-format",
+                "stream-json",
                 "--output-format",
                 "stream-json",
                 "--mode",
@@ -280,14 +320,15 @@ mod tests {
                 "--dangerously-skip-permissions",
             ]
         );
+        assert!(!args.iter().any(|a| a == "-p" || a == "--settings"));
     }
 
     #[test]
-    fn maps_off_effort_to_none_and_passes_optional_flags() {
+    fn maps_off_effort_to_none_and_strips_conflicting_model_suffix() {
         let mut s = spec();
         s.resume_session = Some("conv-42".to_owned());
         let cfg = parse_config(&json!({
-            "model": "gemini-4-neon",
+            "model": "gemini-4-neon-high",
             "effort": "off",
             "mode": "plan",
             "skip_permissions": false,
@@ -295,12 +336,12 @@ mod tests {
             "disable_slash_commands": true
         }))
         .unwrap();
-        let path = Path::new("/tmp/settings.json");
-        let args = arguments(&s, &cfg, Some(path)).unwrap();
+        let args = arguments(&s, &cfg).unwrap();
         assert_eq!(
             args,
             vec![
-                "-p",
+                "--input-format",
+                "stream-json",
                 "--output-format",
                 "stream-json",
                 "--mode",
@@ -313,37 +354,49 @@ mod tests {
                 "none",
                 "--resume",
                 "conv-42",
-                "--settings",
-                "/tmp/settings.json",
             ]
         );
     }
 
     #[test]
-    fn rejects_unsupported_effort_mode_and_args() {
+    fn keeps_model_suffix_when_effort_is_unset() {
+        let s = spec();
+        let cfg = parse_config(&json!({
+            "model": "gemini-4-neon-xhigh"
+        }))
+        .unwrap();
+        let args = arguments(&s, &cfg).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "gemini-4-neon-xhigh"])
+        );
+    }
+
+    #[test]
+    fn prompt_stdin_writes_ndjson_user_event() {
+        let mut s = spec();
+        s.system_append = Some("System note".to_owned());
+        let raw = prompt_stdin(&s);
+        assert!(raw.ends_with('\n'));
+        let val: Value = serde_json::from_str(raw.trim_end()).unwrap();
+        assert_eq!(val["event"], "user");
+        assert_eq!(
+            val["message"]["content"],
+            "# Additional instructions\n\nSystem note\n\n# Task\n\nhello"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_effort_mode_and_args_without_duplicate_model_prefix() {
         assert!(parse_config(&json!({"effort": "minimal"})).is_err());
         assert!(parse_config(&json!({"effort": "ultra"})).is_err());
         assert!(parse_config(&json!({"mode": "yolo"})).is_err());
         assert!(parse_config(&json!({"args": ["--foo"]})).is_err());
-        assert!(parse_config(&json!({"model": "--bad"})).is_err());
+        let err = parse_config(&json!({"model": "--bad"})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("model must be"), "{msg}");
+        assert!(!msg.contains("model model"), "{msg}");
         assert!(validate_resume_id(Some("-bad")).is_err());
         assert!(validate_resume_id(Some("bad id with space")).is_err());
-    }
-
-    #[test]
-    fn mcp_settings_uses_bearer_header_and_streamable_http_url() {
-        let raw = mcp_settings(&McpEndpoint {
-            url: "http://127.0.0.1:4747/mcp".to_owned(),
-            token: "secret-token-123".to_owned(),
-        });
-        let val: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            val["mcpServers"]["zerohead"]["url"],
-            "http://127.0.0.1:4747/mcp"
-        );
-        assert_eq!(
-            val["mcpServers"]["zerohead"]["headers"]["Authorization"],
-            "Bearer secret-token-123"
-        );
     }
 }

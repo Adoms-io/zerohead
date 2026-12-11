@@ -1,8 +1,8 @@
-//! Parser for Antigravity (`agy -p --output-format stream-json`) NDJSON output.
+//! Parser for Antigravity (`agy --input-format stream-json --output-format stream-json`) NDJSON output.
 //!
 //! Written against `tests/fixtures/antigravity/stream`. Anything unrecognised is ignored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -15,6 +15,12 @@ use crate::summary::{one_line, tool_input};
 pub struct Parser {
     /// Names of tools called so far, by tool call id, to label their results.
     tools: HashMap<String, String>,
+    /// `step_index` values for which `ToolCall` was already emitted (`ACTIVE`/`DONE` dedup).
+    seen_tool_calls: HashSet<u64>,
+    /// `step_index` values for which `ToolResult` was already emitted (`DONE` dedup).
+    seen_tool_results: HashSet<u64>,
+    /// `step_index` values for which at least one `text_delta` chunk was emitted.
+    seen_text_deltas: HashSet<u64>,
     /// Terminal result text, if any.
     result_text: Option<String>,
     /// Failure message from an error event or non-success result.
@@ -38,6 +44,7 @@ impl Parser {
             .or_else(|| message["type"].as_str());
         match kind {
             Some("init" | "session" | "system") => self.session(&message),
+            Some("step_update") => self.step_update(&message),
             Some("text" | "text_delta" | "agent_response") => self.text(&message),
             Some("assistant" | "message") => self.assistant(&message),
             Some("tool_call" | "tool_use") => self.tool_call(&message),
@@ -71,6 +78,112 @@ impl Parser {
         };
         self.saw_session = true;
         vec![RunEvent::Session { id: id.to_owned() }]
+    }
+
+    fn step_update(&mut self, message: &Value) -> Vec<RunEvent> {
+        let step = if message["step_update"].is_object() {
+            &message["step_update"]
+        } else {
+            message
+        };
+        let step_index = step["step_index"]
+            .as_u64()
+            .or_else(|| step["index"].as_u64());
+        let step_type = step["step_type"]
+            .as_str()
+            .or_else(|| step["type"].as_str())
+            .unwrap_or_default();
+        let status = step["status"].as_str().unwrap_or_default();
+
+        if step_type.eq_ignore_ascii_case("tool") || step["tool_info"].is_object() {
+            let info = if step["tool_info"].is_object() {
+                &step["tool_info"]
+            } else {
+                step
+            };
+            let name = info["name"]
+                .as_str()
+                .or_else(|| info["tool"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if name.is_empty() {
+                return Vec::new();
+            }
+            let mut events = Vec::new();
+            if step_index.is_none_or(|idx| self.seen_tool_calls.insert(idx)) {
+                let input = if !info["parameters"].is_null() {
+                    &info["parameters"]
+                } else if !info["input"].is_null() {
+                    &info["input"]
+                } else if !info["args"].is_null() {
+                    &info["args"]
+                } else {
+                    &info["arguments"]
+                };
+                events.push(RunEvent::ToolCall {
+                    name: name.clone(),
+                    summary: tool_input(&name, input),
+                });
+            }
+            let finished = status.eq_ignore_ascii_case("DONE")
+                || status.eq_ignore_ascii_case("ERROR")
+                || status.eq_ignore_ascii_case("FAILED")
+                || !info["output"].is_null()
+                || has_tool_error(&info["error"]);
+            if finished && step_index.is_none_or(|idx| self.seen_tool_results.insert(idx)) {
+                let failed = status.eq_ignore_ascii_case("ERROR")
+                    || status.eq_ignore_ascii_case("FAILED")
+                    || info["is_error"] == true
+                    || has_tool_error(&info["error"]);
+                let body = if failed && has_tool_error(&info["error"]) {
+                    content_text(&info["error"])
+                } else if !info["output"].is_null() {
+                    content_text(&info["output"])
+                } else {
+                    content_text(&info["result"])
+                };
+                events.push(RunEvent::ToolResult {
+                    name,
+                    ok: !failed,
+                    summary: one_line(&body),
+                });
+            }
+            return events;
+        }
+
+        if step_type.eq_ignore_ascii_case("agent_response")
+            || step_type.eq_ignore_ascii_case("text")
+            || step["text_delta"].is_string()
+            || step["agent_response"].is_object()
+        {
+            if let Some(delta) = step["text_delta"]
+                .as_str()
+                .or_else(|| step["agent_response"]["text_delta"].as_str())
+                .or_else(|| step["delta"].as_str())
+                .filter(|t| !t.is_empty())
+            {
+                if let Some(idx) = step_index {
+                    self.seen_text_deltas.insert(idx);
+                }
+                return vec![RunEvent::Text {
+                    text: delta.to_owned(),
+                }];
+            }
+            if status.eq_ignore_ascii_case("DONE")
+                && step_index.is_none_or(|idx| !self.seen_text_deltas.contains(&idx))
+                && let Some(full) = step["agent_response"]["response"]
+                    .as_str()
+                    .or_else(|| step["response"].as_str())
+                    .or_else(|| step["text"].as_str())
+                    .filter(|t| !t.is_empty())
+            {
+                return vec![RunEvent::Text {
+                    text: full.to_owned(),
+                }];
+            }
+        }
+
+        Vec::new()
     }
 
     fn text(&mut self, message: &Value) -> Vec<RunEvent> {
@@ -206,10 +319,10 @@ impl Parser {
             events.push(RunEvent::Session { id: id.to_owned() });
         }
 
-        let status_failed = payload["status"]
+        let status_ok = payload["status"]
             .as_str()
-            .is_some_and(|s| !s.eq_ignore_ascii_case("success") && !s.eq_ignore_ascii_case("ok"));
-        let is_err = payload["is_error"] == true || message["is_error"] == true || status_failed;
+            .is_some_and(|s| s.eq_ignore_ascii_case("success") || s.eq_ignore_ascii_case("ok"));
+        let is_err = payload["is_error"] == true || message["is_error"] == true || !status_ok;
         if is_err {
             self.is_error = true;
         }
@@ -272,6 +385,15 @@ impl StreamParser for Parser {
 
     fn zero_exit_succeeds(&self) -> bool {
         self.saw_result && !self.is_error
+    }
+}
+
+fn has_tool_error(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
     }
 }
 
@@ -510,5 +632,79 @@ mod tests {
         assert!(windows[0].2.is_some());
         assert_eq!(windows[1].0, "Gemini Models (5h)");
         assert!((windows[1].1 - 82.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_step_update_text_deltas_and_deduplicates_active_done_tools() {
+        let mut parser = Parser::default();
+        let mut events = Vec::new();
+        let lines = [
+            r#"{"event":"init","conversation_id":"agy-step-1"}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","status":"ACTIVE","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"src/main.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","status":"ACTIVE","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"src/main.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","status":"DONE","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"src/main.rs"},"output":"fn main() {}"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","status":"DONE","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"error":"exit status 1"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","status":"ACTIVE","text_delta":"Checked "}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","status":"ACTIVE","text_delta":"the file."}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","status":"DONE","agent_response":{"response":"Checked the file."}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"agy-step-1","status":"SUCCESS","response":"Checked the file.","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+        ];
+        for line in lines {
+            events.extend(parser.on_line(line));
+        }
+        assert!(parser.zero_exit_succeeds());
+        assert_eq!(
+            events,
+            vec![
+                RunEvent::Session {
+                    id: "agy-step-1".to_owned(),
+                },
+                RunEvent::ToolCall {
+                    name: "view_file".to_owned(),
+                    summary: "src/main.rs".to_owned(),
+                },
+                RunEvent::ToolResult {
+                    name: "view_file".to_owned(),
+                    ok: true,
+                    summary: "fn main() {}".to_owned(),
+                },
+                RunEvent::ToolCall {
+                    name: "run_command".to_owned(),
+                    summary: "false".to_owned(),
+                },
+                RunEvent::ToolResult {
+                    name: "run_command".to_owned(),
+                    ok: false,
+                    summary: "exit status 1".to_owned(),
+                },
+                RunEvent::Text {
+                    text: "Checked ".to_owned(),
+                },
+                RunEvent::Text {
+                    text: "the file.".to_owned(),
+                },
+                RunEvent::Usage {
+                    input_tokens: 50,
+                    output_tokens: 10,
+                    cost_e7: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_or_non_string_result_status_does_not_succeed() {
+        for line in [
+            r#"{"event":"result","result":{"conversation_id":"c1","response":"ok"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c1","status":200,"response":"ok"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"","response":"ok"}}"#,
+        ] {
+            let mut parser = Parser::default();
+            parser.on_line(line);
+            assert!(
+                !parser.zero_exit_succeeds(),
+                "expected failure for line: {line}"
+            );
+        }
     }
 }

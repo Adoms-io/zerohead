@@ -933,6 +933,8 @@ pub struct AgentFormDialog {
     pub can_block_tools: bool,
     /// The computer has discovered/fallback model catalogs & unified `effort` (`MODEL_CATALOG_API_LEVEL`).
     pub can_model_catalog: bool,
+    /// The computer supports Antigravity (`ANTIGRAVITY_API_LEVEL`).
+    pub can_antigravity: bool,
     /// Snapshot of model catalogs for this computer.
     pub model_catalogs: crate::models::ModelCatalogs,
     /// When true, the Model field is in raw text entry mode ("Other model…").
@@ -1088,6 +1090,7 @@ impl AgentFormDialog {
             can_openrouter: false,
             can_block_tools: false,
             can_model_catalog: false,
+            can_antigravity: false,
             model_catalogs: crate::models::ModelCatalogs::default(),
             custom_model: false,
             model_picker: None,
@@ -1131,6 +1134,7 @@ impl AgentFormDialog {
             can_openrouter: false,
             can_block_tools: false,
             can_model_catalog: false,
+            can_antigravity: false,
             model_catalogs: crate::models::ModelCatalogs::default(),
             custom_model: false,
             model_picker: None,
@@ -1872,6 +1876,7 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
             form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
             form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
             form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
+            form.can_antigravity = view.api_level >= ANTIGRAVITY_API_LEVEL;
             if let Some(catalogs) = view.catalogs() {
                 form.model_catalogs = catalogs.clone();
             }
@@ -2366,6 +2371,7 @@ fn onboard_key(
                 form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
                 form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
                 form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
+                form.can_antigravity = view.api_level >= ANTIGRAVITY_API_LEVEL;
                 if let Some(catalogs) = view.catalogs() {
                     form.model_catalogs = catalogs.clone();
                 }
@@ -2704,28 +2710,33 @@ fn agent_form_key(
             }
             _ => {}
         },
-        AgentFormField::Adapter => match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
-                let idx = AVAILABLE_KINDS
-                    .iter()
-                    .position(|&k| k == form.adapter)
-                    .unwrap_or(0);
-                let next = AVAILABLE_KINDS[cycle(idx, AVAILABLE_KINDS.len(), false)];
-                form.choose_adapter(next);
+        AgentFormField::Adapter => {
+            let kinds: Vec<AdapterKind> = AVAILABLE_KINDS
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != AdapterKind::Antigravity
+                        || form.can_antigravity
+                        || form.adapter == AdapterKind::Antigravity
+                })
+                .collect();
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    let idx = kinds.iter().position(|&k| k == form.adapter).unwrap_or(0);
+                    let next = kinds[cycle(idx, kinds.len(), false)];
+                    form.choose_adapter(next);
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                    let idx = kinds.iter().position(|&k| k == form.adapter).unwrap_or(0);
+                    let next = kinds[cycle(idx, kinds.len(), true)];
+                    form.choose_adapter(next);
+                }
+                KeyCode::Enter => {
+                    form.focus_index = cycle(form.focus_index, fields.len(), true);
+                }
+                _ => {}
             }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
-                let idx = AVAILABLE_KINDS
-                    .iter()
-                    .position(|&k| k == form.adapter)
-                    .unwrap_or(0);
-                let next = AVAILABLE_KINDS[cycle(idx, AVAILABLE_KINDS.len(), true)];
-                form.choose_adapter(next);
-            }
-            KeyCode::Enter => {
-                form.focus_index = cycle(form.focus_index, fields.len(), true);
-            }
-            _ => {}
-        },
+        }
         AgentFormField::Setting(setting_idx) => {
             let spec = spec_for(form.adapter);
             if let Some(field) = spec.fields.get(setting_idx) {
@@ -5220,6 +5231,60 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_adapter_is_gated_by_api_level() {
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "CEO",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let agents = vec![ada];
+        for (level, expected) in [
+            (ANTIGRAVITY_API_LEVEL - 1, false),
+            (ANTIGRAVITY_API_LEVEL, true),
+        ] {
+            let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &agents);
+            form.can_antigravity = level >= ANTIGRAVITY_API_LEVEL;
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Adapter)
+                .unwrap();
+            let mut team = Team {
+                overlay: Some(TeamOverlay::AgentForm(Box::new(form))),
+                ..Team::default()
+            };
+            let company = CompanyId::from("c1");
+            let view = TeamView {
+                company_id: &company,
+                api_level: level,
+                agents: &agents,
+                projects: &[],
+                harnesses: None,
+                archived: &[],
+                teams: &[],
+                tasks: &[],
+                zone: None,
+                model_catalogs: None,
+            };
+            let mut seen = Vec::new();
+            for _ in 0..AVAILABLE_KINDS.len() + 1 {
+                if let Some(TeamOverlay::AgentForm(ref f)) = team.overlay {
+                    seen.push(f.adapter);
+                }
+                let _ = on_team_key(&mut team, key(KeyCode::Right), &view);
+            }
+            assert_eq!(
+                seen.contains(&AdapterKind::Antigravity),
+                expected,
+                "api_level={level}, seen={seen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn adapter_setting_specs_have_no_duplicate_field_keys() {
         for kind in [
             AdapterKind::ClaudeCode,
@@ -5227,6 +5292,7 @@ mod tests {
             AdapterKind::Opencode,
             AdapterKind::Cursor,
             AdapterKind::Pi,
+            AdapterKind::Antigravity,
             AdapterKind::Http,
             AdapterKind::Process,
         ] {

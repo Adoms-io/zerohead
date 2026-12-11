@@ -1213,7 +1213,7 @@ fn looks_like_json(text: &str) -> bool {
 
 fn merge_joiner(adapter: Option<AdapterKind>) -> Option<&'static str> {
     match adapter {
-        Some(AdapterKind::Pi) => Some(""),
+        Some(AdapterKind::Pi | AdapterKind::Antigravity) => Some(""),
         Some(AdapterKind::Process) => Some("\n"),
         _ => None,
     }

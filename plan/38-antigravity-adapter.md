@@ -1,6 +1,10 @@
 # 38. Antigravity (`agy`) agent harness
 
-Status: built (2026-12-11, `API_LEVEL = 36`, zero SQLite migrations). Builds on `plan/05` §5 (agent adapters, harnesses, `/mcp`, secrets), `plan/30` (zero-token model & effort discovery), and `plan/32` (automatic fallback models and cooldowns).
+Status: built (2026-12-11, `API_LEVEL = 37`, zero SQLite migrations). Builds on `plan/05` §5 (agent adapters, harnesses, `/mcp`, secrets), `plan/30` (zero-token model & effort discovery), and `plan/32` (automatic fallback models and cooldowns).
+
+> **Live `agy 1.5.29` verification outcome (2026-12-11):**
+> - `agy -p --output-format stream-json` exits `2` (`-p` consumes `--output-format` as its prompt). The adapter omits `-p` and runs `agy --input-format stream-json --output-format stream-json`, writing one NDJSON `{"event":"user","message":{"content":"..."}}` line to stdin before closing it.
+> - `agy --settings '{"mcpServers":...}'` exits `1` (`unknown setting "mcpServers"`), and `mcp_config.json` does not expand `${VAR}` / `${env:VAR}` in HTTP `serverUrl`/`headers`. `agy` does, however, spawn `stdio` MCP servers from `~/.gemini/config/mcp_config.json` with the run's environment (`ZEROHEAD_AGENT_SESSION` and `ZEROHEAD_BIN`). Therefore zerohead registers one static, secret-free `stdio` entry (`zerohead agent mcp-stdio`) in `~/.gemini/config/mcp_config.json` (via `antigravity_config.rs`, modeled on `cursor_config.rs`), keeping the bearer token strictly inside the private `0600` `ZEROHEAD_AGENT_SESSION` file.
 
 ## 1. Why
 

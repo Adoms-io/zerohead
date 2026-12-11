@@ -116,6 +116,7 @@ struct Rig {
     claude: Arc<Scripted>,
     codex: Arc<Scripted>,
     pi: Arc<Scripted>,
+    antigravity: Arc<Scripted>,
     http: Arc<Scripted>,
     process: Arc<Scripted>,
 }
@@ -127,12 +128,14 @@ impl Rig {
         let claude = Scripted::new(AdapterKind::ClaudeCode);
         let codex = Scripted::new(AdapterKind::Codex);
         let pi = Scripted::new(AdapterKind::Pi);
+        let antigravity = Scripted::new(AdapterKind::Antigravity);
         let http = Scripted::new(AdapterKind::Http);
         let process = Scripted::new(AdapterKind::Process);
-        let (c, x, p, h, pr) = (
+        let (c, x, p, a, h, pr) = (
             claude.clone(),
             codex.clone(),
             pi.clone(),
+            antigravity.clone(),
             http.clone(),
             process.clone(),
         );
@@ -142,6 +145,7 @@ impl Rig {
                 AdapterKind::ClaudeCode => Ok(c.clone()),
                 AdapterKind::Codex => Ok(x.clone()),
                 AdapterKind::Pi => Ok(p.clone()),
+                AdapterKind::Antigravity => Ok(a.clone()),
                 AdapterKind::Http => Ok(h.clone()),
                 AdapterKind::Process => Ok(pr.clone()),
                 other => Err(RunnerError::InvalidConfig(format!("unexpected {other:?}"))),
@@ -157,6 +161,7 @@ impl Rig {
             claude,
             codex,
             pi,
+            antigravity,
             http,
             process,
         }
@@ -830,4 +835,66 @@ async fn agent_without_fallback_chain_surfaces_visible_hold_when_on_cooldown() {
     );
     assert!(updated.usage_limited_until.is_some());
     assert!(updated.hold_reason.is_some());
+}
+
+#[tokio::test]
+async fn antigravity_five_hour_limit_falls_back_to_same_tool_different_model() {
+    let rig = Rig::new(false);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+
+    let mut agent = db
+        .create_agent(NewAgent {
+            name: "Neon".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::Antigravity,
+            adapter_config: json!({"model": "claude-opus-5-5", "mode": "auto"}),
+            instructions: String::new(),
+            heartbeat_interval_s: None,
+            trust: AgentTrust::Trusted,
+            independent: false,
+            paused: false,
+        })
+        .unwrap();
+    agent.fallback_chain = vec![FallbackTarget {
+        adapter: AdapterKind::Antigravity,
+        model: Some("gemini-4-neon".into()),
+        provider: None,
+        effort: Some("medium".into()),
+    }];
+    agent.fallback_mode = Some(FallbackMode::Custom);
+    let agent = db.save_agent(&agent).unwrap();
+
+    let mut events = rig.engine.subscribe();
+    rig.antigravity.push(fail_events(
+        vec![],
+        "RESOURCE_EXHAUSTED: 5-hour third-party usage limit reached",
+    ));
+    rig.antigravity.push(ok_events(vec![]));
+
+    db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+    let now = now_ms();
+    rig.engine.tick_at(now).await.unwrap();
+    let first = next_finished(&mut events).await;
+    assert_eq!(first.status, RunStatus::Failed);
+
+    // Next tick runs the handed-off wakeup on Antigravity(gemini-4-neon) instead of holding all of Antigravity.
+    rig.engine.tick_at(now + 100).await.unwrap();
+    let second = next_finished(&mut events).await;
+    assert_eq!(second.status, RunStatus::Succeeded);
+    assert_eq!(second.effective_adapter, Some(AdapterKind::Antigravity));
+    assert_eq!(second.effective_model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(
+        second.fallback_reason,
+        Some(FallbackReason::QuotaOverloaded)
+    );
+    assert_eq!(second.fallback_index, Some(1));
+
+    // Cooldown must be scoped to claude-opus-5-5, NOT adapter-wide.
+    let cooldowns = rig.store.list_adapter_cooldowns(now + 100).unwrap();
+    assert_eq!(cooldowns.len(), 1);
+    assert_eq!(cooldowns[0].adapter, AdapterKind::Antigravity);
+    assert_eq!(cooldowns[0].model_key, "claude-opus-5-5");
+    assert_eq!(cooldowns[0].reason, FallbackReason::QuotaOverloaded);
 }

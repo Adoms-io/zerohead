@@ -4,6 +4,7 @@
 
 mod agent_session;
 mod antigravity;
+mod antigravity_config;
 pub mod antigravity_stream;
 mod claude_code;
 pub mod claude_stream;

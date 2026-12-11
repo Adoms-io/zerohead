@@ -757,7 +757,11 @@ function foldedLine(group: readonly Action[], context: SayContext): Part[] {
 // ---- Events into rows --------------------------------------------------------
 
 /** Pi sends its words in small pieces and a script sends one line at a time: each run of them is one message. */
-const MERGES_TEXT: Partial<Record<AdapterKind, string>> = { pi: "", process: "\n" };
+const MERGES_TEXT: Partial<Record<AdapterKind, string>> = {
+  pi: "",
+  antigravity: "",
+  process: "\n",
+};
 
 type Item =
   | { type: "text"; seq: number; at: number; text: string; open: boolean; /** A call came after it. */ acted?: boolean }

@@ -66,7 +66,7 @@ const CLAUDE_EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 const OPENCODE_EFFORTS: EffortLevel[] = ["low", "medium", "high"];
 const PI_EFFORTS: EffortLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const ANTIGRAVITY_EFFORTS: EffortLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
+const ANTIGRAVITY_EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh"];
 const OPENROUTER_EFFORTS: EffortLevel[] = ["low", "medium", "high"];
 
 /**
@@ -113,8 +113,8 @@ export function fallbackHarnessCatalog(harness: AdapterKind): HarnessModels {
     case "antigravity":
       models = [
         fallbackModel("gemini-4-neon", "Gemini 4 Neon", ANTIGRAVITY_EFFORTS, "medium", true),
-        fallbackModel("gemini-4-carbon", "Gemini 4 Carbon", ["off", "low", "medium", "high"], "medium", false),
-        fallbackModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["off", "low", "medium", "high", "xhigh"], "medium", false),
+        fallbackModel("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium", false),
+        fallbackModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ANTIGRAVITY_EFFORTS, "medium", false),
         fallbackModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", [], null, false),
         fallbackModel("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"], "medium", false),
         fallbackModel("claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"], "medium", false),
@@ -182,6 +182,8 @@ const LEGACY_LABELS: Readonly<Record<string, string>> = {
   "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
   "gemini-pro-orchestrator": "Orchestrator (Carbon)",
   "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
+  "claude-opus-5-5": "Claude Opus 5.5",
+  "claude-sonnet-5-5": "Claude Sonnet 5.5",
   // OpenCode / Pi / OpenRouter common IDs
   "anthropic/claude-sonnet-4-5": "Anthropic: Claude Sonnet 4.5",
   "anthropic/claude-sonnet-5-5": "Anthropic: Claude Sonnet 5.5",

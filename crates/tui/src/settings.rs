@@ -3531,14 +3531,17 @@ mod tests {
             notes: "- First\n- Second\n- Third\n- Fourth\n- Fifth\n- Sixth\n- Seventh".into(),
         }]);
 
-        // Below level 35 it stays hidden.
+        // Below UPDATE_NOTES_API_LEVEL it stays hidden.
         let mut s = updates_open(status.clone());
-        let notice = s.on_key(press(KeyCode::Char('w')), &view_at(34, false));
+        let notice = s.on_key(
+            press(KeyCode::Char('w')),
+            &view_at(crate::updates::UPDATE_NOTES_API_LEVEL - 1, false),
+        );
         assert!(matches!(notice, Some(SettingsEffect::Notice(_))));
         assert!(s.overlay.is_none());
 
-        // Remote sessions at level 35 can still open and scroll What's new.
-        let v_remote = view_at(35, true);
+        // Remote sessions at UPDATE_NOTES_API_LEVEL can still open and scroll What's new.
+        let v_remote = view_at(crate::updates::UPDATE_NOTES_API_LEVEL, true);
         assert_eq!(
             s.on_key(press(KeyCode::Char('w')), &v_remote),
             Some(SettingsEffect::Handled)
@@ -3552,8 +3555,8 @@ mod tests {
         s.on_key(press(KeyCode::Esc), &v_remote);
         assert!(s.overlay.is_none());
 
-        // Update confirmation includes the preview at level 35.
-        let v_local = view_at(35, false);
+        // Update confirmation includes the preview at UPDATE_NOTES_API_LEVEL.
+        let v_local = view_at(crate::updates::UPDATE_NOTES_API_LEVEL, false);
         s.on_key(press(KeyCode::Char('u')), &v_local);
         let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
             panic!("confirm expected");

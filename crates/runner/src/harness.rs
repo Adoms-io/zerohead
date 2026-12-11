@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use zerohead_core::{AdapterKind, HarnessCheck, SignIn, now_ms};
 
+use crate::antigravity_config;
 use crate::cursor_config;
 use crate::platform;
 
@@ -481,12 +482,18 @@ pub fn keep_tail(lines: &mut Vec<String>, line: String) {
 
 /// Whether Connect adds an entry to this harness's own settings.
 pub fn has_settings_entry(kind: AdapterKind) -> bool {
-    kind == AdapterKind::Cursor
+    matches!(kind, AdapterKind::Cursor | AdapterKind::Antigravity)
 }
 
 /// The file Connect adds zerohead's entry to, for `kind` under `home`.
 pub fn settings_file(kind: AdapterKind, home: &Path) -> Option<PathBuf> {
-    has_settings_entry(kind).then(|| cursor_config::file_in(&home.join(".cursor")))
+    match kind {
+        AdapterKind::Cursor => Some(cursor_config::file_in(&home.join(".cursor"))),
+        AdapterKind::Antigravity => Some(antigravity_config::file_in(
+            &home.join(".gemini").join("config"),
+        )),
+        _ => None,
+    }
 }
 
 /// Adds zerohead's entry to the harness's settings. Returns the file when one was involved.
@@ -496,22 +503,43 @@ pub fn add_settings_entry(kind: AdapterKind, home: &Path) -> Result<Option<PathB
     let Some(file) = settings_file(kind, home) else {
         return Ok(None);
     };
-    let dir = home.join(".cursor");
-    cursor_config::guard(&dir)?;
-    cursor_config::ensure_entry(&dir).map_err(|error| cursor_config::for_connect(&error))?;
+    match kind {
+        AdapterKind::Cursor => {
+            let dir = home.join(".cursor");
+            cursor_config::guard(&dir)?;
+            cursor_config::ensure_entry(&dir)
+                .map_err(|error| cursor_config::for_connect(&error))?;
+        }
+        AdapterKind::Antigravity => {
+            let dir = home.join(".gemini").join("config");
+            antigravity_config::guard(&dir)?;
+            antigravity_config::ensure_entry(&dir)
+                .map_err(|error| antigravity_config::for_connect(&error))?;
+        }
+        _ => return Ok(None),
+    }
     Ok(Some(file))
 }
 
 /// Removes exactly the entry [`add_settings_entry`] adds.
 pub fn remove_settings_entry(kind: AdapterKind, home: &Path) -> Result<(), String> {
-    if !has_settings_entry(kind) {
-        return Ok(());
+    match kind {
+        AdapterKind::Cursor => {
+            let dir = home.join(".cursor");
+            cursor_config::guard(&dir)?;
+            cursor_config::remove_entry(&dir)
+                .map(drop)
+                .map_err(|error| cursor_config::for_connect(&error))
+        }
+        AdapterKind::Antigravity => {
+            let dir = home.join(".gemini").join("config");
+            antigravity_config::guard(&dir)?;
+            antigravity_config::remove_entry(&dir)
+                .map(drop)
+                .map_err(|error| antigravity_config::for_connect(&error))
+        }
+        _ => Ok(()),
     }
-    let dir = home.join(".cursor");
-    cursor_config::guard(&dir)?;
-    cursor_config::remove_entry(&dir)
-        .map(drop)
-        .map_err(|error| cursor_config::for_connect(&error))
 }
 
 #[cfg(test)]

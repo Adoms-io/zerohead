@@ -317,12 +317,10 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 "gemini-4-neon",
                 "Gemini 4 Neon",
                 &[
-                    EffortLevel::Off,
                     EffortLevel::Low,
                     EffortLevel::Medium,
                     EffortLevel::High,
                     EffortLevel::Xhigh,
-                    EffortLevel::Max,
                 ],
                 Some(EffortLevel::Medium),
                 true,
@@ -331,12 +329,7 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
             fallback_model(
                 "gemini-4-carbon",
                 "Gemini 4 Carbon",
-                &[
-                    EffortLevel::Off,
-                    EffortLevel::Low,
-                    EffortLevel::Medium,
-                    EffortLevel::High,
-                ],
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
                 Some(EffortLevel::Medium),
                 false,
                 false,
@@ -345,7 +338,6 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 "gemini-4-hydrogen",
                 "Gemini 4 Hydrogen",
                 &[
-                    EffortLevel::Off,
                     EffortLevel::Low,
                     EffortLevel::Medium,
                     EffortLevel::High,

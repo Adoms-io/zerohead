@@ -270,13 +270,16 @@ function model(options: readonly string[], hint: string, placeholder: string): S
   };
 }
 
-function effortField(hint = "Optional. How much the agent reasons before answering."): SettingField {
+function effortField(
+  hint = "Optional. How much the agent reasons before answering.",
+  options: readonly string[] = EFFORT_LEVELS,
+): SettingField {
   return {
     key: "effort",
     label: "Effort",
     hint,
     input: "select",
-    options: EFFORT_LEVELS,
+    options,
     defaultLabel: "Default",
   };
 }
@@ -465,7 +468,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
     ],
   },
   antigravity: {
-    summary: "Runs Antigravity CLI (`agy -p --output-format stream-json`) once per run.",
+    summary: "Runs Antigravity CLI (`agy --input-format stream-json --output-format stream-json`) once per run.",
     fields: [
       command("agy"),
       model(
@@ -473,7 +476,10 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         "The model Antigravity uses. Default leaves the choice to Antigravity.",
         "gemini-4-neon",
       ),
-      effortField("Optional. How much Antigravity reasons before answering."),
+      effortField(
+        "Optional. How much Antigravity reasons before answering.",
+        ["off", "low", "medium", "high", "xhigh", "max"],
+      ),
       {
         key: "mode",
         label: "Mode",

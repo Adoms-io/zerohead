@@ -291,6 +291,23 @@ pub fn classify_failure(
         return None;
     }
 
+    // 0. Antigravity enforces separate 5-hour / third-party / individual quota buckets per model
+    // family: classify those as model-scoped `QuotaOverloaded` rather than adapter-wide
+    // `UsageWindow` holds so same-tool fallback (e.g. `claude-opus-5-5` → `gemini-4-neon`) works.
+    if adapter == AdapterKind::Antigravity {
+        const AGY_MODEL_QUOTA_PATTERNS: &[&str] = &[
+            "5-hour",
+            "5 hour",
+            "five-hour",
+            "five hour",
+            "third-party usage limit",
+            "individual quota reached",
+        ];
+        if AGY_MODEL_QUOTA_PATTERNS.iter().any(|p| lower.contains(p)) {
+            return Some(FallbackReason::QuotaOverloaded);
+        }
+    }
+
     // 1. Subscription usage window full
     const USAGE_PATTERNS: &[&str] = &[
         "usage limit",

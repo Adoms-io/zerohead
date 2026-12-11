@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the Antigravity (`agy`) harness (`plan/38`, API level 36):
+//! End-to-end integration tests for the Antigravity (`agy`) harness (`plan/38`, API level 37):
 //! `harness.list`, `harness.connect`, `harness.models` discovery, agent creation, and a task run
 //! through a stand-in `agy` CLI script. Nothing here runs the real `agy` binary or spends tokens.
 
@@ -33,11 +33,11 @@ async fn antigravity_connect_discover_and_run_task_end_to_end() {
     assert_eq!(agy_entry["program"], "agy");
     assert_eq!(agy_entry["state"], "not_installed");
 
-    // 2. Stand-in `agy` CLI script supporting --version, login --status, models, and -p stream-json.
+    // 2. Stand-in `agy` CLI script supporting --version, login --status, models, and stream-json.
     let bin_dir = server.dir.path().join("agy-standin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let args_log = bin_dir.join("args.log");
-    let settings_copy = bin_dir.join("captured-settings.json");
+    let stdin_log = bin_dir.join("stdin.log");
     let agy_bin = bin_dir.join("agy");
 
     let script = format!(
@@ -57,20 +57,13 @@ if [ "$1" = "models" ]; then
     exit 0
 fi
 printf '%s\n' "$@" > "{args_log}"
-prev=""
-for arg in "$@"; do
-    if [ "$prev" = "--settings" ] && [ -f "$arg" ]; then
-        cp "$arg" "{settings_copy}"
-    fi
-    prev="$arg"
-done
-cat >/dev/null
+cat > "{stdin_log}"
 printf '%s\n' '{{"event":"init","conversation_id":"agy-test-conv-1"}}'
-printf '%s\n' '{{"event":"text","text":"Antigravity finished the task."}}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"step_type":"agent_response","status":"ACTIVE","text_delta":"Antigravity finished the task."}}}}'
 printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-test-conv-1","status":"SUCCESS","response":"Antigravity finished the task.","duration_seconds":0.2,"num_turns":1,"usage":{{"input_tokens":111,"output_tokens":22,"total_tokens":133}}}}}}'
 "#,
         args_log = args_log.display(),
-        settings_copy = settings_copy.display(),
+        stdin_log = stdin_log.display(),
     );
     write_executable(&agy_bin, &script);
 
@@ -112,6 +105,8 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-test-conv-1"
         .ok("events.subscribe", json!({"company_id": company_id}))
         .await;
 
+    let run_home = server.dir.path().join("agy-home");
+    std::fs::create_dir_all(&run_home).unwrap();
     let agent = client
         .ok(
             "agents.create",
@@ -121,10 +116,14 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-test-conv-1"
                 "title": "Engineer",
                 "adapter": "antigravity",
                 "adapter_config": {
-                    "model": "gemini-4-neon",
+                    "model": "gemini-4-neon-high",
                     "effort": "off",
                     "mode": "auto",
                     "skip_permissions": true,
+                    "env": {
+                        "HOME": run_home.to_string_lossy(),
+                        "USERPROFILE": run_home.to_string_lossy(),
+                    },
                 },
             }),
         )
@@ -157,8 +156,23 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-test-conv-1"
     );
 
     let args_recorded = std::fs::read_to_string(&args_log).unwrap();
-    assert!(args_recorded.contains("-p"), "{args_recorded}");
-    assert!(args_recorded.contains("stream-json"), "{args_recorded}");
+    assert!(!args_recorded.lines().any(|l| l == "-p"), "{args_recorded}");
+    assert!(
+        !args_recorded.lines().any(|l| l == "--settings"),
+        "{args_recorded}"
+    );
+    assert!(
+        args_recorded.contains("--input-format\nstream-json\n"),
+        "{args_recorded}"
+    );
+    assert!(
+        args_recorded.contains("--output-format\nstream-json\n"),
+        "{args_recorded}"
+    );
+    assert!(
+        args_recorded.contains("--model\ngemini-4-neon\n"),
+        "{args_recorded}"
+    );
     assert!(
         args_recorded.contains("--effort\nnone\n"),
         "{args_recorded}"
@@ -167,16 +181,30 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-test-conv-1"
         args_recorded.contains("--dangerously-skip-permissions"),
         "{args_recorded}"
     );
-    assert!(args_recorded.contains("--settings"), "{args_recorded}");
 
+    // Verify stdin received an NDJSON user message.
+    let stdin_recorded = std::fs::read_to_string(&stdin_log).unwrap();
+    let stdin_json: serde_json::Value = serde_json::from_str(stdin_recorded.trim()).unwrap();
+    assert_eq!(stdin_json["event"], "user");
+    assert!(
+        stdin_json["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Run with Antigravity")
+    );
+
+    // Verify ~/.gemini/config/mcp_config.json has the static secret-free stdio entry.
+    let mcp_cfg = run_home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
     let mcp_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_copy).unwrap()).unwrap();
-    let url = mcp_json["mcpServers"]["zerohead"]["url"].as_str().unwrap();
-    assert!(url.ends_with("/mcp"), "{url}");
-    let auth = mcp_json["mcpServers"]["zerohead"]["headers"]["Authorization"]
-        .as_str()
-        .unwrap();
-    assert!(auth.starts_with("Bearer "), "{auth}");
+        serde_json::from_str(&std::fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+    assert!(mcp_json["mcpServers"]["zerohead"]["command"].is_string());
+    assert!(
+        !mcp_json.to_string().contains("Bearer "),
+        "bearer token must never be written to mcp_config.json"
+    );
 
     server.stop().await;
 }

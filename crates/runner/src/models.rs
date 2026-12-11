@@ -1610,12 +1610,10 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 "gemini-4-neon",
                 "Gemini 4 Neon",
                 &[
-                    EffortLevel::Off,
                     EffortLevel::Low,
                     EffortLevel::Medium,
                     EffortLevel::High,
                     EffortLevel::Xhigh,
-                    EffortLevel::Max,
                 ],
                 Some(EffortLevel::Medium),
                 true,
@@ -1624,12 +1622,7 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
             fallback_model(
                 "gemini-4-carbon",
                 "Gemini 4 Carbon",
-                &[
-                    EffortLevel::Off,
-                    EffortLevel::Low,
-                    EffortLevel::Medium,
-                    EffortLevel::High,
-                ],
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
                 Some(EffortLevel::Medium),
                 false,
                 false,
@@ -1638,7 +1631,6 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 "gemini-4-hydrogen",
                 "Gemini 4 Hydrogen",
                 &[
-                    EffortLevel::Off,
                     EffortLevel::Low,
                     EffortLevel::Medium,
                     EffortLevel::High,
@@ -1765,6 +1757,14 @@ pub fn legacy_model_label(harness: AdapterKind, id: &str) -> Option<&'static str
         (AdapterKind::Cursor, "auto") => Some("Auto"),
         (AdapterKind::Cursor, "gpt-5") => Some("GPT-5"),
         (AdapterKind::Cursor, "sonnet-4-thinking") => Some("Claude Sonnet 4 Thinking"),
+        (AdapterKind::Antigravity, "gemini-4-neon") => Some("Gemini 4 Neon"),
+        (AdapterKind::Antigravity, "gemini-4-carbon") => Some("Gemini 4 Carbon"),
+        (AdapterKind::Antigravity, "gemini-4-hydrogen") => Some("Gemini 4 Hydrogen"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator-neon") => Some("Orchestrator (Neon)"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator") => Some("Orchestrator (Carbon)"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator-argon") => Some("Orchestrator (Argon)"),
+        (AdapterKind::Antigravity, "claude-opus-5-5") => Some("Claude Opus 5.5"),
+        (AdapterKind::Antigravity, "claude-sonnet-5-5") => Some("Claude Sonnet 5.5"),
         _ => None,
     }
 }
