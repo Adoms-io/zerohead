@@ -504,15 +504,39 @@ export function specFor(kind: AdapterKind): KindSpec | null {
  */
 export const RETIRED_SETTINGS = ["max_turns", "inherit_user_mcp", "inherit_user_settings"] as const;
 
+const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+const PI_LEGACY_THINKING_FIELD: SettingField = {
+  key: "thinking",
+  label: "Thinking level",
+  hint: "How much Pi thinks before answering. Leave at Default for Pi's own default.",
+  input: "select",
+  options: PI_THINKING_LEVELS,
+  defaultLabel: "Default",
+};
+
 /**
  * The lines an agent's page draws for its tool. Tools blocked needs a computer that has it, and
  * Tools allowed without asking only does something outside the default permission mode, so it is
- * drawn there, or while a value is saved.
+ * drawn there, or while a value is saved. Unified Effort requires `canModelCatalog` (API level 32);
+ * below level 32, Effort is hidden on Claude/Codex/Cursor/OpenCode and Pi keeps its legacy
+ * Thinking level (`thinking`) line so hosted web talking to an older computer never sends `effort`.
  */
-export function shownFields(kind: AdapterKind, config: Record<string, unknown>, canBlockTools: boolean): SettingField[] {
+export function shownFields(
+  kind: AdapterKind,
+  config: Record<string, unknown>,
+  canBlockTools: boolean,
+  canModelCatalog = true,
+): SettingField[] {
   const spec = specFor(kind);
   if (!spec) return [];
-  return spec.fields.filter((field) => {
+  const fields = spec.fields.flatMap((field) => {
+    if (field.key === "effort" && !canModelCatalog) {
+      return kind === "pi" ? [PI_LEGACY_THINKING_FIELD] : [];
+    }
+    return [field];
+  });
+  return fields.filter((field) => {
     if (kind !== "claude_code") return true;
     if (field.key === "disallowed_tools") return canBlockTools;
     if (field.key === "allowed_tools") {

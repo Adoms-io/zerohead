@@ -3,10 +3,19 @@ import type { AgentId } from "./AgentId";
 import type { CompanyId } from "./CompanyId";
 import type { ProjectId } from "./ProjectId";
 import type { RoutineId } from "./RoutineId";
+import type { TaskKind } from "./TaskKind";
 import type { TaskStatus } from "./TaskStatus";
 
 export type TasksListParams = { company_id: CompanyId, status?: TaskStatus, assignee_agent_id?: AgentId, project_id?: ProjectId, 
 /**
  * Only the tasks this routine made (API level 17).
  */
-routine_id?: RoutineId, };
+routine_id?: RoutineId, 
+/**
+ * Filter by task kind (API level 33). Omitted excludes `chat` unless `include_chat` is true.
+ */
+kind?: TaskKind, 
+/**
+ * Include `chat` threads when `kind` is omitted (API level 33; default false).
+ */
+include_chat?: boolean, };

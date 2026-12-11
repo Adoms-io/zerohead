@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod assistants;
 pub mod auth;
 pub mod browse;
 pub mod client;
@@ -420,6 +421,7 @@ async fn event_loop(
                             app.connectors = crate::connectors::Connectors::default();
                             app.activity = crate::activity::ActivityState::default();
                             app.inbox = crate::inbox::InboxState::default();
+                            app.assistants = crate::assistants::AssistantsState::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -834,6 +836,14 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::inbox::execute(&c, call).await;
                 let _ = tx.send(ActionResult::Inbox { company_id, result });
+            });
+        }
+        Call::Assistants { company_id, call } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::assistants::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Assistants { company_id, result });
             });
         }
         Call::LoadRunLog { company_id, run_id } => {

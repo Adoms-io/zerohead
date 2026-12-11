@@ -13,6 +13,7 @@ import { fetchHealth } from "./http";
 import { useApi } from "./provider";
 import {
   hasArchive,
+  hasAssistants,
   hasComposio,
   hasComposioCli,
   hasFallbackModels,
@@ -64,6 +65,14 @@ import type {
   InboxMarkAllReadResult,
   InboxMarkReadParams,
   InboxMarkReadResult,
+  ChatThreadSummary,
+  AssistantsCreateThreadParams,
+  AssistantsCreateThreadResult,
+  AssistantsPromoteToTaskParams,
+  AssistantsSendMessageParams,
+  AssistantsSendMessageResult,
+  AssistantsUpdateThreadParams,
+  AssistantsUpdateThreadResult,
 } from "./types";
 import type {
   Agent,
@@ -1684,13 +1693,14 @@ export function useHarnessWaiting(companyId: CompanyId | null, enabled: boolean)
  * Discovered or fallback model catalogs for connected harnesses (`plan/30`, API level 32).
  * Below MODEL_CATALOG_API_LEVEL, makes zero calls and returns undefined so callers fall back.
  */
-export function useHarnessModels(harness?: AdapterKind) {
+export function useHarnessModels(harness?: AdapterKind, enabled = true) {
   const { client, connection } = useApi();
   const connected = useIsConnected();
+  const supported = harness !== "http" && harness !== "process";
   return useQuery<HarnessModels[]>({
     queryKey: queryKeys.harnessModels(harness),
     queryFn: async () => (await client.rpc("harness.models", harness ? { harness } : {})).catalogs,
-    enabled: connected && hasModelCatalog(connection.server),
+    enabled: enabled && supported && connected && hasModelCatalog(connection.server),
   });
 }
 
@@ -2563,4 +2573,95 @@ export function useMarkInboxReadForTarget(
         // Best effort: leaving unread is harmless.
       });
   }, [client, companyId, connected, connection.server, key, queryClient, target.run_id, target.task_id]);
+}
+
+// Personal Assistants (`plan/31`, API level 33)
+
+export function useAssistantThreads(
+  companyId: CompanyId | null,
+  filter?: { agent_id?: AgentId; include_archived?: boolean },
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ChatThreadSummary[]>({
+    queryKey: companyId
+      ? queryKeys.assistantThreads(companyId, filter)
+      : ["assistant-threads", "none"],
+    queryFn: async () => {
+      const res = await client.rpc("assistants.list_threads", {
+        company_id: companyId!,
+        ...(filter?.agent_id ? { agent_id: filter.agent_id } : {}),
+        ...(filter?.include_archived ? { include_archived: true } : {}),
+      });
+      return res.threads;
+    },
+    enabled: connected && hasAssistants(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useCreateAssistantThread() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<AssistantsCreateThreadResult, unknown, AssistantsCreateThreadParams>({
+    mutationFn: async (params) => await client.rpc("assistants.create_thread", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<Task>(queryKeys.task(params.company_id, res.thread.id), res.thread);
+      queryClient.setQueryData<TaskComment[]>(
+        queryKeys.taskComments(params.company_id, res.thread.id),
+        [res.comment],
+      );
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.assistantThreadsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useSendAssistantMessage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<AssistantsSendMessageResult, unknown, AssistantsSendMessageParams>({
+    mutationFn: async (params) => await client.rpc("assistants.send_message", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<TaskComment[]>(
+        queryKeys.taskComments(params.company_id, params.thread_id),
+        (prev) => {
+          if (!prev) return [res.comment];
+          return prev.some((c) => c.id === res.comment.id) ? prev : [...prev, res.comment];
+        },
+      );
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.assistantThreadsAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.task(params.company_id, params.thread_id),
+      });
+    },
+  });
+}
+
+export function useUpdateAssistantThread() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<AssistantsUpdateThreadResult, unknown, AssistantsUpdateThreadParams>({
+    mutationFn: async (params) => await client.rpc("assistants.update_thread", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<Task>(queryKeys.task(params.company_id, res.thread.id), res.thread);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.assistantThreadsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function usePromoteAssistantThread() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<{ task: Task }, unknown, AssistantsPromoteToTaskParams>({
+    mutationFn: async (params) => await client.rpc("assistants.promote_to_task", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<Task>(queryKeys.task(params.company_id, res.task.id), res.task);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(params.company_id) });
+    },
+  });
 }

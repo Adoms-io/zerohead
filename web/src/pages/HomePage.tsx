@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAcknowledgeSpendFault,
+  useAssistantThreads,
   useCostsSummary,
   useCreateTask,
   useKnownAgents,
@@ -75,6 +76,7 @@ export function HomePage() {
   const state = useAgentsState(companyId);
   const { result } = state;
   const tasksQuery = useTasks(companyId);
+  const assistantThreads = useAssistantThreads(companyId, { include_archived: true });
   const taskTeams = useTaskTeams(companyId);
   const projectsQuery = useProjects(companyId);
   const monthRange = useThisMonth();
@@ -94,6 +96,15 @@ export function HomePage() {
     () => new Map((tasksQuery.data ?? []).map((t) => [t.id, t])),
     [tasksQuery.data],
   );
+  const chatAgentByThread = useMemo(
+    () => new Map((assistantThreads.data ?? []).map((t) => [t.id, t.agent_id])),
+    [assistantThreads.data],
+  );
+  const chatHrefFor = (taskId: string | null | undefined) => {
+    if (!taskId) return null;
+    const agentId = chatAgentByThread.get(taskId);
+    return agentId ? `/assistants/${agentId}/${taskId}` : null;
+  };
   const known = useKnownAgents(companyId).data;
   const namesById = useMemo(
     () => new Map((known ?? state.agents).map((a) => [a.id, a.name])),
@@ -229,7 +240,13 @@ export function HomePage() {
             <button type="button" className={main} onClick={() => setDialog({ type: "approve", approval })}>
               Approve
             </button>
-            <Link to={task ? `/tasks/${task.id}` : `/approvals/${approval.id}`} className="btn btn-plain">
+            <Link
+              to={
+                chatHrefFor(approval.task_id) ??
+                (task ? `/tasks/${task.id}` : `/approvals/${approval.id}`)
+              }
+              className="btn btn-plain"
+            >
               Look first
             </Link>
           </Slip>
@@ -372,7 +389,10 @@ export function HomePage() {
               </>
             }
           >
-            <Link to={task ? `/tasks/${task.id}` : `/runs/${run.id}`} className={main}>
+            <Link
+              to={chatHrefFor(run.task_id) ?? (task ? `/tasks/${task.id}` : `/runs/${run.id}`)}
+              className={main}
+            >
               Open
             </Link>
           </Slip>
@@ -456,6 +476,7 @@ export function HomePage() {
                       name={nameOf(run.agent_id)}
                       adapter={agentsById.get(run.agent_id)?.adapter ?? null}
                       task={task}
+                      chatHref={chatHrefFor(run.task_id)}
                       projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
                       now={now}
                     />
@@ -482,6 +503,7 @@ export function HomePage() {
                       run={run}
                       name={nameOf(run.agent_id)}
                       task={run.task_id ? tasksById.get(run.task_id) : undefined}
+                      chatHref={chatHrefFor(run.task_id)}
                       now={now}
                     />
                   ))}
@@ -617,8 +639,9 @@ function Slip({ say, meta, children }: { say: ReactNode; meta: ReactNode; childr
   );
 }
 
-/** A row is a link (plan/17 §4): the whole line opens the task, or the run when it has none. */
-function rowHref(run: Run, task: Task | undefined): string {
+/** A row is a link (plan/17 §4): the whole line opens the chat, task, or run when it has none. */
+function rowHref(run: Run, task: Task | undefined, chatHref?: string | null): string {
+  if (chatHref) return chatHref;
   return task ? `/tasks/${task.id}` : `/runs/${run.id}`;
 }
 
@@ -628,6 +651,7 @@ function RunningRow({
   name,
   adapter,
   task,
+  chatHref,
   projectPath,
   now,
 }: {
@@ -636,6 +660,7 @@ function RunningRow({
   name: string;
   adapter: AdapterKind | null;
   task: Task | undefined;
+  chatHref?: string | null;
   projectPath: string | null;
   now: number;
 }) {
@@ -644,7 +669,7 @@ function RunningRow({
   const step = latestStep(log.data, { adapter, projectPath });
   return (
     <li>
-      <Link to={rowHref(run, task)} className="run-row run-link">
+      <Link to={rowHref(run, task, chatHref)} className="run-row run-link">
         <AgentFace name={name} ring="working" small />
         <div className="run-body">
           <p className="run-title">
@@ -668,11 +693,13 @@ function FinishedRow({
   run,
   name,
   task,
+  chatHref,
   now,
 }: {
   run: Run;
   name: string;
   task: Task | undefined;
+  chatHref?: string | null;
   now: number;
 }) {
   const ended = ENDED[run.status];
@@ -689,7 +716,7 @@ function FinishedRow({
   const under = failed ? errorWords(run.error).first : ended ? "" : (run.result_text?.trim() ?? "");
   return (
     <li>
-      <Link to={rowHref(run, task)} className="run-row run-link">
+      <Link to={rowHref(run, task, chatHref)} className="run-row run-link">
         <AgentFace name={name} small />
         <div className="run-body">
           <p className="run-title">

@@ -201,10 +201,11 @@ pub enum Screen {
     Approvals,
     Settings,
     Inbox,
+    Assistants,
 }
 
 impl Screen {
-    pub const MORE: [Screen; 8] = [
+    pub const MORE: [Screen; 9] = [
         Screen::Runs,
         Screen::Projects,
         Screen::Spending,
@@ -213,6 +214,7 @@ impl Screen {
         Screen::Approvals,
         Screen::Settings,
         Screen::Inbox,
+        Screen::Assistants,
     ];
 
     pub fn label(self) -> &'static str {
@@ -229,6 +231,7 @@ impl Screen {
             Screen::Approvals => "Approvals",
             Screen::Settings => "Settings",
             Screen::Inbox => "Inbox",
+            Screen::Assistants => "Assistants",
         }
     }
 
@@ -246,6 +249,7 @@ impl Screen {
             Screen::Approvals => "0",
             Screen::Settings => ",",
             Screen::Inbox => "I",
+            Screen::Assistants => "A",
         }
     }
 
@@ -424,6 +428,7 @@ pub struct AppState {
     pub connectors: crate::connectors::Connectors,
     pub activity: crate::activity::ActivityState,
     pub inbox: crate::inbox::InboxState,
+    pub assistants: crate::assistants::AssistantsState,
     pub settings: crate::settings::Settings,
     pub computers: crate::computers::Computers,
     /// This terminal's own device on the computer on show (to mark it in the devices list).
@@ -572,6 +577,10 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: crate::inbox::InboxResult,
     },
+    Assistants {
+        company_id: CompanyId,
+        result: crate::assistants::AssistantsResult,
+    },
     Settings(Box<crate::settings::SettingsResult>),
     Computers(Box<crate::settings::ComputersResult>),
 }
@@ -634,6 +643,7 @@ impl Default for AppState {
             connectors: crate::connectors::Connectors::default(),
             activity: crate::activity::ActivityState::default(),
             inbox: crate::inbox::InboxState::default(),
+            assistants: crate::assistants::AssistantsState::default(),
             settings: crate::settings::Settings::default(),
             computers: crate::computers::Computers::default(),
             device_id: None,
@@ -2365,6 +2375,25 @@ impl AppState {
                     )
                 }
             }
+            ActionResult::Assistants { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let follow_up = self.assistants.apply(result, Some(&company_id));
+                if follow_up.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(
+                        follow_up
+                            .into_iter()
+                            .map(|call| Call::Assistants {
+                                company_id: company_id.clone(),
+                                call,
+                            })
+                            .collect(),
+                    )
+                }
+            }
             ActionResult::Settings(result) => {
                 if let crate::settings::SettingsResult::Models {
                     result: Ok(catalogs),
@@ -2811,6 +2840,11 @@ impl AppState {
         }
         if self.screen == Screen::Inbox
             && let Some(action) = self.inbox_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Assistants
+            && let Some(action) = self.assistants_key(key)
         {
             return action;
         }
@@ -3830,6 +3864,25 @@ impl AppState {
         })
     }
 
+    fn assistants_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect =
+            self.assistants
+                .on_key(key, &company_id, &self.company_data.agents, self.api_level)?;
+        Some(match effect {
+            crate::assistants::AssistantsEffect::Handled => KeyAction::None,
+            crate::assistants::AssistantsEffect::Calls(calls) => calls_action(
+                calls
+                    .into_iter()
+                    .map(|call| Call::Assistants {
+                        company_id: company_id.clone(),
+                        call,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
     /// What a screen asks for when the owner opens it, once.
     fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
         if screen == Screen::Settings {
@@ -3902,6 +3955,15 @@ impl AppState {
                 .ensure_loaded(&company_id, self.api_level)
                 .into_iter()
                 .map(|call| Call::Inbox {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Assistants => self
+                .assistants
+                .ensure_loaded(&company_id, self.api_level)
+                .into_iter()
+                .map(|call| Call::Assistants {
                     company_id: company_id.clone(),
                     call,
                 })
@@ -4094,10 +4156,12 @@ impl AppState {
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
+                self.assistants.on_task_event(task);
                 EventSideEffect::None
             }
             Event::CommentCreated { comment } => {
                 browse::push_comment(&mut self.browse, comment.clone());
+                self.assistants.on_comment_event(comment);
                 EventSideEffect::None
             }
             Event::ProjectCreated { project } | Event::ProjectUpdated { project } => {
@@ -4111,11 +4175,13 @@ impl AppState {
             }
             Event::RunStarted { run } => {
                 upsert_run(&mut self.company_data.runs, run.clone());
+                self.assistants.on_run_event(run);
                 EventSideEffect::LoadRunLog
             }
             Event::RunUpdated { run } => {
                 replace_run(&mut self.company_data.runs, run);
                 self.note_unseen(run);
+                self.assistants.on_run_event(run);
                 EventSideEffect::None
             }
             Event::RunFinished { run } => {
@@ -4128,6 +4194,7 @@ impl AppState {
                 }
                 upsert_run(&mut self.company_data.runs, merged.clone());
                 self.note_unseen(&merged);
+                self.assistants.on_run_event(&merged);
                 EventSideEffect::RefreshCompanySummary
             }
             Event::RunEvent { run_id, entry } => {
@@ -4332,6 +4399,7 @@ fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
         KeyCode::Char('0') => Some(Screen::Approvals),
         KeyCode::Char(',') => Some(Screen::Settings),
         KeyCode::Char('I') => Some(Screen::Inbox),
+        KeyCode::Char('A') => Some(Screen::Assistants),
         _ => None,
     }
 }
@@ -7281,6 +7349,8 @@ mod tests {
             checkout_run_id: None,
             status_version: 1,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             created_at: 1,
             updated_at: 1,
         }];

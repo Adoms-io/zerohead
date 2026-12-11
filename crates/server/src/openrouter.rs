@@ -205,22 +205,27 @@ pub(crate) async fn refresh_models(
     state: &AppState,
     cancel: &CancellationToken,
 ) -> Outcome<OpenRouterModelsResult> {
-    let waiter = {
+    let mut waiter = None;
+    {
         let mut slot = state
             .openrouter
             .model_refresh
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = slot.as_ref() {
-            Some(existing.clone())
+            let mut notified = Box::pin(existing.clone().notified_owned());
+            notified.as_mut().enable();
+            waiter = Some(notified);
         } else {
             let notify = Arc::new(tokio::sync::Notify::new());
             *slot = Some(notify);
-            None
         }
-    };
-    if let Some(notify) = waiter {
-        notify.notified().await;
+    }
+    if let Some(notified) = waiter {
+        tokio::select! {
+            () = notified => {}
+            () = cancel.cancelled() => return Err(RpcError::internal("the request was cancelled").into()),
+        }
         let store = state.store.clone();
         return blocking(move || cached_openrouter_models(&store)).await;
     }
@@ -239,25 +244,8 @@ pub(crate) async fn refresh_models(
         slot: &state.openrouter.model_refresh,
     };
 
-    // Open optional sealed key if present; OpenRouter's /api/v1/models works without one too.
-    let opening = state.clone();
-    let secret = blocking(move || {
-        let Some(sealed) = opening.store.get_openrouter_config()?.api_key_sealed else {
-            return Ok(None);
-        };
-        let Ok(vault) = opening.connectors.key() else {
-            return Ok(None);
-        };
-        Ok(zc::open_openrouter_secret(&vault, &sealed).ok())
-    })
-    .await?;
-
-    match state
-        .openrouter
-        .client()
-        .list_models(secret.as_ref(), cancel)
-        .await
-    {
+    // Public catalog fetch: never unseals or sends the OpenRouter API key.
+    match state.openrouter.client().list_models(cancel).await {
         Ok(raw_models) => {
             let models: Vec<ModelOption> = raw_models
                 .into_iter()
@@ -310,28 +298,40 @@ pub(crate) async fn refresh_models(
             let problem = zerohead_runner::models::scrub_secrets(&raw_problem);
             let store = state.store.clone();
             let p_clone = problem.clone();
-            blocking(move || {
+            let (recorded, result) = blocking(move || {
                 if let Some(mut row) = store.model_catalog(OPENROUTER_CATALOG_KEY)?
                     && row.source == ModelSource::Discovered
                 {
                     let _ =
                         store.set_model_catalog_problem(OPENROUTER_CATALOG_KEY, Some(&p_clone))?;
                     row.problem = Some(p_clone);
-                    return Ok(OpenRouterModelsResult {
-                        source: row.source,
-                        fetched_at: Some(row.fetched_at),
-                        models: row.models,
-                        problem: row.problem,
-                    });
+                    return Ok((
+                        true,
+                        OpenRouterModelsResult {
+                            source: row.source,
+                            fetched_at: Some(row.fetched_at),
+                            models: row.models,
+                            problem: row.problem,
+                        },
+                    ));
                 }
-                Ok(OpenRouterModelsResult {
-                    source: ModelSource::Fallback,
-                    fetched_at: None,
-                    models: zerohead_runner::models::fallback_openrouter_models(),
-                    problem: Some(p_clone),
-                })
+                Ok((
+                    false,
+                    OpenRouterModelsResult {
+                        source: ModelSource::Fallback,
+                        fetched_at: None,
+                        models: zerohead_runner::models::fallback_openrouter_models(),
+                        problem: Some(p_clone),
+                    },
+                ))
             })
-            .await
+            .await?;
+            if recorded {
+                state
+                    .engine
+                    .publish(&CompanyId::from(""), Event::OpenRouterModelsUpdated {});
+            }
+            Ok(result)
         }
     }
 }

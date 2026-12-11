@@ -291,7 +291,6 @@ pub(crate) async fn serve<T: Transport>(
                         "connectors.test"
                             | "harness.check"
                             | "harness.connect"
-                            | "harness.models"
                             | "composio.set_key"
                             | "composio.test_key"
                             | "composio.toolkits"
@@ -308,14 +307,17 @@ pub(crate) async fn serve<T: Transport>(
                             | "composio.cli_install"
                             | "openrouter.set_key"
                             | "openrouter.test_key"
-                            | "openrouter.models"
                             | "triggers.list"
                             | "triggers.types"
                             | "triggers.create"
                             | "triggers.update"
                             | "triggers.delete"
                             | "triggers.events"
-                    ) || (request.method == "update.check" && !session.remote))
+                    ) || (matches!(
+                        request.method.as_str(),
+                        "harness.models" | "openrouter.models"
+                    ) && wants_refresh(request.params.as_ref()))
+                        || (request.method == "update.check" && !session.remote))
                 {
                     let Some(slot) = TestSlot::take(&tests_running) else {
                         let busy = zerohead_core::Response::failure(
@@ -505,6 +507,13 @@ pub(crate) async fn serve<T: Transport>(
 
 fn revoke_error_requires_close(error: &Result<DeviceId, RecvError>) -> bool {
     matches!(error, Err(RecvError::Lagged(_)) | Err(RecvError::Closed))
+}
+
+fn wants_refresh(params: Option<&Value>) -> bool {
+    params
+        .and_then(|p| p.get("refresh"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// How long an event branch trusts the last "the device still exists". A request always looks

@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 129] = [
+pub const METHODS: [&str; 134] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -259,6 +259,11 @@ pub const METHODS: [&str; 129] = [
     "inbox.mark_read",
     "inbox.mark_all_read",
     "inbox.answer",
+    "assistants.list_threads",
+    "assistants.create_thread",
+    "assistants.send_message",
+    "assistants.update_thread",
+    "assistants.promote_to_task",
     "fallback.cooldowns",
     "fallback.clear_cooldown",
 ];
@@ -636,6 +641,12 @@ pub struct TasksListParams {
     /// Only the tasks this routine made (API level 17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_id: Option<RoutineId>,
+    /// Filter by task kind (API level 33). Omitted excludes `chat` unless `include_chat` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    /// Include `chat` threads when `kind` is omitted (API level 33; default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_chat: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1540,6 +1551,29 @@ pub struct Methods {
         MethodDef<crate::inbox::InboxMarkAllReadParams, crate::inbox::InboxMarkAllReadResult>,
     #[ts(rename = "inbox.answer")]
     pub inbox_answer: MethodDef<crate::inbox::InboxAnswerParams, crate::inbox::InboxAnswerResult>,
+    #[ts(rename = "assistants.list_threads")]
+    pub assistants_list_threads: MethodDef<
+        crate::assistants::AssistantsListThreadsParams,
+        crate::assistants::AssistantsListThreadsResult,
+    >,
+    #[ts(rename = "assistants.create_thread")]
+    pub assistants_create_thread: MethodDef<
+        crate::assistants::AssistantsCreateThreadParams,
+        crate::assistants::AssistantsCreateThreadResult,
+    >,
+    #[ts(rename = "assistants.send_message")]
+    pub assistants_send_message: MethodDef<
+        crate::assistants::AssistantsSendMessageParams,
+        crate::assistants::AssistantsSendMessageResult,
+    >,
+    #[ts(rename = "assistants.update_thread")]
+    pub assistants_update_thread: MethodDef<
+        crate::assistants::AssistantsUpdateThreadParams,
+        crate::assistants::AssistantsUpdateThreadResult,
+    >,
+    #[ts(rename = "assistants.promote_to_task")]
+    pub assistants_promote_to_task:
+        MethodDef<crate::assistants::AssistantsPromoteToTaskParams, TaskResult>,
     #[ts(rename = "fallback.cooldowns")]
     pub fallback_cooldowns: MethodDef<Empty, crate::fallback::FallbackCooldownsResult>,
     #[ts(rename = "fallback.clear_cooldown")]

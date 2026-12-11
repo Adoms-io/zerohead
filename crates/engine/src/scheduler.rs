@@ -511,13 +511,31 @@ impl Engine {
             }
         };
         let brief = match task {
-            Some(task) => Some(TaskBrief {
-                comments: db.list_comments(&task.id)?,
-                blockers: db.blockers_of(&task.id)?,
-                last_run: last_run(db, &task),
-                team: team_task_brief(db, &task, &agent.id)?,
-                task,
-            }),
+            Some(task) => {
+                let comments = db.list_comments(&task.id)?;
+                let is_chat = task.kind == zerohead_core::TaskKind::Chat;
+                let chat_turns = if is_chat {
+                    build_chat_turns(db, &task.id, &agent.id, &comments)
+                } else {
+                    Vec::new()
+                };
+                Some(TaskBrief {
+                    comments,
+                    blockers: if is_chat {
+                        Vec::new()
+                    } else {
+                        db.blockers_of(&task.id)?
+                    },
+                    last_run: if is_chat { None } else { last_run(db, &task) },
+                    team: if is_chat {
+                        None
+                    } else {
+                        team_task_brief(db, &task, &agent.id)?
+                    },
+                    chat_turns,
+                    task,
+                })
+            }
             None => None,
         };
         // The team folders of memory it reaches (`plan/22` §6). When they cannot be read the
@@ -722,25 +740,41 @@ impl Engine {
         }
         // For Cursor, resolve `(model, effort)` through the cached catalog's `effort_model_ids`
         // so `cursor-agent --model` always receives a concrete CLI ID rather than bracket syntax.
+        // When `model` is unset (Default) and `effort` is set, resolve against the catalog's
+        // `is_default` model.
         if target.adapter == zerohead_core::AdapterKind::Cursor
             && let Some(object) = run_config.as_object_mut()
-            && let Some(model) = object
+        {
+            let saved_model = object
                 .get("model")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        {
+                .map(str::to_owned);
             let effort = object
                 .get("effort")
                 .and_then(serde_json::Value::as_str)
                 .and_then(zerohead_core::EffortLevel::from_name);
-            if let Ok(Some(cached)) = self.inner.store.model_catalog("cursor") {
-                let resolved =
-                    zerohead_runner::models::resolve_cursor_model(&cached.models, &model, effort);
-                if resolved != model {
-                    object.insert(
-                        "resolved_model".to_owned(),
-                        serde_json::Value::String(resolved),
+            if (saved_model.is_some() || effort.is_some())
+                && let Ok(Some(cached)) = self.inner.store.model_catalog("cursor")
+            {
+                let base_model = saved_model.as_deref().or_else(|| {
+                    cached
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .map(|m| m.id.as_str())
+                });
+                if let Some(model) = base_model {
+                    let resolved = zerohead_runner::models::resolve_cursor_model(
+                        &cached.models,
+                        model,
+                        effort,
                     );
+                    if saved_model.as_deref() != Some(resolved.as_str()) {
+                        object.insert(
+                            "resolved_model".to_owned(),
+                            serde_json::Value::String(resolved),
+                        );
+                    }
                 }
             }
         }
@@ -1109,6 +1143,94 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
         .unwrap_or(agent.created_at)
         .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+/// Assembles chronological owner messages and finished assistant replies for a `TaskKind::Chat`
+/// prompt (`plan/31` §5). System notes and low-trust runs' replies are omitted so low-trust
+/// output never enters another prompt without owner approval.
+fn build_chat_turns(
+    db: &CompanyDb,
+    task_id: &zerohead_core::TaskId,
+    current_agent_id: &AgentId,
+    comments: &[zerohead_core::TaskComment],
+) -> Vec<prompt::ChatTurn> {
+    let mut agents_cache: HashMap<AgentId, Option<Agent>> = HashMap::new();
+    let mut lookup_agent = |id: &AgentId| -> Option<Agent> {
+        agents_cache
+            .entry(id.clone())
+            .or_insert_with(|| db.get_agent(id).ok())
+            .clone()
+    };
+
+    let mut turns: Vec<prompt::ChatTurn> = Vec::new();
+    for c in comments {
+        if c.body.trim().is_empty() {
+            continue;
+        }
+        match &c.author {
+            zerohead_core::Actor::System => {}
+            zerohead_core::Actor::User => {
+                turns.push(prompt::ChatTurn {
+                    from_owner: true,
+                    speaker: "Owner".to_owned(),
+                    created_at: c.created_at,
+                    body: c.body.clone(),
+                });
+            }
+            zerohead_core::Actor::Agent(author_id) => {
+                let speaker = if author_id == current_agent_id {
+                    "You".to_owned()
+                } else {
+                    lookup_agent(author_id).map_or_else(|| "Another agent".to_owned(), |a| a.name)
+                };
+                turns.push(prompt::ChatTurn {
+                    from_owner: false,
+                    speaker,
+                    created_at: c.created_at,
+                    body: c.body.clone(),
+                });
+            }
+        }
+    }
+    if let Ok(runs) = db.list_runs(
+        &zerohead_store::RunFilter {
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        },
+        100,
+    ) {
+        for run in runs {
+            if run.status != RunStatus::Succeeded {
+                continue;
+            }
+            let Some(run_agent) = lookup_agent(&run.agent_id) else {
+                continue;
+            };
+            if run_agent.trust == zerohead_core::AgentTrust::Low {
+                continue;
+            }
+            let Some(text) = run.result_text.as_deref().map(str::trim) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let speaker = if &run.agent_id == current_agent_id {
+                "You".to_owned()
+            } else {
+                run_agent.name
+            };
+            turns.push(prompt::ChatTurn {
+                from_owner: false,
+                speaker,
+                created_at: run.finished_at.unwrap_or(run.updated_at),
+                body: text.to_owned(),
+            });
+        }
+    }
+    // Oldest first; on equal millisecond timestamps, owner messages sort before assistant replies.
+    turns.sort_by_key(|turn| (turn.created_at, !turn.from_owner));
+    turns
 }
 
 /// What the last finished run on the task ended with, for the next run's prompt. It replaces

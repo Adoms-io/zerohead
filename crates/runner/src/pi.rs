@@ -156,10 +156,11 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
         ));
     }
     if let Some(level) = config.effort.as_deref()
-        && zerohead_core::EffortLevel::from_name(level).is_none()
+        && !THINKING_LEVELS.contains(&level)
     {
         return Err(RunnerError::InvalidConfig(format!(
-            "effort `{level}` is not a valid effort level"
+            "effort `{level}` is not one of {}",
+            THINKING_LEVELS.join(", ")
         )));
     }
     if let Some(level) = config.thinking.as_deref()
@@ -428,5 +429,11 @@ mod tests {
             .position(|a| a == "--thinking")
             .expect("--thinking");
         assert_eq!(args[pos + 1], "medium");
+
+        // Pi supports off..max, and rejects `ultra`.
+        for ok in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert!(parse_config(&json!({"effort": ok})).is_ok(), "{ok}");
+        }
+        assert!(parse_config(&json!({"effort": "ultra"})).is_err());
     }
 }

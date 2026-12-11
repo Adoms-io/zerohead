@@ -3,7 +3,7 @@
 use zerohead_core::{AdapterKind, Agent, FallbackMode, FallbackReason, FallbackTarget, Run};
 
 /// From this level the computer supports automatic fallback models and adapter cooldowns.
-pub const FALLBACK_MODELS_API_LEVEL: u32 = 33;
+pub const FALLBACK_MODELS_API_LEVEL: u32 = 34;
 
 pub fn adapter_name(adapter: AdapterKind) -> &'static str {
     match adapter {

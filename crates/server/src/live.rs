@@ -391,12 +391,7 @@ fn load(
         .map_err(|error| error.to_string())?;
     let agents = db.list_agents().map_err(|error| error.to_string())?;
     let tasks = db
-        .list_tasks(&TaskFilter {
-            status: None,
-            assignee_agent_id: None,
-            project_id: None,
-            routine_id: None,
-        })
+        .list_tasks(&TaskFilter::default())
         .map_err(|error| error.to_string())?;
     let teams = db.list_teams().map_err(|error| error.to_string())?;
     let budgets = db.list_budgets().map_err(|error| error.to_string())?;

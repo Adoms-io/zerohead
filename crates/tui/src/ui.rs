@@ -554,6 +554,10 @@ fn render_main(
         crate::inbox::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::Assistants {
+        crate::assistants::render(frame, inner, app, now_ms, palette);
+        return;
+    }
 
     render_home(frame, inner, app, result, now_ms, palette);
 }
@@ -1428,6 +1432,12 @@ fn render_keybar(
             crate::inbox::keybar(app)
         } else {
             format!("{}  q Quit", crate::inbox::keybar(app))
+        }
+    } else if app.screen == Screen::Assistants {
+        if app.assistants.is_capturing_text() {
+            crate::assistants::keybar(app).to_owned()
+        } else {
+            format!("{}  q Quit", crate::assistants::keybar(app))
         }
     } else if app.screen == Screen::Settings {
         let bar = crate::settings_ui::keybar(app);
@@ -2701,6 +2711,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: zerohead_core::Actor::User,
             created_at: 1_000,
@@ -3009,6 +3021,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3134,6 +3148,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3285,6 +3301,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3343,6 +3361,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3457,6 +3477,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -6444,6 +6466,8 @@ mod tests {
             checkout_run_id: None,
             parent_task_id: None,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,

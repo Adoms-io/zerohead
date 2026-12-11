@@ -3,6 +3,7 @@
 
 mod approvals;
 mod archive;
+mod assistants;
 mod budgets;
 mod connectors;
 mod costs;
@@ -70,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0023_composio_direct.sql"),
     include_str!("../../migrations/company/0024_delete_without_approval.sql"),
     include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
+    include_str!("../../migrations/company/0026_personal_assistants.sql"),
     include_str!("../../migrations/company/0027_fallback_models.sql"),
 ];
 
@@ -237,12 +239,17 @@ impl CompanyDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
-        let (intro_task_id, author, own): (Option<String>, Option<String>, Option<i64>) = tx
+        let (intro_task_id, existing_instructions, author, own): (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<i64>,
+        ) = tx
             .query_row(
-                "SELECT intro_task_id, instructions_author, can_edit_own_instructions
+                "SELECT intro_task_id, instructions, instructions_author, can_edit_own_instructions
                  FROM agents WHERE id = ?1 AND archived_at IS NULL AND deleted_at IS NULL",
                 [agent_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
@@ -260,15 +267,23 @@ impl CompanyDb {
             // Once the owner has written the instructions they are the owner's: a later run on
             // the introduction task (a comment wakes it) must not overwrite them. A first draft
             // by the agent that hired it is not the owner's. A closed task is over.
-            if author.is_some_and(|author| author == Actor::User.to_string()) {
+            if author
+                .as_deref()
+                .is_some_and(|author| author == Actor::User.to_string())
+            {
                 return Ok(None);
             }
-            let open: bool = tx.query_row(
-                "SELECT status NOT IN ('done', 'cancelled') FROM tasks WHERE id = ?1",
+            let (open, kind): (bool, String) = tx.query_row(
+                "SELECT status NOT IN ('done', 'cancelled'), kind FROM tasks WHERE id = ?1",
                 [run_task_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if !open {
+                return Ok(None);
+            }
+            // A "Meet <Name>" chat stays open indefinitely; allow initial self-authored
+            // instructions only while the assistant has none yet.
+            if kind == "chat" && !existing_instructions.trim().is_empty() && author.is_some() {
                 return Ok(None);
             }
         }
@@ -728,17 +743,23 @@ pub(super) fn insert_agent_with_introduction(
         serde_json::json!({}),
         now,
     )?;
+    let (intro_status, intro_kind) = if new.independent {
+        (TaskStatus::InProgress, TaskKind::Chat)
+    } else {
+        (TaskStatus::Todo, TaskKind::Work)
+    };
     conn.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
+             last_message_at)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             NULL, ?7, NULL, ?8, ?9, ?9)",
+             NULL, ?7, NULL, ?8, ?9, ?9, ?9)",
         params![
             task_id.as_str(),
             intro_title,
             intro_description,
-            enum_str(&TaskStatus::Todo),
-            enum_str(&TaskKind::Work),
+            enum_str(&intro_status),
+            enum_str(&intro_kind),
             enum_str(&TaskPriority::Medium),
             agent_id.as_str(),
             Actor::User.to_string(),
@@ -1124,6 +1145,48 @@ pub(crate) mod tests {
         assert!(
             write("After the end").is_none(),
             "a closed introduction is over"
+        );
+    }
+
+    #[test]
+    fn chat_intro_allows_initial_instructions_once_not_indefinitely() {
+        let (_dir, db) = company_db();
+        let mut assistant = new_agent("Bo", None);
+        assistant.independent = true;
+        let (agent, intro_chat) = db
+            .create_agent_with_introduction(assistant, "Meet Bo", "Introduce yourself.")
+            .unwrap();
+        assert_eq!(intro_chat.kind, TaskKind::Chat);
+        assert_eq!(intro_chat.status, TaskStatus::InProgress);
+
+        let run = RunId::from("run".to_owned());
+        let first = db
+            .set_agent_instructions_from_tool(
+                &agent.id,
+                Some(&intro_chat.id),
+                &run,
+                "Help with planning.",
+                None,
+            )
+            .unwrap();
+        assert!(first.is_some(), "initial intro instructions succeed");
+
+        let second = db
+            .set_agent_instructions_from_tool(
+                &agent.id,
+                Some(&intro_chat.id),
+                &run,
+                "Overwrite later in same open chat.",
+                None,
+            )
+            .unwrap();
+        assert!(
+            second.is_none(),
+            "subsequent calls in open Meet chat are refused without can_edit_own_instructions"
+        );
+        assert_eq!(
+            db.get_agent(&agent.id).unwrap().instructions,
+            "Help with planning."
         );
     }
 

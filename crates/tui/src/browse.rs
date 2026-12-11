@@ -199,6 +199,10 @@ pub enum Call {
         company_id: CompanyId,
         call: crate::inbox::InboxCall,
     },
+    Assistants {
+        company_id: CompanyId,
+        call: crate::assistants::AssistantsCall,
+    },
     /// Settings and Agent tools, and the remembered computers (Milestone 8). Not for a company:
     /// they belong to the computer on show, and a switch drops the channel they answer on.
     Settings(crate::settings::SettingsCall),
@@ -1457,6 +1461,8 @@ mod tests {
             checkout_run_id: None,
             status_version: 1,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             created_at: updated_at,
             updated_at,
         }

@@ -150,7 +150,11 @@ export function AgentDetailPage() {
   const reloadAgent = useReloadAgent();
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
-  const harnessModels = useHarnessModels(agentQuery.data?.adapter);
+  const modelHarness =
+    agentQuery.data && agentQuery.data.adapter !== "http" && agentQuery.data.adapter !== "process"
+      ? agentQuery.data.adapter
+      : undefined;
+  const harnessModels = useHarnessModels(modelHarness, modelHarness !== undefined);
   const harnessesQuery = useHarnesses();
   const fallbackSupported = hasFallbackModels(connection.server);
   const budgetsQuery = useBudgets(fallbackSupported ? activeCompanyId : null);
@@ -647,6 +651,7 @@ export function AgentDetailPage() {
               onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+              canModelCatalog={hasModelCatalog(connection.server)}
               modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
               onRefreshModels={
                 hasModelCatalog(connection.server)

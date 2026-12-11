@@ -372,6 +372,14 @@ pub struct Task {
     pub status_version: i64,
     /// Tasks that must close before this one can be done.
     pub blocked_by: Vec<TaskId>,
+    /// When a chat thread last had a message or assistant reply (Unix ms; `plan/31`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_message_at: Option<i64>,
+    /// Source chat thread when this work task was promoted from a chat (`plan/31`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub promoted_from_task_id: Option<TaskId>,
     pub created_at: i64,
     pub updated_at: i64,
 }
