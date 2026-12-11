@@ -140,6 +140,15 @@ printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","req
     );
     assert!(problem.contains("[redacted]"), "{problem}");
 
+    // Disconnecting the harness clears its cached model catalog so stale account models don't linger.
+    client
+        .ok("harness.disconnect", json!({"harness": "claude_code"}))
+        .await;
+    let after_disconnect = client
+        .ok("harness.models", json!({"harness": "claude_code"}))
+        .await;
+    assert_eq!(after_disconnect["catalogs"][0]["source"], "fallback");
+
     server.stop().await;
 }
 
@@ -216,41 +225,52 @@ exit 0
 #[tokio::test]
 async fn openrouter_models_fetches_from_standin_caches_and_preserves_on_failure() {
     let fail = Arc::new(AtomicUsize::new(0));
+    let saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_route = fail.clone();
-    let app = Router::new().route(
-        "/api/v1/models",
-        get(move || {
-            let fail = fail_route.clone();
-            async move {
-                if fail.load(Ordering::SeqCst) != 0 {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "upstream down".to_owned(),
-                    );
+    let saw_auth_route = saw_auth.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/key",
+            get(|| async { (axum::http::StatusCode::OK, r#"{"data":{"label":"ok"}}"#) }),
+        )
+        .route(
+            "/api/v1/models",
+            get(move |headers: axum::http::HeaderMap| {
+                let fail = fail_route.clone();
+                let saw_auth = saw_auth_route.clone();
+                async move {
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        saw_auth.store(true, Ordering::SeqCst);
+                    }
+                    if fail.load(Ordering::SeqCst) != 0 {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "upstream down".to_owned(),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{
+                            "data": [
+                                {
+                                    "id": "anthropic/claude-sonnet-5.5",
+                                    "name": "Anthropic: Claude Sonnet 5.5",
+                                    "context_length": 200000,
+                                    "supported_parameters": ["reasoning"]
+                                },
+                                {
+                                    "id": "meta-llama/llama-3.3-70b",
+                                    "name": "Meta: Llama 3.3 70B",
+                                    "context_length": 131072,
+                                    "supported_parameters": ["temperature"]
+                                }
+                            ]
+                        }"#
+                        .to_owned(),
+                    )
                 }
-                (
-                    axum::http::StatusCode::OK,
-                    r#"{
-                        "data": [
-                            {
-                                "id": "anthropic/claude-sonnet-5.5",
-                                "name": "Anthropic: Claude Sonnet 5.5",
-                                "context_length": 200000,
-                                "supported_parameters": ["reasoning"]
-                            },
-                            {
-                                "id": "meta-llama/llama-3.3-70b",
-                                "name": "Meta: Llama 3.3 70B",
-                                "context_length": 131072,
-                                "supported_parameters": ["temperature"]
-                            }
-                        ]
-                    }"#
-                    .to_owned(),
-                )
-            }
-        }),
-    );
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let standin = tokio::spawn(async move {
@@ -269,10 +289,22 @@ async fn openrouter_models_fetches_from_standin_caches_and_preserves_on_failure(
     assert_eq!(initial["source"], "fallback");
     assert!(!initial["models"].as_array().unwrap().is_empty());
 
+    // Save an OpenRouter key so we can prove /api/v1/models STILL sends no Authorization header.
+    client
+        .ok(
+            "openrouter.set_key",
+            json!({"api_key": "sk-or-v1-testkey1234567890"}),
+        )
+        .await;
+
     // Refresh fetches from stand-in, caches, and maps reasoning -> effort_levels.
     let refreshed: Value = client
         .ok("openrouter.models", json!({"refresh": true}))
         .await;
+    assert!(
+        !saw_auth.load(Ordering::SeqCst),
+        "openrouter.models must never send Authorization header even when a key is saved"
+    );
     assert_eq!(refreshed["source"], "discovered");
     let models = refreshed["models"].as_array().unwrap();
     assert_eq!(models.len(), 2);
@@ -290,6 +322,93 @@ async fn openrouter_models_fetches_from_standin_caches_and_preserves_on_failure(
     assert_eq!(degraded["models"].as_array().unwrap().len(), 2);
     assert!(degraded["problem"].as_str().unwrap().contains("500"));
 
+    standin.abort();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cached_model_reads_succeed_when_slow_test_slots_are_full() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_route = release.clone();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let entered_route = entered.clone();
+
+    let app = Router::new().route(
+        "/api/v1/models",
+        get(move || {
+            let release = release_route.clone();
+            let entered = entered_route.clone();
+            async move {
+                entered.fetch_add(1, Ordering::SeqCst);
+                release.notified().await;
+                (
+                    axum::http::StatusCode::OK,
+                    r#"{"data":[{"id":"openai/gpt-5","name":"OpenAI: GPT-5"}]}"#.to_owned(),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let standin = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = TestServer::start_unconnected().await;
+    server
+        .server
+        .point_openrouter_at(&format!("http://{addr}"))
+        .unwrap();
+    let mut client = server.client().await;
+
+    // Occupy all 4 MAX_CONCURRENT_TESTS slow slots with refresh:true requests.
+    for i in 1..=4 {
+        let req = json!({
+            "id": format!("slow-{i}"),
+            "method": "openrouter.models",
+            "params": {"refresh": true}
+        });
+        client.send_text(&req.to_string()).await;
+    }
+
+    // A 5th refresh:true request is rejected because all slow slots are full.
+    let fifth = json!({
+        "id": "slow-5",
+        "method": "openrouter.models",
+        "params": {"refresh": true}
+    });
+    client.send_text(&fifth.to_string()).await;
+    let frame = client.frame().await.expect("conflict frame");
+    assert_eq!(frame["id"], "slow-5");
+    assert_eq!(frame["ok"], false);
+    assert_eq!(frame["error"]["code"], "conflict");
+
+    // Cache reads (refresh omitted or false) use the fast path and succeed immediately.
+    let fast_harness = json!({
+        "id": "fast-h",
+        "method": "harness.models",
+        "params": {}
+    });
+    client.send_text(&fast_harness.to_string()).await;
+    let frame = client.frame().await.expect("harness.models fast response");
+    assert_eq!(frame["id"], "fast-h");
+    assert_eq!(frame["ok"], true);
+
+    let fast_or = json!({
+        "id": "fast-or",
+        "method": "openrouter.models",
+        "params": {"refresh": false}
+    });
+    client.send_text(&fast_or.to_string()).await;
+    let frame = client
+        .frame()
+        .await
+        .expect("openrouter.models fast response");
+    assert_eq!(frame["id"], "fast-or");
+    assert_eq!(frame["ok"], true);
+
+    // Release the blocked slow requests and clean up.
+    release.notify_waiters();
     standin.abort();
     server.stop().await;
 }

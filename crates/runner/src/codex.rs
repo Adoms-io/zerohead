@@ -143,9 +143,13 @@ fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError
         args.extend(["-m".to_owned(), model.clone()]);
     }
     if let Some(effort) = &config.effort {
+        let wire = match zerohead_core::EffortLevel::from_name(effort) {
+            Some(zerohead_core::EffortLevel::Off) => "none",
+            _ => effort.as_str(),
+        };
         args.extend([
             "-c".to_owned(),
-            format!("model_reasoning_effort={}", toml_basic(effort)),
+            format!("model_reasoning_effort={}", toml_basic(wire)),
         ]);
     }
     if config.bypass_approvals_and_sandbox {
@@ -468,6 +472,15 @@ mod tests {
                 .windows(2)
                 .any(|w| w[0] == "-c" && w[1] == r#"model_reasoning_effort="xhigh""#),
             "{resumed:?}"
+        );
+        let off = line(
+            &run,
+            serde_json::json!({"model": "gpt-6-luna", "effort": "off"}),
+        );
+        assert!(
+            off.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == r#"model_reasoning_effort="none""#),
+            "{off:?}"
         );
         assert!(parse_config(&serde_json::json!({"effort": "bogus"})).is_err());
     }

@@ -700,25 +700,41 @@ impl Engine {
         }
         // For Cursor, resolve `(model, effort)` through the cached catalog's `effort_model_ids`
         // so `cursor-agent --model` always receives a concrete CLI ID rather than bracket syntax.
+        // When `model` is unset (Default) and `effort` is set, resolve against the catalog's
+        // `is_default` model.
         if agent.adapter == zerohead_core::AdapterKind::Cursor
             && let Some(object) = run_config.as_object_mut()
-            && let Some(model) = object
+        {
+            let saved_model = object
                 .get("model")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        {
+                .map(str::to_owned);
             let effort = object
                 .get("effort")
                 .and_then(serde_json::Value::as_str)
                 .and_then(zerohead_core::EffortLevel::from_name);
-            if let Ok(Some(cached)) = self.inner.store.model_catalog("cursor") {
-                let resolved =
-                    zerohead_runner::models::resolve_cursor_model(&cached.models, &model, effort);
-                if resolved != model {
-                    object.insert(
-                        "resolved_model".to_owned(),
-                        serde_json::Value::String(resolved),
+            if (saved_model.is_some() || effort.is_some())
+                && let Ok(Some(cached)) = self.inner.store.model_catalog("cursor")
+            {
+                let base_model = saved_model.as_deref().or_else(|| {
+                    cached
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .map(|m| m.id.as_str())
+                });
+                if let Some(model) = base_model {
+                    let resolved = zerohead_runner::models::resolve_cursor_model(
+                        &cached.models,
+                        model,
+                        effort,
                     );
+                    if saved_model.as_deref() != Some(resolved.as_str()) {
+                        object.insert(
+                            "resolved_model".to_owned(),
+                            serde_json::Value::String(resolved),
+                        );
+                    }
                 }
             }
         }

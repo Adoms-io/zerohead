@@ -81,7 +81,7 @@ export function fallbackHarnessCatalog(harness: AdapterKind): HarnessModels {
         fallbackModel("opus", "Claude Opus", CLAUDE_EFFORTS, null, true),
         fallbackModel("sonnet", "Claude Sonnet", CLAUDE_EFFORTS, null, false),
         fallbackModel("fable", "Claude Fable", CLAUDE_EFFORTS, null, false),
-        fallbackModel("haiku", "Claude Haiku", CLAUDE_EFFORTS, null, false),
+        fallbackModel("haiku", "Claude Haiku", [], null, false),
       ];
       break;
     case "codex":

@@ -1659,13 +1659,14 @@ export function useHarnessWaiting(companyId: CompanyId | null, enabled: boolean)
  * Discovered or fallback model catalogs for connected harnesses (`plan/30`, API level 32).
  * Below MODEL_CATALOG_API_LEVEL, makes zero calls and returns undefined so callers fall back.
  */
-export function useHarnessModels(harness?: AdapterKind) {
+export function useHarnessModels(harness?: AdapterKind, enabled = true) {
   const { client, connection } = useApi();
   const connected = useIsConnected();
+  const supported = harness !== "http" && harness !== "process";
   return useQuery<HarnessModels[]>({
     queryKey: queryKeys.harnessModels(harness),
     queryFn: async () => (await client.rpc("harness.models", harness ? { harness } : {})).catalogs,
-    enabled: connected && hasModelCatalog(connection.server),
+    enabled: enabled && supported && connected && hasModelCatalog(connection.server),
   });
 }
 
