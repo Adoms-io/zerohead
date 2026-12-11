@@ -79,6 +79,16 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "skills.list": { skills: [] },
   "skills.sources.list": { sources: [] },
   "skills.run_context": { feedback: null, used_skills: [] },
+  "update.dismiss_notes": {
+    mode: "notify",
+    running: "0.1.4",
+    phase: { state: "idle" },
+    runs_going: 0,
+    can_update: true,
+    checked_at: 1,
+    result: "Up to date.",
+    whats_new_unseen: false,
+  },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

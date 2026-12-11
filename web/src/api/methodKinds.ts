@@ -66,6 +66,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   // sent again by itself.
   "update.apply",
   "update.set_mode",
+  "update.dismiss_notes",
   // Composio mutations: setting/removing the key, connecting/disconnecting, or bumping a pinned version.
   "composio.set_key",
   "composio.remove_key",

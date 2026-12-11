@@ -101,13 +101,41 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
 
+  # Extracts up to the last 10 releases from CHANGELOG.md (falling back to git log when missing)
+  # into releases/<version>/notes.json and notes-current.md.
+  release_notes:
+    name: Release notes
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Extract release notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: scripts/release-notes.sh "$VERSION" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: |
+            dist/releases/${{ needs.plan.outputs.version }}/notes.json
+            dist/notes-current.md
+          if-no-files-found: error
+          retention-days: 7
+
   # The only job that holds the signing key. It runs our signing script on the files the jobs above
   # built and tested, and nothing else: nothing is installed and no dependency code runs. It signs
   # all three platforms or none, and hands the signed statements on as an artifact. With no key,
   # nothing is signed and nothing is published.
   sign:
     name: Sign
-    needs: [plan, build]
+    needs: [plan, build, release_notes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: release
@@ -123,10 +151,18 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
+          path: dist
+
       - name: Sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: scripts/release-sign.sh dist linux-x86_64 macos-aarch64 windows-x86_64
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          scripts/release-sign.sh dist linux-x86_64 macos-aarch64 windows-x86_64
+          test -f "dist/releases/$VERSION/notes.json.signed"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -139,7 +175,7 @@ jobs:
   # above built, tested and signed, and nothing else.
   publish:
     name: Upload
-    needs: [plan, build, sign]
+    needs: [plan, build, release_notes, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -155,6 +191,11 @@ jobs:
         with:
           pattern: build-*
           merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
           path: dist
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -176,12 +217,17 @@ jobs:
   # The files themselves live in the bucket, not here.
   notes:
     name: GitHub release
-    needs: [plan, publish]
+    needs: [plan, release_notes, publish]
     timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write # creates the release
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
+          path: dist
+
       - name: Write the release, unless it exists
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,6 +243,8 @@ jobs:
           fi
           base="https://zerohead.app/download/releases/$VERSION"
           {
+            cat dist/notes-current.md
+            printf '\n'
             printf 'Install or update on Linux or macOS (Apple Silicon):\n\n```sh\ncurl -fsSL https://zerohead.app/install.sh | sh\n```\n\n'
             printf 'Install or update on Windows, in PowerShell:\n\n```powershell\nirm https://zerohead.app/install.ps1 | iex\n```\n\n'
             printf '| Archive | SHA-256 |\n|---|---|\n'
@@ -205,4 +253,4 @@ jobs:
             printf '| [zerohead-%s-windows-x86_64.zip](%s/zerohead-%s-windows-x86_64.zip) | `%s` |\n' "$VERSION" "$base" "$VERSION" "$SHA256_WINDOWS"
           } >notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "zerohead $VERSION" --notes-file notes.md --generate-notes
+            --title "zerohead $VERSION" --notes-file notes.md

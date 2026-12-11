@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
-use zerohead_update::{Tuning, Updater};
+use zerohead_update::{ReleaseNoteEntry, Tuning, Updater};
 
 pub const PLATFORM: &str = "linux-x86_64";
 
@@ -129,6 +129,8 @@ pub struct Release {
     pub no_statement: bool,
     /// Change the archive after it was signed.
     pub swap_archive_after_signing: Option<Vec<u8>>,
+    /// Release notes entries to publish as signed `notes.json` + `notes.json.signed`.
+    pub notes: Option<Vec<ReleaseNoteEntry>>,
 }
 
 impl Release {
@@ -141,6 +143,7 @@ impl Release {
             signer: None,
             no_statement: false,
             swap_archive_after_signing: None,
+            notes: None,
         }
     }
 
@@ -212,6 +215,27 @@ impl Bucket {
             .latest
             .unwrap_or_else(|| format!("version={version}\nfile={file}\nsha256={sha}\n"));
         self.put(&format!("latest/{PLATFORM}"), latest.as_bytes());
+        if let Some(entries) = release.notes {
+            self.publish_notes(version, &entries, signer);
+        }
+    }
+
+    pub fn publish_notes(&self, version: &str, entries: &[ReleaseNoteEntry], signer: &Key) {
+        let json = serde_json::to_vec(entries).unwrap();
+        let sum = sha256_hex(&json);
+        let signed_part = format!(
+            "zerohead release notes\nkey={}\nversion={version}\nfile=notes.json\nsha256={sum}\n",
+            signer.id()
+        );
+        let stmt = format!(
+            "{signed_part}signature={}\n",
+            signer.sign(signed_part.as_bytes())
+        );
+        self.put(&format!("releases/{version}/notes.json"), &json);
+        self.put(
+            &format!("releases/{version}/notes.json.signed"),
+            stmt.as_bytes(),
+        );
     }
 }
 

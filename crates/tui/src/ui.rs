@@ -104,6 +104,8 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
         render_company_picker(frame, area, app, &palette);
     } else if app.help_open {
         render_help_overlay(frame, area, &palette);
+    } else if let Some(popup) = app.home_notes_popup.as_ref() {
+        crate::updates::render_notes_popup(frame, popup, &palette);
     }
 }
 
@@ -702,6 +704,22 @@ fn render_home(
                     words,
                     Style::default().fg(palette.text_secondary),
                 )));
+            }
+
+            if app.home_whats_new_visible()
+                && let Some(status) = app.settings.updates.data.as_ref()
+            {
+                let clean_ver = crate::memory_ui::clean(&status.running);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("Updated to {clean_ver}."),
+                        Style::default().fg(palette.text),
+                    ),
+                    Span::styled(
+                        "  w What's new  x Dismiss",
+                        Style::default().fg(palette.text_secondary),
+                    ),
+                ]));
             }
 
             if app.company_data.outside_calls_need_approval_company == Some(false) {
@@ -1344,6 +1362,8 @@ fn render_keybar(
         parts.join("  ")
     } else if app.dialog.is_some() {
         "Tab/↑↓ Move  ←→/Space Toggle  Enter Confirm/Next  Esc Cancel  Ctrl-C Quit".to_owned()
+    } else if app.home_notes_popup.is_some() {
+        "j/k Scroll  PgUp/PgDn Page  Esc Close".to_owned()
     } else if app.screen == Screen::Home {
         let mut parts = vec!["1-4 Nav"];
         if result.is_some_and(|r| {
@@ -1373,6 +1393,10 @@ fn render_keybar(
             parts.push("b Budget");
         }
         parts.push("n Task");
+        if app.home_whats_new_visible() {
+            parts.push("w What's new");
+            parts.push("x Dismiss");
+        }
         parts.push("m More");
         if app.companies.len() > 1 {
             parts.push("c Company");
@@ -2417,7 +2441,7 @@ fn water_glyph_style(palette: &Palette) -> Style {
     }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -6168,6 +6192,104 @@ mod tests {
             &["0.2.0 did not start, so zerohead went back to 0.1.4."],
             &[],
         );
+    }
+
+    #[test]
+    fn renders_update_changelog_in_settings_and_home_at_80x24_and_120x40() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use zerohead_core::update::{ReleaseNoteEntry, UpdatePhase};
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Settings -> Updates with available_notes at API level 35, and sanitized popup.
+        let mut app = update_app(|s| {
+            s.available_notes = Some(vec![ReleaseNoteEntry {
+                version: "0.2.0".into(),
+                date: Some("2026-12-11".into()),
+                notes: "- Added \x1b[31mred\x1b[0m fallback\x07\n- Fixed bug".into(),
+            }]);
+        });
+        app.api_level = crate::updates::UPDATE_NOTES_API_LEVEL;
+        m7_shot(
+            &app,
+            "updates-whats-new-row",
+            &["w  What's new in 0.2.0", "w What's new"],
+            &[],
+        );
+
+        app.handle_key(press(KeyCode::Char('w')));
+        m7_shot(
+            &app,
+            "updates-whats-new-popup",
+            &[
+                "What's new in 0.2.0",
+                "0.2.0 (2026-12-11)",
+                "Added red fallback",
+            ],
+            &["\x1b["],
+        );
+
+        // Close popup, press 'u' to see confirmation preview.
+        app.handle_key(press(KeyCode::Esc));
+        app.handle_key(press(KeyCode::Char('u')));
+        m7_shot(
+            &app,
+            "updates-confirm-preview",
+            &[
+                "Update zerohead to 0.2.0?",
+                "What's new:",
+                "Added red fallback",
+            ],
+            &[],
+        );
+
+        // Home post-update banner at level 35 (and hidden below level 35).
+        let mut home = m8_app();
+        home.screen = Screen::Home;
+        home.api_level = crate::updates::UPDATE_NOTES_API_LEVEL;
+        let mut post = crate::updates::sample::status();
+        post.running = "0.2.0".into();
+        post.available = None;
+        post.phase = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        post.result = Some("Updated to 0.2.0.".into());
+        post.whats_new_unseen = Some(true);
+        post.installed_notes = Some(vec![ReleaseNoteEntry {
+            version: "0.2.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: "- Home release note".into(),
+        }]);
+        home.settings.updates.data = Some(post);
+        m7_shot(
+            &home,
+            "home-whats-new-banner",
+            &["Updated to 0.2.0.", "w What's new", "x Dismiss"],
+            &[],
+        );
+
+        // Open Home popup with 'w', close with Esc.
+        home.handle_key(press(KeyCode::Char('w')));
+        m7_shot(
+            &home,
+            "home-whats-new-popup",
+            &["What's new in 0.2.0", "Home release note"],
+            &[],
+        );
+        home.handle_key(press(KeyCode::Esc));
+        assert!(home.home_notes_popup.is_none());
+
+        // Local 'x' asks the server to dismiss_notes.
+        let action = home.handle_key(press(KeyCode::Char('x')));
+        assert!(matches!(action, crate::state::KeyAction::Calls(_)));
+
+        // Below level 35 Home banner stays hidden.
+        home.api_level = 34;
+        m7_shot(&home, "home-whats-new-hidden-34", &[], &["w What's new"]);
+    }
+
+    #[test]
+    fn renders_updates_did_not_finish_cannot_and_confirm() {
         m7_shot(
             &update_app(|s| {
                 s.available = None;

@@ -85,6 +85,18 @@ for platform in "$@"; do
   [ "$(cut -d' ' -f1 "$archive.sha256" 2>/dev/null)" = "$sum" ] || fail "$file.sha256 is missing or is not the checksum latest/$platform names"
 done
 
+notes="$dist/releases/$release/notes.json"
+has_notes=0
+if [ -f "$notes" ]; then
+  [ "$(wc -c <"$notes")" -le 65536 ] || fail "$notes exceeds 64 KiB; nothing was signed"
+  notes_sum="$(sha256sum "$notes" | cut -d' ' -f1)"
+  case "$notes_sum" in
+    *[!0-9a-f]*) fail "could not compute checksum for $notes" ;;
+  esac
+  [ "${#notes_sum}" -eq 64 ] || fail "could not compute checksum for $notes"
+  has_notes=1
+fi
+
 # The key. Ed25519 only: its public half in DER is a fixed 12-byte prefix and 32 bytes.
 printf '%s\n' "$RELEASE_SIGNING_KEY" >"$work/key.pem"
 openssl pkey -in "$work/key.pem" -pubout -outform DER >"$work/pub.der" 2>/dev/null || fail "RELEASE_SIGNING_KEY is not a private key; nothing was signed"
@@ -110,8 +122,22 @@ for platform in "$@"; do
     printf 'signature=%s\n' "$(openssl base64 -A -in "$work/signature")"
   } >"$work/$platform.signed"
 done
+if [ "$has_notes" -eq 1 ]; then
+  printf 'zerohead release notes\nkey=%s\nversion=%s\nfile=notes.json\nsha256=%s\n' "$key" "$release" "$notes_sum" >"$work/notes.statement"
+  openssl pkeyutl -sign -rawin -inkey "$work/key.pem" -in "$work/notes.statement" -out "$work/notes.signature" 2>/dev/null || fail "signing notes failed; nothing was signed"
+  openssl pkeyutl -verify -rawin -pubin -inkey "$work/pub.pem" -in "$work/notes.statement" -sigfile "$work/notes.signature" >/dev/null 2>&1 ||
+    fail "the notes signature does not verify; nothing was signed"
+  {
+    cat "$work/notes.statement"
+    printf 'signature=%s\n' "$(openssl base64 -A -in "$work/notes.signature")"
+  } >"$work/notes.json.signed"
+fi
 for platform in "$@"; do
   file="$(sed -n 's/^file=//p' "$dist/latest/$platform")"
   mv "$work/$platform.signed" "$dist/releases/$release/$file.signed"
   echo "Signed $file with key $key: $dist/releases/$release/$file.signed"
 done
+if [ "$has_notes" -eq 1 ]; then
+  mv "$work/notes.json.signed" "$dist/releases/$release/notes.json.signed"
+  echo "Signed notes.json with key $key: $dist/releases/$release/notes.json.signed"
+fi
