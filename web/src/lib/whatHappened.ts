@@ -203,6 +203,18 @@ const BUILTIN_TOOLS: Record<string, Kind> = {
   patch: "change_file",
   apply_patch: "change_file",
   list: "search_code",
+  // Antigravity (`agy`) built-in tools.
+  view_file: "read_file",
+  read_file: "read_file",
+  replace_file_content: "change_file",
+  multi_replace_file_content: "change_file",
+  write_to_file: "change_file",
+  write_file: "change_file",
+  edit_file: "change_file",
+  run_command: "command",
+  grep_search: "search_code",
+  find_by_name: "search_code",
+  list_dir: "search_code",
 };
 
 const CONNECTOR_PREFIX = "x_";
@@ -745,7 +757,11 @@ function foldedLine(group: readonly Action[], context: SayContext): Part[] {
 // ---- Events into rows --------------------------------------------------------
 
 /** Pi sends its words in small pieces and a script sends one line at a time: each run of them is one message. */
-const MERGES_TEXT: Partial<Record<AdapterKind, string>> = { pi: "", process: "\n" };
+const MERGES_TEXT: Partial<Record<AdapterKind, string>> = {
+  pi: "",
+  antigravity: "",
+  process: "\n",
+};
 
 type Item =
   | { type: "text"; seq: number; at: number; text: string; open: boolean; /** A call came after it. */ acted?: boolean }

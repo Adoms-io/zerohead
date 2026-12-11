@@ -104,6 +104,7 @@ enum Format {
     Opencode,
     Pi,
     Cursor,
+    Antigravity,
     Plain,
 }
 
@@ -116,7 +117,7 @@ fn probe(args: &[String]) -> Option<ExitCode> {
             println!("fake-agent 1.0.0 (stand-in)");
             Some(ExitCode::SUCCESS)
         }
-        ["auth" | "login", "status"] | ["status"] => {
+        ["auth" | "login", "status" | "--status"] | ["status"] => {
             println!("Logged in as stand-in");
             Some(ExitCode::SUCCESS)
         }
@@ -146,6 +147,11 @@ fn main() -> ExitCode {
         Format::Pi
     } else if args.iter().any(|arg| arg == "--trust") {
         Format::Cursor
+    } else if args
+        .windows(2)
+        .any(|pair| pair == ["--input-format", "stream-json"])
+    {
+        Format::Antigravity
     } else {
         Format::Claude
     };
@@ -240,6 +246,11 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
             cursor_say(&reply);
             cursor_result(false, &reply);
         }
+        Format::Antigravity => {
+            agy_init();
+            agy_say(&reply);
+            agy_result(false, &reply);
+        }
         Format::Plain => {
             for line in reply.lines() {
                 raw_line(line);
@@ -298,6 +309,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
         }
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     match try_complete_task(format, args, prompt) {
@@ -317,6 +329,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(false, "Task completed."),
+                Format::Antigravity => agy_result(false, "Task completed."),
                 Format::Plain => raw_line("Task completed."),
             }
             ExitCode::SUCCESS
@@ -333,6 +346,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(true, &error),
+                Format::Antigravity => agy_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -355,6 +369,7 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
         Format::Cursor => Mcp::from_cursor(args)?,
+        Format::Antigravity => Mcp::from_session()?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -393,6 +408,7 @@ fn introduce(format: Format, args: &[String], prompt: &str) -> ExitCode {
         }
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     match try_introduce(format, args, prompt) {
@@ -412,6 +428,9 @@ fn introduce(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(false, "Instructions written and task completed."),
+                Format::Antigravity => {
+                    agy_result(false, "Instructions written and task completed.")
+                }
                 Format::Plain => raw_line("Instructions written and task completed."),
             }
             ExitCode::SUCCESS
@@ -428,6 +447,7 @@ fn introduce(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(true, &error),
+                Format::Antigravity => agy_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -445,6 +465,7 @@ fn try_introduce(format: Format, args: &[String], prompt: &str) -> Result<(), St
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
         Format::Cursor => Mcp::from_cursor(args)?,
+        Format::Antigravity => Mcp::from_session()?,
         Format::Plain => Mcp::from_process_env()?,
     };
     mcp.request(
@@ -502,6 +523,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
         }
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     match try_write_memory(format, args, prompt) {
@@ -521,6 +543,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(false, "Memory updated and task completed."),
+                Format::Antigravity => agy_result(false, "Memory updated and task completed."),
                 Format::Plain => raw_line("Memory updated and task completed."),
             }
             ExitCode::SUCCESS
@@ -537,6 +560,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(true, &error),
+                Format::Antigravity => agy_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -559,6 +583,7 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
         Format::Cursor => Mcp::from_cursor(args)?,
+        Format::Antigravity => Mcp::from_session()?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -630,7 +655,7 @@ fn spend(format: Format) -> ExitCode {
                 "usage": {"inputTokens": 10, "outputTokens": 5}
             }));
         }
-        Format::Opencode | Format::Pi | Format::Plain => {}
+        Format::Opencode | Format::Pi | Format::Antigravity | Format::Plain => {}
     }
     ExitCode::SUCCESS
 }
@@ -646,6 +671,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_started();
         }
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     match try_ask_approval(format, args, prompt) {
@@ -657,6 +683,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     turn_completed();
                 }
                 Format::Cursor => cursor_result(false, "Approval requested."),
+                Format::Antigravity => agy_result(false, "Approval requested."),
                 Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::SUCCESS
@@ -666,6 +693,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
                 Format::Cursor => cursor_result(true, &error),
+                Format::Antigravity => agy_result(true, &error),
                 Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::FAILURE
@@ -719,6 +747,7 @@ fn hire(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_started();
         }
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     let outcome = if prompt.contains("a request you made") {
@@ -738,6 +767,7 @@ fn hire(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_completed();
         }
         Format::Cursor => cursor_result(failed, text),
+        Format::Antigravity => agy_result(failed, text),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     if failed {
@@ -789,6 +819,7 @@ fn move_team(format: Format, args: &[String]) -> ExitCode {
             turn_started();
         }
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     let outcome = try_move_team(format, args);
@@ -804,6 +835,7 @@ fn move_team(format: Format, args: &[String]) -> ExitCode {
             turn_completed();
         }
         Format::Cursor => cursor_result(failed, text),
+        Format::Antigravity => agy_result(failed, text),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     if failed {
@@ -849,6 +881,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
         }
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     let said = match try_use_connector(format, args, prompt) {
@@ -863,6 +896,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_settle(false);
                 }
                 Format::Cursor => cursor_result(true, &error),
+                Format::Antigravity => agy_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             return ExitCode::FAILURE;
@@ -883,6 +917,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
             pi_settle(false);
         }
         Format::Cursor => cursor_result(false, &said),
+        Format::Antigravity => agy_result(false, &said),
         Format::Plain => raw_line(&said),
     }
     ExitCode::SUCCESS
@@ -898,6 +933,7 @@ fn try_use_connector(format: Format, args: &[String], prompt: &str) -> Result<St
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
         Format::Cursor => Mcp::from_cursor(args)?,
+        Format::Antigravity => Mcp::from_session()?,
         Format::Plain => Mcp::from_process_env()?,
     };
     mcp.request(
@@ -997,6 +1033,7 @@ fn mcp_from(format: Format, args: &[String]) -> Result<Mcp, String> {
         }
         Format::Codex => Mcp::from_codex_args(args),
         Format::Cursor => Mcp::from_cursor(args),
+        Format::Antigravity => Mcp::from_session(),
         Format::Opencode | Format::Pi | Format::Plain => {
             Err("this scenario supports only the Claude, Codex and Cursor formats".into())
         }
@@ -1019,6 +1056,7 @@ fn fail(format: Format) -> ExitCode {
             pi_settle(false);
         }
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     eprintln!("zerohead-fake-agent: failing on purpose");
@@ -1065,6 +1103,7 @@ fn hang(format: Format) -> ExitCode {
         Format::Codex => thread_started(),
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     let leaf = std::env::current_exe().and_then(|exe| {
@@ -1096,6 +1135,7 @@ fn no_turn(format: Format) -> ExitCode {
         Format::Codex => thread_started(),
         Format::Pi => pi_start(),
         Format::Cursor => cursor_init(),
+        Format::Antigravity => agy_init(),
         Format::Opencode | Format::Plain => {}
     }
     ExitCode::SUCCESS
@@ -1164,6 +1204,11 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
             cursor_say(&blob);
             cursor_tool(&blob);
             cursor_result(fail, &blob);
+        }
+        Format::Antigravity => {
+            agy_init();
+            agy_say(&blob);
+            agy_result(fail, &blob);
         }
         Format::Plain => {
             raw_line(&blob);
@@ -1336,6 +1381,9 @@ fn partial(format: Format) -> ExitCode {
         Format::Cursor => {
             r#"{"type":"result","subtype":"success","is_error":false,"result":"partial-ok","session_id":"fake-session"}"#
         }
+        Format::Antigravity => {
+            r#"{"event":"result","result":{"conversation_id":"agy-fake-1","status":"SUCCESS","response":"partial-ok"}}"#
+        }
         Format::Plain => "partial-ok",
     };
     let mut stdout = std::io::stdout();
@@ -1403,6 +1451,10 @@ fn discover_token(format: Format, args: &[String]) -> String {
         Format::Codex | Format::Opencode | Format::Pi | Format::Cursor => {
             std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default()
         }
+        Format::Antigravity => Mcp::from_session()
+            .ok()
+            .map(|mcp| mcp.token())
+            .unwrap_or_default(),
         Format::Claude => {
             let Some(config) = value_of(args, "--mcp-config") else {
                 return String::new();
@@ -1555,8 +1607,37 @@ fn speak(format: Format, text: &str) {
         Format::Opencode => opencode_text(text),
         Format::Pi => pi_text(text, false),
         Format::Cursor => cursor_say(text),
+        Format::Antigravity => agy_say(text),
         Format::Plain => raw_line(text),
     }
+}
+
+fn agy_init() {
+    emit(json!({"event": "init", "conversation_id": "agy-fake-1"}));
+}
+
+fn agy_say(text: &str) {
+    emit(json!({
+        "event": "step_update",
+        "step_update": {
+            "step_index": 1,
+            "step_type": "agent_response",
+            "status": "ACTIVE",
+            "text_delta": text
+        }
+    }));
+}
+
+fn agy_result(is_error: bool, text: &str) {
+    emit(json!({
+        "event": "result",
+        "result": {
+            "conversation_id": "agy-fake-1",
+            "status": if is_error { "ERROR" } else { "SUCCESS" },
+            "response": text,
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }
+    }));
 }
 
 fn pi_start() {
@@ -1989,6 +2070,25 @@ impl Mcp {
         })
     }
 
+    /// Reads the URL and token from `ZEROHEAD_AGENT_SESSION`.
+    fn from_session() -> Result<Self, String> {
+        let path = std::env::var("ZEROHEAD_AGENT_SESSION")
+            .map_err(|_| "ZEROHEAD_AGENT_SESSION is not set".to_owned())?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|error| format!("bad session file: {error}"))?;
+        let val: Value =
+            serde_json::from_str(&text).map_err(|error| format!("bad session file: {error}"))?;
+        let url = val["url"]
+            .as_str()
+            .ok_or("session file has no url")?
+            .to_owned();
+        let token = val["token"].as_str().ok_or("session file has no token")?;
+        Ok(Self {
+            url,
+            authorization: format!("Bearer {token}"),
+        })
+    }
+
     /// Reads the URL from `-c` and the token from the environment variable that `-c` names.
     fn from_codex_args(args: &[String]) -> Result<Self, String> {
         let mut url = None;
@@ -2269,6 +2369,22 @@ impl Mcp {
                 emit(json!({
                     "type": "tool_call", "subtype": "completed", "call_id": id,
                     "tool_call": {"mcpToolCall": done}, "session_id": "fake-session"
+                }));
+            }
+            Format::Antigravity => {
+                emit(json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 1,
+                        "step_type": "tool",
+                        "status": if is_error { "ERROR" } else { "DONE" },
+                        "tool_info": {
+                            "name": format!("mcp__zerohead__{name}"),
+                            "parameters": arguments,
+                            "output": if is_error { Value::Null } else { Value::String(text.clone()) },
+                            "error": if is_error { Value::String(text.clone()) } else { Value::Null },
+                        }
+                    }
                 }));
             }
             Format::Plain => {

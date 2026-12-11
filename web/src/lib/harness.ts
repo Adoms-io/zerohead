@@ -7,6 +7,7 @@ export const HARNESS_ADAPTERS: readonly AdapterKind[] = [
   "cursor",
   "opencode",
   "pi",
+  "antigravity",
 ];
 
 export function isHarnessAdapter(adapter: AdapterKind): boolean {

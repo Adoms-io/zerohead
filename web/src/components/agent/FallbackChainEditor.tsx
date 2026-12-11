@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useHarnessModels, useOpenRouterModels } from "../../api/hooks";
+import { useApi } from "../../api/provider";
+import { hasAntigravity } from "../../api/serverInfo";
 import type {
   AdapterKind,
   Budget,
@@ -55,6 +57,8 @@ export function FallbackChainEditor({
   teamId,
   saving = false,
 }: FallbackChainEditorProps) {
+  const { connection } = useApi();
+  const antigravitySupported = hasAntigravity(connection.server);
   const [draftMode, setDraftMode] = useState<FallbackMode>(mode ?? "inherit");
   const [draftChain, setDraftChain] = useState<FallbackTarget[]>([...chain]);
   const [adding, setAdding] = useState(false);
@@ -62,9 +66,12 @@ export function FallbackChainEditor({
   const connectedHarnesses = useMemo(
     () =>
       harnesses.filter(
-        (h) => h.state === "connected" && HARNESS_ADAPTERS.includes(h.harness),
+        (h) =>
+          h.state === "connected" &&
+          HARNESS_ADAPTERS.includes(h.harness) &&
+          (h.harness !== "antigravity" || antigravitySupported),
       ),
-    [harnesses],
+    [harnesses, antigravitySupported],
   );
 
   const [newAdapter, setNewAdapter] = useState<AdapterKind>(
@@ -279,7 +286,13 @@ export function FallbackChainEditor({
                 >
                   {(connectedHarnesses.length > 0
                     ? connectedHarnesses.map((h) => h.harness)
-                    : HARNESS_ADAPTERS
+                    : HARNESS_ADAPTERS.filter(
+                        (a) =>
+                          a !== "antigravity" ||
+                          (antigravitySupported &&
+                            (harnesses.length === 0 ||
+                              harnesses.some((h) => h.harness === "antigravity"))),
+                      )
                   ).map((adapter) => (
                     <option key={adapter} value={adapter}>
                       {ADAPTER_LABELS[adapter] ?? adapter}

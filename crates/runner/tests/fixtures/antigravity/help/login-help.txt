@@ -1,0 +1,9 @@
+Usage: agy login [flags]
+
+Sign in to your account
+
+Flags:
+  -h            Show help
+  --help        Show help
+  --no-browser  Print the sign-in URL and paste the authorization code instead of opening a browser
+  --status      Check current authentication status and exit (0 if signed in, 1 otherwise)

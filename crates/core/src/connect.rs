@@ -92,7 +92,8 @@ use crate::ids::{DeviceId, RemoteId};
 /// `skill.sources_updated`, `InboxItemKind::SkillProposal`; `plan/33`).
 /// 36: signed release notes (`available_notes`, `installed_notes`, `whats_new_unseen` on
 /// `UpdateStatus`, and `update.dismiss_notes`; `plan/37`).
-pub const API_LEVEL: u32 = 36;
+/// 37: Antigravity (`agy`) agent harness (`AdapterKind::Antigravity`; `plan/38`).
+pub const API_LEVEL: u32 = 37;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

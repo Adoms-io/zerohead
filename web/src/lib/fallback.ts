@@ -17,6 +17,7 @@ export const HARNESS_ADAPTERS: readonly AdapterKind[] = [
   "opencode",
   "cursor",
   "pi",
+  "antigravity",
 ];
 
 export function isHarnessAdapter(adapter: AdapterKind): boolean {
@@ -24,7 +25,12 @@ export function isHarnessAdapter(adapter: AdapterKind): boolean {
 }
 
 export function isSubscriptionAdapter(adapter: AdapterKind): boolean {
-  return adapter === "claude_code" || adapter === "codex" || adapter === "cursor";
+  return (
+    adapter === "claude_code" ||
+    adapter === "codex" ||
+    adapter === "cursor" ||
+    adapter === "antigravity"
+  );
 }
 
 /** Whether a fallback target routes through OpenRouter (metered per-token API billing). */

@@ -21,8 +21,9 @@ pub fn parse_name(name: &str) -> Result<AdapterKind, String> {
         "cursor" | "cursor_agent" => Ok(AdapterKind::Cursor),
         "opencode" => Ok(AdapterKind::Opencode),
         "pi" => Ok(AdapterKind::Pi),
+        "antigravity" | "agy" => Ok(AdapterKind::Antigravity),
         other => Err(format!(
-            "`{other}` is not an agent tool. They are claude_code, codex, cursor, opencode and pi."
+            "`{other}` is not an agent tool. They are claude_code, codex, cursor, opencode, pi and antigravity."
         )),
     }
 }

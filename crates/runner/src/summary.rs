@@ -29,14 +29,48 @@ pub(crate) fn tool_input(name: &str, input: &serde_json::Value) -> String {
         .unwrap_or(name)
         .to_ascii_lowercase();
     let fields: &[&str] = match tool.as_str() {
-        "bash" | "shell" | "command_execution" | "exec" | "execute" => &["command", "cmd"],
-        "read" | "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "delete"
-        | "notebookedit" | "notebookread" | "create" => {
-            &["file_path", "filePath", "path", "notebook_path", "filename"]
+        "bash" | "shell" | "command_execution" | "exec" | "execute" | "run_command" => {
+            &["command", "cmd", "CommandLine"]
         }
-        "glob" | "grep" | "find" | "ls" | "list" | "search" => {
-            &["pattern", "globPattern", "glob", "regex", "query", "path"]
-        }
+        "read"
+        | "write"
+        | "edit"
+        | "multiedit"
+        | "patch"
+        | "apply_patch"
+        | "delete"
+        | "notebookedit"
+        | "notebookread"
+        | "create"
+        | "view_file"
+        | "read_file"
+        | "write_file"
+        | "write_to_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => &[
+            "file_path",
+            "filePath",
+            "path",
+            "Path",
+            "AbsolutePath",
+            "TargetFile",
+            "notebook_path",
+            "filename",
+        ],
+        "glob" | "grep" | "find" | "ls" | "list" | "search" | "grep_search" | "find_by_name"
+        | "list_dir" => &[
+            "pattern",
+            "Pattern",
+            "globPattern",
+            "glob",
+            "regex",
+            "query",
+            "Query",
+            "path",
+            "DirectoryPath",
+            "SearchPath",
+        ],
         "webfetch" | "fetch" => &["url"],
         "websearch" | "web_search" => &["query"],
         "task" | "agent" => &["description", "prompt"],

@@ -20,6 +20,7 @@ pub fn adapter_name(adapter: AdapterKind) -> &'static str {
         AdapterKind::Opencode => "OpenCode",
         AdapterKind::Cursor => "Cursor",
         AdapterKind::Pi => "Pi",
+        AdapterKind::Antigravity => "Antigravity",
         AdapterKind::Http => "HTTP",
         AdapterKind::Process => "Process",
     }
@@ -145,6 +146,7 @@ pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
             | AdapterKind::Opencode
             | AdapterKind::Cursor
             | AdapterKind::Pi
+            | AdapterKind::Antigravity
     )
 }
 
@@ -195,6 +197,7 @@ impl FallbackDialog {
                 AdapterKind::Cursor,
                 AdapterKind::Opencode,
                 AdapterKind::Pi,
+                AdapterKind::Antigravity,
             ] {
                 if kind != agent.adapter {
                     available.push(kind);

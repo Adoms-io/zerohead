@@ -574,14 +574,7 @@ fn render_agent_detail(
 
     lines.push(meta_pair("Adapter", &adapter_text, palette));
     if app.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL
-        && matches!(
-            agent.adapter,
-            AdapterKind::ClaudeCode
-                | AdapterKind::Codex
-                | AdapterKind::Opencode
-                | AdapterKind::Cursor
-                | AdapterKind::Pi
-        )
+        && crate::fallback::is_harness_adapter(agent.adapter)
     {
         let fb_summary = crate::fallback::summarize_agent_fallback(
             agent,
