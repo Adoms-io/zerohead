@@ -152,7 +152,13 @@ fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
     }
     if let Some(model) = &config.model {
         let model_arg = match config.effort.as_deref() {
-            Some(effort) if !model.contains('#') => format!("{model}#{effort}"),
+            Some(effort) if !model.contains('#') => {
+                let wire = match zerohead_core::EffortLevel::from_name(effort) {
+                    Some(zerohead_core::EffortLevel::Off) => "none",
+                    _ => effort,
+                };
+                format!("{model}#{wire}")
+            }
             _ => model.clone(),
         };
         args.extend(["--model".to_owned(), model_arg]);
@@ -345,5 +351,14 @@ mod tests {
         let args = arguments(&run, &with_hash);
         let pos = args.iter().position(|a| a == "--model").expect("--model");
         assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#low");
+
+        let off = parse_config(&json!({
+            "model": "anthropic/claude-sonnet-5-5",
+            "effort": "off"
+        }))
+        .unwrap();
+        let args = arguments(&run, &off);
+        let pos = args.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#none");
     }
 }

@@ -833,6 +833,10 @@ fn harnesses_list(state: &AppState) -> Outcome<HarnessesResult> {
 
 fn harness_disconnect(state: &AppState, p: HarnessParams) -> Outcome<HarnessResult> {
     let (harness, notice) = state.harnesses.disconnect(p.harness)?;
+    state.engine.publish(
+        &CompanyId::from(""),
+        Event::HarnessModelsUpdated { harness: p.harness },
+    );
     Ok(HarnessResult { harness, notice })
 }
 

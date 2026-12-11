@@ -434,13 +434,41 @@ impl Server {
 }
 
 /// How often connected harnesses and OpenRouter refresh their cached model catalogs (`plan/30`).
-const MODEL_REFRESH_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const MODEL_REFRESH_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
+/// How often the background loop wakes to check cached `fetched_at` timestamps. Checking hourly
+/// instead of sleeping a raw 24h monotonic interval ensures laptops and restarts still refresh daily.
+const MODEL_REFRESH_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Up to 30 minutes of jitter added to the 24h staleness threshold so restarts don't stampede.
+const MODEL_REFRESH_JITTER_MS: i64 = 30 * 60 * 1000;
 
-/// Refreshes connected harnesses and OpenRouter (when a key is set) every 24 hours while
-/// `zerohead serve` runs, skipping whenever an update hold is active.
+fn catalog_needs_refresh(store: &Store, catalog_key: &str, now_ms: i64, jitter_ms: i64) -> bool {
+    match store.model_catalog(catalog_key) {
+        Ok(Some(row)) => {
+            now_ms.saturating_sub(row.fetched_at) >= MODEL_REFRESH_EVERY_MS + jitter_ms
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn jitter_for_catalog(seed: i64, catalog_key: &str) -> i64 {
+    let mut h: u64 = seed as u64;
+    for b in catalog_key.as_bytes() {
+        h = h
+            .wrapping_mul(1_099_511_628_211)
+            .wrapping_add(u64::from(*b));
+    }
+    (h % (MODEL_REFRESH_JITTER_MS as u64)) as i64
+}
+
+/// Checks cached `fetched_at` timestamps every hour while `zerohead serve` runs and refreshes
+/// connected harnesses and OpenRouter (when a key is set) once their cached catalog is at least
+/// 24 hours (+ jitter) old, skipping whenever an update hold is active and cancelling cleanly on
+/// shutdown.
 async fn refresh_models_daily(state: AppState) {
-    let first = tokio::time::Instant::now() + MODEL_REFRESH_EVERY;
-    let mut every = tokio::time::interval_at(first, MODEL_REFRESH_EVERY);
+    let seed = zerohead_core::now_ms();
+    let first = tokio::time::Instant::now() + MODEL_REFRESH_CHECK_EVERY;
+    let mut every = tokio::time::interval_at(first, MODEL_REFRESH_CHECK_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -450,14 +478,29 @@ async fn refresh_models_daily(state: AppState) {
         if state.harnesses.is_held() {
             continue;
         }
+        let now = zerohead_core::now_ms();
         for kind in zerohead_runner::harness::HARNESSES {
             if state.shutdown.is_cancelled() || state.harnesses.is_held() {
                 break;
             }
-            let _ = state
-                .harnesses
-                .refresh_models(kind, Some(&state.engine))
-                .await;
+            let connected = state
+                .store
+                .harness_connection(kind)
+                .ok()
+                .flatten()
+                .is_some();
+            if !connected {
+                continue;
+            }
+            let key = zerohead_core::enum_str(&kind);
+            if !catalog_needs_refresh(&state.store, &key, now, jitter_for_catalog(seed, &key)) {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = state.shutdown.cancelled() => return,
+                _ = state.harnesses.refresh_models(kind, Some(&state.engine)) => {}
+            }
         }
         if state.shutdown.is_cancelled() || state.harnesses.is_held() {
             continue;
@@ -467,9 +510,20 @@ async fn refresh_models_daily(state: AppState) {
             .get_openrouter_config()
             .ok()
             .is_some_and(|c| c.api_key_sealed.is_some());
-        if has_openrouter_key {
+        if has_openrouter_key
+            && catalog_needs_refresh(
+                &state.store,
+                "openrouter",
+                now,
+                jitter_for_catalog(seed, "openrouter"),
+            )
+        {
             let cancel = state.shutdown.child_token();
-            let _ = openrouter::refresh_models(&state, &cancel).await;
+            tokio::select! {
+                biased;
+                () = state.shutdown.cancelled() => return,
+                _ = openrouter::refresh_models(&state, &cancel) => {}
+            }
         }
     }
 }

@@ -74,7 +74,9 @@ import { ToolNotice } from "../ToolNotice";
 import { Ticked } from "../ui";
 import { useUnsavedGuard } from "../UnsavedGuard";
 import { ModelPicker, type ModelPickerValue } from "./ModelPicker";
+import { Pick } from "./Pick";
 import { SecretListEditor } from "./SecretListEditor";
+export { Pick };
 
 /**
  * An agent's page, line by line (`plan/16` §2). Every line is a button: pressing it turns it into
@@ -353,15 +355,6 @@ function OpenLine<T>({
   );
 }
 
-/** A select with the page's own chevron (an element, not an image, for the hosted app's policy). */
-export function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
-  return (
-    <span className="line-select">
-      <select className="line-input" {...props} />
-      <ChevronDown aria-hidden="true" />
-    </span>
-  );
-}
 
 /**
  * What a picker holds while its line is open: the value as it is stored, and what is typed in the
@@ -732,6 +725,8 @@ export interface AgentLinesProps {
   /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
    * is drawn and Reports to is a line to change, as before. */
   teams?: Team[] | undefined;
+  /** The computer is at `MODEL_CATALOG_API_LEVEL` (API level 32): unified Effort & model catalogs. */
+  canModelCatalog?: boolean | undefined;
   /** Discovered or fallback model catalog for this agent's harness (`plan/30`, API level 32). */
   modelCatalog?: HarnessModels | undefined;
   onRefreshModels?: (() => void) | undefined;
@@ -758,6 +753,7 @@ export function AgentLines({
   ownInstructions,
   useAllConnectors,
   teams,
+  canModelCatalog = true,
   modelCatalog,
   onRefreshModels,
   refreshingModels = false,
@@ -850,7 +846,7 @@ export function AgentLines({
       });
       const currentEffort = savedEffortValue(agent.adapter, config);
       const resetNoteFor = (nextModel: string): string | null => {
-        if (!currentEffort || nextModel === saved) return null;
+        if (!canModelCatalog || !currentEffort || nextModel === saved) return null;
         const nextLevels = validEffortLevels(nextModel, models);
         if (nextLevels.includes(currentEffort as EffortLevel)) return null;
         return `Effort reset to Default — ${modelLabel(nextModel, models)} does not use ${effortLabel(currentEffort)}.`;
@@ -1615,7 +1611,7 @@ export function AgentLines({
               }}
             />
           ) : null}
-          {shownFields(agent.adapter, config, canBlockTools).map(setting)}
+          {shownFields(agent.adapter, config, canBlockTools, canModelCatalog).map(setting)}
           {spec ? (
             <Line<SecretRow[]>
               {...line}

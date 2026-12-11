@@ -153,6 +153,24 @@ struct Captured {
     stderr: String,
 }
 
+async fn read_capped(pipe: Option<impl AsyncRead + Unpin>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = pipe.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if bytes.len() < MAX_OUTPUT_BYTES {
+            let take = (MAX_OUTPUT_BYTES - bytes.len()).min(n);
+            bytes.extend_from_slice(&buf[..take]);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 async fn run_capture(
     program: &Path,
     args: &[&str],
@@ -161,10 +179,15 @@ async fn run_capture(
     limit: Duration,
 ) -> Result<Captured, String> {
     const HINT: &str = "the program can no longer be found";
+    let probe_dir = tempfile::Builder::new()
+        .prefix("zerohead-probe-")
+        .tempdir()
+        .map_err(|e| format!("could not create temporary probe directory: {e}"))?;
     let shown = program.to_string_lossy().into_owned();
     let mut command = platform::command(&shown, HINT).map_err(|e| e.to_string())?;
     command
         .args(args)
+        .current_dir(probe_dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -173,17 +196,6 @@ async fn run_capture(
     }
     for (k, v) in env_set {
         command.env(k, v);
-    }
-    async fn read_capped(pipe: Option<impl AsyncRead + Unpin>) -> String {
-        let Some(pipe) = pipe else {
-            return String::new();
-        };
-        let mut bytes = Vec::new();
-        let _ = pipe
-            .take(MAX_OUTPUT_BYTES as u64)
-            .read_to_end(&mut bytes)
-            .await;
-        String::from_utf8_lossy(&bytes).into_owned()
     }
     let mut child = platform::spawn(command).map_err(|e| format!("it did not start: {e}"))?;
     let out = child.stdout().take();
@@ -229,10 +241,15 @@ where
     F: FnMut(&str) -> bool,
 {
     const HINT: &str = "the program can no longer be found";
+    let probe_dir = tempfile::Builder::new()
+        .prefix("zerohead-probe-")
+        .tempdir()
+        .map_err(|e| format!("could not create temporary probe directory: {e}"))?;
     let shown = program.to_string_lossy().into_owned();
     let mut command = platform::command(&shown, HINT).map_err(|e| e.to_string())?;
     command
         .args(args)
+        .current_dir(probe_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -247,17 +264,7 @@ where
         .ok_or_else(|| "could not open stdout".to_owned())?;
     let stderr = child.stderr().take();
 
-    let err_task = tokio::spawn(async move {
-        let Some(pipe) = stderr else {
-            return String::new();
-        };
-        let mut bytes = Vec::new();
-        let _ = pipe
-            .take(MAX_OUTPUT_BYTES as u64)
-            .read_to_end(&mut bytes)
-            .await;
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
+    let err_task = tokio::spawn(async move { read_capped(stderr).await });
 
     let exchange = async {
         for line in stdin_lines {
@@ -1111,20 +1118,6 @@ pub fn parse_opencode_models(stdout: &str) -> Result<DiscoveredModels, String> {
                     }
                 }
             }
-            if effort_set.is_empty() {
-                let reasoning = meta
-                    .as_ref()
-                    .and_then(|m| {
-                        m.get("capabilities")
-                            .and_then(|c| c.get("reasoning"))
-                            .or_else(|| m.get("reasoning"))
-                            .and_then(Value::as_bool)
-                    })
-                    .unwrap_or(false);
-                if reasoning {
-                    effort_set.extend([EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]);
-                }
-            }
 
             models.push(ModelOption {
                 id,
@@ -1357,20 +1350,7 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 false,
                 false,
             ),
-            fallback_model(
-                "haiku",
-                "Claude Haiku",
-                &[
-                    EffortLevel::Low,
-                    EffortLevel::Medium,
-                    EffortLevel::High,
-                    EffortLevel::Xhigh,
-                    EffortLevel::Max,
-                ],
-                None,
-                false,
-                false,
-            ),
+            fallback_model("haiku", "Claude Haiku", &[], None, false, false),
         ],
         AdapterKind::Codex => vec![
             fallback_model(
@@ -1747,7 +1727,7 @@ openai/gpt-5
             vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
         );
         assert_eq!(parsed.models[1].label, "GPT-5");
-        assert!(!parsed.models[1].effort_levels.is_empty());
+        assert!(parsed.models[1].effort_levels.is_empty());
     }
 
     #[test]

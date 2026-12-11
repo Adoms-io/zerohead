@@ -329,17 +329,19 @@ impl Harnesses {
             return self.cached_models(kind);
         };
 
-        let waiter = {
+        let mut waiter = None;
+        {
             let mut map = lock(&self.model_refreshes);
             if let Some(existing) = map.get(&kind) {
-                Some(existing.clone())
+                let mut notified = Box::pin(existing.clone().notified_owned());
+                notified.as_mut().enable();
+                waiter = Some(notified);
             } else {
                 map.insert(kind, Arc::new(tokio::sync::Notify::new()));
-                None
             }
-        };
-        if let Some(notify) = waiter {
-            notify.notified().await;
+        }
+        if let Some(notified) = waiter {
+            notified.await;
             return self.cached_models(kind);
         }
 
@@ -397,6 +399,12 @@ impl Harnesses {
                         .store
                         .set_model_catalog_problem(&key, Some(&problem))
                         .map_err(internal)?;
+                    if let Some(engine) = engine {
+                        engine.publish(
+                            &CompanyId::from(""),
+                            Event::HarnessModelsUpdated { harness: kind },
+                        );
+                    }
                     row.problem = Some(problem);
                     return Ok(HarnessModels {
                         harness: kind,
@@ -455,6 +463,9 @@ impl Harnesses {
                 }
             }
         }
+        self.store
+            .delete_model_catalog(&enum_str(&kind))
+            .map_err(internal)?;
         Ok((self.info(kind)?, notice))
     }
 
