@@ -1040,6 +1040,15 @@ sealed    = 0x01 || enc (65 bytes) || Seal(aad = 0x01, plaintext)
 - **The address is a bearer secret.** Anyone who learns it can fill the queue (1,000 deliveries, then `429`) and so delay real deliveries, but cannot make the computer accept anything. The computer replaces it with a new one whenever triggers are turned off and on.
 - A compromised service at the moment of arrival sees that delivery's plaintext, as any HTTPS endpoint would.
 
+### 12.6 Separate WhatsApp Cloud API hook (`plan/35`)
+
+WhatsApp Cloud API webhooks use their own hook slot (`whatsapp_hooks`, migration `0007_whatsapp_hooks.sql`) so enabling the WhatsApp chat bridge never overwrites a computer's Composio trigger hook.
+
+- `POST /v1/computers/me/hooks/whatsapp` (Computer Credential, JSON body `{"verify_token": "<token>"}`): creates or replaces the computer's WhatsApp hook and stores only SHA-256 hashes of the URL token and `verify_token`. Returns `201` (`Cache-Control: no-store`) with `{"hook": {"url": "<CONNECT_URL>/hooks/whatsapp/<computer_id>/<token>", "created_at": ...}}`.
+- `DELETE /v1/computers/me/hooks/whatsapp` (Computer Credential): removes the WhatsApp hook address without clearing queued Composio deliveries. Returns `200` `{"removed": true|false}`.
+- `GET /hooks/whatsapp/:computerId/:token` (public): answers Meta's webhook verification challenge (`hub.mode=subscribe`, `hub.verify_token`, `hub.challenge`) with `200 text/plain` carrying `hub.challenge` when the hashed `verify_token` matches in constant time, `403 invalid_verify_token` on mismatch, and `404 hook_not_found` for unknown or removed hooks.
+- `POST /hooks/whatsapp/:computerId/:token` (public): seals the raw body (capped at 1,000,000 bytes) together with `x-hub-signature-256` (carried in `webhook_signature`) and `received_at` using the same HPKE sealing (§12.3) and relay delivery (§12.4). The computer verifies `x-hub-signature-256` locally against its Meta App Secret and rejects deliveries older than 7 days or when the WhatsApp bridge is disabled.
+
 ---
 
 ## 13. Email About zerohead (revision 4)

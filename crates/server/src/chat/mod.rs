@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use zerohead_connectors::Secret;
 use zerohead_core::{
     Approval, ChatBridgeConfig, ChatBridgeStatus, ChatPairCode, ChatPairStartResult, ChatPlatform,
-    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, CompanyId, Event, InboxItem,
-    RpcError, enum_str, now_ms,
+    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, ChatVoiceMode, CompanyId, Event,
+    InboxItem, InboxItemId, RpcError, enum_str, now_ms,
 };
 use zerohead_store::{
     CHAT_PAIR_CODE_LIFETIME_MS, NewChatDelivery, StoredChatBridge, generate_chat_pair_code,
@@ -30,8 +30,8 @@ use crate::AppState;
 use crate::chat::router::{
     InboundCallback, InboundText, OutboundReply, append_footer, approval_footer,
     build_voice_confirm_reply, config_allows_remote_read_only, format_inbox_outbound,
-    handle_inbound_callback, handle_inbound_message, record_task_reply_delivery,
-    should_mirror_inbox_item,
+    handle_inbound_callback, handle_inbound_message, handle_reply_to_delivery,
+    record_task_reply_delivery, should_mirror_inbox_item,
 };
 use crate::chat::secrets::{
     SlackSecrets, TelegramSecrets, WhatsappSecrets, open_json, open_voice_key, seal_json,
@@ -39,7 +39,7 @@ use crate::chat::secrets::{
 };
 use crate::chat::slack::{SlackClient, SlackSocketEvent, parse_socket_envelope};
 use crate::chat::telegram::{InlineButton, TelegramClient};
-use crate::chat::voice::{MAX_VOICE_BYTES, check_voice_bounds, transcribe_audio};
+use crate::chat::voice::{MAX_VOICE_BYTES, VoiceError, check_voice_bounds, transcribe_audio};
 use crate::chat::whatsapp::{
     WhatsappClient, WhatsappInbound, is_whatsapp_webhook, parse_whatsapp_webhook,
     verify_whatsapp_signature,
@@ -134,15 +134,18 @@ pub(crate) async fn dispatch(
             let status = blocking(move || Ok(store.chat_bridge_status()?)).await?;
             rpc::result(status)
         }
-        "chat.configure" | "chat.remove" | "chat.pair_start" | "chat.pair_cancel"
-        | "chat.unpair" | "chat.set_options"
-            if remote =>
-        {
+        // Saving credentials and pairing are strictly computer-local (`plan/35` §5.1(3) & §6.2).
+        // Emergency revoke/disconnect (`chat.unpair`, `chat.remove`) and emergency pause
+        // (`chat.set_options` with ONLY `enabled: false`) remain allowed remotely.
+        "chat.configure" | "chat.pair_start" | "chat.pair_cancel" if remote => {
             Err(RpcError::conflict(config_allows_remote_read_only()).into())
         }
         "chat.configure" => rpc::result(configure(state, &mut raw).await?),
         "chat.remove" => {
             let p: ChatPlatformParams = rpc::params(raw)?;
+            if p.platform == ChatPlatform::Whatsapp && state.connect.is_linked() {
+                let _ = state.connect.delete_whatsapp_hook().await;
+            }
             let store = state.store.clone();
             let status = blocking(move || {
                 store.remove_chat_bridge(p.platform)?;
@@ -214,6 +217,19 @@ pub(crate) async fn dispatch(
             let p: ChatSetOptionsParams = rpc::params(raw)?;
             let store = state.store.clone();
             let status = blocking(move || {
+                if remote {
+                    let Some(existing) = store.get_chat_bridge(p.platform)? else {
+                        return Err(RpcError::conflict(config_allows_remote_read_only()).into());
+                    };
+                    let mut expected = existing.config.clone();
+                    expected.enabled = false;
+                    expected.clamp();
+                    let mut submitted = p.config.clone();
+                    submitted.clamp();
+                    if submitted.enabled || submitted != expected {
+                        return Err(RpcError::conflict(config_allows_remote_read_only()).into());
+                    }
+                }
                 store.set_chat_bridge_options(p.platform, p.config)?;
                 Ok(store.chat_bridge_status()?)
             })
@@ -291,8 +307,8 @@ async fn configure(state: &AppState, raw: &mut Value) -> Outcome<ChatBridgeStatu
                     (None, None, None)
                 }
             }
-            ChatPlatform::Slack => {
-                if let (Some(app_tok), Some(bot_tok)) = (app_token, bot_token) {
+            ChatPlatform::Slack => match (app_token, bot_token) {
+                (Some(app_tok), Some(bot_tok)) => {
                     if !app_tok.starts_with("xapp-") {
                         return Err(RpcError::invalid(
                             "Slack app-level token must start with `xapp-`.",
@@ -311,7 +327,10 @@ async fn configure(state: &AppState, raw: &mut Value) -> Outcome<ChatBridgeStatu
                     );
                     let label = blocking(move || {
                         let me = client.auth_test().map_err(|e| {
-                            RpcError::invalid(format!("Slack rejected those tokens: {e}"))
+                            RpcError::invalid(format!("Slack rejected that bot token: {e}"))
+                        })?;
+                        let _ = client.open_socket_url().map_err(|e| {
+                            RpcError::invalid(format!("Slack rejected that app-level token: {e}"))
                         })?;
                         Ok(me)
                     })
@@ -331,11 +350,20 @@ async fn configure(state: &AppState, raw: &mut Value) -> Outcome<ChatBridgeStatu
                     })
                     .await?;
                     (Some(sealed), Some(label), None)
-                } else {
-                    (None, None, None)
                 }
-            }
+                (None, None) => (None, None, None),
+                _ => {
+                    return Err(RpcError::invalid(
+                        "Slack requires both `app_token` (`xapp-...`) and `bot_token` (`xoxb-...`).",
+                    )
+                    .into());
+                }
+            },
             ChatPlatform::Whatsapp => {
+                let any_wa_field = access_token.is_some()
+                    || phone_number_id.is_some()
+                    || app_secret.is_some()
+                    || verify_token.is_some();
                 if let Some(access) = access_token {
                     let phone_id = phone_number_id
                         .ok_or_else(|| RpcError::invalid("WhatsApp requires `phone_number_id`."))?;
@@ -347,6 +375,7 @@ async fn configure(state: &AppState, raw: &mut Value) -> Outcome<ChatBridgeStatu
                     let verify = verify_token
                         .ok_or_else(|| RpcError::invalid("WhatsApp requires `verify_token`."))?;
                     let label = format!("Phone {phone_id}");
+                    let verify_for_hook = (*verify).clone();
                     let connectors = state.connectors.clone();
                     let sealed = blocking(move || {
                         let key = connectors.key()?;
@@ -366,11 +395,20 @@ async fn configure(state: &AppState, raw: &mut Value) -> Outcome<ChatBridgeStatu
                     })
                     .await?;
                     let hook = if state.connect.is_linked() {
-                        state.connect.create_hook().await.ok()
+                        state
+                            .connect
+                            .create_whatsapp_hook(&verify_for_hook)
+                            .await
+                            .ok()
                     } else {
                         None
                     };
                     (Some(sealed), Some(label), hook)
+                } else if any_wa_field {
+                    return Err(RpcError::invalid(
+                        "WhatsApp requires `access_token`, `phone_number_id`, `app_secret`, and `verify_token`.",
+                    )
+                    .into());
                 } else {
                     (None, None, None)
                 }
@@ -528,16 +566,32 @@ pub(crate) async fn edit_platform_message(
     .map_err(|e| format!("bridge edit task failed: {e}"))?
 }
 
-/// Entry point for Connect-relayed WhatsApp webhook payloads (`connect/PROTOCOL.md` §12).
+/// Maximum age for Connect-relayed WhatsApp webhooks (7 days, matching `PROTOCOL.md` §12.5).
+const MAX_WHATSAPP_HOOK_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Maximum allowed clock skew in the future for `received_at_ms` (5 minutes).
+const MAX_WHATSAPP_HOOK_FUTURE_MS: i64 = 5 * 60 * 1000;
+
+/// Entry point for Connect-relayed WhatsApp webhook payloads (`connect/PROTOCOL.md` §12.6).
 /// Returns `true` if the payload was a WhatsApp webhook (and handled/verified), `false` if it
 /// should be passed to another hook consumer (e.g. Composio).
 pub(crate) async fn maybe_handle_whatsapp_hook(
     state: &AppState,
+    received_at_ms: i64,
     raw_body: &[u8],
     signature_header: Option<&str>,
 ) -> bool {
     if !is_whatsapp_webhook(raw_body) {
         return false;
+    }
+    let now = now_ms();
+    if now.saturating_sub(received_at_ms) > MAX_WHATSAPP_HOOK_AGE_MS
+        || received_at_ms > now.saturating_add(MAX_WHATSAPP_HOOK_FUTURE_MS)
+    {
+        tracing::warn!(
+            received_at_ms,
+            "WhatsApp webhook rejected: stale or out-of-range received_at_ms"
+        );
+        return true;
     }
     let Some(sig) = signature_header else {
         tracing::warn!("WhatsApp webhook missing X-Hub-Signature-256 header");
@@ -551,6 +605,9 @@ pub(crate) async fn maybe_handle_whatsapp_hook(
     else {
         return true;
     };
+    if !bridge.enabled || !bridge.config.enabled {
+        return true;
+    }
     let Some(sealed) = bridge.secrets_sealed.as_deref() else {
         return true;
     };
@@ -613,8 +670,20 @@ pub(crate) async fn maybe_handle_whatsapp_hook(
                 .await
                 {
                     let reply_text = outcome.follow_up.unwrap_or(outcome.toast);
-                    if let Ok(Some(b)) = state.store.get_chat_bridge(ChatPlatform::Whatsapp) {
-                        let _ = send_platform_message(state, &b, &wa, &reply_text, &[], None).await;
+                    if let Ok(Some(b)) = state.store.get_chat_bridge(ChatPlatform::Whatsapp)
+                        && let Ok(sent_id) =
+                            send_platform_message(state, &b, &wa, &reply_text, &[], None).await
+                        && let Some((company_id, task_id)) = outcome.follow_up_link_task
+                    {
+                        record_task_reply_delivery(
+                            state,
+                            ChatPlatform::Whatsapp,
+                            company_id,
+                            task_id,
+                            &wa,
+                            &sent_id,
+                            &reply_text,
+                        );
                     }
                 }
             }
@@ -641,17 +710,47 @@ async fn deliver_reply(
         reply.reply_to_message_id.as_deref(),
     )
     .await
-        && let Some((company_id, task_id)) = reply.link_task
     {
-        record_task_reply_delivery(
-            state,
-            platform,
-            company_id,
-            task_id,
-            chat_id,
-            &sent_id,
-            &reply.text,
-        );
+        if let Some((company_id, task_id)) = reply.link_task {
+            record_task_reply_delivery(
+                state,
+                platform,
+                company_id.clone(),
+                task_id.clone(),
+                chat_id,
+                &sent_id,
+                &reply.text,
+            );
+            // Slack thread replies carry `thread_ts = <root user message ts>`, not the bot's
+            // reply `ts`. Also link the thread root so follow-up replies in that thread comment
+            // on the created task instead of creating a duplicate task.
+            if platform == ChatPlatform::Slack
+                && let Some(root_ts) = reply.reply_to_message_id.as_deref()
+                && root_ts != sent_id
+            {
+                record_task_reply_delivery(
+                    state,
+                    platform,
+                    company_id,
+                    task_id,
+                    chat_id,
+                    root_ts,
+                    &reply.text,
+                );
+            }
+        } else if let Some((company_id, kind)) = reply.record_delivery_for {
+            let _ = state.store.record_chat_delivery(NewChatDelivery {
+                platform,
+                company_id,
+                inbox_item_id: None,
+                task_id: None,
+                approval_id: None,
+                kind,
+                external_chat_id: chat_id.to_owned(),
+                external_message_id: sent_id,
+                text_snapshot: reply.text,
+            });
+        }
     }
 }
 
@@ -692,18 +791,147 @@ async fn run_event_mirror(state: AppState) {
             () = state.shutdown.cancelled() => return,
             ev = events.recv() => match ev {
                 Ok(p) => p,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(companies) = state.store.list_companies() {
+                        for company in companies {
+                            sync_company_inbox(&state, &company.id).await;
+                        }
+                    }
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             }
         };
         match published.event {
+            Event::RunEvent { .. } => continue,
             Event::InboxUpdated { item } => {
                 handle_inbox_event(&state, &published.company_id, &item).await;
             }
             Event::ApprovalDecided { approval } => {
                 handle_approval_decided(&state, &published.company_id, &approval).await;
+                sync_company_inbox(&state, &published.company_id).await;
             }
-            _ => {}
+            _ => {
+                sync_company_inbox(&state, &published.company_id).await;
+            }
+        }
+    }
+}
+
+/// Reloads a company's live Inbox from SQLite (matching `live.rs`) so system-generated items
+/// (approvals, routine results, blocked-task questions, team tasks, failed runs, paused routines,
+/// expired accounts, `in_review`) mirror outbound and any resolutions (`InboxBulkRead`, task
+/// comments, app answers, approvals) edit mirrored chat messages in place.
+async fn sync_company_inbox(state: &AppState, company_id: &CompanyId) {
+    let Ok(db) = state.store.company(company_id) else {
+        return;
+    };
+    let Ok(list) = db.list_inbox_items(false, now_ms()) else {
+        return;
+    };
+    let open_ids: std::collections::HashSet<InboxItemId> = list
+        .items
+        .iter()
+        .filter(|item| item.done_at.is_none())
+        .map(|item| item.id.clone())
+        .collect();
+
+    for platform in ChatPlatform::ALL {
+        let Ok(Some(bridge)) = state.store.get_chat_bridge(platform) else {
+            continue;
+        };
+        let Some(chat_id) = bridge.paired_chat_id.clone() else {
+            continue;
+        };
+
+        // 1. Resolve any open mirrored deliveries whose Inbox item is no longer open.
+        if let Ok(open_deliveries) = state
+            .store
+            .list_open_chat_deliveries_for_company(platform, company_id)
+        {
+            for delivery in open_deliveries {
+                let Some(item_id) = &delivery.inbox_item_id else {
+                    continue;
+                };
+                if open_ids.contains(item_id) {
+                    continue;
+                }
+                let footer = if let Some(ap_id) = &delivery.approval_id
+                    && let Ok(ap) = db.get_approval(ap_id)
+                {
+                    approval_footer(&ap)
+                } else if matches!(delivery.kind.as_str(), "question" | "decision" | "team_task") {
+                    "✓ Answered"
+                } else {
+                    "✓ Read"
+                };
+                let edited = append_footer(&delivery.text_snapshot, footer);
+                let _ = edit_platform_message(
+                    state,
+                    &bridge,
+                    &delivery.external_chat_id,
+                    &delivery.external_message_id,
+                    &edited,
+                )
+                .await;
+                let _ = state
+                    .store
+                    .mark_chat_delivery_resolved(&delivery.id, now_ms());
+            }
+        }
+
+        // 2. Mirror any newly-created open Inbox items that have not been delivered yet.
+        for item in &list.items {
+            if item.done_at.is_some() {
+                continue;
+            }
+            mirror_open_inbox_item(state, &bridge, &chat_id, company_id, item).await;
+        }
+    }
+}
+
+async fn mirror_open_inbox_item(
+    state: &AppState,
+    bridge: &StoredChatBridge,
+    chat_id: &str,
+    company_id: &CompanyId,
+    item: &InboxItem,
+) {
+    if !should_mirror_inbox_item(state, bridge, company_id, item) {
+        return;
+    }
+    // Deduplicate: one message per (platform, company_id, inbox_item_id).
+    if state
+        .store
+        .find_chat_delivery_by_inbox(bridge.platform, company_id, &item.id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+
+    let (text, buttons) = format_inbox_outbound(state, bridge, company_id, item);
+    match send_platform_message(state, bridge, chat_id, &text, &buttons, None).await {
+        Ok(msg_id) => {
+            let _ = state.store.record_chat_delivery(NewChatDelivery {
+                platform: bridge.platform,
+                company_id: company_id.clone(),
+                inbox_item_id: Some(item.id.clone()),
+                task_id: item.task_id.clone(),
+                approval_id: item.approval_id.clone(),
+                kind: enum_str(&item.kind),
+                external_chat_id: chat_id.to_owned(),
+                external_message_id: msg_id,
+                text_snapshot: text,
+            });
+        }
+        Err(err) => {
+            tracing::warn!(
+                platform = bridge.platform.as_str(),
+                error = %err,
+                "chat bridge outbound mirror failed"
+            );
         }
     }
 }
@@ -744,39 +972,7 @@ async fn handle_inbox_event(state: &AppState, company_id: &CompanyId, item: &Inb
             continue;
         }
 
-        if !should_mirror_inbox_item(state, &bridge, company_id, item) {
-            continue;
-        }
-        // Deduplicate: one message per (platform, company_id, inbox_item_id).
-        if state
-            .store
-            .find_chat_delivery_by_inbox(platform, company_id, &item.id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            continue;
-        }
-
-        let (text, buttons) = format_inbox_outbound(state, &bridge, company_id, item);
-        match send_platform_message(state, &bridge, &chat_id, &text, &buttons, None).await {
-            Ok(msg_id) => {
-                let _ = state.store.record_chat_delivery(NewChatDelivery {
-                    platform,
-                    company_id: company_id.clone(),
-                    inbox_item_id: Some(item.id.clone()),
-                    task_id: item.task_id.clone(),
-                    approval_id: item.approval_id.clone(),
-                    kind: enum_str(&item.kind),
-                    external_chat_id: chat_id,
-                    external_message_id: msg_id,
-                    text_snapshot: text,
-                });
-            }
-            Err(err) => {
-                tracing::warn!(platform = platform.as_str(), error = %err, "chat bridge outbound mirror failed");
-            }
-        }
+        mirror_open_inbox_item(state, &bridge, &chat_id, company_id, item).await;
     }
 }
 
@@ -926,6 +1122,7 @@ async fn handle_telegram_update(
                 deliver_reply(state, ChatPlatform::Telegram, &chat_id, reply).await;
             }
         } else if let Some(voice_note) = msg.voice {
+            let reply_to = msg.reply_to_message.map(|r| r.message_id.to_string());
             handle_telegram_voice(
                 state,
                 client,
@@ -933,6 +1130,7 @@ async fn handle_telegram_update(
                 &chat_id,
                 &user_id,
                 msg.message_id,
+                reply_to,
                 voice_note,
             )
             .await;
@@ -977,14 +1175,29 @@ async fn handle_telegram_update(
             if let Some(follow) = outcome.follow_up {
                 let c3 = client.clone();
                 let cid = chat_id.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || c3.send_message(&cid, &follow, &[], None))
-                        .await;
+                let follow_copy = follow.clone();
+                if let Ok(Ok(sent_id)) = tokio::task::spawn_blocking(move || {
+                    c3.send_message(&cid, &follow_copy, &[], None)
+                })
+                .await
+                    && let Some((company_id, task_id)) = outcome.follow_up_link_task
+                {
+                    record_task_reply_delivery(
+                        state,
+                        ChatPlatform::Telegram,
+                        company_id,
+                        task_id,
+                        &chat_id,
+                        &sent_id,
+                        &follow,
+                    );
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_telegram_voice(
     state: &AppState,
     client: &TelegramClient,
@@ -992,6 +1205,7 @@ async fn handle_telegram_voice(
     chat_id: &str,
     user_id: &str,
     message_id: i64,
+    reply_to_message_id: Option<String>,
     voice_note: telegram::TelegramVoice,
 ) {
     let Ok(Some(bridge)) = state.store.get_chat_bridge(ChatPlatform::Telegram) else {
@@ -1002,11 +1216,27 @@ async fn handle_telegram_voice(
     {
         return;
     }
+    if !bridge.enabled || !bridge.config.enabled {
+        return;
+    }
     if !state
         .store
         .mark_chat_inbound_seen(ChatPlatform::Telegram, &format!("tg:{update_id}"), now_ms())
         .unwrap_or(false)
     {
+        return;
+    }
+    // Check voice_mode BEFORE downloading up to 10 MiB from Telegram.
+    if bridge.config.voice_mode == ChatVoiceMode::Off {
+        let _ = send_platform_message(
+            state,
+            &bridge,
+            chat_id,
+            &VoiceError::Disabled.to_string(),
+            &[],
+            None,
+        )
+        .await;
         return;
     }
     if let Err(err) = check_voice_bounds(voice_note.file_size, voice_note.duration) {
@@ -1061,7 +1291,16 @@ async fn handle_telegram_voice(
     let st = state.clone();
     let b2 = bridge.clone();
     let msg_id_str = message_id.to_string();
+    let cid_owned = chat_id.to_owned();
     if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || {
+        if let Some(reply_id) = reply_to_message_id.as_deref()
+            && let Some(delivery) = st
+                .store
+                .find_chat_delivery_by_message(ChatPlatform::Telegram, &cid_owned, reply_id)
+                .map_err(|e| e.to_string())?
+        {
+            return handle_reply_to_delivery(&st, &b2, &delivery, &transcript, &msg_id_str);
+        }
         build_voice_confirm_reply(&st, &b2, &transcript, &msg_id_str)
     })
     .await
@@ -1138,8 +1377,16 @@ async fn run_slack_socket(state: AppState) {
                 () = state.chat.wake.notified() => break,
                 msg = ws.next() => msg,
             };
-            let Some(Ok(WsMessage::Text(text))) = next else {
-                break;
+            let text = match next {
+                Some(Ok(WsMessage::Text(text))) => text,
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                    continue;
+                }
+                Some(Ok(WsMessage::Pong(_)))
+                | Some(Ok(WsMessage::Binary(_)))
+                | Some(Ok(WsMessage::Frame(_))) => continue,
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
             };
             let Some(event) = parse_socket_envelope(text.as_str()) else {
                 continue;
@@ -1226,10 +1473,24 @@ async fn run_slack_socket(state: AppState) {
                         }
                         if let Some(follow) = outcome.follow_up {
                             let c = client.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                c.post_message(&chan, &follow, &[], None)
+                            let ch = chan.clone();
+                            let follow_copy = follow.clone();
+                            if let Ok(Ok(sent_id)) = tokio::task::spawn_blocking(move || {
+                                c.post_message(&ch, &follow_copy, &[], None)
                             })
-                            .await;
+                            .await
+                                && let Some((company_id, task_id)) = outcome.follow_up_link_task
+                            {
+                                record_task_reply_delivery(
+                                    &state,
+                                    ChatPlatform::Slack,
+                                    company_id,
+                                    task_id,
+                                    &chan,
+                                    &sent_id,
+                                    &follow,
+                                );
+                            }
                         }
                     }
                 }

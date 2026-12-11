@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { CHAT_BRIDGE_API_LEVEL } from "../api/serverInfo";
 import type { ChatBridgeStatus, ChatChannelStatus } from "../api/types";
 import { ADA, COMPANY, renderInShell } from "../test/harness";
+import { mountHosted } from "../test/hostedHarness";
 import { ChatBridgeCard } from "./ChatBridgeCard";
 
 const UNCONFIGURED_STATUS: ChatBridgeStatus = {
@@ -118,5 +119,51 @@ describe("ChatBridgeCard", () => {
         ),
       ).toBe(true);
     });
+  });
+
+  it("allows emergency Pause, Unpair, and Disconnect on remote sessions while keeping setup local-only", async () => {
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const view = mountHosted(<ChatBridgeCard />, {
+      respond: (method, params) => {
+        sent.push({ method, params: (params ?? {}) as Record<string, unknown> });
+        if (method === "connect.status") {
+          return {
+            status: {},
+            server: { version: "0.7.0", api_level: CHAT_BRIDGE_API_LEVEL, min_app_level: 1 },
+          };
+        }
+        if (method === "companies.list") return { companies: [COMPANY] };
+        if (method === "agents.list") return { agents: [ADA] };
+        if (method === "chat.status") return CONFIGURED_STATUS;
+        if (method === "chat.set_options") return CONFIGURED_STATUS;
+        if (method === "chat.unpair") return UNCONFIGURED_STATUS;
+        if (method === "chat.remove") return UNCONFIGURED_STATUS;
+        return undefined;
+      },
+    });
+    await view.open();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-bridge-remote-readonly")).toBeTruthy();
+    });
+
+    // Option checkboxes stay disabled remotely.
+    expect(
+      (screen.getByRole("checkbox", { name: /Titles only/i }) as HTMLInputElement).disabled,
+    ).toBe(true);
+
+    // Emergency Pause, Unpair, and Disconnect are visible and clickable remotely.
+    fireEvent.click(screen.getByRole("button", { name: /^Pause$/i }));
+    await waitFor(() => {
+      expect(
+        sent.some(
+          (c) =>
+            c.method === "chat.set_options" &&
+            (c.params.config as { enabled?: boolean })?.enabled === false,
+        ),
+      ).toBe(true);
+    });
+    expect(screen.getByRole("button", { name: /^Unpair$/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Disconnect$/i })).toBeTruthy();
   });
 });

@@ -1,4 +1,4 @@
-//! Chat-app bridge storage in `instance.sqlite` (`plan/35`, API level 37).
+//! Chat-app bridge storage in `instance.sqlite` (`plan/35`, API level 39).
 //!
 //! Secrets (`secrets_sealed`, `voice_api_key_sealed`) are stored only in their sealed form;
 //! this crate never opens or prints them. Pairing codes are stored only as SHA-256 hex hashes
@@ -311,31 +311,86 @@ impl Store {
                 .and_then(|r| r.voice_api_key_sealed.clone())
         });
 
-        self.conn().execute(
-            "INSERT INTO chat_bridges (
-                platform, enabled, config_json, secrets_sealed, bot_label,
-                hook_url, voice_api_key_sealed, last_error, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
-             ON CONFLICT (platform) DO UPDATE SET
-                enabled = excluded.enabled,
-                config_json = excluded.config_json,
-                secrets_sealed = excluded.secrets_sealed,
-                bot_label = excluded.bot_label,
-                hook_url = excluded.hook_url,
-                voice_api_key_sealed = excluded.voice_api_key_sealed,
-                last_error = NULL,
-                updated_at = excluded.updated_at",
-            params![
-                platform.as_str(),
-                enabled,
-                config_json,
-                final_secrets,
-                final_bot_label,
-                final_hook_url,
-                final_voice_key,
-                now,
-            ],
-        )?;
+        let replacing_credentials = secrets_sealed.is_some();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if replacing_credentials {
+            tx.execute(
+                "INSERT INTO chat_bridges (
+                    platform, enabled, config_json, secrets_sealed, bot_label,
+                    paired_chat_id, paired_user_id, paired_label, paired_at,
+                    pair_code_hash, pair_code_expires_at, cursor,
+                    hook_url, voice_api_key_sealed, last_connected_at, last_error, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?6, ?7, NULL, NULL, ?8)
+                 ON CONFLICT (platform) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    config_json = excluded.config_json,
+                    secrets_sealed = excluded.secrets_sealed,
+                    bot_label = excluded.bot_label,
+                    paired_chat_id = NULL,
+                    paired_user_id = NULL,
+                    paired_label = NULL,
+                    paired_at = NULL,
+                    pair_code_hash = NULL,
+                    pair_code_expires_at = NULL,
+                    cursor = NULL,
+                    hook_url = excluded.hook_url,
+                    voice_api_key_sealed = excluded.voice_api_key_sealed,
+                    last_connected_at = NULL,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at",
+                params![
+                    platform.as_str(),
+                    enabled,
+                    config_json,
+                    final_secrets,
+                    final_bot_label,
+                    final_hook_url,
+                    final_voice_key,
+                    now,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_deliveries WHERE platform = ?1",
+                [platform.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_inbound_seen WHERE platform = ?1",
+                [platform.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_callbacks WHERE platform = ?1",
+                [platform.as_str()],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO chat_bridges (
+                    platform, enabled, config_json, secrets_sealed, bot_label,
+                    hook_url, voice_api_key_sealed, last_error, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
+                 ON CONFLICT (platform) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    config_json = excluded.config_json,
+                    secrets_sealed = excluded.secrets_sealed,
+                    bot_label = excluded.bot_label,
+                    hook_url = excluded.hook_url,
+                    voice_api_key_sealed = excluded.voice_api_key_sealed,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at",
+                params![
+                    platform.as_str(),
+                    enabled,
+                    config_json,
+                    final_secrets,
+                    final_bot_label,
+                    final_hook_url,
+                    final_voice_key,
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
         self.get_chat_bridge(platform)?
             .ok_or_else(|| StoreError::NotFound(format!("chat bridge {}", platform.as_str())))
     }
@@ -461,15 +516,29 @@ impl Store {
 
     pub fn remove_chat_bridge(&self, platform: ChatPlatform) -> Result<()> {
         self.writable()?;
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM chat_bridges WHERE platform = ?1",
             [platform.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
+            "DELETE FROM chat_deliveries WHERE platform = ?1",
+            [platform.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_inbound_seen WHERE platform = ?1",
+            [platform.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM chat_callbacks WHERE platform = ?1",
             [platform.as_str()],
         )?;
+        tx.execute(
+            "DELETE FROM chat_rate_limits WHERE platform = ?1",
+            [platform.as_str()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -593,6 +662,7 @@ impl Store {
     pub fn find_chat_delivery_by_message(
         &self,
         platform: ChatPlatform,
+        external_chat_id: &str,
         external_message_id: &str,
     ) -> Result<Option<StoredChatDelivery>> {
         let row = self
@@ -602,13 +672,37 @@ impl Store {
                         kind, external_chat_id, external_message_id, text_snapshot,
                         resolved_at, created_at
                  FROM chat_deliveries
-                 WHERE platform = ?1 AND external_message_id = ?2
+                 WHERE platform = ?1 AND external_chat_id = ?2 AND external_message_id = ?3
                  ORDER BY created_at DESC LIMIT 1",
-                params![platform.as_str(), external_message_id],
+                params![platform.as_str(), external_chat_id, external_message_id],
                 delivery_from_row,
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn list_open_chat_deliveries_for_company(
+        &self,
+        platform: ChatPlatform,
+        company_id: &CompanyId,
+    ) -> Result<Vec<StoredChatDelivery>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, platform, company_id, inbox_item_id, task_id, approval_id,
+                    kind, external_chat_id, external_message_id, text_snapshot,
+                    resolved_at, created_at
+             FROM chat_deliveries
+             WHERE platform = ?1 AND company_id = ?2
+               AND resolved_at IS NULL AND inbox_item_id IS NOT NULL
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![platform.as_str(), company_id.as_str()],
+                delivery_from_row,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn mark_chat_delivery_resolved(&self, id: &str, resolved_at: i64) -> Result<()> {
@@ -689,10 +783,34 @@ impl Store {
             "UPDATE chat_callbacks SET consumed_at = ?2 WHERE token = ?1 AND consumed_at IS NULL",
             params![token, now],
         )?;
-        tx.commit()?;
         if changed == 0 {
+            tx.commit()?;
             return Ok(ConsumeCallbackOutcome::AlreadyConsumed);
         }
+        // Atomically invalidate sibling callback tokens for the same action group (e.g.
+        // approve/reject, voice_confirm/voice_cancel, team_pick options, decision options)
+        // so tapping one button prevents double-execution on any sibling button.
+        tx.execute(
+            "UPDATE chat_callbacks
+             SET consumed_at = ?2
+             WHERE platform = ?1
+               AND company_id = ?3
+               AND target_id = ?4
+               AND consumed_at IS NULL
+               AND (
+                 action_kind = ?5
+                 OR (?5 IN ('approve', 'reject') AND action_kind IN ('approve', 'reject'))
+                 OR (?5 IN ('voice_confirm', 'voice_cancel') AND action_kind IN ('voice_confirm', 'voice_cancel'))
+               )",
+            params![
+                platform.as_str(),
+                now,
+                cb.company_id.as_str(),
+                cb.target_id,
+                cb.action_kind,
+            ],
+        )?;
+        tx.commit()?;
         cb.consumed_at = Some(now);
         Ok(ConsumeCallbackOutcome::Consumed(cb))
     }
@@ -895,6 +1013,217 @@ mod tests {
             !store
                 .mark_chat_inbound_seen(ChatPlatform::Telegram, "upd:100", now)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn sibling_callbacks_are_invalidated_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = now_ms();
+
+        // voice_cancel invalidates voice_confirm for the same voice prompt, not a different one.
+        let confirm = generate_callback_token();
+        let cancel = generate_callback_token();
+        let other_confirm = generate_callback_token();
+        for (tok, kind, target) in [
+            (&confirm, "voice_confirm", "voice:msg1"),
+            (&cancel, "voice_cancel", "voice:msg1"),
+            (&other_confirm, "voice_confirm", "voice:msg2"),
+        ] {
+            store
+                .create_chat_callback(NewChatCallback {
+                    token: tok.clone(),
+                    platform: ChatPlatform::Telegram,
+                    company_id: CompanyId::from("c1"),
+                    action_kind: kind.into(),
+                    target_id: target.into(),
+                    payload_json: "{}".into(),
+                    expires_at: now + 60_000,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &cancel, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::Consumed(_)
+        ));
+        assert_eq!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &confirm, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::AlreadyConsumed
+        );
+        assert!(matches!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &other_confirm, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::Consumed(_)
+        ));
+
+        // team_pick invalidates all other team_pick options for the same task.
+        let pick_a = generate_callback_token();
+        let pick_b = generate_callback_token();
+        for tok in [&pick_a, &pick_b] {
+            store
+                .create_chat_callback(NewChatCallback {
+                    token: tok.clone(),
+                    platform: ChatPlatform::Telegram,
+                    company_id: CompanyId::from("c1"),
+                    action_kind: "team_pick".into(),
+                    target_id: "task-1".into(),
+                    payload_json: "{}".into(),
+                    expires_at: now + 60_000,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &pick_a, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::Consumed(_)
+        ));
+        assert_eq!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &pick_b, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::AlreadyConsumed
+        );
+    }
+
+    #[test]
+    fn remove_and_credential_replacement_clear_stale_state_and_scope_message_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = now_ms();
+
+        store
+            .upsert_chat_bridge_credentials(
+                ChatPlatform::Telegram,
+                Some("v1.old"),
+                Some("@old_bot"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_chat_bridge_cursor(ChatPlatform::Telegram, "999")
+            .unwrap();
+        let code = generate_chat_pair_code();
+        store
+            .set_chat_bridge_pair_code(ChatPlatform::Telegram, &code, now + 60_000)
+            .unwrap();
+        assert!(
+            store
+                .redeem_chat_pair_code(ChatPlatform::Telegram, &code, "chat-1", "u-1", "@me", now)
+                .unwrap()
+        );
+        store
+            .record_chat_delivery(NewChatDelivery {
+                platform: ChatPlatform::Telegram,
+                company_id: CompanyId::from("c1"),
+                inbox_item_id: None,
+                task_id: Some(TaskId::from("t1")),
+                approval_id: None,
+                kind: "task_created".into(),
+                external_chat_id: "chat-1".into(),
+                external_message_id: "42".into(),
+                text_snapshot: "hi".into(),
+            })
+            .unwrap();
+        // Scoped by (platform, external_chat_id, external_message_id).
+        assert!(
+            store
+                .find_chat_delivery_by_message(ChatPlatform::Telegram, "chat-1", "42")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .find_chat_delivery_by_message(ChatPlatform::Telegram, "chat-2", "42")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .mark_chat_inbound_seen(ChatPlatform::Telegram, "tg:1", now)
+                .unwrap()
+        );
+        let tok = generate_callback_token();
+        store
+            .create_chat_callback(NewChatCallback {
+                token: tok.clone(),
+                platform: ChatPlatform::Telegram,
+                company_id: CompanyId::from("c1"),
+                action_kind: "mark_read".into(),
+                target_id: "in-1".into(),
+                payload_json: "{}".into(),
+                expires_at: now + 60_000,
+            })
+            .unwrap();
+
+        // Replacing credentials resets cursor, pairing, deliveries, seen events, and callbacks.
+        let replaced = store
+            .upsert_chat_bridge_credentials(
+                ChatPlatform::Telegram,
+                Some("v1.new"),
+                Some("@new_bot"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(replaced.cursor.is_none());
+        assert!(replaced.paired_chat_id.is_none());
+        assert!(replaced.paired_user_id.is_none());
+        assert!(
+            store
+                .find_chat_delivery_by_message(ChatPlatform::Telegram, "chat-1", "42")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .mark_chat_inbound_seen(ChatPlatform::Telegram, "tg:1", now)
+                .unwrap(),
+            "seen table should be cleared on credential replacement"
+        );
+        assert_eq!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &tok, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::NotFound
+        );
+
+        // Record new state, then remove_chat_bridge clears everything.
+        store
+            .record_chat_delivery(NewChatDelivery {
+                platform: ChatPlatform::Telegram,
+                company_id: CompanyId::from("c1"),
+                inbox_item_id: None,
+                task_id: Some(TaskId::from("t2")),
+                approval_id: None,
+                kind: "task_created".into(),
+                external_chat_id: "chat-2".into(),
+                external_message_id: "99".into(),
+                text_snapshot: "hi".into(),
+            })
+            .unwrap();
+        store.remove_chat_bridge(ChatPlatform::Telegram).unwrap();
+        assert!(store.get_chat_bridge(ChatPlatform::Telegram).unwrap().is_none());
+        assert!(
+            store
+                .find_chat_delivery_by_message(ChatPlatform::Telegram, "chat-2", "99")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .mark_chat_inbound_seen(ChatPlatform::Telegram, "tg:1", now)
+                .unwrap(),
+            "seen table should be cleared on remove_chat_bridge"
         );
     }
 }

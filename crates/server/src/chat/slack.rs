@@ -139,28 +139,7 @@ impl SlackClient {
             payload["thread_ts"] = json!(ts);
         }
         if !buttons.is_empty() {
-            let elements: Vec<Value> = buttons
-                .iter()
-                .take(5)
-                .map(|b| {
-                    json!({
-                        "type": "button",
-                        "text": { "type": "plain_text", "text": b.label },
-                        "action_id": b.callback_data,
-                        "value": b.callback_data,
-                    })
-                })
-                .collect();
-            payload["blocks"] = json!([
-                {
-                    "type": "section",
-                    "text": { "type": "mrkdwn", "text": text }
-                },
-                {
-                    "type": "actions",
-                    "elements": elements
-                }
-            ]);
+            payload["blocks"] = build_button_blocks(text, buttons);
         }
         let resp = self.post("chat.postMessage", &self.bot_token, &payload)?;
         resp.get("ts")
@@ -183,6 +162,33 @@ impl SlackClient {
         let _ = self.post("chat.update", &self.bot_token, &payload)?;
         Ok(())
     }
+}
+
+/// Builds Block Kit blocks for a message with interactive buttons, chunking into multiple
+/// `actions` blocks of at most 5 elements each so Slack never rejects or truncates >5 buttons.
+fn build_button_blocks(text: &str, buttons: &[InlineButton]) -> Value {
+    let mut blocks = vec![json!({
+        "type": "section",
+        "text": { "type": "mrkdwn", "text": text }
+    })];
+    for chunk in buttons.chunks(5) {
+        let elements: Vec<Value> = chunk
+            .iter()
+            .map(|b| {
+                json!({
+                    "type": "button",
+                    "text": { "type": "plain_text", "text": b.label },
+                    "action_id": b.callback_data,
+                    "value": b.callback_data,
+                })
+            })
+            .collect();
+        blocks.push(json!({
+            "type": "actions",
+            "elements": elements
+        }));
+    }
+    Value::Array(blocks)
 }
 
 /// Parsed inbound Slack Socket Mode envelope.
@@ -378,5 +384,23 @@ mod tests {
                 callback_token: "cb:abc".into(),
             })
         );
+    }
+
+    #[test]
+    fn chunks_more_than_five_buttons_into_multiple_action_blocks() {
+        let buttons: Vec<InlineButton> = (1..=6)
+            .map(|i| InlineButton {
+                label: format!("Agent {i}"),
+                callback_data: format!("cb:agent{i}"),
+            })
+            .collect();
+        let blocks = build_button_blocks("Pick an agent", &buttons);
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "section + 2 actions blocks");
+        assert_eq!(arr[1]["type"], "actions");
+        assert_eq!(arr[1]["elements"].as_array().unwrap().len(), 5);
+        assert_eq!(arr[2]["type"], "actions");
+        assert_eq!(arr[2]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(arr[2]["elements"][0]["value"], "cb:agent6");
     }
 }

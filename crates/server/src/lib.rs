@@ -122,7 +122,7 @@ pub(crate) struct AppState {
     pub composio: Arc<composio::ComposioRuntime>,
     /// The OpenRouter key check and `openrouter.changed`.
     pub openrouter: Arc<openrouter::OpenRouterRuntime>,
-    /// Chat-app bridge (`plan/35`, API level 37): Telegram, Slack, WhatsApp.
+    /// Chat-app bridge (`plan/35`, API level 39): Telegram, Slack, WhatsApp.
     pub chat: Arc<chat::ChatRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
@@ -418,7 +418,18 @@ impl Server {
         raw_body: &[u8],
         signature_header: Option<&str>,
     ) -> bool {
-        chat::maybe_handle_whatsapp_hook(&self.state, raw_body, signature_header).await
+        chat::maybe_handle_whatsapp_hook(&self.state, zerohead_core::now_ms(), raw_body, signature_header).await
+    }
+
+    #[cfg(feature = "test-chat")]
+    pub async fn deliver_whatsapp_hook_at_for_test(
+        &self,
+        received_at_ms: i64,
+        raw_body: &[u8],
+        signature_header: Option<&str>,
+    ) -> bool {
+        chat::maybe_handle_whatsapp_hook(&self.state, received_at_ms, raw_body, signature_header)
+            .await
     }
 
     /// Drops wake-ups that waited more than a week for the OpenRouter key, as saving a key does

@@ -2483,7 +2483,7 @@ export function useTestOpenRouterKey() {
   );
 }
 
-// Chat-app bridge (`plan/35`, API level 37)
+// Chat-app bridge (`plan/35`, API level 39)
 
 export function useChatBridgeStatus() {
   const { client, connection } = useApi();

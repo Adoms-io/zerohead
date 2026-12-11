@@ -38,8 +38,15 @@ import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
 import { serveApp } from "./hosted-app.js";
-import { base64UrlDecode, utf8Encode } from "./crypto/encoding.js";
-import { createHook, deleteHook, hookTarget } from "./hooks/db.js";
+import { base64UrlDecode, constantTimeEqual, sha256Hex, utf8Encode } from "./crypto/encoding.js";
+import {
+  createHook,
+  createWhatsappHook,
+  deleteHook,
+  deleteWhatsappHook,
+  hookTarget,
+  whatsappHookTarget,
+} from "./hooks/db.js";
 import {
   HOOK_MAX_BODY_BYTES,
   HOOK_MAX_HEADER_BYTES,
@@ -793,6 +800,37 @@ export function createApp(options: AppOptions = {}) {
     return c.json({ removed });
   });
 
+  // --- Separate hook address for WhatsApp Cloud API webhooks (PROTOCOL.md §12.6) ---
+
+  app.post("/v1/computers/me/hooks/whatsapp", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const body = await parseJsonBody(c);
+    const verifyToken = body["verify_token"];
+    if (
+      typeof verifyToken !== "string" ||
+      verifyToken.trim().length === 0 ||
+      utf8Encode(verifyToken).byteLength > HOOK_MAX_HEADER_BYTES
+    ) {
+      throw new ConnectError(400, "invalid_request", "verify_token is required");
+    }
+    const { token, created_at } = await createWhatsappHook(
+      c.env.DB,
+      computer.id,
+      verifyToken.trim(),
+    );
+    return c.json(
+      { hook: { url: `${getIssuer(c.env)}/hooks/whatsapp/${computer.id}/${token}`, created_at } },
+      201,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  app.delete("/v1/computers/me/hooks/whatsapp", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const removed = await deleteWhatsappHook(c.env.DB, computer.id);
+    return c.json({ removed });
+  });
+
   // --- Pairing by code: the device's side ---
 
   app.post("/v1/pairing/redeem", async (c) => {
@@ -1074,10 +1112,68 @@ export function createApp(options: AppOptions = {}) {
     return stub.fetch(new Request(c.req.url, { headers }));
   });
 
-  // --- Hook deliveries (PROTOCOL.md §12.2) ---
+  // --- Hook deliveries (PROTOCOL.md §12.2 & §12.6) ---
   // Public: whoever holds the address may post. The body is never parsed: it is sealed to the
-  // computer at once with the three signature headers and the arrival time, and only the
-  // ciphertext is kept until the computer takes it.
+  // computer at once with the signature headers and the arrival time, and only the ciphertext
+  // is kept until the computer takes it.
+  app.get("/hooks/whatsapp/:computerId/:token", async (c) => {
+    const notFound = new ConnectError(404, "hook_not_found", "No hook at this address");
+    const computerId = c.req.param("computerId");
+    const target = await whatsappHookTarget(c.env.DB, computerId, c.req.param("token"));
+    if (!target) throw notFound;
+
+    const mode = c.req.query("hub.mode");
+    const verifyToken = c.req.query("hub.verify_token");
+    const challenge = c.req.query("hub.challenge");
+    if (
+      mode !== "subscribe" ||
+      typeof verifyToken !== "string" ||
+      typeof challenge !== "string" ||
+      challenge.length === 0 ||
+      utf8Encode(challenge).byteLength > HOOK_MAX_HEADER_BYTES
+    ) {
+      throw new ConnectError(403, "invalid_verify_token", "Invalid webhook verification request");
+    }
+    const hash = await sha256Hex(verifyToken);
+    if (!constantTimeEqual(utf8Encode(target.verify_token_hash), utf8Encode(hash))) {
+      throw new ConnectError(403, "invalid_verify_token", "Invalid webhook verify token");
+    }
+    return c.text(challenge, 200);
+  });
+
+  app.post("/hooks/whatsapp/:computerId/:token", async (c) => {
+    const notFound = new ConnectError(404, "hook_not_found", "No hook at this address");
+    const computerId = c.req.param("computerId");
+    const target = await whatsappHookTarget(c.env.DB, computerId, c.req.param("token"));
+    if (!target) throw notFound;
+
+    const sig = c.req.header("x-hub-signature-256") ?? null;
+    if (sig !== null && utf8Encode(sig).byteLength > HOOK_MAX_HEADER_BYTES) {
+      throw new ConnectError(400, "invalid_request", "A webhook header is too long");
+    }
+    const headers: HookHeaders = {
+      received_at: Date.now(),
+      webhook_id: null,
+      webhook_timestamp: null,
+      webhook_signature: sig,
+    };
+    const body = await readCappedBody(c.req.raw, HOOK_MAX_BODY_BYTES);
+    if (!body) {
+      throw new ConnectError(413, "payload_too_large", "The body is larger than the limit");
+    }
+    const sealed = await sealHook(base64UrlDecode(target.public_key), computerId, headers, body);
+    const queued = await c.env.COMPUTER_RELAY.getByName(computerId).enqueueHook(
+      sealed,
+      headers.received_at,
+    );
+    if (!queued) {
+      throw new ConnectError(429, "queue_full", "Too many deliveries are waiting for this computer", {
+        retry_after_s: 60,
+      });
+    }
+    return c.json({ received: true });
+  });
+
   app.post("/hooks/:computerId/:token", async (c) => {
     const notFound = new ConnectError(404, "hook_not_found", "No hook at this address");
     const computerId = c.req.param("computerId");

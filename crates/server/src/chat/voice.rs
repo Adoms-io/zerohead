@@ -6,8 +6,8 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use zerohead_core::{ChatBridgeConfig, ChatVoiceMode};
 use zeroize::Zeroizing;
@@ -16,6 +16,8 @@ use zeroize::Zeroizing;
 pub(crate) const MAX_VOICE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum accepted voice-note duration (5 minutes).
 pub(crate) const MAX_VOICE_DURATION_S: u32 = 300;
+/// Maximum wall-clock time for local whisper transcription.
+const LOCAL_WHISPER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default OpenAI-compatible transcription endpoint.
 pub(crate) const DEFAULT_VOICE_API_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 
@@ -56,11 +58,14 @@ impl TempAudioFile {
         };
         let path = tmp_dir.join(format!("voice-{name}.{ext}"));
         let mut file = open_private_file(&path)?;
+        // Construct the RAII guard immediately after opening the file so any write/sync failure
+        // still deletes the temp file on drop.
+        let guard = Self { path };
         file.write_all(bytes)
             .map_err(|e| VoiceError::Failed(format!("could not write temp audio: {e}")))?;
         file.sync_all()
             .map_err(|e| VoiceError::Failed(format!("could not sync temp audio: {e}")))?;
-        Ok(Self { path })
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -130,16 +135,45 @@ pub(crate) fn transcribe_audio(
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or("whisper-cli");
-            let output = Command::new(program)
+            let mut child = Command::new(program)
                 .arg("-f")
                 .arg(temp.path())
                 .arg("--no-timestamps")
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|e| {
                     VoiceError::Failed(format!(
                         "could not run local transcription binary `{program}`: {e}"
                     ))
                 })?;
+            let deadline = Instant::now() + LOCAL_WHISPER_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(VoiceError::Failed(
+                                "local transcription timed out".into(),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(VoiceError::Failed(format!(
+                            "local transcription wait failed: {e}"
+                        )));
+                    }
+                }
+            }
+            let output = child.wait_with_output().map_err(|e| {
+                VoiceError::Failed(format!("could not collect local transcription output: {e}"))
+            })?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(VoiceError::Failed(format!(
@@ -162,6 +196,12 @@ pub(crate) fn transcribe_audio(
             let url = api_url_override
                 .or(config.voice_api_url.as_deref())
                 .unwrap_or(DEFAULT_VOICE_API_URL);
+            #[cfg(not(feature = "test-chat"))]
+            if !url.starts_with("https://") {
+                return Err(VoiceError::Failed(
+                    "voice transcription API URL must use https://".into(),
+                ));
+            }
             let temp = TempAudioFile::create(data_dir, ext, audio_bytes)?;
             let bytes = std::fs::read(temp.path())
                 .map_err(|e| VoiceError::Failed(format!("could not read temp audio: {e}")))?;

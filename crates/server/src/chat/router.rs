@@ -9,9 +9,9 @@
 
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, AgentId, AgentStatus, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
-    ChatPlatform, CompanyId, DELETE_AGENT_KIND, Event, InboxItem, InboxItemId, InboxItemKind,
-    RoutineNotify, RunStatus, TaskId, TaskKind, TaskPriority, TaskStatus, now_ms,
+    Actor, AdapterKind, AgentHold, AgentId, AgentStatus, Approval, ApprovalDecision, ApprovalId,
+    ApprovalStatus, ChatPlatform, CompanyId, DELETE_AGENT_KIND, Event, InboxItem, InboxItemId,
+    InboxItemKind, RoutineNotify, RunStatus, TaskId, TaskKind, TaskPriority, TaskStatus, now_ms,
 };
 use zerohead_store::{
     CHAT_CALLBACK_RETENTION_MS, ConsumeCallbackOutcome, NewChatCallback, NewChatDelivery, NewTask,
@@ -55,6 +55,9 @@ pub(crate) struct OutboundReply {
     /// If set, record the sent reply message in `chat_deliveries` linked to this task so
     /// a follow-up swipe-reply comments on it immediately.
     pub link_task: Option<(CompanyId, TaskId)>,
+    /// If set, record the sent message in `chat_deliveries` (e.g. voice confirmation prompt)
+    /// so later button edits preserve the original text snapshot.
+    pub record_delivery_for: Option<(CompanyId, String)>,
 }
 
 /// Outbound response produced by handling an inbound button callback.
@@ -66,6 +69,9 @@ pub(crate) struct CallbackOutcome {
     pub edit_text: Option<String>,
     /// Optional follow-up text message.
     pub follow_up: Option<String>,
+    /// If set alongside `follow_up`, link the sent follow-up message to this task in
+    /// `chat_deliveries` so swipe-replies comment on it.
+    pub follow_up_link_task: Option<(CompanyId, TaskId)>,
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -207,11 +213,9 @@ pub(crate) fn format_inbox_outbound(
 
             if is_delete_agent {
                 // High-risk guard: NEVER offer one-tap Approve for delete_agent!
-                if bridge.config.confirm_delete_by_reply {
-                    let target_name = approval
-                        .as_ref()
-                        .and_then(approval_target_agent_name)
-                        .unwrap_or_else(|| "agent".into());
+                if bridge.config.confirm_delete_by_reply
+                    && let Some(target_name) = approval.as_ref().and_then(approval_target_agent_name)
+                {
                     text.push_str(&format!(
                         "\n\nHigh-risk action: open zerohead to approve, or reply `DELETE {target_name}`."
                     ));
@@ -314,14 +318,12 @@ pub(crate) fn format_inbox_outbound(
 }
 
 fn approval_target_agent_name(approval: &Approval) -> Option<String> {
-    serde_json::from_str::<Value>(&approval.details)
-        .ok()
-        .and_then(|v| {
-            v.get("agent_name")
-                .or_else(|| v.get("name"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
+    approval
+        .delete
+        .as_ref()
+        .map(|d| d.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn short_confirm_code(id: &str) -> String {
@@ -363,9 +365,12 @@ pub(crate) fn handle_inbound_message(
         return Ok(None);
     }
 
-    // Pairing handshake: `/pair <CODE>`
-    if let Some(rest) = text.strip_prefix("/pair") {
-        let code = rest.trim();
+    // Pairing handshake: `/pair <CODE>` (case-insensitive, supports `/pair@botname <CODE>`).
+    let mut pair_parts = text.splitn(2, char::is_whitespace);
+    let first_tok = pair_parts.next().unwrap_or("");
+    let pair_cmd = first_tok.split('@').next().unwrap_or(first_tok);
+    if pair_cmd.eq_ignore_ascii_case("/pair") {
+        let code = pair_parts.next().map(str::trim).unwrap_or("");
         if !code.is_empty()
             && state
                 .store
@@ -388,6 +393,7 @@ pub(crate) fn handle_inbound_message(
                 buttons: vec![],
                 reply_to_message_id: Some(msg.message_id),
                 link_task: None,
+                record_delivery_for: None,
             }));
         }
         // Unmatched or invalid code: silent drop!
@@ -415,7 +421,7 @@ pub(crate) fn handle_inbound_message(
     if let Some(reply_id) = msg.reply_to_message_id.as_deref()
         && let Some(delivery) = state
             .store
-            .find_chat_delivery_by_message(platform, reply_id)
+            .find_chat_delivery_by_message(platform, &msg.chat_id, reply_id)
             .map_err(|e| e.to_string())?
     {
         return handle_reply_to_delivery(state, &bridge, &delivery, text, &msg.message_id)
@@ -460,6 +466,9 @@ pub(crate) fn handle_inbound_callback(
         );
         return Ok(None);
     }
+    if !bridge.enabled || !bridge.config.enabled {
+        return Ok(None);
+    }
 
     let consumed = state
         .store
@@ -472,6 +481,7 @@ pub(crate) fn handle_inbound_callback(
                 toast: "Already handled.".into(),
                 edit_text: None,
                 follow_up: None,
+                follow_up_link_task: None,
             }));
         }
         ConsumeCallbackOutcome::Expired | ConsumeCallbackOutcome::NotFound => {
@@ -479,6 +489,7 @@ pub(crate) fn handle_inbound_callback(
                 toast: "This button has expired.".into(),
                 edit_text: None,
                 follow_up: None,
+                follow_up_link_task: None,
             }));
         }
     };
@@ -490,7 +501,7 @@ pub(crate) fn handle_inbound_callback(
         .and_then(|mid| {
             state
                 .store
-                .find_chat_delivery_by_message(platform, mid)
+                .find_chat_delivery_by_message(platform, &cb.chat_id, mid)
                 .ok()
         })
         .flatten();
@@ -516,6 +527,7 @@ pub(crate) fn handle_inbound_callback(
                     toast: "Open zerohead to approve agent deletion.".into(),
                     edit_text: None,
                     follow_up: None,
+                    follow_up_link_task: None,
                 }));
             }
             match state
@@ -535,12 +547,14 @@ pub(crate) fn handle_inbound_callback(
                         toast: format!("{label}."),
                         edit_text: Some(append_footer(original_text, &format!("✓ {label}"))),
                         follow_up: None,
+                        follow_up_link_task: None,
                     }
                 }
                 Err(e) => CallbackOutcome {
                     toast: clip(&e.to_string(), 160),
                     edit_text: None,
                     follow_up: None,
+                    follow_up_link_task: None,
                 },
             }
         }
@@ -560,12 +574,14 @@ pub(crate) fn handle_inbound_callback(
                             &format!("✓ Answered: {choice}"),
                         )),
                         follow_up: None,
+                        follow_up_link_task: None,
                     }
                 }
                 Err(e) => CallbackOutcome {
                     toast: clip(&e, 160),
                     edit_text: None,
                     follow_up: None,
+                    follow_up_link_task: None,
                 },
             }
         }
@@ -580,6 +596,7 @@ pub(crate) fn handle_inbound_callback(
                     toast: "Missing agent.".into(),
                     edit_text: None,
                     follow_up: None,
+                    follow_up_link_task: None,
                 }));
             };
             let patch = TaskPatch {
@@ -615,12 +632,14 @@ pub(crate) fn handle_inbound_callback(
                             &format!("✓ Assigned to {agent_name}"),
                         )),
                         follow_up: None,
+                        follow_up_link_task: None,
                     }
                 }
                 Err(e) => CallbackOutcome {
                     toast: clip(&e.to_string(), 160),
                     edit_text: None,
                     follow_up: None,
+                    follow_up_link_task: None,
                 },
             }
         }
@@ -645,6 +664,7 @@ pub(crate) fn handle_inbound_callback(
                 toast: "Marked read.".into(),
                 edit_text: Some(append_footer(original_text, "✓ Read")),
                 follow_up: None,
+                follow_up_link_task: None,
             }
         }
         "voice_confirm" => {
@@ -654,35 +674,64 @@ pub(crate) fn handle_inbound_callback(
                 .unwrap_or("")
                 .trim();
             if transcript.is_empty() {
+                if let Some(del) = &delivery {
+                    let _ = state.store.mark_chat_delivery_resolved(&del.id, now);
+                }
                 CallbackOutcome {
                     toast: "Empty transcript.".into(),
                     edit_text: Some(append_footer(original_text, "✓ Cancelled")),
                     follow_up: None,
+                    follow_up_link_task: None,
                 }
             } else {
                 match handle_quick_task(state, &bridge, transcript, "", now) {
-                    Ok(reply) => CallbackOutcome {
-                        toast: "Created.".into(),
-                        edit_text: Some(append_footer(original_text, "✓ Task created")),
-                        follow_up: Some(reply.text),
-                    },
+                    Ok(reply) if reply.link_task.is_some() => {
+                        if let Some(del) = &delivery {
+                            let _ = state.store.mark_chat_delivery_resolved(&del.id, now);
+                        }
+                        CallbackOutcome {
+                            toast: "Created.".into(),
+                            edit_text: Some(append_footer(original_text, "✓ Task created")),
+                            follow_up: Some(reply.text),
+                            follow_up_link_task: reply.link_task,
+                        }
+                    }
+                    Ok(reply) => {
+                        if let Some(del) = &delivery {
+                            let _ = state.store.mark_chat_delivery_resolved(&del.id, now);
+                        }
+                        CallbackOutcome {
+                            toast: clip(&reply.text, 160),
+                            edit_text: Some(append_footer(original_text, "✗ Not created")),
+                            follow_up: Some(reply.text),
+                            follow_up_link_task: None,
+                        }
+                    }
                     Err(e) => CallbackOutcome {
                         toast: clip(&e, 160),
                         edit_text: None,
                         follow_up: None,
+                        follow_up_link_task: None,
                     },
                 }
             }
         }
-        "voice_cancel" => CallbackOutcome {
-            toast: "Cancelled.".into(),
-            edit_text: Some(append_footer(original_text, "✓ Cancelled")),
-            follow_up: None,
-        },
+        "voice_cancel" => {
+            if let Some(del) = &delivery {
+                let _ = state.store.mark_chat_delivery_resolved(&del.id, now);
+            }
+            CallbackOutcome {
+                toast: "Cancelled.".into(),
+                edit_text: Some(append_footer(original_text, "✓ Cancelled")),
+                follow_up: None,
+                follow_up_link_task: None,
+            }
+        }
         _ => CallbackOutcome {
             toast: "Unknown action.".into(),
             edit_text: None,
             follow_up: None,
+            follow_up_link_task: None,
         },
     };
     Ok(Some(outcome))
@@ -726,14 +775,13 @@ fn answer_inbox_and_publish(
     Ok(answered)
 }
 
-fn handle_reply_to_delivery(
+pub(crate) fn handle_reply_to_delivery(
     state: &AppState,
     bridge: &StoredChatBridge,
     delivery: &zerohead_store::StoredChatDelivery,
     text: &str,
     reply_msg_id: &str,
 ) -> Result<OutboundReply, String> {
-    let now = now_ms();
     // 1. Open question or decision inbox item.
     if let Some(item_id) = &delivery.inbox_item_id
         && matches!(delivery.kind.as_str(), "question" | "decision")
@@ -765,6 +813,7 @@ fn handle_reply_to_delivery(
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
+                    record_delivery_for: None,
                 });
             }
             Err(_) => {
@@ -788,9 +837,19 @@ fn handle_reply_to_delivery(
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
+                    record_delivery_for: None,
                 });
             }
-            let target_name = approval_target_agent_name(&ap).unwrap_or_default();
+            let Some(target_name) = approval_target_agent_name(&ap) else {
+                return Ok(OutboundReply {
+                    text: "This agent deletion cannot be confirmed by reply — open zerohead on your computer or web app."
+                        .into(),
+                    buttons: vec![],
+                    reply_to_message_id: Some(reply_msg_id.to_owned()),
+                    link_task: None,
+                    record_delivery_for: None,
+                });
+            };
             let expected = format!("DELETE {target_name}");
             if text.eq_ignore_ascii_case(&expected) {
                 state
@@ -802,12 +861,14 @@ fn handle_reply_to_delivery(
                         None,
                     )
                     .map_err(|e| e.to_string())?;
-                let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
+                // Leave `resolved_at` to `handle_approval_decided` so it edits the original
+                // message in place with `✓ Approved`.
                 return Ok(OutboundReply {
                     text: format!("Approved deletion of {target_name}."),
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
+                    record_delivery_for: None,
                 });
             }
             return Ok(OutboundReply {
@@ -815,6 +876,7 @@ fn handle_reply_to_delivery(
                 buttons: vec![],
                 reply_to_message_id: Some(reply_msg_id.to_owned()),
                 link_task: None,
+                record_delivery_for: None,
             });
         } else if bridge.config.confirm_approvals {
             let code = short_confirm_code(ap.id.as_str());
@@ -828,12 +890,12 @@ fn handle_reply_to_delivery(
                         None,
                     )
                     .map_err(|e| e.to_string())?;
-                let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
                 return Ok(OutboundReply {
                     text: "Approved.".into(),
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
+                    record_delivery_for: None,
                 });
             } else if text.eq_ignore_ascii_case(&format!("REJECT {code}")) {
                 state
@@ -845,12 +907,12 @@ fn handle_reply_to_delivery(
                         None,
                     )
                     .map_err(|e| e.to_string())?;
-                let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
                 return Ok(OutboundReply {
                     text: "Rejected.".into(),
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
+                    record_delivery_for: None,
                 });
             }
         }
@@ -874,6 +936,7 @@ fn handle_reply_to_delivery(
             buttons: vec![],
             reply_to_message_id: Some(reply_msg_id.to_owned()),
             link_task: None,
+            record_delivery_for: None,
         });
     }
 
@@ -883,6 +946,7 @@ fn handle_reply_to_delivery(
         buttons: vec![],
         reply_to_message_id: Some(reply_msg_id.to_owned()),
         link_task: None,
+        record_delivery_for: None,
     })
 }
 
@@ -1007,10 +1071,18 @@ fn handle_slash_command(
                     .map_err(|e| e.to_string())?;
                 let agents = db.list_agents().map_err(|e| e.to_string())?;
                 let lower = arg.to_ascii_lowercase();
-                let matches: Vec<_> = agents
-                    .into_iter()
-                    .filter(|a| a.name.to_ascii_lowercase().starts_with(&lower))
+                let exact: Vec<_> = agents
+                    .iter()
+                    .filter(|a| a.name.to_ascii_lowercase() == lower)
                     .collect();
+                let matches: Vec<_> = if !exact.is_empty() {
+                    exact
+                } else {
+                    agents
+                        .iter()
+                        .filter(|a| a.name.to_ascii_lowercase().starts_with(&lower))
+                        .collect()
+                };
                 match matches.as_slice() {
                     [] => format!("No agent matching `{arg}` in {}.", company.name),
                     [only] => {
@@ -1040,6 +1112,7 @@ fn handle_slash_command(
         buttons: vec![],
         reply_to_message_id: Some(reply_msg_id.to_owned()),
         link_task: None,
+        record_delivery_for: None,
     })
 }
 
@@ -1048,6 +1121,13 @@ fn build_status_summary(state: &AppState) -> Result<String, String> {
     if companies.is_empty() {
         return Ok("No companies yet.".into());
     }
+    let connected_harnesses: std::collections::HashSet<AdapterKind> = state
+        .store
+        .list_harness_connections()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.harness)
+        .collect();
     let now = now_ms();
     let mut sections = Vec::new();
     for company in &companies {
@@ -1066,6 +1146,31 @@ fn build_status_summary(state: &AppState) -> Result<String, String> {
         let inbox = db.list_inbox_items(false, now).ok();
         let needs = inbox.as_ref().map(|i| i.needs_count).unwrap_or(0);
         let unread = inbox.as_ref().map(|i| i.unread_count).unwrap_or(0);
+        let agents = db.list_agents().unwrap_or_default();
+        let budget_held = agents
+            .iter()
+            .filter(|a| {
+                a.holds
+                    .iter()
+                    .any(|h| matches!(h, AgentHold::BudgetReached { .. }))
+            })
+            .count();
+        let disconnected_tools = agents
+            .iter()
+            .filter(|a| {
+                a.status == AgentStatus::Active
+                    && matches!(
+                        a.adapter,
+                        AdapterKind::ClaudeCode
+                            | AdapterKind::Codex
+                            | AdapterKind::Opencode
+                            | AdapterKind::Cursor
+                            | AdapterKind::Pi
+                            | AdapterKind::Antigravity
+                    )
+                    && !connected_harnesses.contains(&a.adapter)
+            })
+            .count();
         let mut line = format!(
             "{}: {} running · {} needs you · {} unread",
             company.name,
@@ -1075,6 +1180,12 @@ fn build_status_summary(state: &AppState) -> Result<String, String> {
         );
         if db.spend_fault().ok().flatten().is_some() {
             line.push_str(" · spend fault active");
+        }
+        if budget_held > 0 {
+            line.push_str(&format!(" · {budget_held} budget-held"));
+        }
+        if disconnected_tools > 0 {
+            line.push_str(&format!(" · {disconnected_tools} tool disconnected"));
         }
         sections.push(line);
     }
@@ -1149,17 +1260,33 @@ fn handle_quick_task(
                 buttons: vec![],
                 reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
                 link_task: None,
+                record_delivery_for: None,
             });
         }
         let lower = mention.to_ascii_lowercase();
-        let matched_agents: Vec<_> = agents
+        let exact_agents: Vec<_> = agents
             .iter()
-            .filter(|a| a.name.to_ascii_lowercase().starts_with(&lower))
+            .filter(|a| a.name.to_ascii_lowercase() == lower)
             .collect();
-        let matched_teams: Vec<_> = teams
+        let exact_teams: Vec<_> = teams
             .iter()
-            .filter(|t| t.name.to_ascii_lowercase().starts_with(&lower))
+            .filter(|t| t.name.to_ascii_lowercase() == lower)
             .collect();
+        let (matched_agents, matched_teams) = if !exact_agents.is_empty() || !exact_teams.is_empty()
+        {
+            (exact_agents, exact_teams)
+        } else {
+            (
+                agents
+                    .iter()
+                    .filter(|a| a.name.to_ascii_lowercase().starts_with(&lower))
+                    .collect(),
+                teams
+                    .iter()
+                    .filter(|t| t.name.to_ascii_lowercase().starts_with(&lower))
+                    .collect(),
+            )
+        };
         if matched_agents.len() == 1 && matched_teams.is_empty() {
             (Some(matched_agents[0].clone()), None, remainder)
         } else if matched_teams.len() == 1 && matched_agents.is_empty() {
@@ -1173,6 +1300,7 @@ fn handle_quick_task(
                 buttons: vec![],
                 reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
                 link_task: None,
+                record_delivery_for: None,
             });
         } else {
             let mut choices: Vec<String> = matched_agents.iter().map(|a| a.name.clone()).collect();
@@ -1182,6 +1310,7 @@ fn handle_quick_task(
                 buttons: vec![],
                 reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
                 link_task: None,
+                record_delivery_for: None,
             });
         }
     } else {
@@ -1209,6 +1338,7 @@ fn handle_quick_task(
                 buttons: vec![],
                 reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
                 link_task: None,
+                record_delivery_for: None,
             });
         };
         (Some(agent), None, text)
@@ -1228,6 +1358,7 @@ fn handle_quick_task(
             buttons: vec![],
             reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
             link_task: None,
+            record_delivery_for: None,
         });
     }
 
@@ -1271,6 +1402,7 @@ fn handle_quick_task(
         buttons: vec![],
         reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
         link_task: Some((company.id, task.id)),
+        record_delivery_for: None,
     })
 }
 
@@ -1288,6 +1420,7 @@ pub(crate) fn build_voice_confirm_reply(
     let expires_at = now_ms().saturating_add(CHAT_CALLBACK_RETENTION_MS);
     let confirm_tok = generate_callback_token();
     let cancel_tok = generate_callback_token();
+    let group_id = format!("voice:{confirm_tok}");
     state
         .store
         .create_chat_callback(NewChatCallback {
@@ -1295,7 +1428,7 @@ pub(crate) fn build_voice_confirm_reply(
             platform: bridge.platform,
             company_id: company.id.clone(),
             action_kind: "voice_confirm".into(),
-            target_id: "voice".into(),
+            target_id: group_id.clone(),
             payload_json: json!({ "transcript": transcript }).to_string(),
             expires_at,
         })
@@ -1305,9 +1438,9 @@ pub(crate) fn build_voice_confirm_reply(
         .create_chat_callback(NewChatCallback {
             token: cancel_tok.clone(),
             platform: bridge.platform,
-            company_id: company.id,
+            company_id: company.id.clone(),
             action_kind: "voice_cancel".into(),
-            target_id: "voice".into(),
+            target_id: group_id,
             payload_json: "{}".into(),
             expires_at,
         })
@@ -1327,6 +1460,7 @@ pub(crate) fn build_voice_confirm_reply(
         ],
         reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
         link_task: None,
+        record_delivery_for: Some((company.id, "voice_confirm".into())),
     })
 }
 

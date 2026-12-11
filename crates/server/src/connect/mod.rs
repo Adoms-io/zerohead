@@ -295,6 +295,25 @@ impl Connect {
             .map_err(|error| error.to_string())
     }
 
+    /// Asks the service for a separate WhatsApp Cloud API hook address (`connect/PROTOCOL.md`
+    /// §12.6) without overwriting Composio's trigger hook.
+    pub(crate) async fn create_whatsapp_hook(&self, verify_token: &str) -> Result<String, String> {
+        let active = self.lock().active.clone().ok_or("not linked")?;
+        let hook =
+            zerohead_link::create_whatsapp_hook(&active.cfg, &active.computer, verify_token)
+                .await
+                .map_err(|error| error.to_string())?;
+        Ok(hook.url().to_owned())
+    }
+
+    /// Removes this computer's WhatsApp hook address without disturbing Composio's hook.
+    pub(crate) async fn delete_whatsapp_hook(&self) -> Result<bool, String> {
+        let active = self.lock().active.clone().ok_or("not linked")?;
+        zerohead_link::delete_whatsapp_hook(&active.cfg, &active.computer)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     fn set_relay(&self, relay: RelayState, detail: Option<String>, retry_at: Option<i64>) -> bool {
         let mut inner = self.lock();
         let changed = inner.relay != relay || inner.detail != detail || inner.retry_at != retry_at;
@@ -629,6 +648,7 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
         while let Some(delivery) = hooks.recv().await {
             if crate::chat::maybe_handle_whatsapp_hook(
                 &hook_state,
+                delivery.received_at_ms,
                 &delivery.body,
                 delivery.webhook_signature.as_deref(),
             )

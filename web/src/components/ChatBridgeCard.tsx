@@ -69,7 +69,8 @@ export function ChatBridgeCard() {
   const testBridge = useTestChatBridge();
 
   const [tab, setTab] = useState<ChatPlatform>("telegram");
-  const [botToken, setBotToken] = useState("");
+  const [telegramBotToken, setTelegramBotToken] = useState("");
+  const [slackBotToken, setSlackBotToken] = useState("");
   const [appToken, setAppToken] = useState("");
   const [accessToken, setAccessToken] = useState("");
   const [phoneNumberId, setPhoneNumberId] = useState("");
@@ -82,7 +83,8 @@ export function ChatBridgeCard() {
   const shown = hasChatBridge(connection.server);
   const channel = statusQuery.data?.channels.find((c) => c.platform === tab);
   const config: ChatBridgeConfig = channel?.config ?? DEFAULT_CONFIG;
-  const selectedCompanyId = config.default_company_id ?? activeCompanyId ?? null;
+  const companies = companiesQuery.data ?? [];
+  const selectedCompanyId = config.default_company_id ?? companies[0]?.id ?? activeCompanyId ?? null;
   const agentsQuery = useAgents(selectedCompanyId);
 
   if (!shown) return null;
@@ -97,7 +99,6 @@ export function ChatBridgeCard() {
     setOptions.isPending ||
     testBridge.isPending;
 
-  const companies = companiesQuery.data ?? [];
   const agents = (agentsQuery.data ?? []).filter((a) => !a.archived_at);
 
   async function handleSaveCredentials(event: React.FormEvent) {
@@ -106,13 +107,13 @@ export function ChatBridgeCard() {
     setNotice(null);
     try {
       if (tab === "telegram") {
-        const trimmed = botToken.trim();
+        const trimmed = telegramBotToken.trim();
         if (!trimmed) return;
         await configure.mutateAsync({ platform: "telegram", bot_token: trimmed });
-        setBotToken("");
+        setTelegramBotToken("");
       } else if (tab === "slack") {
         const app = appToken.trim();
-        const bot = botToken.trim();
+        const bot = slackBotToken.trim();
         if (!app || !bot) return;
         await configure.mutateAsync({
           platform: "slack",
@@ -120,7 +121,7 @@ export function ChatBridgeCard() {
           bot_token: bot,
         });
         setAppToken("");
-        setBotToken("");
+        setSlackBotToken("");
       } else {
         await configure.mutateAsync({
           platform: "whatsapp",
@@ -272,6 +273,7 @@ export function ChatBridgeCard() {
       {!mayChange ? (
         <p className="text-xs text-[var(--text-muted)]" data-testid="chat-bridge-remote-readonly">
           Chat bridge credentials, pairing, and options can only be changed on the computer itself.
+          You can still pause, unpair, or disconnect a channel from here.
         </p>
       ) : null}
 
@@ -289,8 +291,8 @@ export function ChatBridgeCard() {
                 type="password"
                 autoComplete="off"
                 placeholder="123456:ABC-DEF…"
-                value={botToken}
-                onChange={(e) => setBotToken(e.target.value)}
+                value={telegramBotToken}
+                onChange={(e) => setTelegramBotToken(e.target.value)}
                 disabled={busy}
               />
             </Field>
@@ -317,8 +319,8 @@ export function ChatBridgeCard() {
                   type="password"
                   autoComplete="off"
                   placeholder="xoxb-…"
-                  value={botToken}
-                  onChange={(e) => setBotToken(e.target.value)}
+                  value={slackBotToken}
+                  onChange={(e) => setSlackBotToken(e.target.value)}
                   disabled={busy}
                 />
               </Field>
@@ -519,16 +521,33 @@ export function ChatBridgeCard() {
                 Send test message
               </Button>
             ) : null}
-            {channel.paired && mayChange ? (
+            {config.enabled ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => void updateConfig({ enabled: false })}
+              >
+                Pause
+              </Button>
+            ) : mayChange ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => void updateConfig({ enabled: true })}
+              >
+                Resume
+              </Button>
+            ) : null}
+            {channel.paired ? (
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleUnpair()}>
                 Unpair
               </Button>
             ) : null}
-            {mayChange ? (
-              <Button size="sm" variant="danger" disabled={busy} onClick={() => void handleRemove()}>
-                Disconnect
-              </Button>
-            ) : null}
+            <Button size="sm" variant="danger" disabled={busy} onClick={() => void handleRemove()}>
+              Disconnect
+            </Button>
           </div>
         </div>
       ) : null}

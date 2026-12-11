@@ -9,6 +9,31 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) const DEFAULT_TELEGRAM_BASE_URL: &str = "https://api.telegram.org";
+pub(crate) const MAX_TELEGRAM_TEXT_CHARS: usize = 4096;
+
+/// Validates a Telegram bot token before putting it in a request URI.
+pub(crate) fn validate_bot_token(token: &str) -> Result<(), String> {
+    if token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return Err("Telegram bot token contains invalid characters.".into());
+    }
+    Ok(())
+}
+
+fn clip_telegram_text(text: &str) -> String {
+    if text.chars().count() <= MAX_TELEGRAM_TEXT_CHARS {
+        text.to_owned()
+    } else {
+        let head: String = text
+            .chars()
+            .take(MAX_TELEGRAM_TEXT_CHARS.saturating_sub(1))
+            .collect();
+        format!("{head}…")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct InlineButton {
@@ -108,6 +133,14 @@ impl TelegramClient {
         format!("{}/bot{}/{}", self.base_url, self.token, method)
     }
 
+    fn redact(&self, msg: String) -> String {
+        if self.token.is_empty() {
+            msg
+        } else {
+            msg.replace(&self.token, "[REDACTED]")
+        }
+    }
+
     fn agent(timeout_s: u64) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(timeout_s)))
@@ -122,26 +155,29 @@ impl TelegramClient {
         body: &Value,
         timeout_s: u64,
     ) -> Result<T, String> {
+        validate_bot_token(&self.token)?;
         let mut resp = Self::agent(timeout_s)
             .post(&self.endpoint(method))
             .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(body).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Telegram {method} request failed: {e}"))?;
+            .send(serde_json::to_vec(body).map_err(|e| self.redact(e.to_string()))?)
+            .map_err(|e| self.redact(format!("Telegram {method} request failed: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp
             .body_mut()
             .read_to_string()
-            .map_err(|e| format!("Telegram {method} unreadable body: {e}"))?;
-        let env: TgEnvelope<T> = serde_json::from_str(&text)
-            .map_err(|e| format!("Telegram {method} invalid JSON (HTTP {status}): {e}"))?;
+            .map_err(|e| self.redact(format!("Telegram {method} unreadable body: {e}")))?;
+        let env: TgEnvelope<T> = serde_json::from_str(&text).map_err(|e| {
+            self.redact(format!("Telegram {method} invalid JSON (HTTP {status}): {e}"))
+        })?;
         if env.ok
             && let Some(result) = env.result
         {
             return Ok(result);
         }
-        Err(env
-            .description
-            .unwrap_or_else(|| format!("Telegram {method} failed (HTTP {status})")))
+        Err(self.redact(
+            env.description
+                .unwrap_or_else(|| format!("Telegram {method} failed (HTTP {status})")),
+        ))
     }
 
     /// `GET /getMe` — verifies the bot token and returns `@username` (or first name).
@@ -190,6 +226,7 @@ impl TelegramClient {
         buttons: &[InlineButton],
         reply_to_message_id: Option<&str>,
     ) -> Result<String, String> {
+        let text = clip_telegram_text(text);
         let mut payload = json!({
             "chat_id": chat_id,
             "text": text,
@@ -231,6 +268,7 @@ impl TelegramClient {
         let msg_id = message_id
             .parse::<i64>()
             .map_err(|_| format!("invalid Telegram message_id `{message_id}`"))?;
+        let text = clip_telegram_text(text);
         let payload = json!({
             "chat_id": chat_id,
             "message_id": msg_id,
@@ -273,7 +311,7 @@ impl TelegramClient {
         let mut resp = Self::agent(30)
             .get(&url)
             .call()
-            .map_err(|e| format!("Telegram file download failed: {e}"))?;
+            .map_err(|e| self.redact(format!("Telegram file download failed: {e}")))?;
         if !(200..300).contains(&resp.status().as_u16()) {
             return Err(format!(
                 "Telegram file download returned HTTP {}",
@@ -285,10 +323,47 @@ impl TelegramClient {
             .with_config()
             .limit(max_bytes as u64 + 1)
             .read_to_vec()
-            .map_err(|e| format!("Telegram file read failed: {e}"))?;
+            .map_err(|e| self.redact(format!("Telegram file read failed: {e}")))?;
         if bytes.len() > max_bytes {
             return Err("voice note exceeds 10 MiB limit".into());
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_bot_token_characters() {
+        assert!(validate_bot_token("123456:ABC-DEF_xyz").is_ok());
+        assert!(validate_bot_token("").is_err());
+        assert!(validate_bot_token("123:abc def").is_err());
+        assert!(validate_bot_token("123:abc/def").is_err());
+        assert!(validate_bot_token("123:abc?x=1").is_err());
+        assert!(validate_bot_token("123:abc#frag").is_err());
+        assert!(validate_bot_token("123:abc@host").is_err());
+        assert!(validate_bot_token("123:abc\ndef").is_err());
+    }
+
+    #[test]
+    fn redacts_bot_token_from_http_errors() {
+        let secret = "987654321:SUPER_SECRET_BOT_TOKEN_XYZ";
+        // Invalid URI scheme triggers a ureq error that may include the full URL.
+        let client = TelegramClient::new(Some("not-a-valid-url://[::1"), secret.to_owned());
+        let err = client.get_me().unwrap_err();
+        assert!(
+            !err.contains(secret),
+            "Telegram error leaked bot token: {err}"
+        );
+    }
+
+    #[test]
+    fn clips_telegram_text_to_4096_chars() {
+        let long = "a".repeat(5000);
+        let clipped = clip_telegram_text(&long);
+        assert_eq!(clipped.chars().count(), MAX_TELEGRAM_TEXT_CHARS);
+        assert!(clipped.ends_with('…'));
     }
 }
