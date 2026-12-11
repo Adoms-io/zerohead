@@ -8,12 +8,13 @@ use serde_json::{Value, json};
 use zerohead_runner::{AdapterKind, McpEndpoint, RunEvent, RunSpec, adapter};
 
 const CHILD: &str = "ZEROHEAD_NO_PROXY_TEST_CHILD";
-const ADAPTERS: [AdapterKind; 6] = [
+const ADAPTERS: [AdapterKind; 7] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Opencode,
     AdapterKind::Cursor,
     AdapterKind::Pi,
+    AdapterKind::Antigravity,
     AdapterKind::Process,
 ];
 

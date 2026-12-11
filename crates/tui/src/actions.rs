@@ -20,7 +20,7 @@ use zerohead_core::{
 };
 
 /// Minimum server `api_level` supporting Company templates & portable export/import (`plan/36`).
-pub const TEMPLATES_API_LEVEL: u32 = 37;
+pub const TEMPLATES_API_LEVEL: u32 = 38;
 
 pub const MAX_APPROVAL_REASON_CHARS: usize = 2_000;
 const E7_PER_DOLLAR: u128 = 10_000_000;

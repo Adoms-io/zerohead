@@ -28,7 +28,7 @@ async fn harness_models_returns_curated_fallbacks_when_unconnected() {
 
     let res = client.ok("harness.models", json!({})).await;
     let catalogs = res["catalogs"].as_array().unwrap();
-    assert_eq!(catalogs.len(), 5);
+    assert_eq!(catalogs.len(), 6);
     for cat in catalogs {
         assert_eq!(cat["source"], "fallback");
         assert!(!cat["models"].as_array().unwrap().is_empty());

@@ -2567,6 +2567,15 @@ fn build_compatible_adapter_config(
         AdapterKind::Cursor => {
             insert_opt_str(&mut map, "effort", runtime.effort.as_deref());
         }
+        AdapterKind::Antigravity => {
+            insert_opt_str(&mut map, "effort", runtime.effort.as_deref());
+            insert_opt_str(
+                &mut map,
+                "permission_mode",
+                runtime.permission_mode.as_deref(),
+            );
+            insert_opt_str(&mut map, "sandbox", runtime.sandbox.as_deref());
+        }
         AdapterKind::Http | AdapterKind::Process => {}
     }
 

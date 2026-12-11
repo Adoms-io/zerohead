@@ -251,11 +251,24 @@ fn zerohead_kind(name: &str) -> Option<Kind> {
 
 fn builtin_kind(name: &str) -> Option<Kind> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "read" | "notebookread" => Kind::ReadFile,
-        "edit" | "multiedit" | "write" | "notebookedit" | "file_change" | "delete" | "patch"
-        | "apply_patch" => Kind::ChangeFile,
-        "bash" | "command_execution" | "shell" => Kind::Command,
-        "grep" | "glob" | "ls" | "find" | "list" => Kind::SearchCode,
+        "read" | "notebookread" | "view_file" | "read_file" => Kind::ReadFile,
+        "edit"
+        | "multiedit"
+        | "write"
+        | "notebookedit"
+        | "file_change"
+        | "delete"
+        | "patch"
+        | "apply_patch"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "write_file"
+        | "edit_file" => Kind::ChangeFile,
+        "bash" | "command_execution" | "shell" | "run_command" => Kind::Command,
+        "grep" | "glob" | "ls" | "find" | "list" | "grep_search" | "find_by_name" | "list_dir" => {
+            Kind::SearchCode
+        }
         "webfetch" => Kind::WebFetch,
         "websearch" | "web_search" => Kind::WebSearch,
         "task" => Kind::Subagent,
@@ -1200,7 +1213,7 @@ fn looks_like_json(text: &str) -> bool {
 
 fn merge_joiner(adapter: Option<AdapterKind>) -> Option<&'static str> {
     match adapter {
-        Some(AdapterKind::Pi) => Some(""),
+        Some(AdapterKind::Pi | AdapterKind::Antigravity) => Some(""),
         Some(AdapterKind::Process) => Some("\n"),
         _ => None,
     }

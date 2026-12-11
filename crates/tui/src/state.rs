@@ -695,6 +695,7 @@ pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
             | AdapterKind::Cursor
             | AdapterKind::Opencode
             | AdapterKind::Pi
+            | AdapterKind::Antigravity
     )
 }
 

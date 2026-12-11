@@ -104,7 +104,9 @@ impl Harnesses {
 
     fn spec(kind: AdapterKind) -> Outcome<&'static harness::Spec> {
         harness::spec(kind).ok_or_else(|| {
-            RpcError::invalid("only Claude Code, Codex, Cursor, OpenCode and Pi are agent tools")
+            RpcError::invalid(
+                "only Claude Code, Codex, Cursor, OpenCode, Pi and Antigravity are agent tools",
+            )
         })
     }
 

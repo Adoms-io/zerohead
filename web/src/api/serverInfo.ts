@@ -401,10 +401,20 @@ export function hasSkills(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer supports the Antigravity (`agy`) agent harness
+ * (`AdapterKind::Antigravity`; `plan/38`). Below it the app does not offer Antigravity.
+ */
+export const ANTIGRAVITY_API_LEVEL = 37;
+
+export function hasAntigravity(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ANTIGRAVITY_API_LEVEL;
+}
+
+/**
  * From this level the computer supports company starter templates and portable bundle export/import
  * (`templates.list`, `companies.export`, `companies.import_preview`, `companies.import`; `plan/36`).
  */
-export const TEMPLATES_API_LEVEL = 37;
+export const TEMPLATES_API_LEVEL = 38;
 
 export function hasTemplates(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TEMPLATES_API_LEVEL;

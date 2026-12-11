@@ -125,8 +125,8 @@ enum Command {
         #[command(subcommand)]
         action: agent::AgentAction,
     },
-    /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode
-    /// and Pi). Only a connected tool runs agents.
+    /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode,
+    /// Pi, Antigravity). Only a connected tool runs agents.
     Harness {
         #[command(subcommand)]
         action: HarnessAction,

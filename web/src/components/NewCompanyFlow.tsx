@@ -39,6 +39,7 @@ const HARNESS_ADAPTERS: ReadonlySet<AdapterKind> = new Set([
   "cursor",
   "opencode",
   "pi",
+  "antigravity",
 ]);
 
 export interface NewCompanyFlowProps {

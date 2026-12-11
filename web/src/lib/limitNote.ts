@@ -24,6 +24,8 @@ export function limitNote(
       return `Counts toward your budgets when Pi reports a price.${options.openrouter ? unpriced : ""}`;
     case "opencode":
       return `Counts toward your budgets when OpenCode reports a price.${options.openrouter ? unpriced : ""}`;
+    case "antigravity":
+      return "Antigravity runs on your Google account quota and reports no price, so its usage never counts toward a dollar budget. A run that reports no usage is charged an estimate.";
     case "http":
     case "process":
       return null;

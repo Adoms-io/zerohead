@@ -1,0 +1,7 @@
+{"event":"init","conversation_id":"agy-conv-2"}
+{"event":"tool_call","id":"tc-1","name":"view_file","input":{"AbsolutePath":"src/lib.rs"}}
+{"event":"tool_result","tool_use_id":"tc-1","ok":true,"output":"pub fn hello() {}"}
+{"event":"tool_call","id":"tc-2","name":"run_command","input":{"CommandLine":"cargo test"}}
+{"event":"tool_result","tool_use_id":"tc-2","ok":true,"output":"test result: ok. 3 passed"}
+{"event":"text","text":"All tests pass."}
+{"event":"result","result":{"conversation_id":"agy-conv-2","status":"SUCCESS","response":"All tests pass.","duration_seconds":3.4,"num_turns":2,"usage":{"input_tokens":540,"output_tokens":88,"thinking_tokens":0,"cache_read_tokens":200,"total_tokens":628}}}
