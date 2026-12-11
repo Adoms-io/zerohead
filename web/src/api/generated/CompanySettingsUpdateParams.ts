@@ -4,6 +4,6 @@ import type { FallbackTarget } from "./FallbackTarget";
 
 export type CompanySettingsUpdateParams = { company_id: CompanyId, agents_edit_own_instructions?: boolean, agents_hire_without_approval?: boolean, agents_use_all_connectors?: boolean, outside_calls_need_approval?: boolean, agents_delete_without_approval?: boolean, 
 /**
- * Company-wide default ordered fallback chain (`plan/32`, API level 33).
+ * Company-wide default ordered fallback chain (`plan/32`, API level 34).
  */
-default_fallback_chain?: Array<FallbackTarget>, };
+default_fallback_chain?: Array<FallbackTarget>, company_skills_need_approval?: boolean, };

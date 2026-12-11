@@ -118,6 +118,7 @@ fn inbox_item_from_row(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
         routine_id: get_opt_id(row, "routine_id")?,
         approval_id: get_opt_id(row, "approval_id")?,
         connector_id: get_opt_id(row, "connector_id")?,
+        proposal_id: row.get("proposal_id")?,
         read_at: row.get("read_at")?,
         done_at: row.get("done_at")?,
         created_at: row.get("created_at")?,
@@ -295,6 +296,47 @@ pub(super) fn upsert_system_item(
             id
         }
     };
+    get_item(tx, &id)
+}
+
+/// Inserts a skill-proposal Inbox item (`plan/33` §4.3).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upsert_skill_proposal_item(
+    tx: &Transaction<'_>,
+    cause_key: &str,
+    proposal_id: &str,
+    kind: InboxItemKind,
+    source: zerohead_core::InboxItemSource,
+    title: &str,
+    body: &str,
+    agent_id: &AgentId,
+    task_id: Option<&TaskId>,
+    run_id: Option<&RunId>,
+    now: i64,
+) -> Result<InboxItem> {
+    let title = clip_chars(title.trim(), INBOX_TITLE_CHARS);
+    let body = clip_chars(body.trim(), INBOX_BODY_CHARS);
+    let id = InboxItemId::new();
+    tx.execute(
+        "INSERT INTO inbox_items (
+             id, cause_key, kind, source, title, body, options_json,
+             agent_id, task_id, run_id, proposal_id,
+             read_at, done_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11)",
+        params![
+            id.as_str(),
+            cause_key,
+            enum_str(&kind),
+            enum_str(&source),
+            title,
+            body,
+            agent_id.as_str(),
+            task_id.map(TaskId::as_str),
+            run_id.map(RunId::as_str),
+            proposal_id,
+            now,
+        ],
+    )?;
     get_item(tx, &id)
 }
 
@@ -1084,7 +1126,7 @@ impl CompanyDb {
         )?;
         let needs_count: u32 = conn.query_row(
             "SELECT COUNT(*) FROM inbox_items
-             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task')",
+             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')",
             [],
             |row| row.get(0),
         )?;
@@ -1166,14 +1208,14 @@ impl CompanyDb {
         } else if let Some(tid) = task_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([tid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         } else if let Some(rid) = run_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([rid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -1246,14 +1288,14 @@ impl CompanyDb {
              SET read_at = COALESCE(read_at, ?1),
                  done_at = COALESCE(done_at, ?1),
                  updated_at = ?1
-             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task')
+             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND (read_at IS NULL OR done_at IS NULL)",
             [now],
         )?;
         let needs = tx.execute(
             "UPDATE inbox_items
              SET read_at = ?1, updated_at = ?1
-             WHERE kind IN ('question', 'decision', 'approval', 'team_task')
+             WHERE kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND read_at IS NULL AND done_at IS NULL",
             [now],
         )?;
@@ -1673,5 +1715,69 @@ impl CompanyDb {
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use crate::company::NewAgent;
+    use zerohead_core::{AdapterKind, AgentTrust};
+
+    #[test]
+    fn skill_proposal_counts_as_needs_you_and_survives_mark_all_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Engineer".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+
+        let item = db
+            .open_skill_proposal_inbox_item(
+                "prop_1",
+                &agent.id,
+                None,
+                None,
+                "Skill update: Deploy",
+                "Proposed changes to skills/deploy.md",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.kind, InboxItemKind::SkillProposal);
+        assert!(item.done_at.is_none());
+
+        let before = db.list_inbox_items(false, 50).unwrap();
+        assert_eq!(before.needs_count, 1);
+        assert_eq!(before.unread_count, 1);
+
+        let (marked, _) = db.mark_all_inbox_read(2_000).unwrap();
+        assert_eq!(marked, 1);
+
+        let after = db.list_inbox_items(false, 50).unwrap();
+        assert_eq!(
+            after.needs_count, 1,
+            "skill_proposal must stay open after mark_all_inbox_read"
+        );
+        assert_eq!(after.unread_count, 0);
+        let refreshed = db.get_inbox_item(&item.id).unwrap();
+        assert!(refreshed.read_at.is_some());
+        assert!(
+            refreshed.done_at.is_none(),
+            "mark_all_inbox_read must never close pending skill_proposal items"
+        );
     }
 }

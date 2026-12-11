@@ -268,6 +268,42 @@ pub(crate) fn dispatch(
             }
             call(raw, |p| fallback_clear_cooldown(state, p))
         }
+        "skills.list" => call(raw, |p| crate::skills::skills_list(state, p)),
+        "skills.get" => call(raw, |p| crate::skills::skills_get(state, p)),
+        "skills.save" => call(raw, |p| crate::skills::skills_save(state, p)),
+        "skills.feedback" => call(raw, |p| crate::skills::skills_feedback(state, p)),
+        "skills.run_context" => call(raw, |p| crate::skills::skills_run_context(state, p)),
+        "skills.scan" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::skills::skills_scan(state, p))
+        }
+        "skills.import" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::skills::skills_import(state, p))
+        }
+        "skills.sources.list" => call(raw, |p| crate::skills::skills_sources_list(state, p)),
+        "skills.sources.add" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::skills::skills_sources_add(state, p))
+        }
+        "skills.sources.remove" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::skills::skills_sources_remove(state, p))
+        }
+        "skills.sources.sync" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::skills::skills_sources_sync(state, p))
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -380,6 +416,7 @@ fn companies_update_settings(
         p.outside_calls_need_approval,
         p.agents_delete_without_approval,
         validated_chain.as_deref(),
+        p.company_skills_need_approval,
     )?;
     state.engine.publish(
         &p.company_id,
@@ -1224,12 +1261,12 @@ fn memory_scope(
 
 /// Whether a `memory.*` call only reads or also changes the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
 
-fn open_memory(
+pub(crate) fn open_memory(
     state: &AppState,
     company_id: &CompanyId,
     agent_id: Option<&AgentId>,
@@ -1255,20 +1292,22 @@ fn open_memory(
 
 /// The activity details of an owner's memory change, naming the agent when it is in its own
 /// memory.
-fn memory_details(change_id: &str, scope: &MemoryScope) -> Value {
+pub(crate) fn memory_details(change_id: &str, scope: &MemoryScope) -> Value {
     match scope.agent_id() {
         Some(agent_id) => json!({"change_id": change_id, "agent_id": agent_id}),
         None => json!({"change_id": change_id}),
     }
 }
 
-fn memory_err(repo: &zerohead_memory::MemoryRepo) -> impl FnOnce(MemoryError) -> Failure + '_ {
+pub(crate) fn memory_err(
+    repo: &zerohead_memory::MemoryRepo,
+) -> impl FnOnce(MemoryError) -> Failure + '_ {
     move |error| Failure(map_memory_error(error, Some(repo.repo_path())))
 }
 
 /// Records an owner action in the activity log. The memory change has already happened by now,
 /// so a log failure is logged on the server and never turned into a failed answer.
-fn log_memory_activity(
+pub(crate) fn log_memory_activity(
     db: &zerohead_store::CompanyDb,
     actor: &Actor,
     action: &str,
@@ -1281,7 +1320,7 @@ fn log_memory_activity(
     }
 }
 
-fn memory_message(requested: Option<&str>, fallback: String) -> String {
+pub(crate) fn memory_message(requested: Option<&str>, fallback: String) -> String {
     match requested {
         Some(message) if !message.trim().is_empty() => message.trim().to_owned(),
         _ => fallback,
@@ -1306,6 +1345,9 @@ fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResul
 }
 
 fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteResult> {
+    if zerohead_memory::is_skill_path(&p.path) {
+        zerohead_memory::validate_skill_document(&p.content).map_err(RpcError::invalid)?;
+    }
     let db = state.store.company(&p.company_id)?;
     let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
@@ -1465,6 +1507,14 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
             .engine
             .publish(&p.company_id, scope.changed(change.clone()));
     }
+    if let Ok(Some(closed)) = db.close_skill_proposal_inbox_item(&p.proposal_id) {
+        state.engine.publish(
+            &p.company_id,
+            Event::InboxUpdated {
+                item: Box::new(closed),
+            },
+        );
+    }
     state.engine.publish(
         &p.company_id,
         scope.proposal_resolved(p.proposal_id, MemoryProposalResolution::Approved),
@@ -1478,6 +1528,14 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let reason = p.reason.as_deref().unwrap_or("");
     repo.reject(&p.proposal_id, &author_for_user(), reason)
         .map_err(memory_err(&repo))?;
+    if let Ok(Some(closed)) = db.close_skill_proposal_inbox_item(&p.proposal_id) {
+        state.engine.publish(
+            &p.company_id,
+            Event::InboxUpdated {
+                item: Box::new(closed),
+            },
+        );
+    }
     log_memory_activity(
         &db,
         &Actor::User,
@@ -1736,6 +1794,68 @@ mod tests {
             "unexpected error: {}",
             err.0.message
         );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn host_filesystem_skill_rpcs_are_refused_for_remote_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::Server::start(crate::Config {
+            home: dir.path().to_path_buf(),
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: None,
+            allowed_hosts: Vec::new(),
+            engine: zerohead_engine::EngineConfig::default(),
+            push: None,
+            connect_url: None,
+            harness: crate::harness::HarnessOptions::default(),
+            update: crate::update::UpdateOptions::default(),
+            composio_cli: crate::ComposioCliOptions::default(),
+        })
+        .await
+        .unwrap();
+        let company = server.state.store.create_company("Acme").unwrap();
+        let device = DeviceId::from("remote-device");
+
+        for (method, params) in [
+            ("skills.scan", json!({"path": "/tmp"})),
+            (
+                "skills.import",
+                json!({"company_id": company.id, "source_path": "/tmp"}),
+            ),
+            (
+                "skills.sources.add",
+                json!({"company_id": company.id, "name": "Ext", "path": "/tmp"}),
+            ),
+            (
+                "skills.sources.remove",
+                json!({"company_id": company.id, "source_id": "src_1"}),
+            ),
+            ("skills.sources.sync", json!({"company_id": company.id})),
+        ] {
+            let err = dispatch(&server.state, &device, method, params, true).unwrap_err();
+            assert_eq!(
+                err.0.code,
+                zerohead_core::ErrorCode::Conflict,
+                "{method} should fail with Conflict"
+            );
+            assert_eq!(
+                err.0.message, "Do this on the computer itself.",
+                "{method} message mismatch"
+            );
+        }
+
+        // `skills.sources.list` stays read-only and allowed in remote sessions.
+        let list_res = dispatch(
+            &server.state,
+            &device,
+            "skills.sources.list",
+            json!({"company_id": company.id}),
+            true,
+        );
+        assert!(list_res.is_ok(), "skills.sources.list should work remotely");
+
         server.shutdown().await;
     }
 }

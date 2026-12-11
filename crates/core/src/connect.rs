@@ -87,7 +87,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// and `companies.update_settings`, `effective_adapter`/`effective_model`/`effective_effort`/
 /// `fallback_reason`/`fallback_index` on `Run`, `fallback.cooldowns`, `fallback.clear_cooldown`,
 /// and `fallback.changed`; `plan/32`).
-pub const API_LEVEL: u32 = 34;
+/// 35: Company Skills and the learning loop (`skills.*`, `skills.sources.*`,
+/// `CompanySettings.company_skills_need_approval`, `skill.feedback_updated`,
+/// `skill.sources_updated`, `InboxItemKind::SkillProposal`; `plan/33`).
+pub const API_LEVEL: u32 = 35;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

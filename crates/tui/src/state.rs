@@ -541,6 +541,10 @@ pub enum ActionResult {
         path: Option<String>,
         result: Result<MemoryChangesResult, String>,
     },
+    SkillsLoaded {
+        company_id: CompanyId,
+        result: Result<Vec<zerohead_core::SkillSummary>, String>,
+    },
     MemoryDiffLoaded {
         company_id: CompanyId,
         change_id: String,
@@ -2243,6 +2247,12 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::SkillsLoaded { company_id, result } => {
+                if self.same_company(&company_id) {
+                    crate::memory::skills_loaded(&mut self.memory, result);
+                }
+                ActionPostEffect::None
+            }
             ActionResult::MemoryDiffLoaded {
                 company_id,
                 change_id,
@@ -3679,6 +3689,7 @@ impl AppState {
                 } else {
                     &[]
                 },
+                skills_supported: self.api_level >= crate::memory::SKILLS_API_LEVEL,
             };
             crate::memory::on_key(&mut self.memory, key, &view)?
         };
@@ -4252,6 +4263,10 @@ impl AppState {
             Event::MemoryChanged { change, .. } => {
                 self.memory.note_changed(change);
                 EventSideEffect::RefreshCompanySummary
+            }
+            Event::SkillFeedbackUpdated { .. } | Event::SkillSourcesUpdated {} => {
+                self.memory.skills_loaded = false;
+                EventSideEffect::None
             }
             Event::BudgetFaultRaised { fault } => {
                 self.company_data.budgets.fault = Some(fault.clone());
@@ -6068,6 +6083,8 @@ mod tests {
                 | Call::ReadMemoryPage(_)
                 | Call::SearchMemory(_)
                 | Call::LoadMemoryChanges(_)
+                | Call::LoadSkills(_)
+                | Call::ReadSkill(_)
                 | Call::LoadMemoryDiff(_)
                 | Call::Settings(
                     crate::settings::SettingsCall::LoadDevices

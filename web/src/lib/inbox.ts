@@ -3,7 +3,13 @@
 import type { InboxItem, InboxItemKind } from "../api/types";
 
 export function needsAnswer(kind: InboxItemKind): boolean {
-  return kind === "question" || kind === "decision" || kind === "approval" || kind === "team_task";
+  return (
+    kind === "question" ||
+    kind === "decision" ||
+    kind === "approval" ||
+    kind === "team_task" ||
+    kind === "skill_proposal"
+  );
 }
 
 export const INBOX_KIND_LABEL: Record<InboxItemKind, string> = {
@@ -18,6 +24,7 @@ export const INBOX_KIND_LABEL: Record<InboxItemKind, string> = {
   routine_result: "Routine",
   routine_paused: "Routine paused",
   expired_account: "Account expired",
+  skill_proposal: "Skill proposal",
 };
 
 export interface InboxSections {
@@ -47,8 +54,18 @@ export function partitionInbox(items: readonly InboxItem[]): InboxSections {
 export function inboxTargetLink(
   item: InboxItem,
   chatThreads?: ReadonlyMap<string, string>,
+  independentAgentIds?: ReadonlySet<string>,
 ): { to: string; label: string } | null {
   if (item.approval_id) return { to: `/approvals/${item.approval_id}`, label: "Open approval" };
+  if (item.proposal_id) {
+    if (item.agent_id && independentAgentIds?.has(item.agent_id)) {
+      return {
+        to: `/agents/${encodeURIComponent(item.agent_id)}/memory/proposals`,
+        label: "Review in Proposals",
+      };
+    }
+    return { to: "/memory/proposals", label: "Review in Proposals" };
+  }
   if (item.task_id) {
     const chatAgentId = chatThreads?.get(item.task_id);
     if (chatAgentId) {

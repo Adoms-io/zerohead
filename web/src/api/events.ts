@@ -168,6 +168,16 @@ export const queryKeys = {
     companyId: CompanyId,
     filter?: { connector_id?: string; agent_id?: string },
   ) => ["connector-calls", companyId, filter ?? {}] as const,
+  skillsAll: (companyId: CompanyId) => ["skills", companyId] as const,
+  skills: (
+    companyId: CompanyId,
+    filter?: { agent_id?: string | null; team_id?: string | null; include_external?: boolean },
+  ) => ["skills", companyId, filter ?? {}] as const,
+  skillDetail: (companyId: CompanyId, path: string, agentId?: string | null) =>
+    ["skill-detail", companyId, agentId ?? "company", path] as const,
+  skillSources: (companyId: CompanyId) => ["skill-sources", companyId] as const,
+  skillRunContext: (companyId: CompanyId, runId: string) =>
+    ["skill-run-context", companyId, runId] as const,
 };
 
 /**
@@ -447,6 +457,8 @@ export function applyEventToQueryCache(
       const change: MemoryChange = frame.data.change;
       // Whose memory changed: an agent's own, or the company's when it is left out.
       const agentId = frame.data.agent_id ?? null;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: ["skill-detail", companyId] });
       const cachedFeeds = queryClient.getQueriesData<
         InfiniteData<MemoryChangesResult, string | undefined>
       >({
@@ -744,6 +756,22 @@ export function applyEventToQueryCache(
     case "fallback.changed": {
       queryClient.setQueryData(queryKeys.fallbackCooldowns(), frame.data.cooldowns);
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+
+    case "skill.feedback_updated": {
+      const { feedback } = frame.data;
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.skillRunContext(companyId, feedback.run_id),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: ["skill-detail", companyId] });
+      return;
+    }
+
+    case "skill.sources_updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
       return;
     }
   }

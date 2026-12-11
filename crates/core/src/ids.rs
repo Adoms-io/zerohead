@@ -65,6 +65,9 @@ id!(
     RoutineId,
     TeamId,
     InboxItemId,
+    SkillSourceId,
+    SkillUseId,
+    RunFeedbackId,
 );
 
 #[cfg(test)]

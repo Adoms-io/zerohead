@@ -99,6 +99,12 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "assistants.update_thread",
   "assistants.promote_to_task",
   "fallback.clear_cooldown",
+  "skills.save",
+  "skills.feedback",
+  "skills.import",
+  "skills.sources.add",
+  "skills.sources.remove",
+  "skills.sources.sync",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -166,6 +172,11 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "composio.cli_status",
   "assistants.list_threads",
   "fallback.cooldowns",
+  "skills.list",
+  "skills.get",
+  "skills.run_context",
+  "skills.scan",
+  "skills.sources.list",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

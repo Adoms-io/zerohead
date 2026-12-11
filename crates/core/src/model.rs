@@ -207,11 +207,15 @@ pub struct CompanySettings {
     /// off).
     #[serde(default)]
     pub agents_delete_without_approval: bool,
-    /// Company-wide default ordered fallback chain (`plan/32`, API level 33). Applies to agents
+    /// Company-wide default ordered fallback chain (`plan/32`, API level 34). Applies to agents
     /// whose `fallback_mode` is unset/`inherit` and whose own `fallback_chain` is empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional = nullable)]
     pub default_fallback_chain: Vec<crate::fallback::FallbackTarget>,
+    /// Trusted agents' writes to company-wide `skills/` route through `MemoryProposal` + Inbox
+    /// for owner approval instead of committing directly. Off by default (API level 35, `plan/33`).
+    #[serde(default)]
+    pub company_skills_need_approval: bool,
 }
 
 impl Default for CompanySettings {
@@ -223,6 +227,7 @@ impl Default for CompanySettings {
             outside_calls_need_approval: true,
             agents_delete_without_approval: false,
             default_fallback_chain: Vec::new(),
+            company_skills_need_approval: false,
         }
     }
 }

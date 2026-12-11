@@ -12,8 +12,10 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::{
     Agent, CompanyId, ErrorCode, MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal,
-    MemorySearchHit,
+    MemorySearchHit, SkillSummary, SkillsListParams,
 };
+
+pub const SKILLS_API_LEVEL: u32 = 35;
 
 use crate::browse::Call;
 use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
@@ -36,6 +38,7 @@ const KNOWN_FOLDERS: [&str; 4] = ["decisions", "skills", "knowledge", "handoffs"
 pub enum MemoryTab {
     #[default]
     Pages,
+    Skills,
     Search,
     Changes,
     Proposals,
@@ -526,6 +529,12 @@ pub struct Memory {
     pub proposal_index: usize,
     pub open_proposal: Option<String>,
     pub proposal_raw: bool,
+    // Skills (`plan/33`, API level 34)
+    pub skills: Vec<SkillSummary>,
+    pub skills_loaded: bool,
+    pub skills_loading: bool,
+    pub skills_error: Option<String>,
+    pub skill_index: usize,
     // Overlay
     pub overlay: Option<MemoryOverlay>,
 }
@@ -571,6 +580,7 @@ impl Memory {
                 self.pages_cache.remove(&touched.path);
             }
         }
+        self.skills_loaded = false;
     }
 
     pub fn is_capturing_text(&self) -> bool {
@@ -592,6 +602,8 @@ pub struct MemoryView<'a> {
     pub agents: &'a [Agent],
     /// The teams whose folders New page offers (plan/22): empty below `TEAM_MEMORY_API_LEVEL`.
     pub teams: &'a [zerohead_core::Team],
+    /// Whether the server supports Company Skills (`SKILLS_API_LEVEL = 35`).
+    pub skills_supported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -650,6 +662,16 @@ pub fn on_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Option<
             mem.search_focused = false;
             return Some(MemoryEffect::Handled);
         }
+        KeyCode::Char('s') if view.skills_supported => {
+            mem.tab = MemoryTab::Skills;
+            mem.search_focused = false;
+            let calls = ensure_skills_loaded(mem, view.company_id);
+            return Some(if calls.is_empty() {
+                MemoryEffect::Handled
+            } else {
+                MemoryEffect::Calls(calls)
+            });
+        }
         KeyCode::Char('/') => {
             mem.tab = MemoryTab::Search;
             mem.search_focused = true;
@@ -675,9 +697,83 @@ pub fn on_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Option<
 
     match mem.tab {
         MemoryTab::Pages => pages_list_key(mem, key, view),
+        MemoryTab::Skills => skills_list_key(mem, key, view),
         MemoryTab::Search => search_results_key(mem, key, view),
         MemoryTab::Changes => changes_list_key(mem, key, view),
         MemoryTab::Proposals => proposals_list_key(mem, key, view),
+    }
+}
+
+pub fn ensure_skills_loaded(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
+    if mem.skills_loaded || mem.skills_loading {
+        return Vec::new();
+    }
+    mem.skills_loading = true;
+    mem.skills_error = None;
+    vec![Call::LoadSkills(SkillsListParams {
+        company_id: company_id.clone(),
+        agent_id: None,
+        team_id: None,
+        include_external: Some(true),
+    })]
+}
+
+pub fn skills_loaded(mem: &mut Memory, result: Result<Vec<SkillSummary>, String>) {
+    mem.skills_loading = false;
+    match result {
+        Ok(list) => {
+            mem.skills = list;
+            mem.skills_loaded = true;
+            mem.skills_error = None;
+            clamp_index(&mut mem.skill_index, mem.skills.len());
+        }
+        Err(err) => {
+            mem.skills_error = Some(err);
+        }
+    }
+}
+
+fn skills_list_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Option<MemoryEffect> {
+    let len = mem.skills.len();
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            mem.skill_index = (mem.skill_index + 1).min(len.saturating_sub(1));
+            Some(MemoryEffect::Handled)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            mem.skill_index = mem.skill_index.saturating_sub(1);
+            Some(MemoryEffect::Handled)
+        }
+        KeyCode::Enter => {
+            let Some(skill) = mem.skills.get(mem.skill_index) else {
+                return Some(MemoryEffect::Handled);
+            };
+            let path = skill.path.clone();
+            let is_external = skill.read_only || path.starts_with("external/");
+            mem.return_tab = MemoryTab::Skills;
+            mem.open_path = Some(path.clone());
+            mem.page_loading = Some(path.clone());
+            mem.page_error = None;
+            mem.page_stale = false;
+            if is_external {
+                Some(MemoryEffect::Calls(vec![Call::ReadSkill(
+                    zerohead_core::SkillsGetParams {
+                        company_id: view.company_id.clone(),
+                        path,
+                        agent_id: None,
+                    },
+                )]))
+            } else {
+                Some(MemoryEffect::Calls(vec![Call::ReadMemoryPage(
+                    MemoryReadParams {
+                        company_id: view.company_id.clone(),
+                        path,
+                        agent_id: None,
+                    },
+                )]))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -702,11 +798,19 @@ pub fn reload_active(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
         mem.page_loading = Some(path.clone());
         mem.page_error = None;
         mem.page_stale = false;
-        calls.push(Call::ReadMemoryPage(MemoryReadParams {
-            company_id: company_id.clone(),
-            path,
-            agent_id: None,
-        }));
+        if path.starts_with("external/") {
+            calls.push(Call::ReadSkill(zerohead_core::SkillsGetParams {
+                company_id: company_id.clone(),
+                path,
+                agent_id: None,
+            }));
+        } else {
+            calls.push(Call::ReadMemoryPage(MemoryReadParams {
+                company_id: company_id.clone(),
+                path,
+                agent_id: None,
+            }));
+        }
     }
     if mem.tab == MemoryTab::Changes && !mem.changes_loading {
         mem.changes_loading = true;
@@ -717,6 +821,16 @@ pub fn reload_active(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
             before: None,
             path: mem.changes_path_filter.clone(),
             agent_id: None,
+        }));
+    }
+    if mem.tab == MemoryTab::Skills && !mem.skills_loading {
+        mem.skills_loading = true;
+        mem.skills_error = None;
+        calls.push(Call::LoadSkills(SkillsListParams {
+            company_id: company_id.clone(),
+            agent_id: None,
+            team_id: None,
+            include_external: Some(true),
         }));
     }
     calls
@@ -790,7 +904,9 @@ fn page_view_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Opti
             Some(MemoryEffect::Handled)
         }
         KeyCode::Char('r') => Some(MemoryEffect::Reload(reload_active(mem, view.company_id))),
-        KeyCode::Char('e') | KeyCode::Char('x') if !current => Some(MemoryEffect::Handled),
+        KeyCode::Char('e') | KeyCode::Char('x') if !current || path.starts_with("external/") => {
+            Some(MemoryEffect::Handled)
+        }
         KeyCode::Char('e') => {
             if let Some(page) = mem.pages_cache.get(&path).cloned() {
                 mem.overlay = Some(MemoryOverlay::Editor(Box::new(MemoryEditor::new_edit(
@@ -1919,6 +2035,7 @@ mod tests {
             proposals,
             agents: &[],
             teams: &[],
+            skills_supported: true,
         }
     }
 

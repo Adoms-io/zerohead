@@ -51,6 +51,8 @@ pub enum InboxItemKind {
     RoutinePaused,
     /// A Composio account an agent needs expired.
     ExpiredAccount,
+    /// A low-trust or approval-gated skill proposal waiting for the owner (`plan/33`).
+    SkillProposal,
 }
 
 impl InboxItemKind {
@@ -59,18 +61,20 @@ impl InboxItemKind {
     pub fn needs_answer(self) -> bool {
         matches!(
             self,
-            Self::Question | Self::Decision | Self::Approval | Self::TeamTask
+            Self::Question | Self::Decision | Self::Approval | Self::TeamTask | Self::SkillProposal
         )
     }
 }
 
-/// Who made an Inbox item: zerohead itself, or an agent calling `flag_for_owner` / `report_up`.
+/// Who made an Inbox item: zerohead itself, an agent calling `flag_for_owner` / `report_up`,
+/// or a skill proposal waiting for approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum InboxItemSource {
     System,
     Agent,
+    SkillProposal,
 }
 
 /// The four kinds an agent may pass to `flag_for_owner` or `report_up`.
@@ -118,6 +122,9 @@ pub struct InboxItem {
     pub approval_id: Option<ApprovalId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_id: Option<ConnectorId>,
+    /// Memory proposal ID for `kind = "skill_proposal"` (`plan/33`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
     /// When the owner opened the item (or its task/run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<i64>,

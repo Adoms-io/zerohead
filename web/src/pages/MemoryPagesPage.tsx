@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useKnownAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasSkills } from "../api/serverInfo";
 import { ErrorState, OfflineState } from "../components/ui";
 import { agoWords, asSentence, proposalTitle } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
@@ -104,6 +105,11 @@ export function MemoryPagesPage() {
             </div>
             {scope.readOnly ? null : (
               <div className="top-acts">
+                {hasSkills(connection.server) ? (
+                  <Link to={`${scope.base}/skills`} className="btn btn-plain">
+                    Skills
+                  </Link>
+                ) : null}
                 <Link to={`${scope.base}/new`} className="btn">
                   New page
                 </Link>

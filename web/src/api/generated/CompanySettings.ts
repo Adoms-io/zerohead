@@ -34,7 +34,12 @@ outside_calls_need_approval: boolean,
  */
 agents_delete_without_approval: boolean, 
 /**
- * Company-wide default ordered fallback chain (`plan/32`, API level 33). Applies to agents
+ * Company-wide default ordered fallback chain (`plan/32`, API level 34). Applies to agents
  * whose `fallback_mode` is unset/`inherit` and whose own `fallback_chain` is empty.
  */
-default_fallback_chain?: Array<FallbackTarget>, };
+default_fallback_chain?: Array<FallbackTarget>, 
+/**
+ * Trusted agents' writes to company-wide `skills/` route through `MemoryProposal` + Inbox
+ * for owner approval instead of committing directly. Off by default (API level 35, `plan/33`).
+ */
+company_skills_need_approval: boolean, };

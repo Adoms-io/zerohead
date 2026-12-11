@@ -76,6 +76,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "assistants.list_threads": { threads: [] },
   "fallback.cooldowns": { cooldowns: [] },
   "fallback.clear_cooldown": { cooldowns: [] },
+  "skills.list": { skills: [] },
+  "skills.sources.list": { sources: [] },
+  "skills.run_context": { feedback: null, used_skills: [] },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */
