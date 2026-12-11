@@ -14,6 +14,7 @@ pub mod connectors;
 pub mod connectors_ui;
 pub mod follow;
 pub mod follow_ui;
+pub mod inbox;
 pub mod keys;
 pub mod memory;
 pub mod memory_ui;
@@ -379,6 +380,7 @@ async fn event_loop(
                             app.spending = crate::spending::Spending::default();
                             app.connectors = crate::connectors::Connectors::default();
                             app.activity = crate::activity::ActivityState::default();
+                            app.inbox = crate::inbox::InboxState::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -743,6 +745,14 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::activity::execute(&c, call).await;
                 let _ = tx.send(ActionResult::Activity { company_id, result });
+            });
+        }
+        Call::Inbox { company_id, call } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::inbox::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Inbox { company_id, result });
             });
         }
         Call::LoadRunLog { company_id, run_id } => {

@@ -12,7 +12,8 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use zerohead_core::{
     AgentStatus, CompanyId, Event, ROUTINE_INSTRUCTIONS_CHARS, ROUTINE_TITLE_CHARS, Routine,
-    RoutineId, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, Task, parse_clock,
+    RoutineId, RoutineNotify, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, Task,
+    parse_clock,
 };
 use zerohead_store::{CompanyDb, NewRoutine, RoutineFire, RoutineFired, RoutinePatch, StoreError};
 
@@ -173,6 +174,7 @@ impl Engine {
                 schedule: p.schedule,
                 time_zone: p.time_zone,
                 paused: p.paused.unwrap_or(false),
+                notify: p.notify.unwrap_or(RoutineNotify::EachTime),
                 anchor_at: minute_of(now),
             },
             now,
@@ -216,6 +218,7 @@ impl Engine {
             schedule: p.schedule,
             time_zone: p.time_zone,
             paused: None,
+            notify: p.notify,
         };
         let routine = db.update_routine(
             &p.routine_id,

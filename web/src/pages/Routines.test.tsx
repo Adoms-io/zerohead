@@ -24,6 +24,7 @@ const ROUTINE: Routine = {
   schedule: { kind: "daily", at: "09:00" },
   time_zone: "UTC",
   paused: false,
+  notify: "each_time",
   next_due_at: Date.UTC(2030, 0, 1, 9, 0),
   created_at: 1,
   updated_at: 1,

@@ -569,9 +569,14 @@ impl CompanyDb {
                 },
             ],
         )?;
+        let approval = tx.query_row(
+            "SELECT * FROM approvals WHERE id = ?1",
+            [id.as_str()],
+            approval_from_row,
+        )?;
+        super::inbox::record_approval_inbox(&tx, &approval, now)?;
         tx.commit()?;
-        drop(conn);
-        Ok((self.get_approval(&id)?, true))
+        Ok((approval, true))
     }
 
     /// The oldest approved, unused, unexpired approval of this agent for this connector, tool
@@ -859,6 +864,7 @@ impl CompanyDb {
                 now,
             ],
         )?;
+        super::inbox::close_approval_inbox(&tx, id, now)?;
         tx.commit()?;
         drop(conn);
         Ok(Decided {

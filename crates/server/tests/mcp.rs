@@ -214,6 +214,8 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "agent_archive",
             "agent_restore",
             "delete_agent",
+            "flag_for_owner",
+            "report_up",
         ]
     );
     assert_eq!(

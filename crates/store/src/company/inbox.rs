@@ -1,0 +1,1632 @@
+//! The owner's Inbox and employee report-up store (`plan/29`, company migration `0025`).
+//!
+//! Every system-made Inbox item is created and closed inside the same SQLite transaction as its
+//! cause (approval requested/decided, task blocked/unblocked, team task waiting/assigned, task moved
+//! to In review, run failed/seen, routine task done, routine paused/resumed, Composio account
+//! expired/reconnected).
+//!
+//! Agent-made flags (`flag_for_owner`) and reports (`report_up`) enforce the plan's flood limits
+//! inside one `IMMEDIATE` transaction:
+//! - one open item per task per agent (a newer call replaces the older one);
+//! - at most 5 unread items per agent toward the owner;
+//! - at most 5 open reports from one employee to its manager.
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde_json::json;
+use zerohead_core::{
+    Actor, AgentFlagKind, AgentId, Approval, ApprovalId, CommentId, ConnectorId, INBOX_BODY_CHARS,
+    INBOX_MAX_OPTIONS, INBOX_MAX_UNREAD_PER_AGENT, INBOX_MIN_OPTIONS, INBOX_READ_RETENTION_MS,
+    INBOX_TITLE_CHARS, InboxAnswerResult, InboxItem, InboxItemId, InboxItemKind, InboxListResult,
+    REPORT_UP_MAX_OPEN_PER_AGENT, RoutineId, Run, RunId, RunStatus, Task, TaskComment, TaskId,
+    TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str,
+};
+
+use super::tasks::{
+    get_task, insert_activity, insert_task_bundle, insert_wakeup, update_task_inner,
+};
+use super::{CompanyDb, NewTask, TaskPatch};
+use crate::db::{bad_value, get_enum, get_id, get_opt_id};
+use crate::{Result, StoreError};
+
+/// Draft for a system-made Inbox item written inside another transaction.
+pub(super) struct SystemInboxDraft {
+    pub cause_key: String,
+    pub kind: InboxItemKind,
+    pub title: String,
+    pub body: String,
+    pub agent_id: Option<AgentId>,
+    pub task_id: Option<TaskId>,
+    pub run_id: Option<RunId>,
+    pub routine_id: Option<RoutineId>,
+    pub approval_id: Option<ApprovalId>,
+    pub connector_id: Option<ConnectorId>,
+}
+
+/// Parameters for `flag_for_owner` and `report_up`.
+#[derive(Debug, Clone)]
+pub struct AgentNoticeParams {
+    pub agent_id: AgentId,
+    pub run_id: Option<RunId>,
+    pub kind: AgentFlagKind,
+    pub title: String,
+    pub body: String,
+    pub task_id: Option<TaskId>,
+    pub options: Vec<String>,
+    pub wait: bool,
+}
+
+/// Outcome of `flag_for_owner` (or `report_up` when the agent reports to You / works on its own).
+#[derive(Debug, Clone)]
+pub struct OwnerFlagOutcome {
+    pub item: InboxItem,
+    pub replaced: bool,
+    pub blocked_task: Option<Task>,
+}
+
+/// Outcome of `report_up`.
+#[derive(Debug, Clone)]
+pub enum ReportUpOutcome {
+    /// Reports to You (the owner) or works on its own: went to the owner's Inbox.
+    ToOwner(Box<OwnerFlagOutcome>),
+    /// Reports to another agent: created one task and one `assignment` wakeup for that manager.
+    ToManager {
+        manager_id: AgentId,
+        manager_name: String,
+        manager_task: Box<Task>,
+        replaced: bool,
+        superseded_task: Option<Box<Task>>,
+        blocked_task: Option<Box<Task>>,
+    },
+}
+
+/// Extra side effects when a manager comments on a report task whose employee waited on it.
+#[derive(Debug, Clone)]
+pub struct ReportReplyPropagation {
+    pub source_task: Task,
+    pub copied_comment: TaskComment,
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
+    format!("{cut}…")
+}
+
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn inbox_item_from_row(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
+    let options_raw: String = row.get("options_json")?;
+    let options: Vec<String> =
+        serde_json::from_str(&options_raw).map_err(|_| bad_value("options_json", &options_raw))?;
+    Ok(InboxItem {
+        id: get_id(row, "id")?,
+        kind: get_enum(row, "kind")?,
+        source: get_enum(row, "source")?,
+        title: row.get("title")?,
+        body: row.get("body")?,
+        options,
+        agent_id: get_opt_id(row, "agent_id")?,
+        task_id: get_opt_id(row, "task_id")?,
+        run_id: get_opt_id(row, "run_id")?,
+        routine_id: get_opt_id(row, "routine_id")?,
+        approval_id: get_opt_id(row, "approval_id")?,
+        connector_id: get_opt_id(row, "connector_id")?,
+        read_at: row.get("read_at")?,
+        done_at: row.get("done_at")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn get_item(conn: &Connection, id: &InboxItemId) -> Result<InboxItem> {
+    conn.query_row(
+        "SELECT * FROM inbox_items WHERE id = ?1",
+        [id.as_str()],
+        inbox_item_from_row,
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::NotFound(format!("inbox item {id}")))
+}
+
+fn validate_agent_notice(params: &AgentNoticeParams) -> Result<(String, String, Vec<String>)> {
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err(StoreError::Invalid("Give it a title.".into()));
+    }
+    if title.contains('\n') || title.contains('\r') {
+        return Err(StoreError::Invalid("The title must be one line.".into()));
+    }
+    if title.chars().count() > INBOX_TITLE_CHARS {
+        return Err(StoreError::Invalid(format!(
+            "The title is at most {INBOX_TITLE_CHARS} characters."
+        )));
+    }
+    let body = params.body.trim();
+    if body.chars().count() > INBOX_BODY_CHARS {
+        return Err(StoreError::Invalid(format!(
+            "The body is at most {INBOX_BODY_CHARS} characters."
+        )));
+    }
+    if params.wait
+        && !matches!(
+            params.kind,
+            AgentFlagKind::Question | AgentFlagKind::Decision
+        )
+    {
+        return Err(StoreError::Invalid(
+            "wait is only for a question or a decision.".into(),
+        ));
+    }
+    let mut cleaned_options = Vec::new();
+    match params.kind {
+        AgentFlagKind::Decision => {
+            for opt in &params.options {
+                let o = opt.trim();
+                if o.is_empty() {
+                    return Err(StoreError::Invalid("Options cannot be empty.".into()));
+                }
+                if o.chars().count() > INBOX_TITLE_CHARS {
+                    return Err(StoreError::Invalid(format!(
+                        "An option is at most {INBOX_TITLE_CHARS} characters."
+                    )));
+                }
+                if cleaned_options
+                    .iter()
+                    .any(|existing: &String| existing == o)
+                {
+                    return Err(StoreError::Invalid("Options must be distinct.".into()));
+                }
+                cleaned_options.push(o.to_owned());
+            }
+            if !(INBOX_MIN_OPTIONS..=INBOX_MAX_OPTIONS).contains(&cleaned_options.len()) {
+                return Err(StoreError::Invalid(format!(
+                    "A decision needs {INBOX_MIN_OPTIONS} to {INBOX_MAX_OPTIONS} options."
+                )));
+            }
+        }
+        _ => {
+            if !params.options.is_empty() {
+                return Err(StoreError::Invalid(
+                    "options is only for a decision.".into(),
+                ));
+            }
+        }
+    }
+    Ok((title.to_owned(), body.to_owned(), cleaned_options))
+}
+
+/// Inserts or updates a system Inbox item by its `cause_key` inside the caller's transaction.
+/// If an item with that `cause_key` was previously closed, it is reopened unread.
+pub(super) fn upsert_system_item(
+    tx: &Transaction<'_>,
+    draft: SystemInboxDraft,
+    now: i64,
+) -> Result<InboxItem> {
+    let title = clip_chars(draft.title.trim(), INBOX_TITLE_CHARS);
+    let body = clip_chars(draft.body.trim(), INBOX_BODY_CHARS);
+    let existing: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT id, done_at FROM inbox_items WHERE cause_key = ?1",
+            [draft.cause_key.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let id = match existing {
+        Some((existing_id, done_at)) => {
+            if done_at.is_some() {
+                // Reopen unread when the cause recurs after being closed.
+                tx.execute(
+                    "UPDATE inbox_items
+                     SET kind = ?2, title = ?3, body = ?4,
+                         agent_id = ?5, task_id = ?6, run_id = ?7,
+                         routine_id = ?8, approval_id = ?9, connector_id = ?10,
+                         read_at = NULL, done_at = NULL, updated_at = ?11
+                     WHERE id = ?1",
+                    params![
+                        existing_id,
+                        enum_str(&draft.kind),
+                        title,
+                        body,
+                        draft.agent_id.as_ref().map(AgentId::as_str),
+                        draft.task_id.as_ref().map(TaskId::as_str),
+                        draft.run_id.as_ref().map(RunId::as_str),
+                        draft.routine_id.as_ref().map(RoutineId::as_str),
+                        draft.approval_id.as_ref().map(ApprovalId::as_str),
+                        draft.connector_id.as_ref().map(ConnectorId::as_str),
+                        now,
+                    ],
+                )?;
+            } else {
+                // Already open: refresh its words without clobbering `read_at`.
+                tx.execute(
+                    "UPDATE inbox_items
+                     SET kind = ?2, title = ?3, body = ?4,
+                         agent_id = ?5, task_id = ?6, run_id = ?7,
+                         routine_id = ?8, approval_id = ?9, connector_id = ?10,
+                         updated_at = ?11
+                     WHERE id = ?1",
+                    params![
+                        existing_id,
+                        enum_str(&draft.kind),
+                        title,
+                        body,
+                        draft.agent_id.as_ref().map(AgentId::as_str),
+                        draft.task_id.as_ref().map(TaskId::as_str),
+                        draft.run_id.as_ref().map(RunId::as_str),
+                        draft.routine_id.as_ref().map(RoutineId::as_str),
+                        draft.approval_id.as_ref().map(ApprovalId::as_str),
+                        draft.connector_id.as_ref().map(ConnectorId::as_str),
+                        now,
+                    ],
+                )?;
+            }
+            InboxItemId::from(existing_id)
+        }
+        None => {
+            let id = InboxItemId::new();
+            tx.execute(
+                "INSERT INTO inbox_items (
+                     id, cause_key, kind, source, title, body, options_json,
+                     agent_id, task_id, run_id, routine_id, approval_id, connector_id,
+                     read_at, done_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'system', ?4, ?5, '[]', ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?12)",
+                params![
+                    id.as_str(),
+                    draft.cause_key,
+                    enum_str(&draft.kind),
+                    title,
+                    body,
+                    draft.agent_id.as_ref().map(AgentId::as_str),
+                    draft.task_id.as_ref().map(TaskId::as_str),
+                    draft.run_id.as_ref().map(RunId::as_str),
+                    draft.routine_id.as_ref().map(RoutineId::as_str),
+                    draft.approval_id.as_ref().map(ApprovalId::as_str),
+                    draft.connector_id.as_ref().map(ConnectorId::as_str),
+                    now,
+                ],
+            )?;
+            id
+        }
+    };
+    get_item(tx, &id)
+}
+
+/// Closes an open item by its `cause_key`, marking it both done and read.
+pub(super) fn close_by_cause(
+    tx: &Transaction<'_>,
+    cause_key: &str,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM inbox_items WHERE cause_key = ?1 AND done_at IS NULL",
+            [cause_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = existing else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE inbox_items
+         SET done_at = ?2, read_at = COALESCE(read_at, ?2), updated_at = ?2
+         WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(Some(get_item(tx, &InboxItemId::from(id))?))
+}
+
+/// Closes any open `question` or `decision` Inbox items tied to `task_id`.
+pub(super) fn close_open_questions_for_task(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+    now: i64,
+) -> Result<Vec<InboxItem>> {
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM inbox_items
+             WHERE task_id = ?1 AND kind IN ('question', 'decision') AND done_at IS NULL",
+        )?;
+        let rows = stmt.query_map([task_id.as_str()], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut closed = Vec::with_capacity(ids.len());
+    for id in ids {
+        tx.execute(
+            "UPDATE inbox_items
+             SET done_at = ?2, read_at = COALESCE(read_at, ?2), updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        closed.push(get_item(tx, &InboxItemId::from(id))?);
+    }
+    Ok(closed)
+}
+
+pub(super) fn has_open_agent_question_for_task(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+) -> Result<bool> {
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM inbox_items
+             WHERE task_id = ?1 AND source = 'agent'
+               AND kind IN ('question', 'decision') AND done_at IS NULL
+         )",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+pub(super) fn task_waiting_on_manager_report(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+) -> Result<bool> {
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM agent_reports ar
+             JOIN tasks mt ON mt.id = ar.manager_task_id
+             WHERE ar.source_task_id = ?1 AND ar.wait_blocked = 1
+               AND ar.answered_at IS NULL AND mt.status NOT IN ('done', 'cancelled')
+         )",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Checks whether a task is waiting on a manager's report reply (public helper for live.rs).
+impl CompanyDb {
+    pub fn task_waiting_on_manager(&self, task_id: &TaskId) -> Result<bool> {
+        let exists: i64 = self.conn().query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM agent_reports ar
+                 JOIN tasks mt ON mt.id = ar.manager_task_id
+                 WHERE ar.source_task_id = ?1 AND ar.wait_blocked = 1
+                   AND ar.answered_at IS NULL AND mt.status NOT IN ('done', 'cancelled')
+             )",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+}
+
+fn last_run_result_for_task(tx: &Transaction<'_>, task_id: &TaskId) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT result_text FROM runs
+             WHERE task_id = ?1 AND result_text IS NOT NULL AND trim(result_text) != ''
+             ORDER BY COALESCE(finished_at, updated_at) DESC, created_at DESC LIMIT 1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn last_agent_comment_for_task(tx: &Transaction<'_>, task_id: &TaskId) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT body FROM task_comments
+             WHERE task_id = ?1 AND author LIKE 'agent:%' AND trim(body) != ''
+             ORDER BY created_at DESC LIMIT 1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Keeps task-derived Inbox items in sync inside the task's own transaction:
+/// - team task waiting on owner to pick an agent (`team_task:<id>`)
+/// - task moved to In review by an agent (`task_in_review:<id>`)
+/// - task blocked with a question for the owner (`task_question:<id>`)
+/// - routine's task finished (`routine_result:<id>`)
+pub(super) fn sync_task_inbox(
+    tx: &Transaction<'_>,
+    before: Option<&Task>,
+    after: &Task,
+    actor: &Actor,
+    now: i64,
+) -> Result<()> {
+    // 1. Team task waiting on the owner to pick an agent.
+    let team_cause = format!("team_task:{}", after.id);
+    if let Some(team_id) = &after.assignee_team_id
+        && after.asked_agent_id.is_none()
+        && !after.status.is_closed()
+    {
+        let team_name: String = tx
+            .query_row(
+                "SELECT name FROM teams WHERE id = ?1",
+                [team_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "a team".to_owned());
+        upsert_system_item(
+            tx,
+            SystemInboxDraft {
+                cause_key: team_cause,
+                kind: InboxItemKind::TeamTask,
+                title: format!("Pick an agent in {team_name}"),
+                body: after.title.clone(),
+                agent_id: None,
+                task_id: Some(after.id.clone()),
+                run_id: None,
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            now,
+        )?;
+    } else {
+        close_by_cause(tx, &team_cause, now)?;
+    }
+
+    // 2. Agent moved a task to In review.
+    let review_cause = format!("task_in_review:{}", after.id);
+    if after.status == TaskStatus::InReview {
+        let just_entered = before.is_none_or(|b| b.status != TaskStatus::InReview);
+        if just_entered && matches!(actor, Actor::Agent(_)) {
+            let body = last_agent_comment_for_task(tx, &after.id)?
+                .or(last_run_result_for_task(tx, &after.id)?)
+                .unwrap_or_default();
+            upsert_system_item(
+                tx,
+                SystemInboxDraft {
+                    cause_key: review_cause,
+                    kind: InboxItemKind::InReview,
+                    title: after.title.clone(),
+                    body,
+                    agent_id: actor
+                        .agent_id()
+                        .cloned()
+                        .or_else(|| after.assignee_agent_id.clone()),
+                    task_id: Some(after.id.clone()),
+                    run_id: None,
+                    routine_id: None,
+                    approval_id: None,
+                    connector_id: None,
+                },
+                now,
+            )?;
+        }
+    } else {
+        close_by_cause(tx, &review_cause, now)?;
+    }
+
+    // 3. Task blocked with a question for the owner.
+    let question_cause = format!("task_question:{}", after.id);
+    if after.status == TaskStatus::Blocked {
+        let open_blockers: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM task_blockers b
+             JOIN tasks o ON o.id = b.blocked_by_task_id
+             WHERE b.task_id = ?1 AND o.status NOT IN ('done', 'cancelled')",
+            [after.id.as_str()],
+            |row| row.get(0),
+        )?;
+        let pending_approvals: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
+            [after.id.as_str()],
+            |row| row.get(0),
+        )?;
+        let has_agent_flag = has_open_agent_question_for_task(tx, &after.id)?;
+        let waiting_on_manager = task_waiting_on_manager_report(tx, &after.id)?;
+        if open_blockers == 0
+            && pending_approvals == 0
+            && !has_agent_flag
+            && !waiting_on_manager
+            && before.is_none_or(|b| b.status != TaskStatus::Blocked)
+            && matches!(actor, Actor::Agent(_))
+        {
+            let body = last_agent_comment_for_task(tx, &after.id)?
+                .or(last_run_result_for_task(tx, &after.id)?)
+                .unwrap_or_else(|| after.title.clone());
+            upsert_system_item(
+                tx,
+                SystemInboxDraft {
+                    cause_key: question_cause,
+                    kind: InboxItemKind::Question,
+                    title: after.title.clone(),
+                    body,
+                    agent_id: after.assignee_agent_id.clone(),
+                    task_id: Some(after.id.clone()),
+                    run_id: None,
+                    routine_id: None,
+                    approval_id: None,
+                    connector_id: None,
+                },
+                now,
+            )?;
+        }
+    } else {
+        close_by_cause(tx, &question_cause, now)?;
+        if after.status.is_closed() || matches!(actor, Actor::User) {
+            close_open_questions_for_task(tx, &after.id, now)?;
+        }
+    }
+
+    // 4. Routine's task finished (`plan/29` §5).
+    if after.status == TaskStatus::Done && before.is_none_or(|b| b.status != TaskStatus::Done) {
+        let routine_info: Option<(String, String)> = tx
+            .query_row(
+                "SELECT r.id, r.title FROM tasks t
+                 JOIN routines r ON r.id = t.routine_id
+                 WHERE t.id = ?1",
+                [after.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((routine_id, routine_title)) = routine_info {
+            let body = last_run_result_for_task(tx, &after.id)?
+                .or(last_agent_comment_for_task(tx, &after.id)?)
+                .unwrap_or_else(|| after.title.clone());
+            upsert_system_item(
+                tx,
+                SystemInboxDraft {
+                    cause_key: format!("routine_result:{}", after.id),
+                    kind: InboxItemKind::RoutineResult,
+                    title: routine_title,
+                    body,
+                    agent_id: after.assignee_agent_id.clone(),
+                    task_id: Some(after.id.clone()),
+                    run_id: None,
+                    routine_id: Some(RoutineId::from(routine_id)),
+                    approval_id: None,
+                    connector_id: None,
+                },
+                now,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Refreshes a blocked task's `task_question:<id>` item after a run finishes (when the agent wrote
+/// its question in the run's final result text after blocking the task).
+pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: i64) -> Result<()> {
+    let Some(task_id) = &run.task_id else {
+        return Ok(());
+    };
+    let task = match get_task(tx, task_id) {
+        Ok(task) => task,
+        Err(StoreError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if task.status != TaskStatus::Blocked {
+        return Ok(());
+    }
+    let open_blockers: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM task_blockers b
+         JOIN tasks o ON o.id = b.blocked_by_task_id
+         WHERE b.task_id = ?1 AND o.status NOT IN ('done', 'cancelled')",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    let pending_approvals: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if open_blockers > 0
+        || pending_approvals > 0
+        || has_open_agent_question_for_task(tx, task_id)?
+        || task_waiting_on_manager_report(tx, task_id)?
+    {
+        return Ok(());
+    }
+    let body = run
+        .result_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or(last_agent_comment_for_task(tx, task_id)?)
+        .unwrap_or_else(|| task.title.clone());
+    upsert_system_item(
+        tx,
+        SystemInboxDraft {
+            cause_key: format!("task_question:{}", task.id),
+            kind: InboxItemKind::Question,
+            title: task.title,
+            body,
+            agent_id: task
+                .assignee_agent_id
+                .or_else(|| Some(run.agent_id.clone())),
+            task_id: Some(task.id),
+            run_id: Some(run.id.clone()),
+            routine_id: None,
+            approval_id: None,
+            connector_id: None,
+        },
+        now,
+    )?;
+    Ok(())
+}
+
+/// Records an Inbox item for a failed or timed-out run inside the run-finish transaction.
+pub(super) fn record_failed_run_inbox(
+    tx: &Transaction<'_>,
+    run: &Run,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    if !matches!(run.status, RunStatus::Failed | RunStatus::TimedOut) {
+        return Ok(None);
+    }
+    let title = match run.status {
+        RunStatus::TimedOut => "Run timed out".to_owned(),
+        _ => "Run failed".to_owned(),
+    };
+    let body = run
+        .error
+        .as_deref()
+        .and_then(first_non_empty_line)
+        .unwrap_or("The run did not finish.")
+        .to_owned();
+    let item = upsert_system_item(
+        tx,
+        SystemInboxDraft {
+            cause_key: format!("failed_run:{}", run.id),
+            kind: InboxItemKind::FailedRun,
+            title,
+            body,
+            agent_id: Some(run.agent_id.clone()),
+            task_id: run.task_id.clone(),
+            run_id: Some(run.id.clone()),
+            routine_id: None,
+            approval_id: None,
+            connector_id: None,
+        },
+        now,
+    )?;
+    Ok(Some(item))
+}
+
+/// Marks a failed run's Inbox item read/done when `runs.mark_seen` is called.
+pub(super) fn mark_failed_run_inbox_seen(
+    tx: &Transaction<'_>,
+    run_id: &RunId,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    close_by_cause(tx, &format!("failed_run:{run_id}"), now)
+}
+
+/// Records an Inbox item for a new pending approval inside the approval transaction.
+pub(super) fn record_approval_inbox(
+    tx: &Transaction<'_>,
+    approval: &Approval,
+    now: i64,
+) -> Result<InboxItem> {
+    upsert_system_item(
+        tx,
+        SystemInboxDraft {
+            cause_key: format!("approval:{}", approval.id),
+            kind: InboxItemKind::Approval,
+            title: approval.title.clone(),
+            body: approval.details.clone(),
+            agent_id: Some(approval.agent_id.clone()),
+            task_id: approval.task_id.clone(),
+            run_id: Some(approval.run_id.clone()),
+            routine_id: None,
+            approval_id: Some(approval.id.clone()),
+            connector_id: None,
+        },
+        now,
+    )
+}
+
+/// Closes an approval's Inbox item when the approval is decided or retired.
+pub(super) fn close_approval_inbox(
+    tx: &Transaction<'_>,
+    approval_id: &ApprovalId,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    close_by_cause(tx, &format!("approval:{approval_id}"), now)
+}
+
+/// Records an Inbox item when a routine pauses itself (its agent was archived or deleted).
+pub(super) fn record_routine_paused_inbox(
+    tx: &Transaction<'_>,
+    routine_id: &RoutineId,
+    routine_title: &str,
+    agent_id: &AgentId,
+    note: &str,
+    now: i64,
+) -> Result<InboxItem> {
+    upsert_system_item(
+        tx,
+        SystemInboxDraft {
+            cause_key: format!("routine_paused:{routine_id}"),
+            kind: InboxItemKind::RoutinePaused,
+            title: routine_title.to_owned(),
+            body: note.to_owned(),
+            agent_id: Some(agent_id.clone()),
+            task_id: None,
+            run_id: None,
+            routine_id: Some(routine_id.clone()),
+            approval_id: None,
+            connector_id: None,
+        },
+        now,
+    )
+}
+
+/// Closes a routine's paused Inbox item when the routine is resumed or deleted.
+pub(super) fn close_routine_paused_inbox(
+    tx: &Transaction<'_>,
+    routine_id: &RoutineId,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    close_by_cause(tx, &format!("routine_paused:{routine_id}"), now)
+}
+
+/// Records an Inbox item when a Composio account expires.
+pub(super) fn record_expired_account_inbox(
+    tx: &Transaction<'_>,
+    connector_id: &ConnectorId,
+    connector_name: &str,
+    now: i64,
+) -> Result<InboxItem> {
+    upsert_system_item(
+        tx,
+        SystemInboxDraft {
+            cause_key: format!("expired_account:{connector_id}"),
+            kind: InboxItemKind::ExpiredAccount,
+            title: format!("{connector_name} expired"),
+            body: format!("Reconnect {connector_name} so agents can keep using it."),
+            agent_id: None,
+            task_id: None,
+            run_id: None,
+            routine_id: None,
+            approval_id: None,
+            connector_id: Some(connector_id.clone()),
+        },
+        now,
+    )
+}
+
+/// Closes an expired-account Inbox item when the account is reconnected or deleted.
+pub(super) fn close_expired_account_inbox(
+    tx: &Transaction<'_>,
+    connector_id: &ConnectorId,
+    now: i64,
+) -> Result<Option<InboxItem>> {
+    close_by_cause(tx, &format!("expired_account:{connector_id}"), now)
+}
+
+/// When a team task's `asked_agent_id` is cleared (e.g. `release_ask`, `settle_asks`,
+/// `fail_orphaned_runs`), sync every affected team task's Inbox item inside the same transaction.
+pub(super) fn sync_team_task_inbox_by_id(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+    now: i64,
+) -> Result<()> {
+    let task = match get_task(tx, task_id) {
+        Ok(task) => task,
+        Err(StoreError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    sync_task_inbox(tx, Some(&task), &task, &Actor::System, now)
+}
+
+/// When a comment is posted on a manager's report task by that manager (or the owner), marks the
+/// report answered and — if the employee's task waited (`wait: true`) — copies the reply onto the
+/// employee's task, unblocks it, and wakes the employee once.
+pub(super) fn handle_report_task_comment(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+    actor: &Actor,
+    body: &str,
+    now: i64,
+) -> Result<Option<ReportReplyPropagation>> {
+    let report: Option<(String, String, String, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT id, from_agent_id, to_agent_id, source_task_id, wait_blocked
+             FROM agent_reports
+             WHERE manager_task_id = ?1 AND answered_at IS NULL
+             ORDER BY created_at DESC LIMIT 1",
+            [task_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((report_id, from_agent_id, to_agent_id, source_task_id, wait_blocked)) = report else {
+        return Ok(None);
+    };
+    let is_manager = actor.agent_id().map(AgentId::as_str) == Some(to_agent_id.as_str());
+    let is_owner = matches!(actor, Actor::User);
+    if !is_manager && !is_owner {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE agent_reports SET answered_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![report_id, now],
+    )?;
+    if wait_blocked == 0 {
+        return Ok(None);
+    }
+    let Some(source_id) = source_task_id.map(TaskId::from) else {
+        return Ok(None);
+    };
+    let source_before = match get_task(tx, &source_id) {
+        Ok(task) => task,
+        Err(StoreError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if source_before.status.is_closed() {
+        return Ok(None);
+    }
+    let copied_comment = TaskComment {
+        id: CommentId::new(),
+        task_id: source_id.clone(),
+        author: actor.clone(),
+        body: body.to_owned(),
+        created_at: now,
+    };
+    tx.execute(
+        "INSERT INTO task_comments (id, task_id, author, body, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            copied_comment.id.as_str(),
+            source_id.as_str(),
+            actor.to_string(),
+            copied_comment.body,
+            now,
+        ],
+    )?;
+    insert_activity(
+        tx,
+        actor,
+        "comment.created",
+        "task",
+        source_id.as_str(),
+        json!({"comment_id": copied_comment.id, "from_report_task_id": task_id}),
+        now,
+    )?;
+    let source_after = if source_before.status == TaskStatus::Blocked {
+        let (_, updated) = update_task_inner(
+            tx,
+            &source_id,
+            TaskPatch {
+                status: Some(TaskStatus::Todo),
+                ..TaskPatch::default()
+            },
+        )?;
+        sync_task_inbox(tx, Some(&source_before), &updated, actor, now)?;
+        updated
+    } else {
+        source_before
+    };
+    let employee = AgentId::from(from_agent_id);
+    if source_after.assignee_agent_id.as_ref() == Some(&employee)
+        && actor.agent_id() != Some(&employee)
+    {
+        insert_wakeup(tx, &employee, Some(&source_id), WakeReason::Comment, now)?;
+    }
+    Ok(Some(ReportReplyPropagation {
+        source_task: source_after,
+        copied_comment,
+    }))
+}
+
+fn flag_for_owner_in_tx(
+    tx: &Transaction<'_>,
+    params: &AgentNoticeParams,
+    title: &str,
+    body: &str,
+    options: &[String],
+    tool_action: &str,
+    now: i64,
+) -> Result<OwnerFlagOutcome> {
+    let options_json =
+        serde_json::to_string(options).map_err(|error| StoreError::Conflict(error.to_string()))?;
+    let inbox_kind: InboxItemKind = params.kind.into();
+
+    if let Some(task_id) = &params.task_id {
+        let _ = get_task(tx, task_id)?;
+    }
+
+    // One open item per task per agent: replace an older open/unread one on the same task.
+    let existing_id: Option<String> = if let Some(task_id) = &params.task_id {
+        tx.query_row(
+            "SELECT id FROM inbox_items
+             WHERE agent_id = ?1 AND source = 'agent' AND task_id = ?2
+               AND (done_at IS NULL OR read_at IS NULL)
+             ORDER BY updated_at DESC LIMIT 1",
+            params![params.agent_id.as_str(), task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+
+    let (item_id, replaced) = match existing_id {
+        Some(id) => {
+            tx.execute(
+                "UPDATE inbox_items
+                 SET kind = ?2, title = ?3, body = ?4, options_json = ?5,
+                     run_id = ?6, read_at = NULL, done_at = NULL, updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    id,
+                    enum_str(&inbox_kind),
+                    title,
+                    body,
+                    options_json,
+                    params.run_id.as_ref().map(RunId::as_str),
+                    now,
+                ],
+            )?;
+            (InboxItemId::from(id), true)
+        }
+        None => {
+            let unread: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM inbox_items
+                 WHERE agent_id = ?1 AND source = 'agent'
+                   AND read_at IS NULL AND done_at IS NULL",
+                [params.agent_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if unread >= INBOX_MAX_UNREAD_PER_AGENT as i64 {
+                return Err(StoreError::Conflict(format!(
+                    "The owner has {INBOX_MAX_UNREAD_PER_AGENT} unread items from you. Put this in your result, or wait until they are read."
+                )));
+            }
+            let id = InboxItemId::new();
+            tx.execute(
+                "INSERT INTO inbox_items (
+                     id, cause_key, kind, source, title, body, options_json,
+                     agent_id, task_id, run_id, routine_id, approval_id, connector_id,
+                     read_at, done_at, created_at, updated_at
+                 ) VALUES (?1, NULL, ?2, 'agent', ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, NULL, NULL, ?9, ?9)",
+                params![
+                    id.as_str(),
+                    enum_str(&inbox_kind),
+                    title,
+                    body,
+                    options_json,
+                    params.agent_id.as_str(),
+                    params.task_id.as_ref().map(TaskId::as_str),
+                    params.run_id.as_ref().map(RunId::as_str),
+                    now,
+                ],
+            )?;
+            (id, false)
+        }
+    };
+
+    // If `wait` is true on a task, block that task and close any generic system question item on it.
+    let mut blocked_task = None;
+    if params.wait
+        && let Some(task_id) = &params.task_id
+    {
+        let current = get_task(tx, task_id)?;
+        if !current.status.is_closed() && current.status != TaskStatus::Blocked {
+            let (_, updated) = update_task_inner(
+                tx,
+                task_id,
+                TaskPatch {
+                    status: Some(TaskStatus::Blocked),
+                    ..TaskPatch::default()
+                },
+            )?;
+            blocked_task = Some(updated);
+        }
+        close_by_cause(tx, &format!("task_question:{task_id}"), now)?;
+    }
+
+    insert_activity(
+        tx,
+        &Actor::Agent(params.agent_id.clone()),
+        tool_action,
+        "inbox_item",
+        item_id.as_str(),
+        json!({
+            "run_id": params.run_id,
+            "kind": enum_str(&inbox_kind),
+            "task_id": params.task_id,
+            "replaced": replaced,
+            "wait": params.wait,
+        }),
+        now,
+    )?;
+
+    let item = get_item(tx, &item_id)?;
+    Ok(OwnerFlagOutcome {
+        item,
+        replaced,
+        blocked_task,
+    })
+}
+
+impl CompanyDb {
+    /// Lists open/unread Inbox items and (optionally) read/done items from the last 30 days,
+    /// newest first, along with unread and needs-you counts.
+    pub fn list_inbox_items(&self, include_earlier: bool, now: i64) -> Result<InboxListResult> {
+        let cutoff = now.saturating_sub(INBOX_READ_RETENTION_MS);
+        let conn = self.conn();
+        let sql = if include_earlier {
+            "SELECT * FROM inbox_items
+             WHERE done_at IS NULL OR read_at IS NULL OR COALESCE(done_at, read_at, updated_at) >= ?1
+             ORDER BY updated_at DESC, created_at DESC"
+        } else {
+            "SELECT * FROM inbox_items
+             WHERE done_at IS NULL OR read_at IS NULL
+             ORDER BY updated_at DESC, created_at DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let items: Vec<InboxItem> = if include_earlier {
+            stmt.query_map([cutoff], inbox_item_from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            stmt.query_map([], inbox_item_from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let unread_count: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM inbox_items WHERE read_at IS NULL AND done_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let needs_count: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM inbox_items
+             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(InboxListResult {
+            items,
+            unread_count,
+            needs_count,
+        })
+    }
+
+    pub fn get_inbox_item(&self, id: &InboxItemId) -> Result<InboxItem> {
+        get_item(&self.conn(), id)
+    }
+
+    /// Marks one item (or all unread items for a `task_id` or `run_id`) read.
+    /// Items that do not need an answer are also marked done. Any `failed_run` item also marks
+    /// its run seen (`runs.seen_at`) in the same transaction.
+    pub fn mark_inbox_read(
+        &self,
+        item_id: Option<&InboxItemId>,
+        task_id: Option<&TaskId>,
+        run_id: Option<&RunId>,
+        now: i64,
+    ) -> Result<(Vec<InboxItem>, Vec<Run>)> {
+        if item_id.is_none() && task_id.is_none() && run_id.is_none() {
+            return Err(StoreError::Invalid(
+                "Pass item_id, task_id or run_id.".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<InboxItem> = if let Some(id) = item_id {
+            vec![get_item(&tx, id)?]
+        } else if let Some(tid) = task_id {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM inbox_items
+                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+            )?;
+            let rows = stmt.query_map([tid.as_str()], inbox_item_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else if let Some(rid) = run_id {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM inbox_items
+                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+            )?;
+            let rows = stmt.query_map([rid.as_str()], inbox_item_from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
+
+        let mut updated_items = Vec::with_capacity(targets.len());
+        let mut seen_run_ids = Vec::new();
+        for item in targets {
+            let closes = !item.kind.needs_answer();
+            let needs_update = item.read_at.is_none() || (closes && item.done_at.is_none());
+            if needs_update {
+                if closes {
+                    tx.execute(
+                        "UPDATE inbox_items
+                         SET read_at = COALESCE(read_at, ?2),
+                             done_at = COALESCE(done_at, ?2),
+                             updated_at = ?2
+                         WHERE id = ?1",
+                        params![item.id.as_str(), now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE inbox_items
+                         SET read_at = COALESCE(read_at, ?2), updated_at = ?2
+                         WHERE id = ?1",
+                        params![item.id.as_str(), now],
+                    )?;
+                }
+                if item.kind == InboxItemKind::FailedRun
+                    && let Some(rid) = &item.run_id
+                {
+                    let changed = tx.execute(
+                        "UPDATE runs SET seen_at = ?2, updated_at = ?2
+                         WHERE id = ?1 AND seen_at IS NULL",
+                        params![rid.as_str(), now],
+                    )?;
+                    if changed > 0 {
+                        seen_run_ids.push(rid.clone());
+                    }
+                }
+            }
+            updated_items.push(get_item(&tx, &item.id)?);
+        }
+        let mut updated_runs = Vec::with_capacity(seen_run_ids.len());
+        for rid in seen_run_ids {
+            updated_runs.push(super::runs::get_run(&tx, &rid)?);
+        }
+        tx.commit()?;
+        Ok((updated_items, updated_runs))
+    }
+
+    /// Marks every unread Inbox item read (and closes all unread to-read items; needs-you items
+    /// stay open until answered). Also marks failed runs seen.
+    pub fn mark_all_inbox_read(&self, now: i64) -> Result<(u32, Vec<Run>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let failed_run_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT run_id FROM inbox_items
+                 WHERE kind = 'failed_run' AND run_id IS NOT NULL
+                   AND (read_at IS NULL OR done_at IS NULL)",
+            )?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let to_read = tx.execute(
+            "UPDATE inbox_items
+             SET read_at = COALESCE(read_at, ?1),
+                 done_at = COALESCE(done_at, ?1),
+                 updated_at = ?1
+             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task')
+               AND (read_at IS NULL OR done_at IS NULL)",
+            [now],
+        )?;
+        let needs = tx.execute(
+            "UPDATE inbox_items
+             SET read_at = ?1, updated_at = ?1
+             WHERE kind IN ('question', 'decision', 'approval', 'team_task')
+               AND read_at IS NULL AND done_at IS NULL",
+            [now],
+        )?;
+        let mut updated_runs = Vec::new();
+        for rid in failed_run_ids {
+            let changed = tx.execute(
+                "UPDATE runs SET seen_at = ?2, updated_at = ?2
+                 WHERE id = ?1 AND seen_at IS NULL",
+                params![rid, now],
+            )?;
+            if changed > 0 {
+                updated_runs.push(super::runs::get_run(&tx, &RunId::from(rid))?);
+            }
+        }
+        tx.commit()?;
+        Ok(((to_read + needs) as u32, updated_runs))
+    }
+
+    /// Answers an open `question` or `decision` Inbox item. Writes the owner's comment onto the
+    /// linked task (if any), unblocks it if blocked, wakes its agent once, and closes the item.
+    pub fn answer_inbox_item(
+        &self,
+        item_id: &InboxItemId,
+        choice: Option<&str>,
+        body: Option<&str>,
+        now: i64,
+    ) -> Result<InboxAnswerResult> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_item(&tx, item_id)?;
+        if current.done_at.is_some() {
+            return Err(StoreError::Conflict(
+                "This item is already answered.".into(),
+            ));
+        }
+        if !matches!(
+            current.kind,
+            InboxItemKind::Question | InboxItemKind::Decision
+        ) {
+            return Err(StoreError::Invalid(
+                "Only a question or a decision can be answered here.".into(),
+            ));
+        }
+        let body_trimmed = body.map(str::trim).filter(|s| !s.is_empty());
+        let choice_trimmed = choice.map(str::trim).filter(|s| !s.is_empty());
+        let comment_text = match current.kind {
+            InboxItemKind::Decision => {
+                if let Some(chosen) = choice_trimmed {
+                    if !current.options.is_empty() && !current.options.iter().any(|o| o == chosen) {
+                        return Err(StoreError::Invalid(format!(
+                            "\"{chosen}\" is not one of the options."
+                        )));
+                    }
+                    match body_trimmed {
+                        Some(extra) => format!("You chose: {chosen}\n\n{extra}"),
+                        None => format!("You chose: {chosen}"),
+                    }
+                } else if let Some(text) = body_trimmed {
+                    text.to_owned()
+                } else {
+                    return Err(StoreError::Invalid(
+                        "Pick an option or write an answer.".into(),
+                    ));
+                }
+            }
+            InboxItemKind::Question => match body_trimmed {
+                Some(text) => text.to_owned(),
+                None => return Err(StoreError::Invalid("Write an answer first.".into())),
+            },
+            _ => unreachable!(),
+        };
+
+        tx.execute(
+            "UPDATE inbox_items
+             SET read_at = COALESCE(read_at, ?2), done_at = ?2, updated_at = ?2
+             WHERE id = ?1",
+            params![item_id.as_str(), now],
+        )?;
+
+        let mut comment = None;
+        let mut task_after = None;
+        if let Some(task_id) = &current.task_id
+            && let Ok(before) = get_task(&tx, task_id)
+        {
+            let created = TaskComment {
+                id: CommentId::new(),
+                task_id: task_id.clone(),
+                author: Actor::User,
+                body: comment_text,
+                created_at: now,
+            };
+            tx.execute(
+                "INSERT INTO task_comments (id, task_id, author, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    created.id.as_str(),
+                    task_id.as_str(),
+                    Actor::User.to_string(),
+                    created.body,
+                    now,
+                ],
+            )?;
+            insert_activity(
+                &tx,
+                &Actor::User,
+                "comment.created",
+                "task",
+                task_id.as_str(),
+                json!({"comment_id": created.id, "inbox_item_id": item_id}),
+                now,
+            )?;
+            let updated = if before.status == TaskStatus::Blocked {
+                let (_, t) = update_task_inner(
+                    &tx,
+                    task_id,
+                    TaskPatch {
+                        status: Some(TaskStatus::Todo),
+                        ..TaskPatch::default()
+                    },
+                )?;
+                sync_task_inbox(&tx, Some(&before), &t, &Actor::User, now)?;
+                t
+            } else {
+                close_open_questions_for_task(&tx, task_id, now)?;
+                before
+            };
+            if !updated.status.is_closed()
+                && let Some(agent) = &updated.assignee_agent_id
+            {
+                insert_wakeup(&tx, agent, Some(task_id), WakeReason::Comment, now)?;
+            }
+            comment = Some(created);
+            task_after = Some(updated);
+        }
+
+        insert_activity(
+            &tx,
+            &Actor::User,
+            "inbox.answered",
+            "inbox_item",
+            item_id.as_str(),
+            json!({"choice": choice_trimmed, "task_id": current.task_id}),
+            now,
+        )?;
+        let item = get_item(&tx, item_id)?;
+        tx.commit()?;
+        Ok(InboxAnswerResult {
+            item,
+            comment,
+            task: task_after,
+        })
+    }
+
+    /// Agent MCP tool `flag_for_owner` (`plan/29` §4).
+    pub fn flag_for_owner(&self, params: AgentNoticeParams, now: i64) -> Result<OwnerFlagOutcome> {
+        let (title, body, options) = validate_agent_notice(&params)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _agent = super::get_working_agent_in(&tx, &params.agent_id)?;
+        let outcome = flag_for_owner_in_tx(
+            &tx,
+            &params,
+            &title,
+            &body,
+            &options,
+            "tool.flag_for_owner",
+            now,
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Agent MCP tool `report_up` (`plan/29` §4.1).
+    /// - If the agent reports to You (no `reports_to`) or works on its own: goes to the owner's
+    ///   Inbox, under the same limits as `flag_for_owner`.
+    /// - If the agent reports to another agent: creates one task for that manager and wakes it
+    ///   once, without putting anything in the owner's Inbox.
+    /// - If the manager is missing, archived or deleted: refuses in plain words and writes nothing.
+    pub fn report_up(&self, params: AgentNoticeParams, now: i64) -> Result<ReportUpOutcome> {
+        let (title, body, options) = validate_agent_notice(&params)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent = super::get_working_agent_in(&tx, &params.agent_id)?;
+        let Some(manager_id) = agent.reports_to.clone() else {
+            let outcome =
+                flag_for_owner_in_tx(&tx, &params, &title, &body, &options, "tool.report_up", now)?;
+            tx.commit()?;
+            return Ok(ReportUpOutcome::ToOwner(Box::new(outcome)));
+        };
+
+        // Check manager is present and not archived/deleted.
+        let manager = tx
+            .query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [manager_id.as_str()],
+                super::agent_from_row,
+            )
+            .optional()?;
+        let Some(manager) = manager.filter(|m| m.archived_at.is_none() && m.deleted_at.is_none())
+        else {
+            return Err(StoreError::Conflict(format!(
+                "{} has no manager to report to.",
+                agent.name
+            )));
+        };
+
+        if let Some(task_id) = &params.task_id {
+            let _ = get_task(&tx, task_id)?;
+        }
+
+        // One open report per task per employee: replace an older open one aimed at the same manager.
+        let existing: Option<(String, String)> = if let Some(task_id) = &params.task_id {
+            tx.query_row(
+                "SELECT ar.id, ar.manager_task_id
+                 FROM agent_reports ar
+                 JOIN tasks mt ON mt.id = ar.manager_task_id
+                 WHERE ar.from_agent_id = ?1 AND ar.to_agent_id = ?2
+                   AND ar.source_task_id = ?3 AND ar.answered_at IS NULL
+                   AND mt.status NOT IN ('done', 'cancelled')
+                 ORDER BY ar.created_at DESC LIMIT 1",
+                params![agent.id.as_str(), manager.id.as_str(), task_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        let mut replaced = false;
+        let mut superseded_task = None;
+        if let Some((old_report_id, old_manager_task_id)) = existing {
+            replaced = true;
+            tx.execute(
+                "UPDATE agent_reports SET answered_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![old_report_id, now],
+            )?;
+            let old_tid = TaskId::from(old_manager_task_id);
+            if let Ok(old_task) = get_task(&tx, &old_tid)
+                && !old_task.status.is_closed()
+                && old_task.checkout_run_id.is_none()
+            {
+                let (_, cancelled) = update_task_inner(
+                    &tx,
+                    &old_tid,
+                    TaskPatch {
+                        status: Some(TaskStatus::Cancelled),
+                        ..TaskPatch::default()
+                    },
+                )?;
+                tx.execute(
+                    "UPDATE wakeups SET status = 'done', updated_at = ?2
+                     WHERE task_id = ?1 AND status = 'pending'",
+                    params![old_tid.as_str(), now],
+                )?;
+                superseded_task = Some(cancelled);
+            }
+        } else {
+            let open_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM agent_reports ar
+                 JOIN tasks mt ON mt.id = ar.manager_task_id
+                 WHERE ar.from_agent_id = ?1 AND ar.to_agent_id = ?2
+                   AND ar.answered_at IS NULL
+                   AND mt.status NOT IN ('done', 'cancelled')",
+                params![agent.id.as_str(), manager.id.as_str()],
+                |row| row.get(0),
+            )?;
+            if open_count >= REPORT_UP_MAX_OPEN_PER_AGENT as i64 {
+                return Err(StoreError::Conflict(format!(
+                    "{} has {REPORT_UP_MAX_OPEN_PER_AGENT} open reports from you. Put this in your result, or wait until they are done.",
+                    manager.name
+                )));
+            }
+        }
+
+        // Compose the manager's task description cleanly.
+        let kind_label = match params.kind {
+            AgentFlagKind::Question => "Question",
+            AgentFlagKind::Decision => "Decision",
+            AgentFlagKind::Review => "Review",
+            AgentFlagKind::Note => "Note",
+        };
+        let mut description = format!("{kind_label} from {}.", agent.name);
+        if !body.is_empty() {
+            description.push_str("\n\n");
+            description.push_str(&body);
+        }
+        if !options.is_empty() {
+            description.push_str("\n\nOptions:\n");
+            for option in &options {
+                description.push_str("- ");
+                description.push_str(option);
+                description.push('\n');
+            }
+        }
+        if params.wait {
+            description.push_str("\n\nWaiting for your comment to continue.");
+        }
+
+        let manager_task_id = insert_task_bundle(
+            &tx,
+            &NewTask {
+                title,
+                description,
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: if params.wait {
+                    TaskPriority::High
+                } else {
+                    TaskPriority::Medium
+                },
+                project_id: None,
+                assignee_agent_id: Some(manager.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: params.task_id.clone(),
+                created_by: Actor::Agent(agent.id.clone()),
+                blocked_by: Vec::new(),
+            },
+            None,
+            now,
+        )?;
+        let manager_task = get_task(&tx, &manager_task_id)?;
+
+        let report_id = InboxItemId::new();
+        tx.execute(
+            "INSERT INTO agent_reports (
+                 id, from_agent_id, to_agent_id, source_task_id, manager_task_id,
+                 kind, wait_blocked, answered_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+            params![
+                report_id.as_str(),
+                agent.id.as_str(),
+                manager.id.as_str(),
+                params.task_id.as_ref().map(TaskId::as_str),
+                manager_task.id.as_str(),
+                enum_str(&params.kind),
+                i64::from(params.wait),
+                now,
+            ],
+        )?;
+
+        let mut blocked_task = None;
+        if params.wait
+            && let Some(task_id) = &params.task_id
+        {
+            let current = get_task(&tx, task_id)?;
+            if !current.status.is_closed() && current.status != TaskStatus::Blocked {
+                let (_, updated) = update_task_inner(
+                    &tx,
+                    task_id,
+                    TaskPatch {
+                        status: Some(TaskStatus::Blocked),
+                        ..TaskPatch::default()
+                    },
+                )?;
+                blocked_task = Some(updated);
+            }
+            // Ensure waiting on a manager never shows up as an owner question.
+            close_by_cause(&tx, &format!("task_question:{task_id}"), now)?;
+        }
+
+        insert_activity(
+            &tx,
+            &Actor::Agent(agent.id.clone()),
+            "tool.report_up",
+            "task",
+            manager_task.id.as_str(),
+            json!({
+                "run_id": params.run_id,
+                "to_agent_id": manager.id,
+                "kind": enum_str(&params.kind),
+                "source_task_id": params.task_id,
+                "replaced": replaced,
+                "wait": params.wait,
+            }),
+            now,
+        )?;
+
+        tx.commit()?;
+        Ok(ReportUpOutcome::ToManager {
+            manager_id: manager.id,
+            manager_name: manager.name,
+            manager_task: Box::new(manager_task),
+            replaced,
+            superseded_task: superseded_task.map(Box::new),
+            blocked_task: blocked_task.map(Box::new),
+        })
+    }
+
+    /// Deletes read/done Inbox items older than 30 days.
+    pub fn prune_old_inbox_items(&self, now: i64) -> Result<usize> {
+        let cutoff = now.saturating_sub(INBOX_READ_RETENTION_MS);
+        let removed = self.conn().execute(
+            "DELETE FROM inbox_items
+             WHERE done_at IS NOT NULL AND read_at IS NOT NULL
+               AND COALESCE(done_at, read_at, updated_at) < ?1",
+            [cutoff],
+        )?;
+        Ok(removed)
+    }
+
+    /// Reads the routine (if any) that created `task_id`, for routine completion notifications.
+    pub fn routine_for_task(&self, task_id: &TaskId) -> Result<Option<zerohead_core::Routine>> {
+        let routine_id: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT routine_id FROM tasks WHERE id = ?1",
+                [task_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(id) = routine_id else {
+            return Ok(None);
+        };
+        match self.get_routine(&RoutineId::from(id)) {
+            Ok(routine) => Ok(Some(routine)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}

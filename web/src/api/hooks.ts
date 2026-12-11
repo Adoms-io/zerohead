@@ -16,6 +16,7 @@ import {
   hasComposio,
   hasComposioCli,
   hasHarnesses,
+  hasInbox,
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
@@ -51,6 +52,13 @@ import type {
   OpenRouterStatus,
   OpenRouterTestKeyResult,
   OpenRouterWaiting,
+  InboxAnswerParams,
+  InboxAnswerResult,
+  InboxListResult,
+  InboxMarkAllReadParams,
+  InboxMarkAllReadResult,
+  InboxMarkReadParams,
+  InboxMarkReadResult,
 } from "./types";
 import type {
   Agent,
@@ -2374,4 +2382,96 @@ export function useOpenRouterWaiting(companyId: CompanyId | null, enabled: boole
     enabled: Boolean(companyId) && connected && enabled && hasOpenRouter(connection.server),
     refetchInterval: 15_000,
   });
+}
+
+// Inbox (`plan/29`)
+
+/** The owner's Inbox items and counts, gated at INBOX_API_LEVEL. */
+export function useInbox(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<InboxListResult>({
+    queryKey: companyId ? queryKeys.inbox(companyId) : ["inbox", "none"],
+    queryFn: async () =>
+      await client.rpc("inbox.list", { company_id: companyId!, include_earlier: true }),
+    enabled: connected && hasInbox(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useMarkInboxRead() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<InboxMarkReadResult, unknown, InboxMarkReadParams>({
+    mutationFn: async (params) => await client.rpc("inbox.mark_read", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(params.company_id) });
+    },
+  });
+}
+
+export function useMarkAllInboxRead() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<InboxMarkAllReadResult, unknown, InboxMarkAllReadParams>({
+    mutationFn: async (params) => await client.rpc("inbox.mark_all_read", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(params.company_id) });
+    },
+  });
+}
+
+export function useAnswerInbox() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<InboxAnswerResult, unknown, InboxAnswerParams>({
+    mutationFn: async (params) => await client.rpc("inbox.answer", params),
+    onSuccess: (res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(params.company_id) });
+      if (res.task) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(params.company_id) });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.task(params.company_id, res.task.id),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.taskComments(params.company_id, res.task.id),
+        });
+      }
+    },
+  });
+}
+
+/**
+ * Marks unread Inbox items tied to a task or run read once when the owner opens that screen
+ * (`plan/29` §2). Never starts, wakes, or retries anything.
+ */
+export function useMarkInboxReadForTarget(
+  companyId: CompanyId | null,
+  target: { task_id?: string; run_id?: string },
+) {
+  const { client, connection } = useApi();
+  const queryClient = useQueryClient();
+  const connected = useIsConnected();
+  const sent = useRef<string | null>(null);
+  const key = companyId ? `${companyId}:${target.task_id ?? ""}:${target.run_id ?? ""}` : null;
+
+  useEffect(() => {
+    if (!companyId || !connected || !hasInbox(connection.server) || !key) return;
+    if (!target.task_id && !target.run_id) return;
+    if (sent.current === key) return;
+    sent.current = key;
+    void client
+      .rpc("inbox.mark_read", {
+        company_id: companyId,
+        ...(target.task_id ? { task_id: target.task_id } : {}),
+        ...(target.run_id ? { run_id: target.run_id } : {}),
+      })
+      .then(() => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
+      })
+      .catch(() => {
+        // Best effort: leaving unread is harmless.
+      });
+  }, [client, companyId, connected, connection.server, key, queryClient, target.run_id, target.task_id]);
 }

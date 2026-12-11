@@ -350,6 +350,7 @@ fn settle_asks(tx: &Transaction<'_>, now: i64) -> Result<Vec<TaskId>> {
                 "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?2 WHERE id = ?1",
                 params![task.as_str(), now],
             )?;
+            super::inbox::sync_team_task_inbox_by_id(tx, &task, now)?;
             cleared.push(task);
         }
     }

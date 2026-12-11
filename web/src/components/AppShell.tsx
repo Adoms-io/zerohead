@@ -3,6 +3,7 @@ import {
   BookOpen,
   Download,
   House,
+  Inbox,
   ListChecks,
   Loader2,
   Plus,
@@ -14,13 +15,14 @@ import {
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import {
   useCostsSummary,
+  useInbox,
   useMemoryPages,
   useProjects,
   useTasks,
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasRemotes } from "../api/serverInfo";
+import { hasInbox, hasRemotes } from "../api/serverInfo";
 import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
 import { formatMoneyE7 } from "../lib/money";
@@ -66,6 +68,7 @@ const needsWords = (n: number) => `${n} ${n === 1 ? "thing needs" : "things need
 
 /** "5 open tasks", "3 agents", "12 pages": what a section's count means, in words. */
 function countWords(label: string, n: number): string {
+  if (label === "Inbox") return `${n} unread`;
   const unit = label === "Tasks" ? "open task" : label === "Team" ? "agent" : "page";
   return `${n} ${unit}${n === 1 ? "" : "s"}`;
 }
@@ -218,10 +221,29 @@ export function AppShell({ companies }: { companies: Company[] }) {
   // The screens drawn after the mockup (Home, Tasks, one task, Runs, one run) fill the working area themselves,
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
+  const inboxOn = hasInbox(connection.server);
+  const inboxQuery = useInbox(activeCompanyId);
+  const inboxUnread = inboxQuery.data?.unread_count ?? 0;
+
+  // Keep the PWA app badge in sync with unread Inbox items where the platform supports it (`plan/29` §6).
+  useEffect(() => {
+    if (!inboxOn || typeof navigator === "undefined") return;
+    const nav = navigator as Navigator & {
+      setAppBadge?: (count?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    if (inboxUnread > 0 && typeof nav.setAppBadge === "function") {
+      void nav.setAppBadge(inboxUnread).catch(() => {});
+    } else if (inboxUnread === 0 && typeof nav.clearAppBadge === "function") {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  }, [inboxOn, inboxUnread]);
+
   // An agent's own memory (`/agents/:id/memory/...`) is drawn like company memory's screens.
   const memoryScreen = memoryScreenPath(location.pathname);
   const drawn =
     isHome ||
+    location.pathname === "/inbox" ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
     location.pathname === "/runs" ||
@@ -236,10 +258,24 @@ export function AppShell({ companies }: { companies: Company[] }) {
 
   const navItems = [
     { to: "/", label: "Home", icon: House, end: true, count: null as number | null },
+    ...(inboxOn
+      ? [
+          {
+            to: "/inbox",
+            label: "Inbox",
+            icon: Inbox,
+            end: false,
+            count: inboxUnread > 0 ? inboxUnread : null,
+          },
+        ]
+      : []),
     { to: "/tasks", label: "Tasks", icon: ListChecks, end: false, count: openTasks },
     { to: "/agents", label: "Team", icon: Users, end: false, count: result ? state.agents.length : null },
     { to: "/memory", label: "Memory", icon: BookOpen, end: false, count: pagesQuery.data?.length ?? null },
   ];
+
+  // On phones, Inbox takes a primary tab and Memory moves under More (`plan/29` §8.4).
+  const tabItems = inboxOn ? navItems.filter((item) => item.to !== "/memory") : navItems;
 
   return (
     <UnsavedGuardProvider>
@@ -445,11 +481,13 @@ export function AppShell({ companies }: { companies: Company[] }) {
         </div>
 
         <nav className="tabs" aria-label="Primary navigation">
-          {navItems.map(({ to, label, end }) => (
+          {tabItems.map(({ to, label, end, count }) => (
             <NavLink key={to} to={to} end={end} className="tab">
               {label}
               {to === "/" && needsCount > 0 ? (
                 <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-mobile" />
+              ) : to === "/inbox" && count !== null ? (
+                <NavCount count={count} words={countWords("Inbox", count)} testId="inbox-count-mobile" />
               ) : null}
             </NavLink>
           ))}

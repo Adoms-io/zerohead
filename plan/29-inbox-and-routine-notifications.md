@@ -1,6 +1,6 @@
 # 29. The Inbox, and notifications for routines
 
-Status: a note for a later build, asked for by the owner on 2026-12-11. Nothing is built. It builds on `plan/27` (live notifications) and `plan/20` (routines). The defaults in §8 are recommendations the owner can change. The owner's answers so far are in §8 (routines **Each time**; employees report up, §4.1).
+Status: built 2026-12-11 (API level 31, company migration `0025_inbox_and_routine_notify.sql`). Milestones 1–7 are in. Built on `plan/27` (live notifications) and `plan/20` (routines), with the owner's answers in §8 (routines **Each time** by default; employees report up, §4.1).
 
 ## 1. Why
 

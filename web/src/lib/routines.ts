@@ -1,6 +1,6 @@
 // Routines in words (`plan/20`): the schedule, when it is next due in the routine's own zone, a
 // list's line, and the form's draft of a schedule.
-import type { Routine, RoutineSchedule, Weekday } from "../api/types";
+import type { Routine, RoutineNotify, RoutineSchedule, Weekday } from "../api/types";
 
 export const WEEKDAYS: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
@@ -147,6 +147,36 @@ export function scheduleProblem(draft: ScheduleDraft): string | null {
 }
 
 /** The schedule the draft says; call only when `scheduleProblem` is null. */
+export const ROUTINE_NOTIFY_OPTIONS: readonly { value: RoutineNotify; label: string; hint: string }[] = [
+  {
+    value: "each_time",
+    label: "Each time",
+    hint: "Send a notification whenever the routine finishes, and put the result in your Inbox.",
+  },
+  {
+    value: "only_when_needed",
+    label: "Only when it needs me",
+    hint: "Notify only if the routine asks a question, fails, or pauses itself. Finished results still appear in Inbox.",
+  },
+  {
+    value: "never",
+    label: "Never",
+    hint: "No push notification; put the result in your Inbox only.",
+  },
+];
+
+export function notifyWords(notify: RoutineNotify | undefined): string {
+  switch (notify) {
+    case "only_when_needed":
+      return "Only when it needs me";
+    case "never":
+      return "Never";
+    case "each_time":
+    default:
+      return "Each time";
+  }
+}
+
 export function scheduleOf(draft: ScheduleDraft): RoutineSchedule {
   switch (draft.kind) {
     case "daily":

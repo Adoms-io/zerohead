@@ -1,7 +1,16 @@
 import { useRef, useState, type FormEvent } from "react";
-import type { Agent, AgentId, CompanyId, Routine, RoutinesCreateParams } from "../../api/types";
+import { useApi } from "../../api/provider";
+import { hasInbox } from "../../api/serverInfo";
+import type { Agent, AgentId, CompanyId, Routine, RoutineNotify, RoutinesCreateParams } from "../../api/types";
 import { formatErrorMessage } from "../../lib/errors";
-import { NEW_SCHEDULE, browserZone, knownZones, scheduleOf, scheduleProblem } from "../../lib/routines";
+import {
+  NEW_SCHEDULE,
+  ROUTINE_NOTIFY_OPTIONS,
+  browserZone,
+  knownZones,
+  scheduleOf,
+  scheduleProblem,
+} from "../../lib/routines";
 import { Sheet } from "../Sheet";
 import { Pick } from "../agent/AgentLines";
 import { InlineAlert } from "../ui";
@@ -60,11 +69,14 @@ function NewRoutineForm({
   onCreated: (routine: Routine) => void;
   onCancel: () => void;
 }) {
+  const { connection } = useApi();
+  const inboxOn = hasInbox(connection.server);
   const [title, setTitle] = useState("");
   const [instructions, setInstructions] = useState("");
   const [agent, setAgent] = useState<string>(agentId ?? agents[0]?.id ?? "");
   const [schedule, setSchedule] = useState(NEW_SCHEDULE);
   const [zone, setZone] = useState(browserZone);
+  const [notify, setNotify] = useState<RoutineNotify>("each_time");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
@@ -93,6 +105,7 @@ function NewRoutineForm({
         agent_id: agent,
         schedule: scheduleOf(schedule),
         time_zone: zone.trim(),
+        ...(inboxOn ? { notify } : {}),
       });
       onCreated(routine);
     } catch (err) {
@@ -167,6 +180,25 @@ function NewRoutineForm({
         </datalist>
         <span className="routine-hint">Its times are in this zone, summer time included.</span>
       </label>
+      {inboxOn ? (
+        <label className="routine-field">
+          <span className="routine-label">Tell me</span>
+          <Pick
+            value={notify}
+            onChange={(e) => setNotify(e.target.value as RoutineNotify)}
+            disabled={busy}
+          >
+            {ROUTINE_NOTIFY_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </Pick>
+          <span className="routine-hint">
+            {ROUTINE_NOTIFY_OPTIONS.find((opt) => opt.value === notify)?.hint}
+          </span>
+        </label>
+      ) : null}
       {error ? <InlineAlert tone="error">{error}</InlineAlert> : null}
       <p className="routine-hint">
         It makes one task when it is due, never a second while the last one is open, and never more

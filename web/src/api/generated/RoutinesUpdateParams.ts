@@ -2,6 +2,7 @@
 import type { AgentId } from "./AgentId";
 import type { CompanyId } from "./CompanyId";
 import type { RoutineId } from "./RoutineId";
+import type { RoutineNotify } from "./RoutineNotify";
 import type { RoutineSchedule } from "./RoutineSchedule";
 
-export type RoutinesUpdateParams = { company_id: CompanyId, routine_id: RoutineId, title?: string, instructions?: string, agent_id?: AgentId, schedule?: RoutineSchedule, time_zone?: string, };
+export type RoutinesUpdateParams = { company_id: CompanyId, routine_id: RoutineId, title?: string, instructions?: string, agent_id?: AgentId, schedule?: RoutineSchedule, time_zone?: string, notify?: RoutineNotify, };

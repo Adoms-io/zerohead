@@ -8,11 +8,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event,
-    MemoryProposalResolution, RoutineParams, RoutineResult, RoutineRunNowResult,
-    RoutinesCreateParams, RoutinesListParams, RoutinesListResult, RoutinesUpdateParams, RpcError,
-    TaskKind, TaskPriority, TaskStatus, TeamId, TeamParams, TeamResult, TeamsCreateParams,
-    TeamsListParams, TeamsListResult, TeamsUpdateParams, now_ms,
+    Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event, InboxAnswerParams,
+    InboxAnswerResult, InboxListParams, InboxListResult, InboxMarkAllReadParams,
+    InboxMarkAllReadResult, InboxMarkReadParams, InboxMarkReadResult, MemoryProposalResolution,
+    RoutineParams, RoutineResult, RoutineRunNowResult, RoutinesCreateParams, RoutinesListParams,
+    RoutinesListResult, RoutinesUpdateParams, RpcError, TaskKind, TaskPriority, TaskStatus, TeamId,
+    TeamParams, TeamResult, TeamsCreateParams, TeamsListParams, TeamsListResult, TeamsUpdateParams,
+    now_ms,
 };
 use zerohead_engine::memory::{
     MemoryScope, author_for_user, to_core_change, to_core_page, to_core_page_info,
@@ -244,6 +246,10 @@ pub(crate) fn dispatch(
         "teams.create" => call(raw, |p| teams_create(state, p)),
         "teams.update" => call(raw, |p| teams_update(state, p)),
         "teams.delete" => call(raw, |p| teams_delete(state, p)),
+        "inbox.list" => call(raw, |p| inbox_list(state, p)),
+        "inbox.mark_read" => call(raw, |p| inbox_mark_read(state, p)),
+        "inbox.mark_all_read" => call(raw, |p| inbox_mark_all_read(state, p)),
+        "inbox.answer" => call(raw, |p| inbox_answer(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -1338,6 +1344,82 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
         scope.proposal_resolved(p.proposal_id, MemoryProposalResolution::Rejected),
     );
     Ok(Empty {})
+}
+
+fn inbox_list(state: &AppState, p: InboxListParams) -> Outcome<InboxListResult> {
+    let db = state.store.company(&p.company_id)?;
+    let _ = db.prune_old_inbox_items(now_ms());
+    Ok(db.list_inbox_items(p.include_earlier.unwrap_or(true), now_ms())?)
+}
+
+fn inbox_mark_read(state: &AppState, p: InboxMarkReadParams) -> Outcome<InboxMarkReadResult> {
+    let db = state.store.company(&p.company_id)?;
+    let (items, runs) = db.mark_inbox_read(
+        p.item_id.as_ref(),
+        p.task_id.as_ref(),
+        p.run_id.as_ref(),
+        now_ms(),
+    )?;
+    for item in &items {
+        state.engine.publish(
+            &p.company_id,
+            Event::InboxUpdated {
+                item: Box::new(item.clone()),
+            },
+        );
+    }
+    for run in runs {
+        state
+            .engine
+            .publish(&p.company_id, Event::RunUpdated { run });
+    }
+    Ok(InboxMarkReadResult { items })
+}
+
+fn inbox_mark_all_read(
+    state: &AppState,
+    p: InboxMarkAllReadParams,
+) -> Outcome<InboxMarkAllReadResult> {
+    let db = state.store.company(&p.company_id)?;
+    let now = now_ms();
+    let (marked, runs) = db.mark_all_inbox_read(now)?;
+    if marked > 0 {
+        state
+            .engine
+            .publish(&p.company_id, Event::InboxBulkRead { read_at: now });
+    }
+    for run in runs {
+        state
+            .engine
+            .publish(&p.company_id, Event::RunUpdated { run });
+    }
+    Ok(InboxMarkAllReadResult { marked })
+}
+
+fn inbox_answer(state: &AppState, p: InboxAnswerParams) -> Outcome<InboxAnswerResult> {
+    let db = state.store.company(&p.company_id)?;
+    let answered =
+        db.answer_inbox_item(&p.item_id, p.choice.as_deref(), p.body.as_deref(), now_ms())?;
+    state.engine.publish(
+        &p.company_id,
+        Event::InboxUpdated {
+            item: Box::new(answered.item.clone()),
+        },
+    );
+    if let Some(comment) = &answered.comment {
+        state.engine.publish(
+            &p.company_id,
+            Event::CommentCreated {
+                comment: comment.clone(),
+            },
+        );
+    }
+    if let Some(task) = &answered.task {
+        state
+            .engine
+            .publish(&p.company_id, Event::TaskUpdated { task: task.clone() });
+    }
+    Ok(answered)
 }
 
 #[cfg(test)]

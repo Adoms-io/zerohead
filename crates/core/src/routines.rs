@@ -76,6 +76,20 @@ pub fn format_clock(minutes: u32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+/// When zerohead sends a notification for a routine (`plan/29` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RoutineNotify {
+    /// Default: push when its task finishes, plus an Inbox item.
+    #[default]
+    EachTime,
+    /// Push only when its task is blocked with a question, fails, or the routine pauses itself.
+    OnlyWhenNeeded,
+    /// Inbox item only; no push on completion.
+    Never,
+}
+
 /// What the routine did the last time it was due or run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +115,9 @@ pub struct Routine {
     /// An IANA name, such as `Asia/Kuala_Lumpur`.
     pub time_zone: String,
     pub paused: bool,
+    /// When to notify the owner about this routine (`plan/29` §5). Default: `each_time`.
+    #[serde(default)]
+    pub notify: RoutineNotify,
     /// When it is next due (Unix ms); unset while paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due_at: Option<i64>,
@@ -146,6 +163,9 @@ pub struct RoutinesCreateParams {
     /// Made paused: it is not due until resumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// Notification mode (`plan/29` §5). Default: `each_time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<RoutineNotify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -163,6 +183,8 @@ pub struct RoutinesUpdateParams {
     pub schedule: Option<RoutineSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<RoutineNotify>,
 }
 
 /// `routines.pause`, `resume`, `delete` and `run_now`.

@@ -251,6 +251,7 @@ pub(super) fn archive_in(
                 hire_json,
             ],
         )?;
+        super::inbox::close_approval_inbox(tx, &approval.id, now)?;
         if approval.blocked_task
             && let Some(task_id) = &approval.task_id
         {

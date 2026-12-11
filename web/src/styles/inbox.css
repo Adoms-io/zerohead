@@ -1,0 +1,146 @@
+/* Inbox screen (`plan/29`): tokens only, reusing shell.css layout primitives. */
+
+.inbox-section {
+  margin-top: 28px;
+}
+
+.inbox-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inbox-item {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inbox-item[data-needs="true"] {
+  border-left: 3px solid var(--light);
+}
+
+.inbox-item[data-earlier="true"] {
+  background: transparent;
+  opacity: 0.85;
+}
+
+.inbox-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.inbox-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inbox-kind {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.inbox-kind[data-needs="true"] {
+  color: var(--light);
+}
+
+.inbox-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--light);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.inbox-unread-dot[data-needs="false"] {
+  background: var(--text-secondary);
+}
+
+.inbox-item-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.inbox-item-body {
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.inbox-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.inbox-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.inbox-reply {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 4px;
+}
+
+.inbox-reply-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--field-line);
+  border-radius: var(--radius-control);
+  background: var(--page);
+  color: var(--text);
+  padding: 8px 10px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  resize: vertical;
+}
+
+.inbox-earlier {
+  margin-top: 28px;
+}
+
+.inbox-earlier > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding: 6px 0;
+  list-style: none;
+}
+
+.inbox-earlier > summary::-webkit-details-marker {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .inbox-reply {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

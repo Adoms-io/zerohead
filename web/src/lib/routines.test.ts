@@ -10,6 +10,7 @@ const routine = (over: Partial<Routine> = {}): Routine => ({
   schedule: { kind: "weekdays", days: ["fri", "mon", "tue", "wed", "thu"], at: "09:00" },
   time_zone: "Asia/Kuala_Lumpur",
   paused: false,
+  notify: "each_time",
   created_at: 0,
   updated_at: 0,
   ...over,

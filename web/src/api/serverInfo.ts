@@ -331,3 +331,13 @@ export const DELETE_WITHOUT_APPROVAL_API_LEVEL = 28;
 export function hasDeleteWithoutApproval(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= DELETE_WITHOUT_APPROVAL_API_LEVEL;
 }
+
+/**
+ * From this level the computer keeps the owner's Inbox (`inbox.*`, `inbox.updated`,
+ * `inbox.bulk_read`), `flag_for_owner`, `report_up`, and routine `notify` (`plan/29`).
+ */
+export const INBOX_API_LEVEL = 31;
+
+export function hasInbox(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= INBOX_API_LEVEL;
+}
