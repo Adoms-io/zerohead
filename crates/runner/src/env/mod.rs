@@ -50,6 +50,7 @@ pub struct WorkspaceCtx {
 /// Prepared execution workspace returned by [`EnvironmentDriver::prepare_workspace`].
 #[derive(Debug, Clone)]
 pub struct PreparedWorkspace {
+    pub run_id: String,
     pub host_path: PathBuf,
     pub exec_cwd: PathBuf,
     /// When running inside Docker on a git worktree, an isolated clone mounted into the
@@ -60,6 +61,24 @@ pub struct PreparedWorkspace {
     pub runtime_handle: Option<String>,
     /// Local MCP port to reverse-forward (SSH) or bridge (Docker).
     pub mcp_local_port: Option<u16>,
+}
+
+/// Active sandbox driver and prepared workspace passed to [`crate::AgentAdapter::start_in_environment`].
+#[derive(Clone)]
+pub struct RunEnvironment {
+    pub driver: Arc<dyn EnvironmentDriver>,
+    pub workspace: PreparedWorkspace,
+    pub company_id: Option<String>,
+}
+
+impl std::fmt::Debug for RunEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunEnvironment")
+            .field("kind", &self.driver.kind())
+            .field("workspace", &self.workspace)
+            .field("company_id", &self.company_id)
+            .finish()
+    }
 }
 
 /// Abstraction over where an agent process executes.
@@ -79,7 +98,6 @@ pub trait EnvironmentDriver: Send + Sync {
 }
 
 /// Starts an [`ExecPlan`] through an [`EnvironmentDriver`] using the given stream parser.
-#[allow(dead_code)]
 pub(crate) fn start_in_environment<P: StreamParser + Default>(
     driver: &dyn EnvironmentDriver,
     mut plan: ExecPlan,
@@ -99,6 +117,72 @@ pub(crate) fn start_in_environment<P: StreamParser + Default>(
     )
 }
 
+/// Converts a built adapter [`Command`] into an [`ExecPlan`] and executes it through the
+/// provided [`RunEnvironment`]. Rewrites mounted [`PrivateFile`] paths for Docker containers.
+pub(crate) fn start_command_in_environment<P: StreamParser + Default>(
+    env: &RunEnvironment,
+    spec: &crate::RunSpec,
+    command: Command,
+    prompt: String,
+    parser: P,
+    secrets: Vec<String>,
+    cleanup: Vec<PrivateFile>,
+) -> Result<RunHandle, RunnerError> {
+    let std_cmd = command.as_std();
+    let program = std_cmd.get_program().to_string_lossy().into_owned();
+    let mut args: Vec<String> = std_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut env_vars: Vec<(String, String)> = std_cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            v.map(|val| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    val.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+
+    if env.driver.kind() == SandboxMode::Docker {
+        // Rewrite host PrivateFile paths to their container read-only mount target `/run/zerohead/<name>`.
+        for file in &cleanup {
+            let host_plain = crate::platform::plain_path(file.path().to_path_buf());
+            let host_str = file.path().to_string_lossy().into_owned();
+            let host_plain_str = host_plain.to_string_lossy().into_owned();
+            if let Some(name) = file.path().file_name().and_then(|n| n.to_str()) {
+                let container_path = format!("/run/zerohead/{name}");
+                for arg in &mut args {
+                    if *arg == host_str || *arg == host_plain_str {
+                        *arg = container_path.clone();
+                    }
+                }
+                for (_, val) in &mut env_vars {
+                    if *val == host_str || *val == host_plain_str {
+                        *val = container_path.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let plan = ExecPlan {
+        run_id: spec.run_id.clone(),
+        company_id: env.company_id.clone(),
+        program,
+        args,
+        env: env_vars,
+        stdin_prompt: prompt,
+        cwd: spec.cwd.clone(),
+        private_files: cleanup,
+        timeout: spec.timeout,
+        secrets,
+    };
+    start_in_environment(env.driver.as_ref(), plan, &env.workspace, parser)
+}
+
 /// Builds the appropriate [`EnvironmentDriver`] from a project's sandbox mode and JSON config.
 pub fn driver_for(
     kind: SandboxMode,
@@ -111,24 +195,18 @@ pub fn driver_for(
             let cfg: DockerSandboxConfig = serde_json::from_value(value).map_err(|e| {
                 RunnerError::InvalidConfig(format!("invalid docker sandbox config: {e}"))
             })?;
-            if cfg.image.trim().is_empty() {
-                return Err(RunnerError::InvalidConfig(
-                    "docker sandbox requires a non-empty image".into(),
-                ));
-            }
-            Ok(Arc::new(DockerDriver::new(cfg)))
+            let driver = DockerDriver::new(cfg);
+            driver.validate()?;
+            Ok(Arc::new(driver))
         }
         SandboxMode::Ssh => {
             let value = config.cloned().unwrap_or_else(|| serde_json::json!({}));
             let cfg: SshSandboxConfig = serde_json::from_value(value).map_err(|e| {
                 RunnerError::InvalidConfig(format!("invalid ssh sandbox config: {e}"))
             })?;
-            if cfg.host.trim().is_empty() || cfg.remote_path.trim().is_empty() {
-                return Err(RunnerError::InvalidConfig(
-                    "ssh sandbox requires both host and remote_path".into(),
-                ));
-            }
-            Ok(Arc::new(SshDriver::new(cfg)))
+            let driver = SshDriver::new(cfg);
+            driver.validate()?;
+            Ok(Arc::new(driver))
         }
     }
 }

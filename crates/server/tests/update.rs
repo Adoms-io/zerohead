@@ -389,6 +389,7 @@ async fn failed_checks_are_quiet_until_a_week_without_a_good_answer() {
             result: "Up to date.".into(),
             error: None,
             available: None,
+            available_notes: None,
         })
         .unwrap();
     store
@@ -397,6 +398,7 @@ async fn failed_checks_are_quiet_until_a_week_without_a_good_answer() {
             result: "Could not reach 127.0.0.1.".into(),
             error: Some("Could not reach 127.0.0.1.".into()),
             available: None,
+            available_notes: None,
         })
         .unwrap();
     let said = status(&mut client).await;
@@ -964,10 +966,12 @@ async fn an_update_asked_for_during_the_trial_neither_ends_it_nor_starts_a_run()
 }
 
 #[tokio::test]
-async fn a_check_during_the_trial_is_answered_and_the_trial_goes_on() {
+async fn a_check_during_the_trial_is_refused_and_the_trial_goes_on() {
     let site = Site::good();
     let (server, mut client, company, _ada) = on_trial(&site).await;
-    client.ok("update.check", json!({})).await;
+    let error = client.call("update.check", json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("finishing an update"), "{error:?}");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(status(&mut client).await["phase"]["state"], "trial");
     assert!(runs(&mut client, &company).await.is_empty());
@@ -1574,5 +1578,59 @@ async fn a_trial_ended_by_the_cap_says_the_update_finished() {
     // The words come with the phase, in one step.
     let said = until_phase(&mut client, "done").await;
     assert!(said["finished_at"].as_i64().is_some(), "{said}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn update_check_surfaces_signed_notes_and_dismiss_notes_clears_whats_new_unseen() {
+    let mut release = Release::good(NEXT);
+    release.notes = Some(vec![zerohead_update::ReleaseNoteEntry {
+        version: NEXT.into(),
+        date: Some("2026-12-11".into()),
+        notes: "### Added\n- Signed changelog.".into(),
+    }]);
+    let site = Site::new(Some(release));
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+
+    let checked = client.ok("update.check", json!({})).await;
+    assert_eq!(checked["available"], NEXT);
+    assert_eq!(checked["available_notes"][0]["version"], NEXT);
+    assert_eq!(
+        checked["available_notes"][0]["notes"],
+        "### Added\n- Signed changelog."
+    );
+    assert!(checked.get("installed_notes").is_none());
+    assert!(checked.get("whats_new_unseen").is_none());
+
+    // Simulate the running version having installed notes for RUNNING.
+    let store = server.server.store();
+    store
+        .set_installed_update_notes(&[zerohead_core::ReleaseNoteEntry {
+            version: RUNNING.into(),
+            date: Some("2026-12-11".into()),
+            notes: "### Added\n- Installed version notes.".into(),
+        }])
+        .unwrap();
+    let st = status(&mut client).await;
+    assert_eq!(st["installed_notes"][0]["version"], RUNNING);
+    assert_eq!(st["whats_new_unseen"], true);
+
+    let mut watcher = server.client().await;
+    let dismissed = client
+        .ok("update.dismiss_notes", json!({"version": RUNNING}))
+        .await;
+    assert_eq!(dismissed["whats_new_unseen"], false);
+    assert_eq!(dismissed["installed_notes"][0]["version"], RUNNING);
+    let event = watcher.event_named("update.changed").await;
+    assert_eq!(event["data"]["status"]["whats_new_unseen"], false);
+
+    // Empty version is refused with invalid.
+    let err = client
+        .call("update.dismiss_notes", json!({"version": "   "}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
     server.stop().await;
 }

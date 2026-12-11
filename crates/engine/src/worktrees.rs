@@ -58,14 +58,20 @@ pub fn branch_name_for_task(task: &Task) -> String {
     } else {
         slug
     };
-    let short_id: String = task
+    let alnum: Vec<char> = task
         .id
         .as_str()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    // Use the trailing random hex characters of UUIDv7 (not the timestamp prefix) so two tasks
+    // created within the same minute never collide.
+    let short_id: String = if alnum.len() > 8 {
+        alnum[alnum.len() - 8..].iter().collect()
+    } else {
+        alnum.into_iter().collect()
+    };
     let short_id = if short_id.is_empty() {
         task.number.to_string()
     } else {
@@ -156,18 +162,40 @@ pub fn detect_default_branch(repo: &Path) -> Option<String> {
     None
 }
 
-fn count_dirty_files(dir: &Path) -> u32 {
-    git_stdout(dir, &["status", "--porcelain"])
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u32)
-        .unwrap_or(0)
+fn count_dirty_files(dir: &Path) -> std::result::Result<u32, String> {
+    let out = git_stdout(dir, &["status", "--porcelain"])?;
+    Ok(out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
 }
 
-fn count_commits_between(repo: &Path, from: &str, to: &str) -> u32 {
+fn count_commits_between(repo: &Path, from: &str, to: &str) -> std::result::Result<u32, String> {
     let range = format!("{from}..{to}");
-    git_stdout(repo, &["rev-list", "--count", &range])
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+    let out = git_stdout(repo, &["rev-list", "--count", &range])?;
+    out.trim()
+        .parse::<u32>()
+        .map_err(|e| format!("could not parse commit count for `{range}`: {e}"))
+}
+
+/// Validates a git branch name (rejects leading `-`, control chars, and invalid ref formats).
+pub fn validate_branch_name(repo: Option<&Path>, branch: &str) -> std::result::Result<(), String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return Err("Branch name must not be empty.".into());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.ends_with(".lock")
+        || trimmed.ends_with('/')
+        || trimmed.starts_with('/')
+    {
+        return Err(format!("Invalid git branch name `{trimmed}`."));
+    }
+    if let Some(repo_path) = repo {
+        git_stdout(repo_path, &["check-ref-format", "--branch", trimmed])
+            .map_err(|e| format!("Invalid git branch name `{trimmed}`: {e}"))?;
+    }
+    Ok(())
 }
 
 fn truncate_patch(text: String) -> (String, bool) {
@@ -215,27 +243,66 @@ fn remove_worktree_with_retries(repo: &Path, wt_path: &Path) -> std::result::Res
     }
 }
 
-/// Computes a browser-openable compare URL from a GitHub/GitLab/Bitbucket remote URL.
+fn encode_url_branch(branch: &str) -> String {
+    let mut out = String::with_capacity(branch.len());
+    for byte in branch.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Computes a browser-openable compare URL from a GitHub/GitLab/Bitbucket remote URL,
+/// stripping any embedded credentials (`user:pass@`) and SSH port numbers.
 pub fn compare_url_from_remote(remote_url: &str, base: &str, branch: &str) -> Option<String> {
     let trimmed = remote_url.trim().trim_end_matches(".git");
     let https = if let Some(rest) = trimmed.strip_prefix("git@") {
         let (host, path) = rest.split_once(':')?;
+        format!("https://{host}/{}", path.trim_start_matches('/'))
+    } else if let Some(scheme_rest) = trimmed
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| trimmed.strip_prefix("http://").map(|r| ("http", r)))
+    {
+        let (scheme, rest) = scheme_rest;
+        let (authority, path) = rest.split_once('/')?;
+        // Strip any embedded `user:pass@` credentials from the authority.
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if host.is_empty() {
+            return None;
+        }
+        format!("{scheme}://{host}/{path}")
+    } else {
+        let rest = trimmed.strip_prefix("ssh://")?;
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host = host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port);
+        if host.is_empty() {
+            return None;
+        }
         format!("https://{host}/{path}")
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_owned()
-    } else {
-        let rest = trimmed.strip_prefix("ssh://git@")?;
-        format!("https://{rest}")
     };
+    let enc_base = encode_url_branch(base);
+    let enc_branch = encode_url_branch(branch);
     if https.contains("gitlab.") {
-        Some(format!("{https}/-/compare/{base}...{branch}"))
+        Some(format!("{https}/-/compare/{enc_base}...{enc_branch}"))
     } else {
-        Some(format!("{https}/compare/{base}...{branch}?expand=1"))
+        Some(format!(
+            "{https}/compare/{enc_base}...{enc_branch}?expand=1"
+        ))
     }
-}
-
-fn ensure_git_author_args() -> Vec<String> {
-    Vec::new()
 }
 
 fn git_commit_with_fallback_author(
@@ -259,7 +326,6 @@ fn git_commit_with_fallback_author(
         cmd.env("GIT_AUTHOR_EMAIL", "zerohead@localhost")
             .env("GIT_COMMITTER_EMAIL", "zerohead@localhost");
     }
-    let _ = ensure_git_author_args();
     let out = cmd
         .args(["commit", "-m", message])
         .output()
@@ -359,6 +425,8 @@ impl Engine {
                 )
             })?;
 
+        validate_branch_name(Some(&repo_path), &base_branch).map_err(EngineError::Invalid)?;
+
         let base_commit = git_stdout(&repo_path, &["rev-parse", "--verify", &base_branch])
             .map_err(|e| {
                 EngineError::Invalid(format!(
@@ -378,7 +446,23 @@ impl Engine {
         }
         let _ = git_cmd(&repo_path, &["worktree", "prune"]);
         if wt_dir.exists() {
-            let _ = remove_worktree_with_retries(&repo_path, &wt_dir);
+            // Fail closed: never wipe an existing worktree directory that still has dirty files
+            // or whose git status cannot be inspected.
+            if wt_dir.is_dir() {
+                let dirty = count_dirty_files(&wt_dir).map_err(|e| {
+                    EngineError::Conflict(format!(
+                        "Existing worktree directory at {} could not be verified clean: {e}",
+                        wt_dir.display()
+                    ))
+                })?;
+                if dirty > 0 {
+                    return Err(EngineError::Conflict(format!(
+                        "Existing worktree directory at {} has {dirty} uncommitted file(s); refusing to remove it.",
+                        wt_dir.display()
+                    )));
+                }
+            }
+            remove_worktree_with_retries(&repo_path, &wt_dir).map_err(EngineError::Internal)?;
         }
 
         let wt_str = wt_dir.display().to_string();
@@ -461,53 +545,88 @@ impl Engine {
             }));
         }
 
-        let ahead = count_commits_between(&repo_path, &wt.base_branch, &wt.branch);
-        let behind = count_commits_between(&repo_path, &wt.branch, &wt.base_branch);
-        let dirty_count = count_dirty_files(&wt_path);
+        let ahead = count_commits_between(&repo_path, &wt.base_branch, &wt.branch).unwrap_or(0);
+        let behind = count_commits_between(&repo_path, &wt.branch, &wt.base_branch).unwrap_or(0);
+        let dirty_count = count_dirty_files(&wt_path).unwrap_or(0);
 
-        // Collect changed files against base_commit (including working tree changes).
+        // Collect changed files against base_commit using -z and core.quotePath=false so
+        // renamed and special-character paths parse accurately.
         let mut files: Vec<WorktreeFileDiff> = Vec::new();
         let mut files_truncated = false;
 
-        let numstat =
-            git_stdout(&wt_path, &["diff", "--numstat", &wt.base_commit]).unwrap_or_default();
-        let name_status =
-            git_stdout(&wt_path, &["diff", "--name-status", &wt.base_commit]).unwrap_or_default();
+        let numstat = git_stdout(
+            &wt_path,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--numstat",
+                "-z",
+                &wt.base_commit,
+            ],
+        )
+        .unwrap_or_default();
+        let name_status = git_stdout(
+            &wt_path,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-status",
+                "-z",
+                &wt.base_commit,
+            ],
+        )
+        .unwrap_or_default();
 
         let mut status_map = std::collections::HashMap::new();
-        for line in name_status.lines() {
-            let mut parts = line.split('\t');
-            let Some(code) = parts.next() else { continue };
+        let mut ns_iter = name_status.split('\0');
+        while let Some(code) = ns_iter.next() {
+            if code.is_empty() {
+                continue;
+            }
             let status = match code.chars().next() {
                 Some('A') => WorktreeFileStatus::Added,
                 Some('D') => WorktreeFileStatus::Deleted,
                 Some('R') => WorktreeFileStatus::Renamed,
                 _ => WorktreeFileStatus::Modified,
             };
-            // For rename lines: `R100\told\tnew` -> take the new path.
-            let path = if matches!(status, WorktreeFileStatus::Renamed) {
-                parts.nth(1).or_else(|| parts.next())
-            } else {
-                parts.next()
-            };
-            if let Some(p) = path {
+            if matches!(status, WorktreeFileStatus::Renamed) {
+                let _old = ns_iter.next();
+                if let Some(new_path) = ns_iter.next() {
+                    status_map.insert(new_path.to_owned(), status);
+                }
+            } else if let Some(p) = ns_iter.next() {
                 status_map.insert(p.to_owned(), status);
             }
         }
 
-        for line in numstat.lines() {
+        let mut num_iter = numstat.split('\0');
+        while let Some(entry) = num_iter.next() {
+            if entry.is_empty() {
+                continue;
+            }
             if files.len() >= MAX_DIFF_FILES {
                 files_truncated = true;
                 break;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            let parts: Vec<&str> = entry.split('\t').collect();
             if parts.len() < 3 {
                 continue;
             }
             let binary = parts[0] == "-" || parts[1] == "-";
             let insertions = parts[0].parse::<u32>().unwrap_or(0);
             let deletions = parts[1].parse::<u32>().unwrap_or(0);
-            let path = parts[2].to_owned();
+            // In `-z --numstat`, a rename has an empty third field followed by NUL old NUL new.
+            let path = if parts[2].is_empty() {
+                let _old = num_iter.next();
+                match num_iter.next() {
+                    Some(new_path) => new_path.to_owned(),
+                    None => continue,
+                }
+            } else {
+                parts[2].to_owned()
+            };
             let status = status_map
                 .get(&path)
                 .copied()
@@ -522,11 +641,20 @@ impl Engine {
             });
         }
 
-        // Add untracked files.
-        let untracked = git_stdout(&wt_path, &["ls-files", "--others", "--exclude-standard"])
-            .unwrap_or_default();
-        for line in untracked.lines() {
-            let p = line.trim();
+        // Add untracked files using -z.
+        let untracked = git_stdout(
+            &wt_path,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+        )
+        .unwrap_or_default();
+        for p in untracked.split('\0') {
             if p.is_empty() {
                 continue;
             }
@@ -582,12 +710,15 @@ impl Engine {
             ));
         }
 
-        // Reject path traversal.
+        // Reject path traversal, prefixes (Windows drive letters), and NUL bytes.
         if file_path.is_empty()
+            || file_path.contains('\0')
             || Path::new(file_path).components().any(|c| {
                 matches!(
                     c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
                 )
             })
         {
@@ -607,32 +738,66 @@ impl Engine {
             });
         }
 
-        // Possibly an untracked file: read contents safely.
+        // Possibly an untracked file: refuse symlinks, verify canonical containment, and stream
+        // at most MAX_PATCH_BYTES + 1 bytes so huge files cannot exhaust memory.
         let full = wt_path.join(file_path);
-        if full.is_file() {
-            let bytes = std::fs::read(&full)?;
-            if bytes.iter().take(8000).any(|&b| b == 0) {
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(EngineError::Invalid(
+                        "Symlinks cannot be read from a worktree diff.".into(),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Ok(TasksWorktreeFileDiffResult {
+                        path: file_path.to_owned(),
+                        patch: String::new(),
+                        binary: false,
+                        truncated: false,
+                    });
+                }
+                let canon_wt = std::fs::canonicalize(&wt_path)?;
+                let canon_full = std::fs::canonicalize(&full)?;
+                if !canon_full.starts_with(&canon_wt) {
+                    return Err(EngineError::Invalid("Invalid file path.".into()));
+                }
+                use std::io::Read as _;
+                let file = std::fs::File::open(&canon_full)?;
+                let mut bytes = Vec::new();
+                file.take((MAX_PATCH_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                let read_truncated = bytes.len() > MAX_PATCH_BYTES;
+                if read_truncated {
+                    bytes.truncate(MAX_PATCH_BYTES);
+                }
+                if bytes.iter().take(8000).any(|&b| b == 0) {
+                    return Ok(TasksWorktreeFileDiffResult {
+                        path: file_path.to_owned(),
+                        patch: format!("Binary untracked file: {file_path}"),
+                        binary: true,
+                        truncated: false,
+                    });
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let mut synthetic = format!("--- /dev/null\n+++ b/{file_path}\n");
+                for line in text.lines() {
+                    synthetic.push('+');
+                    synthetic.push_str(line);
+                    synthetic.push('\n');
+                }
+                let (mut patch, patch_truncated) = truncate_patch(synthetic);
+                if read_truncated && !patch_truncated {
+                    patch.push_str("\n…[file truncated at 512 KiB]\n");
+                }
                 return Ok(TasksWorktreeFileDiffResult {
                     path: file_path.to_owned(),
-                    patch: format!("Binary untracked file: {file_path}"),
-                    binary: true,
-                    truncated: false,
+                    patch,
+                    binary: false,
+                    truncated: read_truncated || patch_truncated,
                 });
             }
-            let text = String::from_utf8_lossy(&bytes);
-            let mut synthetic = format!("--- /dev/null\n+++ b/{file_path}\n");
-            for line in text.lines() {
-                synthetic.push('+');
-                synthetic.push_str(line);
-                synthetic.push('\n');
-            }
-            let (patch, truncated) = truncate_patch(synthetic);
-            return Ok(TasksWorktreeFileDiffResult {
-                path: file_path.to_owned(),
-                patch,
-                binary: false,
-                truncated,
-            });
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
 
         Ok(TasksWorktreeFileDiffResult {
@@ -655,6 +820,11 @@ impl Engine {
     ) -> Result<WorktreeMergeResult> {
         let db = self.inner.store.company(company_id)?;
         let task = db.get_task(task_id)?;
+        if task.checkout_run_id.is_some() {
+            return Err(EngineError::Conflict(
+                "Cannot merge while a run is active on this task.".into(),
+            ));
+        }
         let wt = db
             .get_task_worktree(task_id)?
             .ok_or_else(|| EngineError::Invalid("This task has no worktree.".into()))?;
@@ -675,16 +845,20 @@ impl Engine {
             ));
         }
 
-        // Pre-flight 1: task worktree must be clean.
-        let wt_dirty = count_dirty_files(&wt_path);
+        // Pre-flight 1: task worktree must be clean (fail-closed).
+        let wt_dirty = count_dirty_files(&wt_path).map_err(|e| {
+            EngineError::Conflict(format!("Cannot verify task worktree cleanliness: {e}"))
+        })?;
         if wt_dirty > 0 {
             return Err(EngineError::Conflict(format!(
                 "Cannot merge: the task worktree has {wt_dirty} uncommitted file(s). Commit or discard them first."
             )));
         }
 
-        // Pre-flight 2: main checkout must be clean and on base_branch.
-        let main_dirty = count_dirty_files(&repo_path);
+        // Pre-flight 2: main checkout must be clean and on base_branch (fail-closed).
+        let main_dirty = count_dirty_files(&repo_path).map_err(|e| {
+            EngineError::Conflict(format!("Cannot verify main checkout cleanliness: {e}"))
+        })?;
         if main_dirty > 0 {
             return Err(EngineError::Conflict(format!(
                 "Cannot merge: your main checkout at {} has {main_dirty} uncommitted file(s).",
@@ -701,7 +875,12 @@ impl Engine {
             )));
         }
 
-        let ahead = count_commits_between(&repo_path, &wt.base_branch, &wt.branch);
+        let ahead =
+            count_commits_between(&repo_path, &wt.base_branch, &wt.branch).map_err(|e| {
+                EngineError::Conflict(format!(
+                    "Cannot determine commits ahead of base branch: {e}"
+                ))
+            })?;
         if ahead == 0 {
             return Err(EngineError::Conflict(
                 "There are no new commits on this worktree branch to merge.".into(),
@@ -727,7 +906,13 @@ impl Engine {
                         worktree: wt,
                     });
                 }
-                git_commit_with_fallback_author(&repo_path, msg)
+                match git_commit_with_fallback_author(&repo_path, msg) {
+                    Ok(sha) => Ok(sha),
+                    Err(e) => {
+                        let _ = collect_conflicts_and_abort(&repo_path);
+                        Err(e)
+                    }
+                }
             }
             WorktreeMergeStrategy::MergeCommit => {
                 let out = git_cmd(&repo_path, &["merge", "--no-ff", "--no-commit", &wt.branch])
@@ -741,7 +926,13 @@ impl Engine {
                         worktree: wt,
                     });
                 }
-                git_commit_with_fallback_author(&repo_path, msg)
+                match git_commit_with_fallback_author(&repo_path, msg) {
+                    Ok(sha) => Ok(sha),
+                    Err(e) => {
+                        let _ = collect_conflicts_and_abort(&repo_path);
+                        Err(e)
+                    }
+                }
             }
             WorktreeMergeStrategy::FastForward => {
                 let out = git_cmd(&repo_path, &["merge", "--ff-only", &wt.branch])
@@ -758,12 +949,18 @@ impl Engine {
 
         let commit_sha = merge_result.map_err(EngineError::Internal)?;
 
-        if cleanup {
-            let _ = remove_worktree_with_retries(&repo_path, &wt_path);
-            let _ = git_cmd(&repo_path, &["branch", "-D", &wt.branch]);
-        }
+        let cleaned = if cleanup {
+            if remove_worktree_with_retries(&repo_path, &wt_path).is_ok() {
+                let _ = git_cmd(&repo_path, &["branch", "-D", &wt.branch]);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
-        let updated = db.set_task_worktree_status(task_id, WorktreeStatus::Merged, cleanup)?;
+        let updated = db.set_task_worktree_status(task_id, WorktreeStatus::Merged, cleaned)?;
         let _ = db.add_activity(
             &Actor::User,
             "task.worktree_merged",
@@ -773,7 +970,7 @@ impl Engine {
                 "branch": wt.branch,
                 "base_branch": wt.base_branch,
                 "commit_sha": commit_sha,
-                "cleaned": cleanup,
+                "cleaned": cleaned,
             }),
         );
         self.publish(
@@ -811,6 +1008,8 @@ impl Engine {
             ));
         }
         let project = db.get_project(&wt.project_id)?;
+        let repo_lock = self.project_git_lock(&project.id);
+        let _guard = lock(&repo_lock);
         let repo_path = plain_path(PathBuf::from(&project.path));
 
         git_stdout(&repo_path, &["push", "-u", "origin", &wt.branch]).map_err(|e| {
@@ -827,7 +1026,7 @@ impl Engine {
             .unwrap_or_else(|| format!("Task #{}: {}", task.number, task.title));
         let pr_body = body.unwrap_or(&task.description);
 
-        // Try `gh pr create` when installed & authenticated.
+        // Try `gh pr create` non-interactively when installed & authenticated.
         let mut gh_args = vec![
             "pr",
             "create",
@@ -846,6 +1045,8 @@ impl Engine {
         let pr_url = Command::new("gh")
             .current_dir(&repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(std::process::Stdio::null())
             .args(&gh_args)
             .output()
             .ok()
@@ -891,6 +1092,12 @@ impl Engine {
         force: bool,
     ) -> Result<TasksWorktreeDiscardResult> {
         let db = self.inner.store.company(company_id)?;
+        let task = db.get_task(task_id)?;
+        if task.checkout_run_id.is_some() {
+            return Err(EngineError::Conflict(
+                "Cannot discard while a run is active on this task.".into(),
+            ));
+        }
         let wt = db
             .get_task_worktree(task_id)?
             .ok_or_else(|| EngineError::Invalid("This task has no worktree.".into()))?;
@@ -902,14 +1109,30 @@ impl Engine {
         let wt_path = plain_path(PathBuf::from(&wt.path));
 
         let dirty_files = if wt_path.is_dir() {
-            count_dirty_files(&wt_path)
+            match count_dirty_files(&wt_path) {
+                Ok(n) => n,
+                Err(_) if force => 0,
+                Err(e) => {
+                    return Err(EngineError::Conflict(format!(
+                        "Cannot verify task worktree cleanliness before discarding: {e}"
+                    )));
+                }
+            }
         } else {
             0
         };
         let unmerged_commits = if wt.status == WorktreeStatus::Merged {
             0
         } else {
-            count_commits_between(&repo_path, &wt.base_branch, &wt.branch)
+            match count_commits_between(&repo_path, &wt.base_branch, &wt.branch) {
+                Ok(n) => n,
+                Err(_) if force => 0,
+                Err(e) => {
+                    return Err(EngineError::Conflict(format!(
+                        "Cannot verify unmerged commits before discarding: {e}"
+                    )));
+                }
+            }
         };
 
         if !force && (dirty_files > 0 || unmerged_commits > 0) {
@@ -957,8 +1180,10 @@ impl Engine {
     }
 
     /// Periodic safe retention sweep (`plan/34` §2.5).
-    /// Never auto-deletes dirty files or unmerged commits; surfaces a 30-day stale Inbox notice.
-    pub(crate) fn sweep_worktrees(&self, now: i64) {
+    /// Runs off `tick_lock` on an hourly background task. Never auto-deletes dirty files,
+    /// unmerged commits, or worktrees whose git status cannot be verified; surfaces a 30-day
+    /// stale Inbox notice.
+    pub fn sweep_worktrees(&self, now: i64) {
         {
             let mut last = lock(&self.inner.last_worktree_sweep_ms);
             if now.saturating_sub(*last) < SWEEP_INTERVAL_MS {
@@ -986,22 +1211,27 @@ impl Engine {
                 let Ok(project) = db.get_project(&wt.project_id) else {
                     continue;
                 };
+                let repo_lock = self.project_git_lock(&project.id);
+                let _guard = lock(&repo_lock);
                 let repo_path = plain_path(PathBuf::from(&project.path));
                 let wt_path = plain_path(PathBuf::from(&wt.path));
-                let dirty = if wt_path.is_dir() {
+                // Fail-closed: if git status or rev-list fails, never auto-delete.
+                let Ok(dirty) = (if wt_path.is_dir() {
                     count_dirty_files(&wt_path)
                 } else {
-                    0
+                    Ok(0)
+                }) else {
+                    continue;
                 };
-                let unmerged = if wt.status == WorktreeStatus::Merged {
-                    0
+                let Ok(unmerged) = (if wt.status == WorktreeStatus::Merged {
+                    Ok(0)
                 } else {
                     count_commits_between(&repo_path, &wt.base_branch, &wt.branch)
+                }) else {
+                    continue;
                 };
 
                 if dirty == 0 && unmerged == 0 {
-                    let repo_lock = self.project_git_lock(&project.id);
-                    let _guard = lock(&repo_lock);
                     if remove_worktree_with_retries(&repo_path, &wt_path).is_ok() {
                         let _ = git_cmd(&repo_path, &["branch", "-D", &wt.branch]);
                         let next_status = if wt.status == WorktreeStatus::Merged {
@@ -1054,6 +1284,8 @@ fn collect_conflicts_and_abort(repo: &Path) -> Vec<String> {
     let _ = git_cmd(repo, &["merge", "--abort"]);
     let _ = git_cmd(repo, &["reset", "--merge"]);
     let _ = git_cmd(repo, &["reset", "--hard", "HEAD"]);
+    // Remove leftover squash commit message if a squash merge conflicted or failed to commit.
+    let _ = std::fs::remove_file(repo.join(".git").join("SQUASH_MSG"));
     conflicts
 }
 
@@ -1090,7 +1322,7 @@ mod tests {
         };
         assert_eq!(
             branch_name_for_task(&task),
-            "zerohead/fix-auth-redirect-oauth-2-0-flow-abcdef12"
+            "zerohead/fix-auth-redirect-oauth-2-0-flow-34567890"
         );
     }
 
@@ -1111,5 +1343,101 @@ mod tests {
             compare_url_from_remote("https://gitlab.com/org/repo.git", "main", "zerohead/fix-1"),
             Some("https://gitlab.com/org/repo/-/compare/main...zerohead/fix-1".into())
         );
+        // Strips embedded credentials from HTTPS remotes and handles ssh:// with port.
+        assert_eq!(
+            compare_url_from_remote(
+                "https://ghp_secret:x-oauth-basic@github.com/Adoms-io/zerohead.git",
+                "main",
+                "zerohead/fix#1"
+            ),
+            Some(
+                "https://github.com/Adoms-io/zerohead/compare/main...zerohead/fix%231?expand=1"
+                    .into()
+            )
+        );
+        assert_eq!(
+            compare_url_from_remote(
+                "ssh://git@github.com:22/Adoms-io/zerohead.git",
+                "main",
+                "zerohead/fix-2"
+            ),
+            Some(
+                "https://github.com/Adoms-io/zerohead/compare/main...zerohead/fix-2?expand=1"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn worktree_file_diff_refuses_symlinks_pointing_outside_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("secret.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&outside, "top-secret-contents\n").unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let store = Arc::new(zerohead_store::Store::open(&home).unwrap());
+        let engine = Engine::new(store.clone(), crate::EngineConfig::default());
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let project = db
+            .create_project_with_options(
+                "Repo",
+                repo.to_str().unwrap(),
+                WorkspaceMode::Worktree,
+                Some("main"),
+                zerohead_core::SandboxMode::Local,
+                None,
+            )
+            .unwrap();
+        let task = db
+            .create_task(zerohead_store::NewTask {
+                title: "Symlink test".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: Some(project.id.clone()),
+                assignee_agent_id: None,
+                assignee_team_id: None,
+                parent_task_id: None,
+                blocked_by: Vec::new(),
+                created_by: Actor::User,
+                workspace_mode: None,
+            })
+            .unwrap();
+        let wt = engine
+            .prepare_task_worktree(&company.id, &project, &task)
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, Path::new(&wt.path).join("escape.txt")).unwrap();
+            let err = engine
+                .worktree_file_diff(&company.id, &task.id, "escape.txt")
+                .unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("symlink"),
+                "expected symlink refusal, got: {err}"
+            );
+        }
     }
 }

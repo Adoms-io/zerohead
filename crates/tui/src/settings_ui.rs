@@ -100,11 +100,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         ),
         Section::OpenRouter => openrouter(&mut lines, s, &view, width, now_ms, app, palette),
         Section::Composio => composio(&mut lines, s, &view, width, now_ms, palette),
+        Section::Export => export_bundle(&mut lines, s, &view, width, palette),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
         Some(Overlay::Confirm(confirm)) => crate::confirm::render(frame, confirm, palette),
         Some(Overlay::Form(form)) => render_form(frame, form, palette),
+        Some(Overlay::NotesPopup(popup)) => {
+            crate::updates::render_notes_popup(frame, popup, palette)
+        }
         None => {}
     }
 }
@@ -127,6 +131,7 @@ pub fn keybar(app: &AppState) -> String {
     match s.overlay.as_ref() {
         Some(Overlay::Confirm(_)) => return "Tab Move  Enter Press  Esc Go back".into(),
         Some(Overlay::Form(_)) => return "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into(),
+        Some(Overlay::NotesPopup(_)) => return "j/k Scroll  PgUp/PgDn Page  Esc Close".into(),
         None => {}
     }
     match s.section {
@@ -142,7 +147,17 @@ pub fn keybar(app: &AppState) -> String {
                 .into()
         }
         Section::Updates => {
-            "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            let has_notes = s
+                .updates
+                .data
+                .as_ref()
+                .and_then(|st| crate::updates::settings_whats_new(st, app.api_level))
+                .is_some();
+            if has_notes {
+                "w What's new  c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            } else {
+                "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+            }
         }
         // The key is set, tested and removed only on the computer itself.
         Section::OpenRouter if app.computers.is_remote() => "r Reload  Esc Back".into(),
@@ -160,6 +175,8 @@ pub fn keybar(app: &AppState) -> String {
                 "s Set or replace key  t Test key  x Remove key  r Reload  Esc Back".into()
             }
         }
+        Section::Export if app.computers.is_remote() => "r Reload  Esc Back".into(),
+        Section::Export => "e Export bundle  s Strict secret check  r Reload  Esc Back".into(),
     }
 }
 
@@ -266,6 +283,11 @@ fn overview(
                 .data
                 .as_ref()
                 .map(|c| crate::composio::key_state_words(Some(c)).to_lowercase())
+                .unwrap_or_default(),
+            Section::Export => s
+                .export_company
+                .as_ref()
+                .map(|(_, name)| clean(name))
                 .unwrap_or_default(),
             Section::Overview => String::new(),
         };
@@ -642,6 +664,9 @@ fn updates(
         ));
     }
     lines.push(Line::raw(""));
+    if let Some((heading, _)) = crate::updates::settings_whats_new(status, view.api_level) {
+        lines.push(text_line(format!("w  {heading}"), palette));
+    }
     if view.remote {
         lines.push(muted_line(ON_THE_COMPUTER, palette));
     } else if crate::updates::in_progress(status) || s.update_busy {
@@ -991,6 +1016,105 @@ fn tools(
         }
     }
     selected
+}
+
+fn export_bundle(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    palette: &Palette,
+) -> usize {
+    let Some((_, company_name)) = &s.export_company else {
+        lines.push(muted_line(
+            "Open or create a company first to export it as a portable bundle.",
+            palette,
+        ));
+        return 0;
+    };
+    lines.push(text_line(
+        fit(&format!("Company  {}", clean(company_name)), width),
+        palette,
+    ));
+    lines.push(muted_line(
+        "Exports structure, instructions, routines, teams, skills and memory.",
+        palette,
+    ));
+    lines.push(muted_line(
+        "Strips API keys, connectors, triggers, project paths, runs and spend.",
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    if !load_note(lines, &s.export_preview, "the bundle preview", palette)
+        && let Some(out) = s.export_preview.data.as_ref()
+    {
+        let p = &out.preview;
+        lines.push(text_line(
+            format!(
+                "Includes  {} agents · {} teams · {} routines · {} memory pages",
+                p.agents.len(),
+                p.teams.len(),
+                p.routines.len(),
+                p.memory_page_count
+            ),
+            palette,
+        ));
+        lines.push(muted_line(
+            format!(
+                "Stripped  {} secrets · {} connectors · {} archived · {} runtime rows",
+                out.stripped_counts.secrets_stripped,
+                out.stripped_counts.connectors_stripped,
+                out.stripped_counts.archived_agents_stripped,
+                out.stripped_counts.runtime_rows_stripped
+            ),
+            palette,
+        ));
+        if !out.warnings.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "▲ {} potential secret pattern(s) found:",
+                    out.warnings.len()
+                ),
+                amber_style(palette),
+            )));
+            for w in out.warnings.iter().take(6) {
+                lines.push(muted_line(
+                    fit(&format!("  {} line {} ({})", w.path, w.line, w.kind), width),
+                    palette,
+                ));
+            }
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(text_line(
+        format!(
+            "Strict check  {}  (s to toggle)",
+            if s.export_strict {
+                "on — block on secret warnings"
+            } else {
+                "off — warn only"
+            }
+        ),
+        palette,
+    ));
+    if let Some(path) = s.export_last_path.as_deref() {
+        lines.push(muted_line(
+            fit(&format!("Last exported  {}", clean(path)), width),
+            palette,
+        ));
+    }
+    lines.push(Line::raw(""));
+    if view.remote {
+        for part in wrap_plain(crate::settings::ON_THE_COMPUTER, width.max(1)) {
+            lines.push(muted_line(part, palette));
+        }
+    } else if s.export_busy {
+        lines.push(muted_line("Exporting…", palette));
+    } else {
+        lines.push(text_line("e  Export .zerohead.tar.gz or folder", palette));
+    }
+    0
 }
 
 // ---- A form ------------------------------------------------------------------------

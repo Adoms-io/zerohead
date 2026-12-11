@@ -142,7 +142,15 @@ pub fn keybar(app: &AppState) -> String {
             )
         }
         SpendTab::Costs => "f Period  j/k Scroll".into(),
-        SpendTab::Usage => "x Clear limit".into(),
+        SpendTab::Usage => {
+            let has_cooldowns = app.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL
+                && !app.spending.cooldowns.is_empty();
+            if has_cooldowns {
+                "x Clear limit  c Clear cooldown".into()
+            } else {
+                "x Clear limit".into()
+            }
+        }
     };
     format!("b Budgets  o Costs  u Usage  {rest}")
 }
@@ -752,6 +760,7 @@ fn usage_body(
         ) {
             lines.push(muted_line(row, palette));
         }
+        append_cooldowns_section(app, &mut lines, width, now_ms, palette);
         return (lines, 0, 1);
     }
     let flat = flat_windows(windows);
@@ -864,5 +873,59 @@ fn usage_body(
         }
         lines.push(Line::raw(""));
     }
+    append_cooldowns_section(app, &mut lines, width, now_ms, palette);
     (lines, selected_at, selected_rows)
+}
+
+fn append_cooldowns_section(
+    app: &AppState,
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    if app.api_level < crate::fallback::FALLBACK_MODELS_API_LEVEL {
+        return;
+    }
+    let active: Vec<_> = app
+        .spending
+        .cooldowns
+        .iter()
+        .filter(|c| c.until_at > now_ms)
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    lines.push(Line::raw(""));
+    lines.push(bold("Active fallback cooldowns", palette));
+    lines.push(muted_line(
+        fit(
+            "Tools on cooldown are skipped while a fallback covers. Press c to clear.",
+            width,
+        ),
+        palette,
+    ));
+    for (idx, cd) in active.iter().enumerate() {
+        let adapter_name = crate::team::adapter_label(cd.adapter);
+        let target = if cd.model_key.is_empty() {
+            adapter_name.to_owned()
+        } else {
+            format!("{adapter_name} ({})", cd.model_key)
+        };
+        let reason = crate::fallback::format_cooldown_reason(cd.reason);
+        let selected = app.spending.windows.as_deref().unwrap_or(&[]).is_empty()
+            && idx
+                == app
+                    .spending
+                    .cooldown_index
+                    .min(active.len().saturating_sub(1));
+        lines.push(row_line(
+            selected,
+            fit(
+                &format!("{target}  {reason} · until {}", format_utc(cd.until_at)),
+                width,
+            ),
+            palette,
+        ));
+    }
 }

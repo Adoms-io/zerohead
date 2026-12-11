@@ -7,6 +7,7 @@ mod company;
 mod composio;
 mod connect;
 mod db;
+mod fallback;
 mod harness;
 mod instance;
 mod models;
@@ -19,10 +20,12 @@ mod usage;
 pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb,
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
-    NewAgent, NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate,
-    NewRoutine, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
+    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewComposioConnector,
+    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewRunFeedback,
+    NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
     ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter,
-    RunFinish, StoredConnector, TaskFilter, TaskPatch, TeamsChanged, UpsertTaskWorktree,
+    RunFinish, RunTargetInfo, StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
+    UpsertTaskWorktree,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

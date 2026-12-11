@@ -11,12 +11,13 @@ use zerohead_runner::{AdapterKind, McpEndpoint, RunEvent, RunHandle, RunSpec, ad
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const KINDS: [AdapterKind; 6] = [
+const KINDS: [AdapterKind; 7] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Opencode,
     AdapterKind::Pi,
     AdapterKind::Cursor,
+    AdapterKind::Antigravity,
     AdapterKind::Process,
 ];
 
@@ -134,7 +135,10 @@ async fn every_adapter_gives_the_run_a_private_session_file_and_removes_it_howev
             for name in ["ZEROHEAD_AGENT_SESSION", "ZEROHEAD_BIN"] {
                 assert!(!env_with_token.iter().any(|n| n == name), "{what}");
             }
-            if matches!(kind, AdapterKind::ClaudeCode | AdapterKind::Process) {
+            if matches!(
+                kind,
+                AdapterKind::ClaudeCode | AdapterKind::Antigravity | AdapterKind::Process
+            ) {
                 assert!(env_with_token.is_empty(), "{what}");
             }
 

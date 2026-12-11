@@ -19,9 +19,10 @@ use zerohead_core::rpc::{
     TasksCreateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ConnectorId, ErrorCode, Event,
-    EventFrame, MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project,
-    Run, RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
+    AdapterKind, Agent, AgentId, AgentStatus, CompaniesImportParams, Company, CompanyId,
+    ConnectorId, ErrorCode, Event, EventFrame, ImportResult, MemoryChange, MemoryPage,
+    MemoryPageInfo, MemoryProposal, MemorySearchHit, Project, Run, RunEvent, RunId, RunLogEntry,
+    RunStatus, Task, TaskComment, TaskId, TemplateSummary,
 };
 
 use crate::browse::{self, Call};
@@ -29,7 +30,7 @@ use crate::follow;
 
 use crate::actions::{
     AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
-    TaskCreateDialog,
+    FirstCompanyOutcome, TaskCreateDialog,
 };
 
 pub const NEEDS_SHOWN: usize = 3;
@@ -312,6 +313,8 @@ pub struct CompanyData {
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
+    /// The company's default fallback chain (`companies.settings`, API level 33).
+    pub default_fallback_chain: Vec<zerohead_core::FallbackTarget>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -375,6 +378,7 @@ impl Default for CompanyData {
             own_instructions_company: None,
             use_all_connectors_company: None,
             outside_calls_need_approval_company: None,
+            default_fallback_chain: Vec::new(),
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -396,6 +400,9 @@ pub struct AppState {
     pub model_catalogs: crate::models::ModelCatalogs,
     pub screen: Screen,
     pub first_company: FirstCompanyForm,
+    pub templates: Vec<TemplateSummary>,
+    pub new_company_open: bool,
+    pub new_company: FirstCompanyForm,
     pub dialog: Option<Dialog>,
     pub selected_need: usize,
     pub status_notice: Option<String>,
@@ -419,6 +426,7 @@ pub struct AppState {
     /// Server API level from login. 0 until `run` stores it, so tests do not mark runs seen.
     pub api_level: u32,
     pub browse: browse::Browse,
+    pub worktrees: crate::worktrees::WorktreeState,
     pub follow: follow::Follow,
     pub team: crate::team::Team,
     pub memory: crate::memory::Memory,
@@ -433,6 +441,8 @@ pub struct AppState {
     pub device_id: Option<zerohead_core::DeviceId>,
     /// This computer's device ID at the Connect service on a remembered computer.
     pub own_connect_device_id: Option<String>,
+    pub home_notes_popup: Option<crate::updates::NotesPopup>,
+    pub whats_new_dismissed_remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -442,6 +452,7 @@ pub enum KeyAction {
     Refresh,
     SwitchCompany(CompanyId),
     CreateCompany(CompaniesCreateParams),
+    ImportCompany(CompaniesImportParams),
     DecideApproval(ApprovalsDecideParams),
     AcknowledgeFault(BudgetsAcknowledgeFaultParams),
     SetBudget(BudgetsSetParams),
@@ -456,6 +467,7 @@ pub enum KeyAction {
 #[derive(Debug, Clone)]
 pub enum ActionResult {
     CreateCompany(Result<Company, String>),
+    ImportCompany(Result<ImportResult, String>),
     DecideApproval(Box<Result<Approval, (Option<ErrorCode>, String)>>),
     AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
     SetBudget(Result<Budget, String>),
@@ -463,6 +475,21 @@ pub enum ActionResult {
     Comment {
         company_id: CompanyId,
         result: Result<TaskComment, String>,
+    },
+    WorktreeDiff {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Option<zerohead_core::WorktreeDiff>, String>,
+    },
+    WorktreeMerge {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<zerohead_core::WorktreeMergeResult, String>,
+    },
+    WorktreeDiscard {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<zerohead_core::TasksWorktreeDiscardResult, String>,
     },
     UpdateTask {
         company_id: CompanyId,
@@ -538,6 +565,10 @@ pub enum ActionResult {
         append: bool,
         path: Option<String>,
         result: Result<MemoryChangesResult, String>,
+    },
+    SkillsLoaded {
+        company_id: CompanyId,
+        result: Result<Vec<zerohead_core::SkillSummary>, String>,
     },
     MemoryDiffLoaded {
         company_id: CompanyId,
@@ -616,6 +647,9 @@ impl Default for AppState {
             model_catalogs: crate::models::ModelCatalogs::default(),
             screen: Screen::Home,
             first_company: FirstCompanyForm::default(),
+            templates: Vec::new(),
+            new_company_open: false,
+            new_company: FirstCompanyForm::default(),
             dialog: None,
             selected_need: 0,
             status_notice: None,
@@ -634,6 +668,7 @@ impl Default for AppState {
             connect_status: None,
             api_level: 0,
             browse: browse::Browse::default(),
+            worktrees: crate::worktrees::WorktreeState::default(),
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
             memory: crate::memory::Memory::default(),
@@ -646,6 +681,8 @@ impl Default for AppState {
             computers: crate::computers::Computers::default(),
             device_id: None,
             own_connect_device_id: None,
+            home_notes_popup: None,
+            whats_new_dismissed_remote: None,
         }
     }
 }
@@ -676,6 +713,7 @@ pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
             | AdapterKind::Cursor
             | AdapterKind::Opencode
             | AdapterKind::Pi
+            | AdapterKind::Antigravity
     )
 }
 
@@ -1157,6 +1195,18 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
             needs_you: false,
             ring: Some(FaceRing::Working),
         };
+    }
+
+    if let Some(until) = agent.holds.iter().find_map(|h| match h {
+        AgentHold::FallbackExhausted {
+            earliest_retry_at, ..
+        } if *earliest_retry_at > ctx.now_ms => Some(*earliest_retry_at),
+        _ => None,
+    }) {
+        return plain(format!(
+            "Paused until {}, all models unavailable",
+            clock_time(until, ctx.now_ms, ctx.zone)
+        ));
     }
 
     let usage_until = agent
@@ -1844,9 +1894,13 @@ impl AppState {
         match result {
             ActionResult::CreateCompany(Ok(company)) => {
                 let id = company.id.clone();
+                let name = company.name.clone();
                 self.first_company = FirstCompanyForm::default();
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
                 upsert_by_id(&mut self.companies, company, |c| &c.id, false);
                 self.active_company_id = Some(id.clone());
+                self.sync_export_company_with(&id, &name);
                 self.company_data = CompanyData::default();
                 self.browse = browse::Browse::default();
                 self.follow = follow::Follow::default();
@@ -1859,7 +1913,43 @@ impl AppState {
                 ActionPostEffect::SubscribeAndLoad(id)
             }
             ActionResult::CreateCompany(Err(msg)) => {
-                self.first_company.fail(msg);
+                if self.new_company_open {
+                    self.new_company.fail(msg);
+                } else {
+                    self.first_company.fail(msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::ImportCompany(Ok(imported)) => {
+                let id = imported.company.id.clone();
+                let name = imported.company.name.clone();
+                let paused_count = imported.agents_created;
+                self.first_company = FirstCompanyForm::default();
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
+                upsert_by_id(&mut self.companies, imported.company, |c| &c.id, false);
+                self.active_company_id = Some(id.clone());
+                self.sync_export_company_with(&id, &name);
+                self.company_data = CompanyData::default();
+                self.browse = browse::Browse::default();
+                self.follow = follow::Follow::default();
+                self.team = crate::team::Team::default();
+                self.memory = crate::memory::Memory::default();
+                self.screen = Screen::Home;
+                self.scroll = 0;
+                self.selected_need = 0;
+                self.status_notice = Some(format!(
+                    "Imported {} ({paused_count} agents paused, ready for review).",
+                    name
+                ));
+                ActionPostEffect::SubscribeAndLoad(id)
+            }
+            ActionResult::ImportCompany(Err(msg)) => {
+                if self.new_company_open {
+                    self.new_company.fail(msg);
+                } else {
+                    self.first_company.fail(msg);
+                }
                 ActionPostEffect::None
             }
             ActionResult::DecideApproval(res) => match *res {
@@ -1929,6 +2019,91 @@ impl AppState {
             ActionResult::CreateTask(Err(msg)) => {
                 if let Some(Dialog::CreateTask(d)) = self.dialog.as_mut() {
                     d.fail(&msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::WorktreeDiff {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(diff) => self.worktrees.apply_diff(&task_id, diff),
+                        Err(msg) => self.worktrees.apply_diff_error(&task_id, msg),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::WorktreeMerge {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    self.worktrees.close();
+                    match result {
+                        Ok(res) => {
+                            if let Some(task) =
+                                self.company_data.tasks.iter_mut().find(|t| t.id == task_id)
+                            {
+                                task.worktree = Some(res.worktree.clone());
+                            }
+                            if res.merged {
+                                self.status_notice = Some(format!(
+                                    "Merged `{}` into `{}`.",
+                                    res.worktree.branch, res.worktree.base_branch
+                                ));
+                            } else {
+                                self.status_notice = Some(format!(
+                                    "Merge aborted cleanly due to conflicts: {}",
+                                    res.conflicts.join(", ")
+                                ));
+                            }
+                        }
+                        Err(msg) => {
+                            self.status_notice = Some(format!("Merge failed: {msg}"));
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::WorktreeDiscard {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    self.worktrees.close();
+                    match result {
+                        Ok(res) => {
+                            if let Some(task) =
+                                self.company_data.tasks.iter_mut().find(|t| t.id == task_id)
+                            {
+                                task.worktree = Some(res.worktree.clone());
+                            }
+                            if res.discarded {
+                                self.status_notice =
+                                    Some(format!("Discarded worktree `{}`.", res.worktree.branch));
+                            } else if let Some(task) = self
+                                .company_data
+                                .tasks
+                                .iter()
+                                .find(|t| t.id == task_id)
+                                .cloned()
+                            {
+                                self.worktrees.open_discard_confirm(
+                                    &task,
+                                    res.dirty_files,
+                                    res.unmerged_commits,
+                                    self.api_level,
+                                );
+                            }
+                        }
+                        Err(msg) => {
+                            self.status_notice = Some(format!("Discard failed: {msg}"));
+                        }
+                    }
                 }
                 ActionPostEffect::None
             }
@@ -2226,6 +2401,12 @@ impl AppState {
                         path.as_deref(),
                         result,
                     );
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::SkillsLoaded { company_id, result } => {
+                if self.same_company(&company_id) {
+                    crate::memory::skills_loaded(&mut self.memory, result);
                 }
                 ActionPostEffect::None
             }
@@ -2568,6 +2749,16 @@ impl AppState {
         calls
     }
 
+    pub fn home_whats_new_visible(&self) -> bool {
+        self.settings.updates.data.as_ref().is_some_and(|status| {
+            crate::updates::should_show_home_whats_new(
+                status,
+                self.api_level,
+                self.whats_new_dismissed_remote.as_deref(),
+            )
+        })
+    }
+
     pub fn clamp_selected_need(&mut self) {
         let len = self
             .agents_state()
@@ -2678,9 +2869,30 @@ impl AppState {
                 self.computers.open_picker();
                 return KeyAction::None;
             }
-            return match self.first_company.handle_key(key) {
-                Some(params) => KeyAction::CreateCompany(params),
-                None => KeyAction::None,
+            return match self
+                .first_company
+                .handle_key_with_templates(key, self.api_level)
+            {
+                FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
+                FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
+                FirstCompanyOutcome::None => KeyAction::None,
+            };
+        }
+
+        // New company overlay (from company picker `n`).
+        if self.new_company_open {
+            if key.code == KeyCode::Esc {
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
+                return KeyAction::None;
+            }
+            return match self
+                .new_company
+                .handle_key_with_templates(key, self.api_level)
+            {
+                FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
+                FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
+                FirstCompanyOutcome::None => KeyAction::None,
             };
         }
 
@@ -2717,6 +2929,14 @@ impl AppState {
             return KeyAction::None;
         }
 
+        if let Some(popup) = self.home_notes_popup.as_mut() {
+            match popup.key(key) {
+                crate::updates::NotesPopupKey::Close => self.home_notes_popup = None,
+                crate::updates::NotesPopupKey::Stay => {}
+            }
+            return KeyAction::None;
+        }
+
         // Company switcher overlay.
         if self.company_picker_open {
             match key.code {
@@ -2743,6 +2963,14 @@ impl AppState {
                             return KeyAction::SwitchCompany(id);
                         }
                     }
+                }
+                KeyCode::Char('n') => {
+                    self.company_picker_open = false;
+                    self.new_company_open = true;
+                    self.new_company = FirstCompanyForm {
+                        templates: self.templates.clone(),
+                        ..Default::default()
+                    };
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 _ => {}
@@ -2872,6 +3100,38 @@ impl AppState {
                     self.clamp_selected_need();
                     return KeyAction::None;
                 }
+                KeyCode::Char('w') => {
+                    if self.home_whats_new_visible()
+                        && let Some(status) = self.settings.updates.data.as_ref()
+                        && let Some(notes) = status.installed_notes.as_deref()
+                        && !notes.is_empty()
+                    {
+                        let clean_ver = crate::memory_ui::clean(&status.running);
+                        let title = if notes.len() > 1 {
+                            format!("What's new through {clean_ver}")
+                        } else {
+                            format!("What's new in {clean_ver}")
+                        };
+                        self.home_notes_popup =
+                            Some(crate::updates::NotesPopup::from_entries(title, notes));
+                        return KeyAction::None;
+                    }
+                }
+                KeyCode::Char('x') => {
+                    if self.home_whats_new_visible()
+                        && let Some(status) = self.settings.updates.data.as_ref()
+                    {
+                        if self.computers.is_remote() {
+                            self.whats_new_dismissed_remote = Some(status.running.clone());
+                            return KeyAction::None;
+                        }
+                        return KeyAction::Calls(vec![Call::Settings(
+                            crate::settings::SettingsCall::Update(
+                                crate::updates::UpdateCall::DismissNotes(status.running.clone()),
+                            ),
+                        )]);
+                    }
+                }
                 KeyCode::Char('J') => {
                     self.scroll = self.scroll.saturating_add(1);
                     return KeyAction::None;
@@ -2942,7 +3202,7 @@ impl AppState {
                 KeyAction::None
             }
             KeyCode::Char('c') => {
-                if self.companies.len() > 1 {
+                if !self.companies.is_empty() {
                     self.company_picker_index = self
                         .active_company_id
                         .as_ref()
@@ -3166,6 +3426,43 @@ impl AppState {
 
     fn tasks_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
+        if self.worktrees.is_open() {
+            return Some(match self.worktrees.on_key(key, &company_id) {
+                Some(rpc) => KeyAction::Calls(vec![browse::Call::Worktree(rpc)]),
+                None => KeyAction::None,
+            });
+        }
+        if self.browse.overlay.is_none()
+            && !self.browse.comment_armed
+            && self.api_level >= crate::worktrees::WORKTREES_API_LEVEL
+            && let Some(open_id) = self.browse.open_id.as_deref()
+            && let Some(task) = self
+                .company_data
+                .tasks
+                .iter()
+                .find(|t| t.id.as_str() == open_id && t.worktree.is_some())
+                .cloned()
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    if let Some(rpc) = self.worktrees.open_diff(&company_id, &task, self.api_level)
+                    {
+                        return Some(KeyAction::Calls(vec![browse::Call::Worktree(rpc)]));
+                    }
+                }
+                KeyCode::Char('M') if self.worktrees.open_merge_confirm(&task, self.api_level) => {
+                    return Some(KeyAction::None);
+                }
+                KeyCode::Char('X')
+                    if self
+                        .worktrees
+                        .open_discard_confirm(&task, 0, 0, self.api_level) =>
+                {
+                    return Some(KeyAction::None);
+                }
+                _ => {}
+            }
+        }
         let open_before = self.browse.open_id.clone();
         let effect = {
             let view = browse::View {
@@ -3665,6 +3962,7 @@ impl AppState {
                 } else {
                     &[]
                 },
+                skills_supported: self.api_level >= crate::memory::SKILLS_API_LEVEL,
             };
             crate::memory::on_key(&mut self.memory, key, &view)?
         };
@@ -3703,6 +4001,7 @@ impl AppState {
                 budgets: &self.company_data.budgets.budgets,
                 fault: self.company_data.budgets.fault.as_ref(),
                 now_ms: zerohead_core::now_ms(),
+                api_level: self.api_level,
             };
             crate::spending::on_key(&mut self.spending, key, &view)?
         };
@@ -3869,9 +4168,36 @@ impl AppState {
         })
     }
 
+    fn sync_export_company_with(&mut self, company_id: &CompanyId, name: &str) {
+        let next = Some((company_id.clone(), name.to_owned()));
+        if self.settings.export_company != next {
+            self.settings.export_company = next;
+            self.settings.export_preview.clear();
+            self.settings.export_last_path = None;
+        }
+    }
+
+    pub(crate) fn sync_export_company(&mut self) {
+        let next = self.active_company_id.as_ref().map(|id| {
+            let name = self
+                .companies
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| id.as_str().to_owned());
+            (id.clone(), name)
+        });
+        if self.settings.export_company != next {
+            self.settings.export_company = next;
+            self.settings.export_preview.clear();
+            self.settings.export_last_path = None;
+        }
+    }
+
     /// What a screen asks for when the owner opens it, once.
     fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
         if screen == Screen::Settings {
+            self.sync_export_company();
             let view = crate::settings_ui::view_from(
                 self.api_level,
                 &self.computers,
@@ -3889,7 +4215,7 @@ impl AppState {
         let calls: Vec<Call> = match screen {
             Screen::Spending => self
                 .spending
-                .ensure_tab(&company_id, zerohead_core::now_ms())
+                .ensure_tab(&company_id, zerohead_core::now_ms(), self.api_level)
                 .into_iter()
                 .map(|call| Call::Spending {
                     company_id: company_id.clone(),
@@ -3960,6 +4286,7 @@ impl AppState {
     }
 
     fn settings_go(&mut self, section: crate::settings::Section) -> Vec<Call> {
+        self.sync_export_company();
         let view = crate::settings_ui::view_from(
             self.api_level,
             &self.computers,
@@ -4134,11 +4461,26 @@ impl AppState {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
                 }
+                if self.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
+                    self.company_data.default_fallback_chain =
+                        settings.default_fallback_chain.clone();
+                }
                 EventSideEffect::None
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
                 self.assistants.on_task_event(task);
+                EventSideEffect::None
+            }
+            Event::WorktreeUpdated { task_id, worktree } => {
+                if let Some(task) = self
+                    .company_data
+                    .tasks
+                    .iter_mut()
+                    .find(|t| &t.id == task_id)
+                {
+                    task.worktree = Some(worktree.clone());
+                }
                 EventSideEffect::None
             }
             Event::CommentCreated { comment } => {
@@ -4234,6 +4576,10 @@ impl AppState {
                 self.memory.note_changed(change);
                 EventSideEffect::RefreshCompanySummary
             }
+            Event::SkillFeedbackUpdated { .. } | Event::SkillSourcesUpdated {} => {
+                self.memory.skills_loaded = false;
+                EventSideEffect::None
+            }
             Event::BudgetFaultRaised { fault } => {
                 self.company_data.budgets.fault = Some(fault.clone());
                 EventSideEffect::RefreshCompanySummary
@@ -4307,6 +4653,10 @@ impl AppState {
                 EventSideEffect::RefreshHarnessModels(*harness)
             }
             Event::OpenRouterModelsUpdated {} => EventSideEffect::RefreshOpenRouterModels,
+            Event::FallbackChanged { cooldowns } => {
+                self.spending.cooldowns = cooldowns.clone();
+                EventSideEffect::None
+            }
             _ => EventSideEffect::None,
         }
     }
@@ -4563,6 +4913,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
@@ -4587,6 +4939,11 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             worktree_branch: None,
             created_at: 1_000,
             updated_at: 61_000,
@@ -6040,6 +6397,8 @@ mod tests {
                 | Call::ReadMemoryPage(_)
                 | Call::SearchMemory(_)
                 | Call::LoadMemoryChanges(_)
+                | Call::LoadSkills(_)
+                | Call::ReadSkill(_)
                 | Call::LoadMemoryDiff(_)
                 | Call::Settings(
                     crate::settings::SettingsCall::LoadDevices
@@ -6224,7 +6583,7 @@ mod tests {
                 Call::Settings(SettingsCall::Update(update)) => {
                     let status = app.settings.updates.data.clone().unwrap();
                     ActionResult::Settings(Box::new(SettingsResult::Update(
-                        *update,
+                        update.clone(),
                         Ok(Box::new(status)),
                     )))
                 }
@@ -7527,7 +7886,10 @@ mod tests {
         let other = zerohead_core::CompanyId::from("other");
         app.apply_action_result(ActionResult::Spending {
             company_id: other,
-            result: crate::spending::SpendResult::Usage(Ok(vec![])),
+            result: crate::spending::SpendResult::Usage {
+                windows: Ok(vec![]),
+                cooldowns: None,
+            },
         });
         assert!(app.spending.windows.is_none());
         // Enter on the company row opens the form; nothing is sent by opening it.
@@ -7854,7 +8216,7 @@ mod tests {
         match call {
             Call::Spending { call, .. } => matches!(
                 call,
-                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage
+                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage { .. }
             ),
             Call::Connectors { call, .. } => matches!(
                 call,
@@ -7941,7 +8303,8 @@ mod tests {
                             | KeyAction::AcknowledgeFault(_)
                             | KeyAction::SetBudget(_)
                             | KeyAction::CreateTask(_)
-                            | KeyAction::CreateCompany(_) => true,
+                            | KeyAction::CreateCompany(_)
+                            | KeyAction::ImportCompany(_) => true,
                             KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
                                 !calls.iter().all(m7_read_only)
                             }
@@ -7955,5 +8318,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_company_selects_template_and_imports() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::actions::TEMPLATES_API_LEVEL,
+            ..Default::default()
+        };
+        app.first_company.templates = vec![TemplateSummary {
+            id: "solo-saas-founder".into(),
+            name: "Solo SaaS Founder".into(),
+            description: "One generalist co-founder.".into(),
+            team_count: 0,
+            agent_count: 1,
+            routine_count: 0,
+            budget_count: 0,
+            memory_page_count: 1,
+            preview: zerohead_core::BundlePreview {
+                company_name: "Solo SaaS Founder".into(),
+                description: "One generalist co-founder.".into(),
+                schema_version: 1,
+                projects: Vec::new(),
+                teams: Vec::new(),
+                agents: Vec::new(),
+                routines: Vec::new(),
+                budgets: Vec::new(),
+                memory_page_count: 1,
+                task_template_count: 0,
+                warnings: Vec::new(),
+            },
+        }];
+
+        // Cycle to the first starter template with Tab.
+        let action = press(&mut app, KeyCode::Tab);
+        assert_eq!(action, KeyAction::None);
+        assert_eq!(app.first_company.selected_template, Some(0));
+
+        // Type company name and submit.
+        for ch in "Acme".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        let action = press(&mut app, KeyCode::Enter);
+        match action {
+            KeyAction::ImportCompany(params) => {
+                assert_eq!(params.name.as_deref(), Some("Acme"));
+                assert!(matches!(
+                    params.source,
+                    zerohead_core::BundleSource::Template { template_id }
+                    if template_id == "solo-saas-founder"
+                ));
+            }
+            other => panic!("expected ImportCompany, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn company_picker_opens_new_company_overlay_and_settings_export_syncs() {
+        let mut app = m7_app();
+        app.api_level = crate::actions::TEMPLATES_API_LEVEL;
+        app.templates = vec![TemplateSummary {
+            id: "software-eng-team".into(),
+            name: "Software Engineering Team".into(),
+            description: "Lead + workers.".into(),
+            team_count: 1,
+            agent_count: 3,
+            routine_count: 0,
+            budget_count: 0,
+            memory_page_count: 1,
+            preview: zerohead_core::BundlePreview {
+                company_name: "Software Engineering Team".into(),
+                description: "Lead + workers.".into(),
+                schema_version: 1,
+                projects: Vec::new(),
+                teams: Vec::new(),
+                agents: Vec::new(),
+                routines: Vec::new(),
+                budgets: Vec::new(),
+                memory_page_count: 1,
+                task_template_count: 0,
+                warnings: Vec::new(),
+            },
+        }];
+
+        // Press 'c' to open picker, then 'n' for New company overlay.
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.company_picker_open);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.company_picker_open);
+        assert!(app.new_company_open);
+        assert_eq!(app.new_company.templates.len(), 1);
+
+        // Esc closes overlay.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.new_company_open);
+
+        // Open Settings -> syncs export_company and pressing 'b' enters Export section.
+        let _ = app.go_screen(Screen::Settings);
+        assert_eq!(
+            app.settings
+                .export_company
+                .as_ref()
+                .map(|(_, n)| n.as_str()),
+            app.companies.first().map(|c| c.name.as_str())
+        );
+        let action = press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.settings.section, crate::settings::Section::Export);
+        assert!(matches!(action, KeyAction::Calls(_)));
+
+        // Toggle strict check with 's'.
+        assert!(!app.settings.export_strict);
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.settings.export_strict);
     }
 }

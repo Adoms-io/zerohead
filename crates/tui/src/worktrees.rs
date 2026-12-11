@@ -15,7 +15,7 @@ use crate::confirm::{self, Confirm, ConfirmKey};
 use crate::theme::Palette;
 
 /// From this level the computer supports per-task Git worktrees (`plan/34`).
-pub const WORKTREES_API_LEVEL: u32 = 34;
+pub const WORKTREES_API_LEVEL: u32 = 39;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeRpc {
@@ -341,6 +341,16 @@ impl WorktreeState {
                     if !diff.patch.is_empty() {
                         lines.push(Line::from(""));
                         for patch_line in diff.patch.lines() {
+                            lines.push(Line::from(Span::styled(patch_line, text_style)));
+                        }
+                    }
+                    if !diff.working_tree_patch.is_empty() {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            "Uncommitted changes:",
+                            muted_style,
+                        )));
+                        for patch_line in diff.working_tree_patch.lines() {
                             lines.push(Line::from(Span::styled(patch_line, text_style)));
                         }
                     }

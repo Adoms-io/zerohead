@@ -615,6 +615,12 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
             ErrorCode::Conflict,
             ON_THE_COMPUTER,
         ),
+        (
+            "update.dismiss_notes",
+            json!({"version": "0.14.0"}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
         // Composio install-level key controls: same local-only rule (`plan/11` §7).
         (
             "composio.set_key",

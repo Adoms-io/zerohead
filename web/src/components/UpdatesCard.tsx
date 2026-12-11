@@ -1,11 +1,20 @@
 import { useRef, useState } from "react";
-import { Download } from "lucide-react";
+import { ChevronDown, ChevronRight, Download } from "lucide-react";
 import { useApplyUpdate, useCheckForUpdate, useSetUpdateMode, useUpdateStatus } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasUpdates } from "../api/serverInfo";
+import { hasUpdateNotes, hasUpdates } from "../api/serverInfo";
 import { isApiError, type UpdateMode } from "../api/types";
-import { MODE_WORDS, canApply, canChangeUpdates, updateInProgress, updateLine } from "../lib/updates";
+import {
+  MODE_WORDS,
+  canApply,
+  canChangeUpdates,
+  updateInProgress,
+  updateLine,
+  whatsNewHeading,
+} from "../lib/updates";
 import { useNow } from "../lib/useNow";
+import { ReleaseNotesView } from "./ReleaseNotesView";
+import { Sheet } from "./Sheet";
 import { Button, Card } from "./ui";
 
 const MODES: UpdateMode[] = ["off", "notify", "auto"];
@@ -32,10 +41,16 @@ export function UpdatesCard() {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [availableOpen, setAvailableOpen] = useState(false);
+  const [installedOpen, setInstalledOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   if (!hasUpdates(connection.server)) return null;
   const current = status.data;
   const mayChange = canChangeUpdates({ hosted, isRemote });
+  const notesSupported = hasUpdateNotes(connection.server);
+  const availableNotes = notesSupported ? (current?.available_notes ?? []) : [];
+  const installedNotes = notesSupported ? (current?.installed_notes ?? []) : [];
 
   async function once(call: () => Promise<unknown>) {
     if (lock.current) return;
@@ -69,6 +84,56 @@ export function UpdatesCard() {
           {!current.can_update && current.why_not ? (
             <p className="text-xs text-[var(--text-secondary)]">{current.why_not}</p>
           ) : null}
+          {availableNotes.length > 0 && current.available ? (
+            <div className="space-y-2">
+              <button
+                type="button"
+                aria-expanded={availableOpen}
+                onClick={() => setAvailableOpen((v) => !v)}
+                className="inline-flex min-h-11 items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer sm:min-h-7"
+              >
+                {availableOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {whatsNewHeading(availableNotes, current.available)}
+              </button>
+              {availableOpen ? (
+                <div
+                  data-testid="updates-available-notes"
+                  className="max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3"
+                >
+                  <ReleaseNotesView entries={availableNotes} />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {installedNotes.length > 0 ? (
+            <div className="space-y-2">
+              <button
+                type="button"
+                aria-expanded={installedOpen}
+                onClick={() => setInstalledOpen((v) => !v)}
+                className="inline-flex min-h-11 items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer sm:min-h-7"
+              >
+                {installedOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {whatsNewHeading(installedNotes, current.running)}
+              </button>
+              {installedOpen ? (
+                <div
+                  data-testid="updates-installed-notes"
+                  className="max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3"
+                >
+                  <ReleaseNotesView entries={installedNotes} />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {mayChange ? (
             <>
               <div role="radiogroup" aria-label="How zerohead updates" className="grid gap-2 sm:grid-cols-3">
@@ -99,7 +164,13 @@ export function UpdatesCard() {
                     variant="primary"
                     size="sm"
                     disabled={busy}
-                    onClick={() => void once(() => apply.mutateAsync())}
+                    onClick={() => {
+                      if (availableNotes.length > 0 && current.available) {
+                        setConfirmOpen(true);
+                      } else {
+                        void once(() => apply.mutateAsync());
+                      }
+                    }}
                   >
                     Update now
                   </Button>
@@ -127,6 +198,50 @@ export function UpdatesCard() {
             <p role="alert" className="text-xs text-[var(--text)]" data-testid="updates-problem">
               {problem}
             </p>
+          ) : null}
+          {current.available && availableNotes.length > 0 ? (
+            <Sheet
+              open={confirmOpen}
+              onOpenChange={(open) => {
+                if (!open && !busy) setConfirmOpen(false);
+              }}
+              title={`Update zerohead to ${current.available}?`}
+            >
+              <div className="space-y-4">
+                <p className="text-sm text-[var(--text-secondary)]">
+                  zerohead downloads {current.available}, holds new runs until the runs going end
+                  (none is cut short), and restarts.
+                </p>
+                <div
+                  data-testid="updates-confirm-notes"
+                  className="max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3"
+                >
+                  <ReleaseNotesView entries={availableNotes} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      setConfirmOpen(false);
+                      void once(() => apply.mutateAsync());
+                    }}
+                  >
+                    Update now
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    autoFocus
+                    disabled={busy}
+                    onClick={() => setConfirmOpen(false)}
+                  >
+                    Go back
+                  </Button>
+                </div>
+              </div>
+            </Sheet>
           ) : null}
         </>
       ) : (

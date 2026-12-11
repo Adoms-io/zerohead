@@ -95,6 +95,16 @@ const MemoryProposalsPage = lazy(() =>
     default: m.MemoryProposalsPage,
   })),
 );
+const SkillsPage = lazy(() =>
+  import("./pages/SkillsPage").then((m) => ({
+    default: m.SkillsPage,
+  })),
+);
+const SkillDetailPage = lazy(() =>
+  import("./pages/SkillDetailPage").then((m) => ({
+    default: m.SkillDetailPage,
+  })),
+);
 
 const ApprovalsPage = lazy(() =>
   import("./pages/ApprovalsPage").then((m) => ({ default: m.ApprovalsPage })),
@@ -174,6 +184,22 @@ const memoryScreens = [
     element: (
       <Suspense fallback={<RouteFallback />}>
         <MemoryProposalsPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "skills",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <SkillsPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "skills/*",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <SkillDetailPage />
       </Suspense>
     ),
   },

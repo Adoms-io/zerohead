@@ -10,16 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+flate2.workspace = true
 zeroize = "1"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
 zerohead-core.workspace = true
 zerohead-memory.workspace = true
 zerohead-runner.workspace = true
 zerohead-store.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

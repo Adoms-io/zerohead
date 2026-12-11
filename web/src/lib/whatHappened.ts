@@ -8,6 +8,7 @@ import type {
   TaskComment,
 } from "../api/types";
 import { asSentence } from "./agentsState";
+import { formatFallbackRunSentence } from "./fallback";
 import { formatMoneyE7 } from "./money";
 
 /**
@@ -202,6 +203,18 @@ const BUILTIN_TOOLS: Record<string, Kind> = {
   patch: "change_file",
   apply_patch: "change_file",
   list: "search_code",
+  // Antigravity (`agy`) built-in tools.
+  view_file: "read_file",
+  read_file: "read_file",
+  replace_file_content: "change_file",
+  multi_replace_file_content: "change_file",
+  write_to_file: "change_file",
+  write_file: "change_file",
+  edit_file: "change_file",
+  run_command: "command",
+  grep_search: "search_code",
+  find_by_name: "search_code",
+  list_dir: "search_code",
 };
 
 const CONNECTOR_PREFIX = "x_";
@@ -744,7 +757,11 @@ function foldedLine(group: readonly Action[], context: SayContext): Part[] {
 // ---- Events into rows --------------------------------------------------------
 
 /** Pi sends its words in small pieces and a script sends one line at a time: each run of them is one message. */
-const MERGES_TEXT: Partial<Record<AdapterKind, string>> = { pi: "", process: "\n" };
+const MERGES_TEXT: Partial<Record<AdapterKind, string>> = {
+  pi: "",
+  antigravity: "",
+  process: "\n",
+};
 
 type Item =
   | { type: "text"; seq: number; at: number; text: string; open: boolean; /** A call came after it. */ acted?: boolean }
@@ -1093,7 +1110,10 @@ export function latestStep(
 export interface RunInput {
   run: Run;
   agentName: string;
+  /** Effective adapter that actually executed this run (for tool-call parsing). */
   adapter: AdapterKind | null;
+  /** Agent's configured primary adapter (used for fallback sentences when different). */
+  primaryAdapter?: AdapterKind | null;
   /** Undefined while the log is loading. */
   entries: readonly RunLogEntry[] | undefined;
 }
@@ -1308,6 +1328,7 @@ export function runStory(
   options: { answerIsLead?: boolean; asking?: boolean } = {},
 ): Passage[] {
   const { run: r } = input;
+  const fallbackSentence = formatFallbackRunSentence(r, input.primaryAdapter ?? input.adapter);
   const story: Passage[] = [
     {
       key: `${r.id}:start`,
@@ -1316,6 +1337,17 @@ export function runStory(
       parts: [strong(input.agentName), t(" started working.")],
       did: run.before,
     },
+    ...(fallbackSentence
+      ? [
+          {
+            key: `${r.id}:fallback`,
+            at: r.started_at ?? r.created_at,
+            tone: "soft" as const,
+            parts: [t(fallbackSentence)],
+            did: [],
+          },
+        ]
+      : []),
     ...run.passages,
   ];
   const live = r.status === "running" || r.status === "queued";
@@ -1408,7 +1440,7 @@ function describeAll(input: WhatHappenedInput): RoundRun[] {
       input: run,
       steps: describeRun(
         run.entries,
-        { ...input.context, adapter: run.adapter },
+        { ...input.context, adapter: run.run.effective_adapter ?? run.adapter },
         {
           live: run.run.status === "running" || run.run.status === "queued",
           keyPrefix: `${run.run.id}:`,

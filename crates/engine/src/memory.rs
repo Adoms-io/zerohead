@@ -3,13 +3,14 @@
 //! its own (`plan/14`); [`MemoryScope`] says which memory is meant, and every run-side use goes
 //! through [`MemoryScope::for_agent`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
     Actor, Agent, AgentId, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
     MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemoryProposalResolution,
-    MemorySearchHit, MemorySnippetPart, Task, Team, TeamId,
+    MemorySearchHit, MemorySnippetPart, Task, TaskComment, Team, TeamId,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryRepo, Page, PageInfo, PathAction, Proposal, SearchHit,
@@ -234,8 +235,10 @@ impl Engine {
     pub(crate) fn memory_brief(
         &self,
         company_id: &CompanyId,
+        db: &CompanyDb,
         agent: &Agent,
         task: Option<&Task>,
+        comments: &[TaskComment],
         team_memory: Option<&TeamMemory>,
     ) -> Option<MemoryBrief> {
         let scope = MemoryScope::for_agent(agent);
@@ -251,18 +254,33 @@ impl Engine {
                 return None;
             }
         };
-        let query = match task {
+        let mut query = match task {
             Some(task) if !task.description.trim().is_empty() => {
                 format!("{}\n{}", task.title, task.description)
             }
             Some(task) => task.title.clone(),
             None => String::new(),
         };
+        let mut skill_query = query.clone();
+        if !comments.is_empty() {
+            let skip = comments.len().saturating_sub(5);
+            for comment in &comments[skip..] {
+                if !comment.body.trim().is_empty() {
+                    if !skill_query.is_empty() {
+                        skill_query.push('\n');
+                    }
+                    skill_query.push_str(comment.body.trim());
+                }
+            }
+        }
         // A team's pages only for those who reach it; none when the teams could not be read.
         let shown = |path: &str| match team_memory {
             Some(team_memory) => team_memory.reaches(path),
             None => team_folder_of(path).is_none(),
         };
+        if query.trim().is_empty() {
+            query = String::new();
+        }
         let summary = match repo.summary_for_paths(&query, PROMPT_SUMMARY_MAX_CHARS, &shown) {
             Ok(summary) => summary,
             Err(error) => {
@@ -298,12 +316,86 @@ impl Engine {
             }
             _ => Vec::new(),
         };
-        if summary.trim().is_empty() && team_pages.is_empty() {
+
+        // Progressive disclosure of applicable skills (`plan/33` §3).
+        let team_ids: HashSet<String> = team_memory
+            .map(|tm| tm.teams.iter().map(|t| t.id.to_string()).collect())
+            .unwrap_or_default();
+        let mut candidates: Vec<crate::skills::PromptSkillCandidate> = repo
+            .list_skills_meta()
+            .unwrap_or_else(|error| {
+                tracing::warn!(company = %company_id, ?scope, %error, "could not list skills_meta");
+                Vec::new()
+            })
+            .into_iter()
+            .filter(|meta| shown(&meta.path))
+            .map(|meta| {
+                let is_team_scoped = zerohead_memory::skill_team_id(&meta.path).is_some();
+                crate::skills::PromptSkillCandidate {
+                    path: meta.path.clone(),
+                    meta,
+                    is_team_scoped,
+                }
+            })
+            .collect();
+
+        if scope == MemoryScope::Company
+            && let Ok(sources) = db.list_skill_sources()
+        {
+            for source in sources {
+                if let Some(tid) = &source.team_id
+                    && !team_ids.contains(tid.as_str())
+                {
+                    continue;
+                }
+                match crate::skills::scan_external_folder(Path::new(&source.path)) {
+                    Ok(files) => {
+                        for file in files {
+                            let ext_path = format!("external/{}/{}.md", source.slug, file.slug);
+                            let mut meta = file.parsed.meta;
+                            meta.path = ext_path.clone();
+                            candidates.push(crate::skills::PromptSkillCandidate {
+                                path: ext_path,
+                                meta,
+                                is_team_scoped: source.team_id.is_some(),
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            company = %company_id,
+                            source = %source.slug,
+                            %error,
+                            "could not scan external skill source while building prompt"
+                        );
+                    }
+                }
+            }
+        }
+
+        let fts_scores: HashMap<String, f64> = if skill_query.trim().is_empty() {
+            HashMap::new()
+        } else {
+            repo.search_skills(&skill_query, 40)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
+        let skills = crate::skills::select_prompt_skills(
+            candidates,
+            agent,
+            &team_ids,
+            &skill_query,
+            &fts_scores,
+        );
+
+        if summary.trim().is_empty() && team_pages.is_empty() && skills.is_empty() {
             None
         } else {
             Some(MemoryBrief {
                 summary,
                 team_pages,
+                skills,
             })
         }
     }

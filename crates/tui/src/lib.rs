@@ -13,6 +13,7 @@ pub mod computers;
 pub mod confirm;
 pub mod connectors;
 pub mod connectors_ui;
+pub mod fallback;
 pub mod follow;
 pub mod follow_ui;
 pub mod inbox;
@@ -412,6 +413,7 @@ async fn event_loop(
                                 });
                             }
                             app.active_company_id = Some(next_id);
+                            app.sync_export_company();
                             app.company_data = CompanyData::default();
                             app.browse = crate::browse::Browse::default();
                             app.follow = crate::follow::Follow::default();
@@ -436,6 +438,14 @@ async fn event_loop(
                             tokio::spawn(async move {
                                 let res = c.create_company(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateCompany(res));
+                            });
+                        }
+                        KeyAction::ImportCompany(params) => {
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c.import_company(&params).await.map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::ImportCompany(res));
                             });
                         }
                         KeyAction::DecideApproval(params) => {
@@ -867,6 +877,66 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::Comment { company_id, result });
             });
         }
+        Call::Worktree(rpc) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                match rpc {
+                    crate::worktrees::WorktreeRpc::Diff {
+                        company_id,
+                        task_id,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeDiffParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                        };
+                        let result = c.worktree_diff(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeDiff {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                    crate::worktrees::WorktreeRpc::Merge {
+                        company_id,
+                        task_id,
+                        strategy,
+                        cleanup,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeMergeParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                            strategy: Some(strategy),
+                            commit_message: None,
+                            cleanup: Some(cleanup),
+                        };
+                        let result = c.worktree_merge(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeMerge {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                    crate::worktrees::WorktreeRpc::Discard {
+                        company_id,
+                        task_id,
+                        force,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeDiscardParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                            force,
+                        };
+                        let result = c.worktree_discard(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeDiscard {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                }
+            });
+        }
         Call::UpdateTask(params) => {
             let company_id = params.company_id.clone();
             let c = client.clone();
@@ -1065,6 +1135,44 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::MemoryChangesLoaded {
                     company_id,
                     append,
+                    path,
+                    result,
+                });
+            });
+        }
+        Call::LoadSkills(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .call::<_, zerohead_core::SkillsListResult>("skills.list", &params)
+                    .await
+                    .map(|r| r.skills)
+                    .map_err(format_tui_error);
+                let _ = tx.send(ActionResult::SkillsLoaded { company_id, result });
+            });
+        }
+        Call::ReadSkill(params) => {
+            let company_id = params.company_id.clone();
+            let path = params.path.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .call::<_, zerohead_core::SkillsGetResult>("skills.get", &params)
+                    .await
+                    .map(|r| zerohead_core::MemoryPage {
+                        path: r.skill.summary.path,
+                        title: r.skill.summary.name,
+                        content: r.skill.raw,
+                        revision: r.skill.revision,
+                        changed_at: r.skill.summary.changed_at,
+                        changed_by: None,
+                    })
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryPageRead {
+                    company_id,
                     path,
                     result,
                 });

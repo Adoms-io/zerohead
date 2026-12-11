@@ -144,6 +144,16 @@ impl UpdatePhase {
     }
 }
 
+/// One release's verified changelog entry (`plan/37` §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub notes: String,
+}
+
 /// `update.status`, and what the other `update.*` methods answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields)]
@@ -154,6 +164,16 @@ pub struct UpdateStatus {
     /// A later release whose signed statement verified, when one was found and is not skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<String>,
+    /// Verified release notes for the available update (`running < v <= available`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_notes: Option<Vec<ReleaseNoteEntry>>,
+    /// Verified release notes for the update that installed `running`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_notes: Option<Vec<ReleaseNoteEntry>>,
+    /// True when `installed_notes` is non-empty and the owner has not dismissed this version's
+    /// "What's new" banner yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whats_new_unseen: Option<bool>,
     pub phase: UpdatePhase,
     /// How many runs (and agent tool installs) are still going while an update waits for them.
     /// Only counted while the phase is `waiting`; 0 in every other phase. New runs and installs
@@ -189,6 +209,13 @@ pub struct UpdateStatus {
 #[ts(export)]
 pub struct UpdateSetModeParams {
     pub mode: UpdateMode,
+}
+
+/// `update.dismiss_notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateDismissNotesParams {
+    pub version: String,
 }
 
 #[cfg(test)]

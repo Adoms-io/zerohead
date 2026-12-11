@@ -259,7 +259,7 @@ const TOOLS: [Tool; 26] = [
                       env secrets), heartbeat_interval_s, trust (never higher than yours), \
                       can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
                       to stop: you are run again when the owner decides.",
-        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
     },
     Tool {
@@ -267,7 +267,7 @@ const TOOLS: [Tool; 26] = [
         description: "Change the settings, name, role, instructions or tool of an agent below you \
                       (at any depth, never yourself, never status, and never to higher memory trust \
                       than yours). Wakes nobody.",
-        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
+        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
         required: &["agent_id"],
     },
     Tool {
@@ -753,7 +753,7 @@ impl Caller<'_> {
     fn hire_agent(&self, args: HireAgentArgs) -> ToolOutcome {
         let adapter = parse_enum(&args.adapter).ok_or_else(|| {
             format!(
-                "unknown tool `{}`: use claude_code, codex, opencode, cursor or pi",
+                "unknown tool `{}`: use claude_code, codex, opencode, cursor, pi or antigravity",
                 args.adapter
             )
         })?;
@@ -823,7 +823,7 @@ impl Caller<'_> {
             .map(|value| {
                 parse_enum(value).ok_or_else(|| {
                     format!(
-                        "unknown tool `{value}`: use claude_code, codex, opencode, cursor or pi"
+                        "unknown tool `{value}`: use claude_code, codex, opencode, cursor, pi or antigravity"
                     )
                 })
             })
@@ -1527,14 +1527,72 @@ impl Caller<'_> {
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
         let (repo, _, agent) = self.memory()?;
-        Self::check_team_path(&self.team_memory(&agent)?, &args.path)?;
+        let team_memory = self.team_memory(&agent)?;
+        if args.path.starts_with("external/") {
+            let found = zerohead_engine::skills::read_external_skill(
+                self.db,
+                &args.path,
+                zerohead_engine::skills::ExternalSkillAccess::Agent {
+                    team_memory: &team_memory,
+                    independent: agent.independent,
+                },
+            )?
+            .ok_or_else(|| format!("memory page not found: {}", args.path))?;
+            let (_source, file) = found;
+            let _ = self.db.record_skill_use(
+                &args.path,
+                &self.context.run_id,
+                self.context.task_id.as_ref(),
+                &self.context.agent_id,
+            );
+            let page = zerohead_core::MemoryPage {
+                path: args.path,
+                title: file.parsed.meta.name,
+                revision: zerohead_memory::revision_for(file.raw.as_bytes()),
+                content: file.raw,
+                changed_at: file.modified_at,
+                changed_by: None,
+            };
+            return Ok(json!({"page": page}).to_string());
+        }
+        Self::check_team_path(&team_memory, &args.path)?;
         let page = to_core_page(repo.read(&args.path).map_err(|error| {
             crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
         })?);
+        if zerohead_memory::is_skill_path(&page.path) {
+            let _ = self.db.record_skill_use(
+                &page.path,
+                &self.context.run_id,
+                self.context.task_id.as_ref(),
+                &self.context.agent_id,
+            );
+        }
         Ok(json!({"page": page}).to_string())
     }
 
     fn memory_write(&self, args: MemoryWrite) -> ToolOutcome {
+        if args.path.starts_with("external/") {
+            let (_, _, agent) = self.memory()?;
+            let team_memory = self.team_memory(&agent)?;
+            let source_name = if agent.independent {
+                None
+            } else {
+                zerohead_engine::skills::parse_external_skill_path(&args.path)
+                    .and_then(|(slug, _)| self.db.get_skill_source_by_slug(slug).ok().flatten())
+                    .filter(|s| {
+                        s.team_id
+                            .as_ref()
+                            .is_none_or(|tid| team_memory.teams.iter().any(|t| &t.id == tid))
+                    })
+                    .map(|s| s.name)
+            };
+            return Err(match source_name {
+                Some(name) => format!(
+                    "This skill is linked read-only from `{name}`. Copy it to `skills/` to customize it."
+                ),
+                None => "Linked external skills are read-only. Copy the skill into `skills/` to customize it.".to_owned(),
+            });
+        }
         let path = zerohead_memory::validate_path(&args.path)
             .map_err(|error| crate::rpc::map_memory_error(error, None).message)?;
         if is_handoffs_path(&path) {
@@ -1551,6 +1609,10 @@ impl Caller<'_> {
                     .into(),
             );
         }
+        let is_skill = zerohead_memory::is_skill_path(&path);
+        if is_skill {
+            zerohead_memory::validate_skill_document(&args.content)?;
+        }
         let message = args.message.trim();
         if message.is_empty() {
             return Err("message must not be empty".into());
@@ -1558,38 +1620,80 @@ impl Caller<'_> {
         let (repo, scope, agent) = self.memory()?;
         Self::check_team_path(&self.team_memory(&agent)?, &path)?;
         let author = author_for_agent(&agent);
-        match agent.trust {
-            AgentTrust::Trusted => {
-                let change =
-                    to_core_change(repo.write(&path, &args.content, &author, message).map_err(
-                        |error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message,
-                    )?);
-                if change.changed {
-                    self.state
-                        .engine
-                        .publish(&self.context.company_id, scope.changed(change.clone()));
+
+        let company_skill_gated =
+            if is_skill && !agent.independent && zerohead_memory::skill_team_id(&path).is_none() {
+                self.db
+                    .company_settings()
+                    .map_err(|e| format!("could not read company settings: {e}"))?
+                    .company_skills_need_approval
+            } else {
+                false
+            };
+        let needs_proposal = agent.trust == AgentTrust::Low || company_skill_gated;
+
+        if !needs_proposal {
+            let commit_msg = if is_skill {
+                let mut m = format!("{message}\n\nZerohead-Run-Id: {}", self.context.run_id);
+                if let Some(tid) = &self.context.task_id {
+                    m.push_str(&format!("\nZerohead-Task-Id: {tid}"));
                 }
-                Ok(json!({"status": "committed", "change": change}).to_string())
+                m
+            } else {
+                message.to_owned()
+            };
+            let change = to_core_change(
+                repo.write(&path, &args.content, &author, &commit_msg)
+                    .map_err(|error| {
+                        crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+                    })?,
+            );
+            if change.changed {
+                self.state
+                    .engine
+                    .publish(&self.context.company_id, scope.changed(change.clone()));
             }
-            AgentTrust::Low => {
-                let proposal = to_core_proposal(
-                    repo.propose(&path, &args.content, &author, message)
-                        .map_err(|error| {
-                            crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
-                        })?,
+            Ok(json!({"status": "committed", "change": change}).to_string())
+        } else {
+            let proposal = to_core_proposal(
+                repo.propose(&path, &args.content, &author, message)
+                    .map_err(|error| {
+                        crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+                    })?,
+            );
+            self.state.engine.publish(
+                &self.context.company_id,
+                scope.proposal_created(proposal.clone()),
+            );
+            if is_skill {
+                let title = format!("{} proposed a skill change: {}", agent.name, proposal.path);
+                let body = format!(
+                    "{}\n\n```markdown\n{}\n```",
+                    proposal.message, proposal.content
                 );
-                self.state.engine.publish(
-                    &self.context.company_id,
-                    scope.proposal_created(proposal.clone()),
-                );
-                Ok(json!({
-                    "status": "pending_approval",
-                    "message": "Proposed memory change saved and is waiting for the owner's approval.",
-                    "proposal_id": proposal.id,
-                    "path": proposal.path,
-                })
-                .to_string())
+                if let Ok(Some(item)) = self.db.open_skill_proposal_inbox_item(
+                    &proposal.id,
+                    &self.context.agent_id,
+                    Some(&self.context.run_id),
+                    self.context.task_id.as_ref(),
+                    &title,
+                    &body,
+                ) {
+                    self.state.engine.publish(
+                        &self.context.company_id,
+                        Event::InboxUpdated {
+                            item: Box::new(item),
+                        },
+                    );
+                }
             }
+            Ok(json!({
+                "status": "pending_approval",
+                "message": "Proposed memory change saved and is waiting for the owner's approval.",
+                "proposal_id": proposal.id,
+                "path": proposal.path,
+            })
+            .to_string())
         }
     }
 

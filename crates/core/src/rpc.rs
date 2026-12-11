@@ -16,7 +16,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
-use crate::update::{UpdateSetModeParams, UpdateStatus};
+use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 use crate::worktrees::*;
 
 /// `{"id":"7","method":"tasks.create","params":{…}}`
@@ -132,7 +132,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 139] = [
+pub const METHODS: [&str; 157] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -266,6 +266,24 @@ pub const METHODS: [&str; 139] = [
     "assistants.send_message",
     "assistants.update_thread",
     "assistants.promote_to_task",
+    "fallback.cooldowns",
+    "fallback.clear_cooldown",
+    "skills.list",
+    "skills.get",
+    "skills.save",
+    "skills.feedback",
+    "skills.run_context",
+    "skills.scan",
+    "skills.import",
+    "skills.sources.list",
+    "skills.sources.add",
+    "skills.sources.remove",
+    "skills.sources.sync",
+    "update.dismiss_notes",
+    "templates.list",
+    "companies.export",
+    "companies.import_preview",
+    "companies.import",
     "tasks.worktree_diff",
     "tasks.worktree_file_diff",
     "tasks.worktree_merge",
@@ -598,7 +616,18 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<crate::ids::TeamId>")]
     pub team_id: Option<Option<crate::ids::TeamId>>,
-    /// Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 34).
+    /// Ordered fallback models for this agent (`plan/32`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
+    /// Fallback mode (`inherit`, `custom`, `off`), or `null` to reset to `inherit` (`plan/32`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<crate::fallback::FallbackMode>")]
+    pub fallback_mode: Option<Option<crate::fallback::FallbackMode>>,
+    /// Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 39).
     #[serde(
         default,
         deserialize_with = "patch",
@@ -628,6 +657,11 @@ pub struct CompanySettingsUpdateParams {
     pub outside_calls_need_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_delete_without_approval: Option<bool>,
+    /// Company-wide default ordered fallback chain (`plan/32`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_skills_need_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workspace_mode: Option<WorkspaceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1495,6 +1529,8 @@ pub struct Methods {
     pub update_apply: MethodDef<Empty, UpdateStatus>,
     #[ts(rename = "update.set_mode")]
     pub update_set_mode: MethodDef<UpdateSetModeParams, UpdateStatus>,
+    #[ts(rename = "update.dismiss_notes")]
+    pub update_dismiss_notes: MethodDef<UpdateDismissNotesParams, UpdateStatus>,
     #[ts(rename = "composio.status")]
     pub composio_status: MethodDef<Empty, ComposioStatus>,
     #[ts(rename = "composio.set_key")]
@@ -1616,6 +1652,54 @@ pub struct Methods {
     #[ts(rename = "assistants.promote_to_task")]
     pub assistants_promote_to_task:
         MethodDef<crate::assistants::AssistantsPromoteToTaskParams, TaskResult>,
+    #[ts(rename = "fallback.cooldowns")]
+    pub fallback_cooldowns: MethodDef<Empty, crate::fallback::FallbackCooldownsResult>,
+    #[ts(rename = "fallback.clear_cooldown")]
+    pub fallback_clear_cooldown: MethodDef<
+        crate::fallback::FallbackClearCooldownParams,
+        crate::fallback::FallbackCooldownsResult,
+    >,
+    #[ts(rename = "skills.list")]
+    pub skills_list: MethodDef<crate::skills::SkillsListParams, crate::skills::SkillsListResult>,
+    #[ts(rename = "skills.get")]
+    pub skills_get: MethodDef<crate::skills::SkillsGetParams, crate::skills::SkillsGetResult>,
+    #[ts(rename = "skills.save")]
+    pub skills_save: MethodDef<crate::skills::SkillsSaveParams, crate::skills::SkillsSaveResult>,
+    #[ts(rename = "skills.feedback")]
+    pub skills_feedback:
+        MethodDef<crate::skills::SkillsFeedbackParams, crate::skills::SkillsFeedbackResult>,
+    #[ts(rename = "skills.run_context")]
+    pub skills_run_context:
+        MethodDef<crate::skills::SkillsRunContextParams, crate::skills::SkillsRunContextResult>,
+    #[ts(rename = "skills.scan")]
+    pub skills_scan: MethodDef<crate::skills::SkillsScanParams, crate::skills::SkillsScanResult>,
+    #[ts(rename = "skills.import")]
+    pub skills_import:
+        MethodDef<crate::skills::SkillsImportParams, crate::skills::SkillsImportResult>,
+    #[ts(rename = "skills.sources.list")]
+    pub skills_sources_list:
+        MethodDef<crate::skills::SkillSourcesListParams, crate::skills::SkillSourcesListResult>,
+    #[ts(rename = "skills.sources.add")]
+    pub skills_sources_add:
+        MethodDef<crate::skills::SkillSourcesAddParams, crate::skills::SkillSourcesAddResult>,
+    #[ts(rename = "skills.sources.remove")]
+    pub skills_sources_remove: MethodDef<crate::skills::SkillSourcesRemoveParams, Empty>,
+    #[ts(rename = "skills.sources.sync")]
+    pub skills_sources_sync:
+        MethodDef<crate::skills::SkillSourcesSyncParams, crate::skills::SkillSourcesSyncResult>,
+    #[ts(rename = "templates.list")]
+    pub templates_list: MethodDef<Empty, crate::templates::TemplatesListResult>,
+    #[ts(rename = "companies.export")]
+    pub companies_export:
+        MethodDef<crate::templates::CompaniesExportParams, crate::templates::CompaniesExportResult>,
+    #[ts(rename = "companies.import_preview")]
+    pub companies_import_preview: MethodDef<
+        crate::templates::CompaniesImportPreviewParams,
+        crate::templates::CompaniesImportPreviewResult,
+    >,
+    #[ts(rename = "companies.import")]
+    pub companies_import:
+        MethodDef<crate::templates::CompaniesImportParams, crate::templates::ImportResult>,
     #[ts(rename = "projects.inspect_git")]
     pub projects_inspect_git: MethodDef<ProjectsInspectGitParams, ProjectsInspectGitResult>,
     #[ts(rename = "tasks.worktree_diff")]

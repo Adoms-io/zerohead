@@ -29,6 +29,7 @@ impl EnvironmentDriver for LocalDriver {
     ) -> Result<PreparedWorkspace, RunnerError> {
         let plain = platform::plain_path(ctx.host_workspace.clone());
         Ok(PreparedWorkspace {
+            run_id: ctx.run_id.clone(),
             host_path: plain.clone(),
             exec_cwd: plain,
             isolated_clone_path: None,

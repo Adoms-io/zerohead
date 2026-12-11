@@ -7,6 +7,7 @@ pub mod agent_config;
 mod approvals;
 mod archive;
 mod budgets;
+pub mod fallback;
 mod harness;
 pub mod hiring;
 pub mod managers;
@@ -16,7 +17,9 @@ mod prompt;
 mod routines;
 mod run_log;
 mod scheduler;
+pub mod skills;
 mod tasks;
+pub mod templates;
 pub mod tree;
 mod triggers;
 mod update;
@@ -57,6 +60,28 @@ pub type AdapterSource = Arc<
     dyn Fn(AdapterKind) -> std::result::Result<Arc<dyn AgentAdapter>, RunnerError> + Send + Sync,
 >;
 
+/// MCP-only bridge endpoint returned for a sandboxed run (`plan/34` §4.3).
+#[derive(Debug, Clone)]
+pub struct SandboxMcpEndpoint {
+    /// URL reachable from inside the sandbox (never `0.0.0.0` or `::`).
+    pub url: String,
+    /// Ephemeral local port on the host (used for SSH `-R` forwarding).
+    pub local_port: u16,
+}
+
+/// Lazy starter for the dedicated MCP-only bridge listener used by Docker and SSH sandboxes.
+pub type McpBridgeStarter = Arc<
+    dyn Fn(
+            zerohead_core::SandboxMode,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<SandboxMcpEndpoint, String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct EngineConfig {
     /// How often the scheduler looks for work.
@@ -70,6 +95,8 @@ pub struct EngineConfig {
     pub runs_per_hour: u32,
     /// The tool endpoint agents are given, such as `http://127.0.0.1:4747/mcp`.
     pub mcp_url: Option<String>,
+    /// Optional lazy MCP-only bridge starter for Docker/SSH sandboxed runs (`plan/34` §4.3).
+    pub mcp_bridge: Option<McpBridgeStarter>,
     /// Only an agent whose harness the owner connected starts a run (HTTP and process agents have
     /// no harness). On unless a test of the engine itself swaps in its own adapters.
     pub require_connected_harness: bool,
@@ -89,6 +116,7 @@ impl Default for EngineConfig {
             run_timeout: Duration::from_secs(30 * 60),
             runs_per_hour: 12,
             mcp_url: None,
+            mcp_bridge: None,
             require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
             openrouter_key: Arc::new(|| Ok(None)),

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -65,12 +65,17 @@ export function TaskWorktreePanel({
     unmergedCommits: number;
   } | null>(null);
 
+  useEffect(() => {
+    setFilePatches({});
+  }, [diffQuery.dataUpdatedAt]);
+
   if (!supported) return null;
   const diff = diffQuery.data;
   if (!diff) return null;
 
   const { worktree } = diff;
   const active = worktree.status === "active";
+  const isRemoteSession = typeof __ZEROHEAD_HOSTED__ !== "undefined" && __ZEROHEAD_HOSTED__;
   const totalInsertions = diff.files.reduce((sum, f) => sum + f.insertions, 0);
   const totalDeletions = diff.files.reduce((sum, f) => sum + f.deletions, 0);
 
@@ -187,7 +192,7 @@ export function TaskWorktreePanel({
   return (
     <section
       aria-label="Worktree changes"
-      className="rounded-lg border border-[var(--line)] bg-[var(--bg-raised)] px-4 py-3 space-y-3"
+      className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-4 py-3 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -195,7 +200,7 @@ export function TaskWorktreePanel({
           <span className="font-mono text-xs text-[var(--text)] break-all">{worktree.branch}</span>
           <span className="text-xs text-[var(--text-muted)]">
             {worktree.status === "active"
-              ? `+${totalInsertions} -${totalDeletions} · ${diff.ahead} ahead`
+              ? `+${totalInsertions} -${totalDeletions} · ${diff.ahead} ahead${diff.behind > 0 ? ` · ${diff.behind} behind` : ""}`
               : worktree.status}
             {diff.dirty_count > 0 ? ` · ${diff.dirty_count} uncommitted` : ""}
           </span>
@@ -218,11 +223,11 @@ export function TaskWorktreePanel({
             <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             {copied === "path" ? "Copied path" : "Copy path"}
           </button>
-          {active ? (
+          {active && !isRemoteSession ? (
             <>
               <button
                 type="button"
-                className="btn btn-outline text-xs"
+                className="btn btn-plain text-xs"
                 onClick={() => setMergeOpen((prev) => !prev)}
                 disabled={mergeMutation.isPending}
               >
@@ -231,7 +236,7 @@ export function TaskWorktreePanel({
               </button>
               <button
                 type="button"
-                className="btn btn-outline text-xs"
+                className="btn btn-plain text-xs"
                 onClick={() => void handleOpenPr()}
                 disabled={openPrMutation.isPending}
               >
@@ -240,7 +245,7 @@ export function TaskWorktreePanel({
               </button>
               <button
                 type="button"
-                className="btn btn-outline text-xs"
+                className="btn btn-plain text-xs"
                 onClick={() => void handleDiscardClick()}
                 disabled={discardMutation.isPending}
               >
@@ -251,6 +256,12 @@ export function TaskWorktreePanel({
           ) : null}
         </div>
       </div>
+
+      {active && isRemoteSession ? (
+        <p className="text-xs text-[var(--text-muted)]">
+          Merge, pull request, and discard actions are available on the computer itself.
+        </p>
+      ) : null}
 
       {effectivePrUrl ? (
         <p className="text-xs text-[var(--text-secondary)]">

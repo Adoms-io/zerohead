@@ -5,6 +5,8 @@ import type { AgentHold } from "./AgentHold";
 import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
+import type { FallbackMode } from "./FallbackMode";
+import type { FallbackTarget } from "./FallbackTarget";
 import type { TeamId } from "./TeamId";
 import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -77,6 +79,15 @@ archived_at?: number,
  */
 deleted_at?: number, 
 /**
- * Optional per-agent workspace mode override (`plan/34`, API level 34).
+ * Ordered fallback models tried when the primary hits a usage window, sign-out, or
+ * transient quota/overload error (`plan/32`, API level 33). Left out when empty.
+ */
+fallback_chain?: Array<FallbackTarget>, 
+/**
+ * How this agent resolves its fallback chain (`inherit`, `custom`, or `off`; `plan/32`).
+ */
+fallback_mode?: FallbackMode, 
+/**
+ * Optional per-agent workspace mode override (`plan/34`, API level 39).
  */
 workspace_mode?: WorkspaceMode, created_at: number, updated_at: number, };

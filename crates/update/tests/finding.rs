@@ -24,6 +24,7 @@ fn a_later_version_signed_by_zerohead_is_available() {
         [
             "latest/linux-x86_64".to_owned(),
             "releases/0.2.0/zerohead-0.2.0-linux-x86_64.tar.gz.signed".to_owned(),
+            "releases/0.2.0/notes.json.signed".to_owned(),
         ]
     );
     assert_eq!(

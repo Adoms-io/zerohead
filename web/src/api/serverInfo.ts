@@ -58,6 +58,18 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer verifies and serves signed release notes on `update.status`
+ * (`available_notes`, `installed_notes`, `whats_new_unseen`) and accepts `update.dismiss_notes`
+ * (`plan/37`).
+ */
+export const UPDATE_NOTES_API_LEVEL = 36;
+
+/** Whether the computer provides signed release notes on `update.status`. */
+export function hasUpdateNotes(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= UPDATE_NOTES_API_LEVEL;
+}
+
+/**
  * From this level the computer archives and deletes agents (`agents.archive`, `agents.restore`,
  * `agents.delete`, `agents.list {archived}` and the `agent.deleted` event). Below it the app shows
  * no Archive action and no archive (`plan/12`).
@@ -366,11 +378,54 @@ export function hasAssistants(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer supports automatic fallback models on quota, sign-out, or
+ * transient overload (`fallback_chain`/`fallback_mode` on agents, `default_fallback_chain` on
+ * company settings, `fallback.cooldowns`, `fallback.clear_cooldown`, `fallback.changed`;
+ * `plan/32`).
+ */
+export const FALLBACK_MODELS_API_LEVEL = 34;
+
+export function hasFallbackModels(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= FALLBACK_MODELS_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports Company Skills, run feedback, and external skill folders
+ * (`skills.*`, `skills.sources.*`, `company_skills_need_approval`, `skill.feedback_updated`,
+ * `skill.sources_updated`; `plan/33`).
+ */
+export const SKILLS_API_LEVEL = 35;
+
+export function hasSkills(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports the Antigravity (`agy`) agent harness
+ * (`AdapterKind::Antigravity`; `plan/38`). Below it the app does not offer Antigravity.
+ */
+export const ANTIGRAVITY_API_LEVEL = 37;
+
+export function hasAntigravity(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ANTIGRAVITY_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports company starter templates and portable bundle export/import
+ * (`templates.list`, `companies.export`, `companies.import_preview`, `companies.import`; `plan/36`).
+ */
+export const TEMPLATES_API_LEVEL = 38;
+
+export function hasTemplates(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEMPLATES_API_LEVEL;
+}
+
+/**
  * From this level the computer supports per-task Git worktrees and optional execution sandboxes
  * (`projects.inspect_git`, `tasks.worktree_*`, `environments.check`, `task.worktree_updated`;
  * `plan/34`).
  */
-export const WORKTREES_API_LEVEL = 34;
+export const WORKTREES_API_LEVEL = 39;
 
 export function hasWorktrees(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= WORKTREES_API_LEVEL;

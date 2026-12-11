@@ -11,10 +11,11 @@ use zerohead_core::{
     RunEvent, RunId, RunOutcome, RunStatus, SandboxMode, Task, WakeReason, WorkspaceMode, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
-use zerohead_store::{CompanyDb, RunFinish, new_token};
+use zerohead_store::{CompanyDb, RunFinish, RunTargetInfo, new_token};
 
 use crate::agent_config;
 use crate::budgets::StartCheck;
+use crate::fallback::{Resolution, ResolvedTarget};
 use crate::memory::truncate_chars;
 use crate::prompt::{self, LastRun, PROMPT_LAST_RUN_MAX_CHARS, TaskBrief};
 use crate::run_log::RunLog;
@@ -26,6 +27,7 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 struct Planned {
     context: RunContext,
     agent: Agent,
+    target: ResolvedTarget,
     prompt: String,
     /// Owner decisions in the prompt. They count as shown once the agent has started.
     decisions: Vec<Approval>,
@@ -34,6 +36,9 @@ struct Planned {
     /// When the task should run in a per-task git worktree, prepared in `launch()` before
     /// `start_adapter` and `mark_started` (`plan/34` §2.4).
     worktree_target: Option<(Project, Task)>,
+    /// The task's project, if any, used to select `DockerDriver` / `SshDriver` and enforce
+    /// `low_trust_requires_sandbox` (`plan/34` §4).
+    sandbox_project: Option<Project>,
     /// The scheduler clock when this run was planned.
     clock: i64,
 }
@@ -80,12 +85,19 @@ impl Engine {
             // never started an agent.
             for run in db.unfinished_runs()? {
                 if run.started_at.is_some() {
-                    self.estimate_unreported(&company.id, &db, &run.id, &run.agent_id);
+                    self.estimate_unreported(
+                        &company.id,
+                        &db,
+                        &run.id,
+                        &run.agent_id,
+                        run.effective_adapter,
+                        run.effective_model.as_deref(),
+                    );
                 }
             }
             for run in db.fail_orphaned_runs()? {
                 tracing::warn!(run = %run.id, "run was orphaned by a restart");
-                self.after_run(&company.id, &db, &run)?;
+                self.after_run(&company.id, &db, &run, false)?;
             }
         }
         Ok(())
@@ -175,8 +187,6 @@ impl Engine {
     }
 
     fn plan(&self, now: i64) -> (Vec<Planned>, Option<EngineError>) {
-        // Periodic safe cleanup sweep for finished worktrees (never interrupts active runs).
-        self.sweep_worktrees(now);
         // Spend that could not be recorded is recorded whenever it can be, held or not.
         self.store_pending_faults();
         // Held by an update, or on trial after one: the pass claims nothing and changes no
@@ -378,40 +388,8 @@ impl Engine {
                 }
                 continue;
             }
-            if agent.usage_limited_until.is_some_and(|until| now < until) {
-                continue;
-            }
-            // Nothing runs through a harness the owner has not connected. The wake-up stays and
-            // runs once they connect; no run is made, failed or retried in the meantime.
-            match self.harness_block(agent.adapter) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        agent = %agent.id,
-                        "could not read which harnesses are connected; the run does not start"
-                    );
-                    continue;
-                }
-            }
-            // An agent on OpenRouter with no key waits the same way: nothing is made, failed,
-            // retried or charged until the owner adds one. A key that cannot be read starts
-            // nothing either.
-            match self.openrouter_block(&agent) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        agent = %agent.id,
-                        "could not read the OpenRouter key; the run does not start"
-                    );
-                    continue;
-                }
-            }
-            // The holds above were computed before any run of this pass was claimed. This check
-            // sees them: a run claimed a moment ago still keeps its reservation.
+            // Hard budgets ALWAYS run before fallback resolution so fallback never bypasses a
+            // monthly budget or reservation (`plan/32` §4).
             match self.start_check(db, &agent.id, now) {
                 Ok(StartCheck::Go) => {}
                 Ok(StartCheck::Deferred) => {
@@ -446,26 +424,90 @@ impl Engine {
                     continue;
                 }
             }
-            // Optional low-trust sandbox policy (`plan/34` §4.2): when enabled, low-trust agents
-            // assigned to a local project stay held until moved to a Docker or SSH project.
-            if agent.trust == AgentTrust::Low
-                && db
-                    .company_settings()
-                    .is_ok_and(|s| s.low_trust_requires_sandbox)
-            {
-                let sandboxed = task
-                    .as_ref()
-                    .and_then(|t| t.project_id.as_ref())
-                    .and_then(|pid| db.get_project(pid).ok())
-                    .is_some_and(|p| p.sandbox_mode != SandboxMode::Local);
-                if !sandboxed {
+            // Optional low-trust sandbox policy (`plan/34` §4.2): fail-closed on DB read error.
+            // When enabled, low-trust agents assigned to a local project (or no project) stay held
+            // until moved to a Docker or SSH project.
+            if self.sandbox_required_for_task(db, &agent, task.as_ref()) {
+                let _ = self.apply_holds(company_id, db, &agent, now);
+                continue;
+            }
+            // Pre-start target resolution (`plan/32` §2): walks [primary, fallback_1..N], skipping
+            // targets whose usage window is full or on cooldown, while never routing around a
+            // deliberately disconnected primary harness or missing primary OpenRouter key.
+            let target = match self.resolve_target(db, &agent, &wakeup.attempted_fallbacks, now) {
+                Ok(Resolution::Use(target)) => target,
+                Ok(Resolution::PrimaryBlocked) | Ok(Resolution::HoldUntil { .. }) => continue,
+                Ok(Resolution::Exhausted) => {
+                    if !wakeup.attempted_fallbacks.is_empty() {
+                        let last_run = db.finalize_exhausted_wakeup(
+                            &wakeup.id,
+                            &agent.id,
+                            wakeup.task_id.as_ref(),
+                        )?;
+                        if let Some(task_id) = &wakeup.task_id {
+                            if let Err(error) = db.release_ask(task_id, &agent.id) {
+                                tracing::error!(
+                                    agent = %agent.id,
+                                    task = %task_id,
+                                    %error,
+                                    "could not release team ask after exhausted fallback"
+                                );
+                            }
+                            let error_text = last_run
+                                .as_ref()
+                                .and_then(|r| r.error.as_deref())
+                                .unwrap_or("all fallback models failed or were unavailable");
+                            let body = format!(
+                                "Run failed: {error_text}. It will not be retried automatically."
+                            );
+                            let _ = self.add_comment(company_id, &Actor::System, task_id, &body);
+                            if let Ok(task) = db.get_task(task_id) {
+                                self.publish(company_id, Event::TaskUpdated { task });
+                            }
+                        }
+                    } else {
+                        db.drop_wakeup(&wakeup.id)?;
+                    }
                     continue;
                 }
-            }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        agent = %agent.id,
+                        "could not resolve target for wakeup; the run does not start"
+                    );
+                    continue;
+                }
+            };
+            let target_info = RunTargetInfo {
+                target_key: target.target_key.clone(),
+                effective_adapter: target.fallback_index.map(|_| target.adapter),
+                effective_model: target.fallback_index.and_then(|_| target.model.clone()),
+                effective_effort: target.fallback_index.and_then(|_| target.effort.clone()),
+                fallback_reason: target.fallback_reason,
+                fallback_index: target.fallback_index,
+            };
             // Checks the task out. `None` means another run still holds it: try again later.
-            let Some(run) = db.claim_wakeup(&wakeup)? else {
+            let Some(run) = db.claim_wakeup_with_target(&wakeup, Some(&target_info))? else {
                 continue;
             };
+            if target.fallback_index.is_some() {
+                let _ = db.add_activity(
+                    &Actor::System,
+                    "run.fallback_selected",
+                    "run",
+                    run.id.as_str(),
+                    json!({
+                        "agent_id": agent.id,
+                        "primary_adapter": agent.adapter,
+                        "effective_adapter": target.adapter,
+                        "effective_model": target.model,
+                        "effective_effort": target.effort,
+                        "fallback_reason": target.fallback_reason,
+                        "fallback_index": target.fallback_index,
+                    }),
+                );
+            }
             *free -= 1;
             let context = RunContext {
                 company_id: company_id.clone(),
@@ -476,24 +518,40 @@ impl Engine {
             let notes = match db.approval_notes(&agent.id, context.task_id.as_ref()) {
                 Ok(notes) => notes,
                 Err(error) => {
-                    self.finish(&context, db, failed(error.to_string()))?;
+                    self.finish(
+                        &context,
+                        &target,
+                        db,
+                        failed(error.to_string()),
+                        false,
+                        false,
+                    )?;
                     continue;
                 }
             };
             match self.brief(company_id, db, &agent, task, &notes) {
-                Ok((prompt, cwd, worktree_target)) => {
+                Ok((prompt, cwd, worktree_target, sandbox_project)) => {
                     planned.push(Planned {
                         context,
                         agent,
+                        target,
                         prompt,
                         decisions: notes,
                         cwd,
                         worktree_target,
+                        sandbox_project,
                         clock: now,
                     });
                 }
                 // The run is already claimed, so it must not be left queued.
-                Err(error) => self.finish(&context, db, failed(error.to_string()))?,
+                Err(error) => self.finish(
+                    &context,
+                    &target,
+                    db,
+                    failed(error.to_string()),
+                    false,
+                    false,
+                )?,
             }
         }
         Ok(())
@@ -512,6 +570,7 @@ impl Engine {
         String,
         std::result::Result<PathBuf, String>,
         Option<(Project, Task)>,
+        Option<Project>,
     )> {
         let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
             Some(project_id) => Some(db.get_project(project_id)?),
@@ -527,16 +586,23 @@ impl Engine {
             }
             _ => None,
         };
-        let cwd = match project {
+        let cwd = match &project {
             Some(project) => {
-                let folder = PathBuf::from(&project.path);
-                if folder.is_dir() {
-                    Ok(folder)
-                } else {
+                if project.path.trim().is_empty() {
                     Err(format!(
-                        "the project folder {} does not exist",
-                        project.path
+                        "project \"{}\" has no local folder set yet; attach one in Projects",
+                        project.name
                     ))
+                } else {
+                    let folder = PathBuf::from(&project.path);
+                    if folder.is_dir() {
+                        Ok(folder)
+                    } else {
+                        Err(format!(
+                            "the project folder {} does not exist",
+                            project.path
+                        ))
+                    }
                 }
             }
             // Without a project the agent works in its own folder.
@@ -588,8 +654,10 @@ impl Engine {
         };
         let memory = self.memory_brief(
             company_id,
+            db,
             agent,
             brief.as_ref().map(|b| &b.task),
+            brief.as_ref().map_or(&[], |b| b.comments.as_slice()),
             team_memory.as_ref(),
         );
         // A grant (explicit or from the company setting) is read once per run, for the standing
@@ -618,6 +686,7 @@ impl Engine {
             ),
             cwd,
             worktree_target,
+            project,
         ))
     }
 
@@ -626,12 +695,15 @@ impl Engine {
         let Planned {
             context,
             agent,
+            target,
             mut prompt,
             decisions,
             mut cwd,
             worktree_target,
+            sandbox_project,
             clock,
         } = planned;
+        let mut worktree_branch: Option<String> = None;
         // Prepare or reuse per-task git worktree off the async threads, before `start_adapter`
         // and `mark_started`, so a failed worktree setup never records spend (`plan/34` §2.4).
         if let (Ok(_), Some((project, task))) = (&cwd, worktree_target) {
@@ -648,6 +720,7 @@ impl Engine {
             .await;
             match prepared {
                 Ok(Ok(wt)) => {
+                    worktree_branch = Some(wt.branch.clone());
                     cwd = Ok(PathBuf::from(&wt.path));
                     prompt.push_str(&prompt::worktree_notice(&wt.branch, &wt.base_branch));
                 }
@@ -656,6 +729,109 @@ impl Engine {
                 }
                 Err(join_err) => {
                     cwd = Err(format!("worktree preparation failed: {join_err}"));
+                }
+            }
+        }
+        // Fail-closed enforcement before starting on the host: never run a low-trust agent on
+        // the host when `low_trust_requires_sandbox` is enabled or unreadable.
+        let sandbox_mode = sandbox_project
+            .as_ref()
+            .map(|p| p.sandbox_mode)
+            .unwrap_or(SandboxMode::Local);
+        if cwd.is_ok() && sandbox_mode == SandboxMode::Local && agent.trust == AgentTrust::Low {
+            let engine = self.clone();
+            let company_id = context.company_id.clone();
+            let requires_sandbox = tokio::task::spawn_blocking(move || {
+                engine
+                    .inner
+                    .store
+                    .company(&company_id)
+                    .and_then(|db| db.company_settings())
+                    .map(|s| s.low_trust_requires_sandbox)
+                    .unwrap_or(true)
+            })
+            .await
+            .unwrap_or(true);
+            if requires_sandbox {
+                cwd = Err(
+                    "low-trust agent requires a Docker or SSH sandbox; refusing to start on host"
+                        .to_owned(),
+                );
+            }
+        }
+        // Prepare Docker/SSH sandbox driver, MCP bridge endpoint, and runtime handle (`plan/34` §4).
+        let mut run_env: Option<zerohead_runner::env::RunEnvironment> = None;
+        let mut mcp_url_override: Option<String> = None;
+        if let (Ok(host_workspace), Some(project)) =
+            (cwd.as_ref().cloned(), sandbox_project.as_ref())
+            && project.sandbox_mode != SandboxMode::Local
+        {
+            match zerohead_runner::env::driver_for(
+                project.sandbox_mode,
+                project.environment_config.as_ref(),
+            ) {
+                Ok(driver) => {
+                    let bridge_res = match &self.inner.config.mcp_bridge {
+                        Some(starter) => match (starter)(project.sandbox_mode).await {
+                            Ok(endpoint) => Ok(Some(endpoint)),
+                            Err(err) => Err(err),
+                        },
+                        None => Ok(None),
+                    };
+                    match bridge_res {
+                        Ok(bridge) => {
+                            let mcp_local_port = bridge.as_ref().map(|b| b.local_port);
+                            if let Some(ep) = bridge {
+                                mcp_url_override = Some(ep.url);
+                            }
+                            let staging_root = self
+                                .inner
+                                .store
+                                .company_dir(&context.company_id)
+                                .join("sandbox-staging");
+                            let ws_ctx = zerohead_runner::env::WorkspaceCtx {
+                                run_id: context.run_id.to_string(),
+                                company_id: context.company_id.to_string(),
+                                host_workspace,
+                                worktree_branch: worktree_branch.clone(),
+                                staging_root,
+                                mcp_local_port,
+                            };
+                            match driver.prepare_workspace(&ws_ctx).await {
+                                Ok(workspace) => {
+                                    if let Some(handle) = workspace.runtime_handle.clone() {
+                                        let engine = self.clone();
+                                        let company_id = context.company_id.clone();
+                                        let run_id = context.run_id.clone();
+                                        let kind = zerohead_core::enum_str(&project.sandbox_mode)
+                                            .to_owned();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if let Ok(db) = engine.inner.store.company(&company_id)
+                                            {
+                                                let _ =
+                                                    db.record_run_runtime(&run_id, &kind, &handle);
+                                            }
+                                        })
+                                        .await;
+                                    }
+                                    run_env = Some(zerohead_runner::env::RunEnvironment {
+                                        driver,
+                                        workspace,
+                                        company_id: Some(context.company_id.to_string()),
+                                    });
+                                }
+                                Err(err) => {
+                                    cwd = Err(err.to_string());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            cwd = Err(format!("could not start sandbox MCP bridge: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    cwd = Err(err.to_string());
                 }
             }
         }
@@ -673,14 +849,28 @@ impl Engine {
                 clock,
             },
         );
+        let sync_env = run_env
+            .as_ref()
+            .map(|e| (e.driver.clone(), e.workspace.clone()));
         let started = match cwd {
             Ok(cwd) => {
                 let engine = self.clone();
                 let run_id = context.run_id.clone();
                 let task_id = context.task_id.as_ref().map(ToString::to_string);
+                let start_target = target.clone();
                 let start = tokio::spawn(async move {
                     engine
-                        .start_adapter(&run_id, task_id, &agent, cwd, prompt, token)
+                        .start_adapter(
+                            &run_id,
+                            task_id,
+                            &agent,
+                            &start_target,
+                            cwd,
+                            prompt,
+                            token,
+                            mcp_url_override,
+                            run_env,
+                        )
                         .await
                 })
                 .await;
@@ -697,6 +887,7 @@ impl Engine {
             }
             Err(error) => Err(error),
         };
+        let run_did_start = started.is_ok();
         let events = match started {
             Ok(run) => {
                 let engine = self.clone();
@@ -726,8 +917,11 @@ impl Engine {
                 events
             }
         };
+        let sync_for_pump = if run_did_start { sync_env } else { None };
         let engine = self.clone();
-        let pump = tokio::task::spawn_blocking(move || engine.pump(&context, events));
+        let pump = tokio::task::spawn_blocking(move || {
+            engine.pump(&context, &target, events, sync_for_pump)
+        });
         let mut pumps = lock(&self.inner.pumps);
         pumps.retain(|pump| !pump.is_finished());
         pumps.push(pump);
@@ -759,24 +953,28 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_adapter(
         &self,
         run_id: &RunId,
         task_id: Option<String>,
         agent: &Agent,
+        target: &ResolvedTarget,
         cwd: PathBuf,
         prompt: String,
         token: String,
+        mcp_url_override: Option<String>,
+        run_env: Option<zerohead_runner::env::RunEnvironment>,
     ) -> std::result::Result<RunHandle, String> {
         let config = &self.inner.config;
-        let saved = &agent.adapter_config;
-        let adapter = (config.adapters)(agent.adapter)
+        let saved = &target.config;
+        let adapter = (config.adapters)(target.adapter)
             .map_err(|error| agent_config::redact(&error.to_string(), saved))?;
         let mut run_config = agent_config::config_for_run(saved);
         // The install's OpenRouter key, only in the run's environment and on its list of values
         // kept out of output (`plan/15` §4). An agent's own `OPENROUTER_API_KEY` wins.
         let mut env = Vec::new();
-        if let Some(key) = self.openrouter_key_for(agent)? {
+        if let Some(key) = self.openrouter_key_for_target(target.adapter, saved)? {
             if !run_config.is_object() {
                 run_config = json!({});
             }
@@ -792,7 +990,7 @@ impl Engine {
             env.push((crate::openrouter::KEY_VAR.to_owned(), key.to_string()));
         }
         // The connected program, unless the agent names its own.
-        if let Some(program) = self.connected_program(agent.adapter) {
+        if let Some(program) = self.connected_program(target.adapter) {
             if run_config.is_null() {
                 run_config = json!({});
             }
@@ -806,7 +1004,7 @@ impl Engine {
         // so `cursor-agent --model` always receives a concrete CLI ID rather than bracket syntax.
         // When `model` is unset (Default) and `effort` is set, resolve against the catalog's
         // `is_default` model.
-        if agent.adapter == zerohead_core::AdapterKind::Cursor
+        if target.adapter == zerohead_core::AdapterKind::Cursor
             && let Some(object) = run_config.as_object_mut()
         {
             let saved_model = object
@@ -853,24 +1051,35 @@ impl Engine {
             run_id: run_id.to_string(),
             agent_id: agent.id.to_string(),
             task_id,
-            adapter: agent.adapter,
+            adapter: target.adapter,
             config: run_config,
             cwd,
             prompt,
             system_append: None,
-            mcp: config.mcp_url.clone().map(|url| McpEndpoint { url, token }),
+            mcp: mcp_url_override
+                .or_else(|| config.mcp_url.clone())
+                .map(|url| McpEndpoint { url, token }),
             env,
             resume_session: None,
             timeout: config.run_timeout,
         };
         adapter
-            .start(spec)
+            .start_in_environment(spec, run_env)
             .await
             .map_err(|error| agent_config::redact(&error.to_string(), &run_config_for_errors))
     }
 
     /// Runs on a blocking thread for the life of the run.
-    fn pump(&self, context: &RunContext, events: Receiver<RunEvent>) {
+    fn pump(
+        &self,
+        context: &RunContext,
+        target: &ResolvedTarget,
+        events: Receiver<RunEvent>,
+        sync_env: Option<(
+            std::sync::Arc<dyn zerohead_runner::env::EnvironmentDriver>,
+            zerohead_runner::env::PreparedWorkspace,
+        )>,
+    ) {
         let db = match self.inner.store.company(&context.company_id) {
             Ok(db) => db,
             Err(error) => {
@@ -882,10 +1091,37 @@ impl Engine {
             }
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match self.pump_events(context, &db, events) {
-                Ok(finish) => self.finish(context, &db, finish),
+            match self.pump_events(context, target, &db, events) {
+                Ok((mut finish, had_tool, obs_full)) => {
+                    if let Some((driver, workspace)) = sync_env
+                        && let Err(err) =
+                            tokio::runtime::Handle::current().block_on(driver.sync_back(&workspace))
+                    {
+                        tracing::error!(
+                            run = %context.run_id,
+                            %err,
+                            "sandbox sync_back failed after run completion"
+                        );
+                        let msg = format!("sandbox sync_back failed: {err}");
+                        finish.error = Some(match finish.error.take() {
+                            Some(prev) => format!("{prev}; {msg}"),
+                            None => msg,
+                        });
+                        if finish.status == zerohead_core::RunStatus::Succeeded {
+                            finish.status = zerohead_core::RunStatus::Failed;
+                        }
+                    }
+                    self.finish(context, target, &db, finish, had_tool, obs_full)
+                }
                 // Dropping `events` above has already told the adapter to kill the process.
-                Err(error) => self.finish(context, &db, failed(error.to_string())),
+                Err(error) => self.finish(
+                    context,
+                    target,
+                    &db,
+                    failed(error.to_string()),
+                    false,
+                    false,
+                ),
             }
         }));
         let outcome = match outcome {
@@ -896,7 +1132,14 @@ impl Engine {
                 if let Some(active) = lock(&self.inner.active).get(&context.run_id) {
                     active.cancel.cancel();
                 }
-                self.finish(context, &db, failed("run event pump panicked".into()))
+                self.finish(
+                    context,
+                    target,
+                    &db,
+                    failed("run event pump panicked".into()),
+                    false,
+                    false,
+                )
             }
         };
         if let Err(error) = outcome {
@@ -906,13 +1149,14 @@ impl Engine {
     }
 
     /// Writes each event to the run's log, the database and subscribers until the run reports
-    /// how it ended.
+    /// how it ended. Returns `(RunFinish, had_successful_tool, observed_usage_full)`.
     fn pump_events(
         &self,
         context: &RunContext,
+        target: &ResolvedTarget,
         db: &CompanyDb,
         mut events: Receiver<RunEvent>,
-    ) -> Result<RunFinish> {
+    ) -> Result<(RunFinish, bool, bool)> {
         let company_id = &context.company_id;
         let run = db.mark_run_running(&context.run_id)?;
         self.publish(company_id, Event::RunStarted { run });
@@ -920,11 +1164,16 @@ impl Engine {
         let mut log = RunLog::create(&self.run_log_path(company_id, &context.run_id))?;
 
         let mut finish = None;
+        let mut had_successful_tool = false;
+        let mut observed_usage_full = false;
         while finish.is_none()
             && let Some(event) = events.blocking_recv()
         {
             match &event {
                 RunEvent::Session { id } => db.set_run_session(&context.run_id, id)?,
+                RunEvent::ToolResult { ok: true, .. } => {
+                    had_successful_tool = true;
+                }
                 RunEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -934,13 +1183,20 @@ impl Engine {
                     db,
                     &context.run_id,
                     &context.agent_id,
+                    target.adapter,
+                    target.model.as_deref(),
                     (*input_tokens, *output_tokens, *cost_e7),
                 ),
                 RunEvent::UsageWindow {
                     label,
                     used_pct,
                     resets_at,
-                } => self.record_usage_window(db, &context.agent_id, label, *used_pct, *resets_at),
+                } => {
+                    self.record_usage_window(target.adapter, label, *used_pct, *resets_at);
+                    if *used_pct >= 100.0 {
+                        observed_usage_full = true;
+                    }
+                }
                 RunEvent::Finished {
                     outcome,
                     exit_code,
@@ -976,12 +1232,25 @@ impl Engine {
             let run_id = context.run_id.clone();
             self.publish(company_id, Event::RunEvent { run_id, entry });
         }
-        Ok(finish.unwrap_or_else(|| failed("the agent stopped without reporting a result".into())))
+        Ok((
+            finish.unwrap_or_else(|| failed("the agent stopped without reporting a result".into())),
+            had_successful_tool,
+            observed_usage_full,
+        ))
     }
 
-    /// Ends a run: its token stops working, its checkout is released and its wakeup is done.
-    /// Nothing here wakes the agent again.
-    fn finish(&self, context: &RunContext, db: &CompanyDb, finish: RunFinish) -> Result<()> {
+    /// Ends a run: its token stops working, its checkout is released and its wakeup is done
+    /// (or re-queued once for the next untried fallback target when an early provider failure
+    /// occurred with zero successful tool calls, `plan/32`).
+    fn finish(
+        &self,
+        context: &RunContext,
+        target: &ResolvedTarget,
+        db: &CompanyDb,
+        finish: RunFinish,
+        had_successful_tool: bool,
+        observed_usage_full: bool,
+    ) -> Result<()> {
         // The run is counted as going until its end is recorded, below.
         let (active, _ending) = {
             let mut runs = lock(&self.inner.active);
@@ -1001,20 +1270,82 @@ impl Engine {
         // Charged before the run is recorded as ended, so its reservation is never released
         // without the charge being in place. A run that never started an agent spent nothing.
         if started {
-            self.estimate_unreported(&context.company_id, db, &context.run_id, &context.agent_id);
+            self.estimate_unreported(
+                &context.company_id,
+                db,
+                &context.run_id,
+                &context.agent_id,
+                Some(target.adapter),
+                target.model.as_deref(),
+            );
         }
-        let run = db.finish_run(&context.run_id, finish)?;
+
+        // Classify provider availability failures before finishing the run so cooldowns are in
+        // place and we can decide whether to hand off the wakeup to the next fallback target.
+        // HTTP and Process adapters are never classified, cooled down, or usage-windowed.
+        let mut requeue_wakeup = false;
+        if crate::fallback::is_harness_adapter(target.adapter) {
+            if finish.status == RunStatus::Succeeded {
+                self.clear_auth_cooldown_for_adapter(target.adapter);
+            } else if finish.status == RunStatus::Failed
+                && let Some(reason) = crate::fallback::classify_failure(
+                    target.adapter,
+                    finish.error.as_deref(),
+                    observed_usage_full,
+                )
+            {
+                match reason {
+                    zerohead_core::FallbackReason::UsageWindow => {
+                        if !observed_usage_full {
+                            self.record_usage_window(target.adapter, "window", 100.0, None);
+                        }
+                        if let Ok(transitions) = self.sync_usage_limits(clock) {
+                            let _ = self.publish_usage_transitions(&transitions);
+                        }
+                    }
+                    zerohead_core::FallbackReason::AuthExpired
+                    | zerohead_core::FallbackReason::QuotaOverloaded => {
+                        let mk = crate::fallback::model_key_from_config(&target.config);
+                        let is_or =
+                            crate::openrouter::uses_openrouter(target.adapter, &target.config);
+                        self.record_adapter_cooldown(
+                            target.adapter,
+                            &mk,
+                            is_or,
+                            reason,
+                            finish.error.as_deref().unwrap_or(""),
+                            clock,
+                        );
+                    }
+                }
+                // Same-wakeup handoff ONLY when 0 tool calls succeeded and another untried target is
+                // available right now (`plan/32` §2).
+                if !had_successful_tool
+                    && let Ok(agent) = db.get_agent(&context.agent_id)
+                    && let Ok(attempted) = db.wakeup_attempted_for_run(&context.run_id)
+                    && matches!(
+                        self.resolve_target(db, &agent, &attempted, clock),
+                        Ok(Resolution::Use(_))
+                    )
+                {
+                    requeue_wakeup = true;
+                }
+            }
+        }
+
+        let run = db.finish_run_with_requeue(&context.run_id, finish, requeue_wakeup)?;
         if let Err(error) = self.refresh_holds(&context.company_id, db, clock) {
             tracing::error!(run = %context.run_id, %error, "could not refresh budget holds after finishing run");
         }
         // The asked agent's run on a team's task has ended, however it ended: it is not asked
         // again, and the task waits for the owner if it is still the team's (`plan/22`).
-        if let Some(task_id) = &run.task_id
+        if !requeue_wakeup
+            && let Some(task_id) = &run.task_id
             && let Err(error) = db.release_ask(task_id, &run.agent_id)
         {
             tracing::error!(run = %run.id, %error, "could not record that a team's task was looked at");
         }
-        self.after_run(&context.company_id, db, &run)?;
+        self.after_run(&context.company_id, db, &run, requeue_wakeup)?;
         if run.status == RunStatus::Succeeded {
             self.auto_done(&context.company_id, db, &run);
         }
@@ -1037,8 +1368,14 @@ impl Engine {
     }
 
     /// What follows every ended run: an activity entry, the `run.finished` event and, when the
-    /// run failed, a system comment on its task. A failed run is never retried.
-    fn after_run(&self, company_id: &CompanyId, db: &CompanyDb, run: &Run) -> Result<()> {
+    /// run failed (and is not handing off to a fallback), a system comment on its task.
+    fn after_run(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        run: &Run,
+        requeued_for_fallback: bool,
+    ) -> Result<()> {
         db.add_activity(
             &Actor::System,
             "run.finished",
@@ -1047,6 +1384,9 @@ impl Engine {
             json!({"agent_id": run.agent_id, "status": run.status, "error": run.error}),
         )?;
         self.publish(company_id, Event::RunFinished { run: run.clone() });
+        if requeued_for_fallback {
+            return Ok(());
+        }
         let how = match run.status {
             RunStatus::Failed => "failed",
             RunStatus::TimedOut => "timed out",
@@ -1314,6 +1654,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             workspace_mode: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
@@ -1588,14 +1930,26 @@ mod tests {
         let (dir, engine, _company_id, _db, routed, _own_key) = openrouter_rig(none);
         // The launch never reaches an adapter: it is the "never started" path, which charges
         // no estimate and is not retried.
+        let target = ResolvedTarget {
+            target_key: crate::fallback::target_attempt_key(routed.adapter, &routed.adapter_config),
+            adapter: routed.adapter,
+            model: None,
+            effort: None,
+            config: routed.adapter_config.clone(),
+            fallback_reason: None,
+            fallback_index: None,
+        };
         let error = engine
             .start_adapter(
                 &RunId::new(),
                 None,
                 &routed,
+                &target,
                 dir.path().to_path_buf(),
                 String::new(),
                 "token-0123456789".to_owned(),
+                None,
+                None,
             )
             .await
             .err()

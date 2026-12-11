@@ -31,8 +31,16 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use statement::Statement;
+use statement::{NotesStatement, Statement};
+
+/// Maximum UTF-8 bytes allowed per release note entry (`plan/37` §4).
+pub const MAX_NOTE_ENTRY_BYTES: usize = 16 * 1024;
+/// Maximum lines allowed per release note entry (`plan/37` §2.1).
+pub const MAX_NOTE_ENTRY_LINES: usize = 200;
+/// Maximum releases bundled in `notes.json` (`plan/37` §2.1).
+pub const MAX_NOTE_ENTRIES: usize = 10;
 
 /// Where releases are served from (the same place `install.sh` reads).
 pub const DEFAULT_BASE_URL: &str = "https://zerohead.app/download";
@@ -86,6 +94,8 @@ pub struct Tuning {
     pub run_check: Duration,
     /// Bytes: `latest/` and a statement are a few hundred.
     pub max_small: u64,
+    /// Bytes: `notes.json` (`plan/37` §4, 64 KiB).
+    pub max_notes: u64,
     /// Bytes of the archive.
     pub max_archive: u64,
     /// Bytes of the unpacked program.
@@ -100,10 +110,20 @@ impl Default for Tuning {
             archive_total: Duration::from_secs(15 * 60),
             run_check: Duration::from_secs(10),
             max_small: 4 * 1024,
+            max_notes: 64 * 1024,
             max_archive: 200 * 1024 * 1024,
             max_program: 400 * 1024 * 1024,
         }
     }
+}
+
+/// One release entry in `notes.json` (`plan/37` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub notes: String,
 }
 
 /// Why an [`Updater`] cannot be made.
@@ -121,6 +141,7 @@ pub struct Release {
     version: Version,
     file: String,
     sha256: String,
+    notes: Vec<ReleaseNoteEntry>,
 }
 
 impl Release {
@@ -134,6 +155,11 @@ impl Release {
     /// The archive's SHA-256 (lowercase hex), as signed.
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+    /// Verified release notes filtered to `running < v <= target` (`plan/37`). Empty when the
+    /// release has no `notes.json` or its signature/body failed verification.
+    pub fn notes(&self) -> &[ReleaseNoteEntry] {
+        &self.notes
     }
 }
 
@@ -337,11 +363,46 @@ impl Updater {
         if !agrees || !statement.signed_by(&self.keys) {
             return not_signed();
         }
+        let notes = self.fetch_notes(&version);
         Outcome::Available(Release {
             version,
             file: latest.file,
             sha256: statement.sha256,
+            notes,
         })
+    }
+
+    /// Fetches and verifies `releases/<target>/notes.json.signed` + `notes.json`, returning
+    /// entries in `self.current < entry.version <= target` (reverse chronological, capped).
+    /// Returns an empty list on any 404, network error, signature failure, or malformed payload so
+    /// release notes never block an update (`plan/37` §4).
+    fn fetch_notes(&self, target: &Version) -> Vec<ReleaseNoteEntry> {
+        let stmt_path = format!("releases/{target}/notes.json.signed");
+        let Fetch::Body(stmt_bytes) = self.get_small_status(&stmt_path) else {
+            return Vec::new();
+        };
+        let Some(stmt) = NotesStatement::parse(&stmt_bytes) else {
+            return Vec::new();
+        };
+        if stmt.version != target.to_string()
+            || stmt.file != "notes.json"
+            || !is_sha256(&stmt.sha256)
+            || !stmt.signed_by(&self.keys)
+        {
+            return Vec::new();
+        }
+        let notes_path = format!("releases/{target}/notes.json");
+        let Fetch::Body(notes_bytes) = self.get_capped_status(&notes_path, self.tuning.max_notes)
+        else {
+            return Vec::new();
+        };
+        if hex(&Sha256::digest(&notes_bytes)) != stmt.sha256 {
+            return Vec::new();
+        }
+        let Ok(raw_entries) = serde_json::from_slice::<Vec<ReleaseNoteEntry>>(&notes_bytes) else {
+            return Vec::new();
+        };
+        filter_notes(&self.current, target, raw_entries)
     }
 
     /// Downloads `release` into `dir` and leaves `dir/.zerohead.new`, a program whose archive
@@ -460,6 +521,10 @@ impl Updater {
     }
 
     fn get_small_status(&self, path: &str) -> Fetch {
+        self.get_capped_status(path, self.tuning.max_small)
+    }
+
+    fn get_capped_status(&self, path: &str, limit: u64) -> Fetch {
         let url = format!("{}/{path}", self.base);
         let Ok(mut response) = self.agent(self.tuning.small_total).get(&url).call() else {
             return Fetch::Failed;
@@ -468,12 +533,10 @@ impl Updater {
         if status != 200 {
             return Fetch::Status(status);
         }
-        match response
-            .body_mut()
-            .with_config()
-            .limit(self.tuning.max_small)
-            .read_to_vec()
-        {
+        if response.body().content_length().is_some_and(|n| n > limit) {
+            return Fetch::Failed;
+        }
+        match response.body_mut().with_config().limit(limit).read_to_vec() {
             Ok(bytes) => Fetch::Body(bytes),
             Err(_) => Fetch::Failed,
         }
@@ -518,6 +581,88 @@ enum Fetch {
     Body(Vec<u8>),
     Status(u16),
     Failed,
+}
+
+fn parse_strict_version(text: &str) -> Option<Version> {
+    let parsed = Version::parse(text).ok()?;
+    if parsed.to_string() != text || !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn filter_notes(
+    current: &Version,
+    target: &Version,
+    raw: Vec<ReleaseNoteEntry>,
+) -> Vec<ReleaseNoteEntry> {
+    let mut kept: Vec<(Version, ReleaseNoteEntry)> = Vec::new();
+    for mut entry in raw {
+        let Some(ver) = parse_strict_version(&entry.version) else {
+            continue;
+        };
+        if ver <= *current || ver > *target {
+            continue;
+        }
+        if kept.iter().any(|(existing, _)| existing == &ver) {
+            continue;
+        }
+        entry.notes = cap_note_text(&entry.notes);
+        if entry.notes.is_empty() {
+            continue;
+        }
+        entry.date = entry
+            .date
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        kept.push((ver, entry));
+    }
+    kept.sort_by(|a, b| b.0.cmp(&a.0));
+    kept.truncate(MAX_NOTE_ENTRIES);
+    kept.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn cap_note_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    let mut truncated = false;
+    if lines.len() > MAX_NOTE_ENTRY_LINES {
+        lines.truncate(MAX_NOTE_ENTRY_LINES - 1);
+        truncated = true;
+    }
+    let join = |ls: &[&str], add_ellipsis: bool| -> String {
+        if !add_ellipsis {
+            return ls.join("\n");
+        }
+        let mut out = ls.join("\n");
+        if ls.last().copied() != Some("…") {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('…');
+        }
+        out
+    };
+    let mut out = join(&lines, truncated);
+    while out.len() > MAX_NOTE_ENTRY_BYTES {
+        if lines.len() > 1 {
+            lines.pop();
+            out = join(&lines, true);
+        } else {
+            // Single long line exceeding 16 KiB: slice cleanly on a char boundary.
+            let budget = MAX_NOTE_ENTRY_BYTES.saturating_sub(4);
+            let mut end = budget.min(out.len());
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out = format!("{}\n…", &out[..end]).trim().to_owned();
+            break;
+        }
+    }
+    out
 }
 
 /// `latest/<platform>`: `version=`, `file=`, `sha256=` lines, and nothing the program does not
@@ -920,5 +1065,14 @@ mod tests {
             matches!(result, Err(Unpack::Disk(_))),
             "a full disk is Disk"
         );
+    }
+
+    #[test]
+    fn cap_note_text_slices_single_oversized_line_instead_of_discarding_it() {
+        let single = "a".repeat(MAX_NOTE_ENTRY_BYTES + 100);
+        let capped = cap_note_text(&single);
+        assert!(capped.len() <= MAX_NOTE_ENTRY_BYTES);
+        assert!(capped.starts_with("aaaa"));
+        assert!(capped.ends_with("\n…"));
     }
 }

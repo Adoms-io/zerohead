@@ -585,6 +585,8 @@ async fn every_method_in_the_design_is_implemented() {
                 | "composio.test_key"
                 | "composio.cli_status"
                 | "composio.cli_logout"
+                | "fallback.cooldowns"
+                | "templates.list"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -608,7 +610,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 139);
+    assert_eq!(METHODS.len(), 157);
     server.stop().await;
 }
 

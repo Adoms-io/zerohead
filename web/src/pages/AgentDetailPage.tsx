@@ -7,7 +7,11 @@ import {
   useAgents,
   useApprovals,
   useArchiveAgent,
+  useBudgets,
+  useClearFallbackCooldown,
   useDeleteAgent,
+  useFallbackCooldowns,
+  useHarnesses,
   useHarnessModels,
   useRestoreAgent,
   useCostsSummary,
@@ -28,12 +32,15 @@ import {
   useRuns,
   useTasks,
   useUpdateAgent,
+  useUsageWindows,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
   hasAllConnectors,
+  hasAntigravity,
   hasArchive,
   hasBlockTools,
+  hasFallbackModels,
   hasIndependentAgents,
   hasModelCatalog,
   hasOpenRouter,
@@ -43,6 +50,7 @@ import {
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
+import { FallbackChainEditor } from "../components/agent/FallbackChainEditor";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
@@ -53,9 +61,17 @@ import { nextWords, scheduleWords } from "../lib/routines";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { clockTime } from "../lib/agentsState";
 import { ADAPTER_LABELS, formatCostE7 } from "../lib/format";
+import {
+  activeCooldownFor,
+  effectiveFallbackChain,
+  fallbackTargetLabel,
+  isHarnessAdapter,
+  summarizeAgentFallback,
+} from "../lib/fallback";
 import { OPENROUTER_SETTINGS_PATH, modelSlug, needsInstallKey, openRouterLine } from "../lib/openrouter";
-import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
+import { agentHolds, isWindowExhausted, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   agentBudget,
   agentDisplayName,
@@ -105,7 +121,7 @@ const RUNS_SHOWN = 5;
 
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
-  const { activeCompanyId, connection, reconnectNow } = useApi();
+  const { activeCompanyId, connection, isRemote, reconnectNow } = useApi();
 
   const agentQuery = useAgent(activeCompanyId, agentId ?? null);
   const agentsQuery = useAgents(activeCompanyId);
@@ -142,6 +158,13 @@ export function AgentDetailPage() {
       ? agentQuery.data.adapter
       : undefined;
   const harnessModels = useHarnessModels(modelHarness, modelHarness !== undefined);
+  const harnessesQuery = useHarnesses();
+  const fallbackSupported = hasFallbackModels(connection.server);
+  const budgetsQuery = useBudgets(fallbackSupported ? activeCompanyId : null);
+  const cooldownsQuery = useFallbackCooldowns();
+  const usageWindowsQuery = useUsageWindows();
+  const clearCooldown = useClearFallbackCooldown();
+  const [editingFallback, setEditingFallback] = useState(false);
   const refreshHarnessModels = useRefreshHarnessModels();
   const openRouterModels = useOpenRouterModels();
   const refreshOpenRouterModels = useRefreshOpenRouterModels();
@@ -633,6 +656,7 @@ export function AgentDetailPage() {
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
               canModelCatalog={hasModelCatalog(connection.server)}
+              canAntigravity={hasAntigravity(connection.server)}
               modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
               onRefreshModels={
                 hasModelCatalog(connection.server)
@@ -682,6 +706,108 @@ export function AgentDetailPage() {
                 )
               }
             />
+            {fallbackSupported && isHarnessAdapter(agent.adapter) ? (
+              <div className="mt-4 space-y-2 border-t border-[var(--border)] pt-3" data-testid="agent-fallback-section">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-secondary)]">
+                    Fallback models
+                  </span>
+                  {!retired && !editingFallback ? (
+                    <button
+                      type="button"
+                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                      onClick={() => setEditingFallback(true)}
+                    >
+                      Edit
+                    </button>
+                  ) : null}
+                </div>
+                {editingFallback ? (
+                  <FallbackChainEditor
+                    chain={agent.fallback_chain ?? []}
+                    mode={agent.fallback_mode ?? "inherit"}
+                    harnesses={harnessesQuery.data ?? []}
+                    primaryAdapter={agent.adapter}
+                    budgets={budgetsQuery.data?.budgets}
+                    agentId={agent.id}
+                    teamId={agent.team_id}
+                    saving={updateAgent.isPending}
+                    onSave={async (nextChain, nextMode) => {
+                      await updateAgent.mutateAsync({
+                        company_id: activeCompanyId,
+                        agent_id: agent.id,
+                        fallback_chain: nextChain,
+                        ...(nextMode ? { fallback_mode: nextMode } : {}),
+                      });
+                      setEditingFallback(false);
+                    }}
+                    onCancel={() => setEditingFallback(false)}
+                  />
+                ) : (
+                  <>
+                    <p className="text-sm text-[var(--text)]">
+                      {summarizeAgentFallback(
+                        agent,
+                        companySettings.data?.default_fallback_chain ?? [],
+                      )}
+                    </p>
+                    {(() => {
+                      const effChain = effectiveFallbackChain(
+                        agent,
+                        companySettings.data?.default_fallback_chain ?? [],
+                      );
+                      const primaryModel =
+                        typeof (agent.adapter_config as Record<string, unknown>)?.["model"] ===
+                        "string"
+                          ? ((agent.adapter_config as Record<string, unknown>)["model"] as string)
+                          : null;
+                      const cd = activeCooldownFor(
+                        cooldownsQuery.data ?? [],
+                        agent.adapter,
+                        primaryModel,
+                        now,
+                      );
+                      const fullWindow = (usageWindowsQuery.data ?? []).find(
+                        (w) => w.adapter === agent.adapter && isWindowExhausted(w, now),
+                      );
+                      if ((!cd && !fullWindow) || effChain.length === 0) return null;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2 text-xs text-[var(--text-secondary)]">
+                          <span>
+                            Using fallback: {fallbackTargetLabel(effChain[0]!)}.{" "}
+                            {cd
+                              ? `${ADAPTER_LABELS[agent.adapter] ?? agent.adapter} is on cooldown until ${clockTime(cd.until_at, now)}.`
+                              : `${ADAPTER_LABELS[agent.adapter] ?? agent.adapter}'s usage window is full${fullWindow?.resets_at ? ` until ${clockTime(fullWindow.resets_at, now)}` : ""}.`}
+                          </span>
+                          {cd && !isRemote ? (
+                            <button
+                              type="button"
+                              disabled={clearCooldown.isPending}
+                              className="font-medium text-[var(--accent-text)] hover:underline"
+                              onClick={() => {
+                                setActionError(null);
+                                void clearCooldown
+                                  .mutateAsync({
+                                    adapter: cd.adapter,
+                                    ...(cd.model_key ? { model_key: cd.model_key } : {}),
+                                  })
+                                  .catch((err) => {
+                                    setActionError(
+                                      formatErrorMessage(err, "Could not clear cooldown."),
+                                    );
+                                  });
+                              }}
+                            >
+                              Try primary now
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+            ) : null}
           </details>
 
           {!deleted && (agent.independent || hasOwnMemory) ? (

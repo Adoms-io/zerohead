@@ -4,6 +4,8 @@ import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
 import type { CompanyId } from "./CompanyId";
+import type { FallbackMode } from "./FallbackMode";
+import type { FallbackTarget } from "./FallbackTarget";
 import type { TeamId } from "./TeamId";
 import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -34,6 +36,14 @@ use_all_connectors?: boolean | null,
  */
 team_id?: TeamId | null, 
 /**
- * Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 34).
+ * Ordered fallback models for this agent (`plan/32`, API level 33).
+ */
+fallback_chain?: Array<FallbackTarget>, 
+/**
+ * Fallback mode (`inherit`, `custom`, `off`), or `null` to reset to `inherit` (`plan/32`).
+ */
+fallback_mode?: FallbackMode | null, 
+/**
+ * Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 39).
  */
 workspace_mode?: WorkspaceMode | null, };

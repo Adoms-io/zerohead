@@ -67,6 +67,7 @@ export const ADAPTER_LABELS: Record<AdapterKind, string> = {
   opencode: "OpenCode",
   cursor: "Cursor",
   pi: "Pi",
+  antigravity: "Antigravity",
   http: "HTTP",
   process: "Process",
 };

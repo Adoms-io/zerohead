@@ -3,6 +3,9 @@
 //! The runner knows nothing about tasks or companies.
 
 mod agent_session;
+mod antigravity;
+mod antigravity_config;
+pub mod antigravity_stream;
 mod claude_code;
 pub mod claude_stream;
 mod codex;
@@ -33,6 +36,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 pub use agent_session::{BIN_VAR, SESSION_VAR};
+pub use antigravity::Antigravity;
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
 pub use cursor::{Cursor, model_problem as cursor_model_problem};
@@ -97,6 +101,17 @@ pub enum RunnerError {
 pub trait AgentAdapter: Send + Sync {
     fn kind(&self) -> AdapterKind;
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError>;
+    /// Starts a run inside an optional execution environment (`DockerDriver` / `SshDriver`).
+    /// Adapters that spawn a CLI process override this to delegate execution to the driver;
+    /// test/HTTP adapters default to [`Self::start`].
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
+        let _ = env;
+        self.start(spec).await
+    }
 }
 
 /// A started run.
@@ -145,6 +160,7 @@ fn built(kind: AdapterKind) -> Option<Arc<dyn AgentAdapter>> {
         AdapterKind::Opencode => Arc::new(Opencode),
         AdapterKind::Cursor => Arc::new(Cursor),
         AdapterKind::Pi => Arc::new(Pi),
+        AdapterKind::Antigravity => Arc::new(Antigravity),
         AdapterKind::Http => Arc::new(Http),
         AdapterKind::Process => Arc::new(Process),
     })
@@ -162,6 +178,7 @@ mod tests {
             AdapterKind::Opencode,
             AdapterKind::Cursor,
             AdapterKind::Pi,
+            AdapterKind::Antigravity,
             AdapterKind::Http,
             AdapterKind::Process,
         ] {

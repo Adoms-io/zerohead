@@ -100,6 +100,8 @@ const PERMISSION_MODES: &[&str] = &[
     "plan",
 ];
 const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
+const ANTIGRAVITY_MODES: &[&str] = &["auto", "accept-edits", "plan"];
+const ANTIGRAVITY_EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const EFFORT_LEVELS: &[&str] = &[
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -178,6 +180,15 @@ const CURSOR: &[Setting] = &[
     opt("model", Ty::Text),
     opt("effort", Ty::OneOf(EFFORT_LEVELS)),
 ];
+const ANTIGRAVITY: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(ANTIGRAVITY_EFFORTS)),
+    opt("mode", Ty::OneOf(ANTIGRAVITY_MODES)),
+    opt("skip_permissions", Ty::Bool),
+    opt("sandbox", Ty::Bool),
+    opt("disable_slash_commands", Ty::Bool),
+];
 
 fn settings(kind: AdapterKind) -> &'static [Setting] {
     match kind {
@@ -185,6 +196,7 @@ fn settings(kind: AdapterKind) -> &'static [Setting] {
         AdapterKind::Codex => CODEX,
         AdapterKind::Opencode => OPENCODE,
         AdapterKind::Pi => PI,
+        AdapterKind::Antigravity => ANTIGRAVITY,
         AdapterKind::Http => HTTP,
         AdapterKind::Process => PROCESS,
         AdapterKind::Cursor => CURSOR,
@@ -359,7 +371,7 @@ fn prepare_in(
         }
     }
     // The runner's own check, so a name it would refuse at every run cannot be saved.
-    if kind == AdapterKind::Cursor
+    if matches!(kind, AdapterKind::Cursor | AdapterKind::Antigravity)
         && let Some(problem) = out
             .get("model")
             .and_then(Value::as_str)

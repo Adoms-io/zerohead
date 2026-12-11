@@ -49,20 +49,42 @@ pub fn render_tasks(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, 
     if let Some(overlay) = &app.browse.overlay {
         render_overlay(frame, app, overlay, palette);
     }
+    if app.worktrees.is_open() {
+        app.worktrees.render_overlay(frame, area, palette);
+    }
 }
 
 pub fn tasks_keybar(app: &AppState) -> String {
+    if app.worktrees.is_open() {
+        return match &app.worktrees.overlay {
+            Some(crate::worktrees::WorktreeOverlay::Diff { .. }) => {
+                "j/k Scroll  PgUp/PgDn Page  Esc Close".into()
+            }
+            _ => "Tab Move  Enter Confirm  Esc Cancel".into(),
+        };
+    }
     if let Some(overlay) = &app.browse.overlay {
         return match overlay {
             Overlay::RunNow(_) => "Tab Move  Enter Confirm  Esc Cancel".into(),
             Overlay::Details(_) => "Tab to Save  ←→ Change  Space Block  R Run  Esc Close".into(),
         };
     }
-    if app.browse.open_id.is_some() {
+    if let Some(open_id) = app.browse.open_id.as_deref() {
         if app.browse.comment_armed {
             "Enter Send  Esc Close the box  Type the comment".into()
         } else {
-            "w Comment  d Details  a Approve  g Log  i Files  s All  Esc".into()
+            let has_wt = app.api_level >= crate::worktrees::WORKTREES_API_LEVEL
+                && app
+                    .company_data
+                    .tasks
+                    .iter()
+                    .find(|t| t.id.as_str() == open_id)
+                    .is_some_and(|t| t.worktree.is_some());
+            if has_wt {
+                "w Comment  d Diff  M Merge  X Discard  a Approve  g Log  Esc".into()
+            } else {
+                "w Comment  d Details  a Approve  g Log  i Files  s All  Esc".into()
+            }
         }
     } else if app.browse.extra.is_active() {
         "f Filter  F More  n New  j/k  x Clear filters".into()
@@ -285,6 +307,12 @@ fn render_detail(
         text_style(palette).add_modifier(Modifier::BOLD),
     ));
     lines.push(meta_line(app, task, now_ms, palette));
+    if let Some(badge) = crate::worktrees::branch_badge(task, app.api_level) {
+        lines.push(Line::from(vec![
+            Span::styled("Worktree: ", muted(palette)),
+            Span::styled(badge, text_style(palette)),
+        ]));
+    }
     if let Some(notice) = app.status_notice.as_deref() {
         lines.push(styled(notice.to_owned(), text_style(palette)));
     }

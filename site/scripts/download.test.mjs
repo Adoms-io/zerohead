@@ -11,6 +11,8 @@ const files = {
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz': '0123456789',
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256': '00  zerohead-0.1.0-linux-x86_64.tar.gz\n',
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed': 'zerohead release\n',
+  'releases/0.1.0/notes.json': '[{"version":"0.1.0","date":"2026-12-01","notes":"### Added\\n- Initial release."}]\n',
+  'releases/0.1.0/notes.json.signed': 'zerohead release notes\n',
   'latest/macos-aarch64': 'version=0.1.0\nfile=zerohead-0.1.0-macos-aarch64.tar.gz\nsha256=00\n',
   'releases/0.1.0/zerohead-0.1.0-macos-aarch64.tar.gz': 'mac',
   'latest/windows-x86_64': 'version=0.1.0\nfile=zerohead-0.1.0-windows-x86_64.zip\nsha256=00\n',
@@ -66,6 +68,14 @@ test('a release file: its bytes, its type, its length, a long cache', async () =
   assert.equal(sum.headers.get('content-type'), 'text/plain; charset=utf-8')
   const signed = await get('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed')
   assert.equal(signed.headers.get('content-type'), 'text/plain; charset=utf-8')
+  const notes = await get('/download/releases/0.1.0/notes.json')
+  assert.equal(notes.status, 200)
+  assert.equal(notes.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.equal(notes.headers.get('cache-control'), 'public, max-age=31536000, immutable')
+  const notesSigned = await get('/download/releases/0.1.0/notes.json.signed')
+  assert.equal(notesSigned.status, 200)
+  assert.equal(notesSigned.headers.get('content-type'), 'text/plain; charset=utf-8')
+  assert.equal(notesSigned.headers.get('cache-control'), 'public, max-age=31536000, immutable')
 })
 
 test('latest: plain text, a short cache', async () => {

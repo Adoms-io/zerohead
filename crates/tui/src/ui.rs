@@ -59,7 +59,7 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
     // No sidebar until a company exists (`plan/09` §4).
     if app.is_first_company() {
         render_first_company(frame, body_area, app, &palette);
-        render_first_company_keybar(frame, keybar_area, &palette);
+        render_first_company_keybar(frame, keybar_area, app, &palette);
         crate::computers::render_picker(frame, area, &app.computers, &palette);
         return;
     }
@@ -100,10 +100,14 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
         render_more_overlay(frame, area, app, &palette);
     } else if app.computers.picker.is_some() {
         crate::computers::render_picker(frame, area, &app.computers, &palette);
+    } else if app.new_company_open {
+        render_new_company_overlay(frame, area, app, &palette);
     } else if app.company_picker_open {
         render_company_picker(frame, area, app, &palette);
     } else if app.help_open {
         render_help_overlay(frame, area, &palette);
+    } else if let Some(popup) = app.home_notes_popup.as_ref() {
+        crate::updates::render_notes_popup(frame, popup, &palette);
     }
 }
 
@@ -704,6 +708,22 @@ fn render_home(
                 )));
             }
 
+            if app.home_whats_new_visible()
+                && let Some(status) = app.settings.updates.data.as_ref()
+            {
+                let clean_ver = crate::memory_ui::clean(&status.running);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("Updated to {clean_ver}."),
+                        Style::default().fg(palette.text),
+                    ),
+                    Span::styled(
+                        "  w What's new  x Dismiss",
+                        Style::default().fg(palette.text_secondary),
+                    ),
+                ]));
+            }
+
             if app.company_data.outside_calls_need_approval_company == Some(false) {
                 lines.push(Line::from(Span::styled(
                     "Outside tool calls run without asking you for approval.",
@@ -1223,8 +1243,15 @@ fn render_scrolled(
 }
 
 fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let card_w = area.width.saturating_sub(4).min(58);
-    let card_h = area.height.saturating_sub(2).min(15);
+    let has_templates = app.api_level >= crate::actions::TEMPLATES_API_LEVEL
+        && !app.first_company.templates.is_empty();
+    let card_w = area.width.saturating_sub(4).min(64);
+    let extra = if has_templates {
+        u16::try_from(app.first_company.templates.len() + 3).unwrap_or(8)
+    } else {
+        0
+    };
+    let card_h = area.height.saturating_sub(2).min(15 + extra);
     let container = centered_rect(card_w, card_h, area);
 
     let rows = Layout::default()
@@ -1257,15 +1284,62 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
         rows[0],
     );
 
+    render_company_form_card(
+        frame,
+        rows[1],
+        " Create your first company ",
+        "Organise your agents, tasks, projects and runs under one roof.",
+        &app.first_company,
+        has_templates,
+        palette,
+    );
+}
+
+fn render_new_company_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let has_templates = app.api_level >= crate::actions::TEMPLATES_API_LEVEL
+        && !app.new_company.templates.is_empty();
+    let card_w = area.width.saturating_sub(4).min(64);
+    let extra = if has_templates {
+        u16::try_from(app.new_company.templates.len() + 3).unwrap_or(8)
+    } else {
+        0
+    };
+    let card_h = area.height.saturating_sub(2).min(13 + extra);
+    let popup = centered_rect(card_w, card_h, area);
+    frame.render_widget(Clear, popup);
+    let intro = if has_templates {
+        "Start blank or clone an embedded starter template (agents start paused)."
+    } else {
+        "Create a new company."
+    };
+    render_company_form_card(
+        frame,
+        popup,
+        " New company ",
+        intro,
+        &app.new_company,
+        has_templates,
+        palette,
+    );
+}
+
+fn render_company_form_card(
+    frame: &mut Frame,
+    rect: Rect,
+    title: &str,
+    intro: &str,
+    form: &crate::actions::FirstCompanyForm,
+    has_templates: bool,
+    palette: &Palette,
+) {
     let block = Block::default()
-        .title(" Create your first company ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.line))
         .style(Style::default().bg(palette.raised_bg).fg(palette.text));
-    let inner = block.inner(rows[1]);
-    frame.render_widget(block, rows[1]);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
 
-    let form = &app.first_company;
     let padded = Rect::new(
         inner.x.saturating_add(1),
         inner.y.saturating_add(1),
@@ -1278,18 +1352,49 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
 
     let mut lines = vec![
         Line::from(Span::styled(
-            "Organise your agents, tasks, projects and runs under one roof.",
+            intro,
             Style::default().fg(palette.text_secondary),
         )),
         Line::raw(""),
-        Line::from(Span::styled(
-            "Company name",
+    ];
+    if has_templates {
+        lines.push(Line::from(Span::styled(
+            "Starting point (Tab / ↑ / ↓)",
             Style::default()
                 .fg(palette.text)
                 .add_modifier(Modifier::BOLD),
-        )),
-        input_line(&form.name, "Acme Labs", !form.submitting, palette),
-    ];
+        )));
+        let blank_sel = form.selected_template.is_none();
+        lines.push(Line::from(Span::styled(
+            if blank_sel {
+                "▸ Blank company"
+            } else {
+                "  Blank company"
+            },
+            nav_style(palette, blank_sel),
+        )));
+        for (i, tpl) in form.templates.iter().enumerate() {
+            let sel = form.selected_template == Some(i);
+            let marker = if sel { "▸ " } else { "  " };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{} ({} agents)", tpl.name, tpl.agent_count),
+                nav_style(palette, sel),
+            )));
+        }
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "Company name",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &form.name,
+        "Acme Labs",
+        !form.submitting,
+        palette,
+    ));
     if let Some(err) = form.error.as_deref() {
         lines.push(Line::from(Span::styled(
             format!("▲ {err}"),
@@ -1299,6 +1404,8 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
     lines.push(Line::raw(""));
     let btn_label = if form.submitting {
         " Creating… "
+    } else if form.selected_template.is_some() {
+        " Create from template "
     } else {
         " Create company "
     };
@@ -1315,8 +1422,14 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
     );
 }
 
-fn render_first_company_keybar(frame: &mut Frame, area: Rect, palette: &Palette) {
-    let text = "Enter Create company  Ctrl-U Clear  Ctrl-C Quit";
+fn render_first_company_keybar(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let text = if app.api_level >= crate::actions::TEMPLATES_API_LEVEL
+        && !app.first_company.templates.is_empty()
+    {
+        "Tab/↑/↓ Template  Enter Create  Ctrl-U Clear  Ctrl-C Quit"
+    } else {
+        "Enter Create company  Ctrl-U Clear  Ctrl-C Quit"
+    };
     let bar = Paragraph::new(truncate(text, area.width as usize))
         .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
     frame.render_widget(bar, area);
@@ -1344,6 +1457,8 @@ fn render_keybar(
         parts.join("  ")
     } else if app.dialog.is_some() {
         "Tab/↑↓ Move  ←→/Space Toggle  Enter Confirm/Next  Esc Cancel  Ctrl-C Quit".to_owned()
+    } else if app.home_notes_popup.is_some() {
+        "j/k Scroll  PgUp/PgDn Page  Esc Close".to_owned()
     } else if app.screen == Screen::Home {
         let mut parts = vec!["1-4 Nav"];
         if result.is_some_and(|r| {
@@ -1373,6 +1488,10 @@ fn render_keybar(
             parts.push("b Budget");
         }
         parts.push("n Task");
+        if app.home_whats_new_visible() {
+            parts.push("w What's new");
+            parts.push("x Dismiss");
+        }
         parts.push("m More");
         if app.companies.len() > 1 {
             parts.push("c Company");
@@ -1385,7 +1504,7 @@ fn render_keybar(
         parts.join("  ")
     } else if app.screen == Screen::Tasks {
         let bar = crate::screens::tasks_keybar(app);
-        if app.browse.overlay.is_some() || app.browse.comment_armed {
+        if app.browse.overlay.is_some() || app.browse.comment_armed || app.worktrees.is_open() {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")
@@ -2311,8 +2430,8 @@ fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &
 }
 
 fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let height = (app.companies.len() as u16 + 4).min(area.height.saturating_sub(2));
-    let popup = centered_rect(36, height, area);
+    let height = (app.companies.len() as u16 + 5).min(area.height.saturating_sub(2));
+    let popup = centered_rect(38, height, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(" Switch company ")
@@ -2322,7 +2441,7 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines: Vec<Line<'static>> = app
+    let mut lines: Vec<Line<'static>> = app
         .companies
         .iter()
         .enumerate()
@@ -2344,6 +2463,22 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
             ))
         })
         .collect();
+    if !lines.is_empty() && usize::from(inner.height) > lines.len() + 1 {
+        lines.push(Line::raw(""));
+    }
+    if usize::from(inner.height) > lines.len() {
+        let new_label = if app.api_level >= crate::actions::TEMPLATES_API_LEVEL {
+            "  n  New company / template"
+        } else {
+            "  n  New company"
+        };
+        lines.push(Line::from(Span::styled(
+            new_label,
+            Style::default()
+                .fg(palette.text_muted)
+                .bg(palette.raised_bg),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -2417,7 +2552,7 @@ fn water_glyph_style(palette: &Palette) -> Style {
     }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -2482,6 +2617,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
@@ -2521,6 +2658,11 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             worktree_branch: None,
             created_at: 10_000,
             updated_at: 10_000,
@@ -3778,6 +3920,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             workspace_mode: None,
             created_at: 2,
             updated_at: 2,
@@ -6182,6 +6326,104 @@ mod tests {
             &["0.2.0 did not start, so zerohead went back to 0.1.4."],
             &[],
         );
+    }
+
+    #[test]
+    fn renders_update_changelog_in_settings_and_home_at_80x24_and_120x40() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use zerohead_core::update::{ReleaseNoteEntry, UpdatePhase};
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Settings -> Updates with available_notes at API level 35, and sanitized popup.
+        let mut app = update_app(|s| {
+            s.available_notes = Some(vec![ReleaseNoteEntry {
+                version: "0.2.0".into(),
+                date: Some("2026-12-11".into()),
+                notes: "- Added \x1b[31mred\x1b[0m fallback\x07\n- Fixed bug".into(),
+            }]);
+        });
+        app.api_level = crate::updates::UPDATE_NOTES_API_LEVEL;
+        m7_shot(
+            &app,
+            "updates-whats-new-row",
+            &["w  What's new in 0.2.0", "w What's new"],
+            &[],
+        );
+
+        app.handle_key(press(KeyCode::Char('w')));
+        m7_shot(
+            &app,
+            "updates-whats-new-popup",
+            &[
+                "What's new in 0.2.0",
+                "0.2.0 (2026-12-11)",
+                "Added red fallback",
+            ],
+            &["\x1b["],
+        );
+
+        // Close popup, press 'u' to see confirmation preview.
+        app.handle_key(press(KeyCode::Esc));
+        app.handle_key(press(KeyCode::Char('u')));
+        m7_shot(
+            &app,
+            "updates-confirm-preview",
+            &[
+                "Update zerohead to 0.2.0?",
+                "What's new:",
+                "Added red fallback",
+            ],
+            &[],
+        );
+
+        // Home post-update banner at level 35 (and hidden below level 35).
+        let mut home = m8_app();
+        home.screen = Screen::Home;
+        home.api_level = crate::updates::UPDATE_NOTES_API_LEVEL;
+        let mut post = crate::updates::sample::status();
+        post.running = "0.2.0".into();
+        post.available = None;
+        post.phase = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        post.result = Some("Updated to 0.2.0.".into());
+        post.whats_new_unseen = Some(true);
+        post.installed_notes = Some(vec![ReleaseNoteEntry {
+            version: "0.2.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: "- Home release note".into(),
+        }]);
+        home.settings.updates.data = Some(post);
+        m7_shot(
+            &home,
+            "home-whats-new-banner",
+            &["Updated to 0.2.0.", "w What's new", "x Dismiss"],
+            &[],
+        );
+
+        // Open Home popup with 'w', close with Esc.
+        home.handle_key(press(KeyCode::Char('w')));
+        m7_shot(
+            &home,
+            "home-whats-new-popup",
+            &["What's new in 0.2.0", "Home release note"],
+            &[],
+        );
+        home.handle_key(press(KeyCode::Esc));
+        assert!(home.home_notes_popup.is_none());
+
+        // Local 'x' asks the server to dismiss_notes.
+        let action = home.handle_key(press(KeyCode::Char('x')));
+        assert!(matches!(action, crate::state::KeyAction::Calls(_)));
+
+        // Below level 35 Home banner stays hidden.
+        home.api_level = 34;
+        m7_shot(&home, "home-whats-new-hidden-34", &[], &["w What's new"]);
+    }
+
+    #[test]
+    fn renders_updates_did_not_finish_cannot_and_confirm() {
         m7_shot(
             &update_app(|s| {
                 s.available = None;

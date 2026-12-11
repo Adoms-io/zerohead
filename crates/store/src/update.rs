@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::instance::Store;
 use crate::{Result, StoreError};
 
-pub use zerohead_core::{UpdateMode, UpdatePhase};
+pub use zerohead_core::{ReleaseNoteEntry, UpdateMode, UpdatePhase};
 
 /// The row of `update_state`; no row reads as the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,12 @@ pub struct UpdateState {
     /// not finish. `None` for every other result (a check, a refusal) and for an update an older
     /// zerohead recorded.
     pub finished_at: Option<i64>,
+    /// Verified release notes for `available` (`plan/37`).
+    pub available_notes: Option<Vec<ReleaseNoteEntry>>,
+    /// Verified release notes for the update that installed the running version (`plan/37`).
+    pub installed_notes: Option<Vec<ReleaseNoteEntry>>,
+    /// Last version whose "What's new" banner was dismissed (`plan/37`).
+    pub seen_notes_version: Option<String>,
 }
 
 impl UpdateState {
@@ -51,6 +57,9 @@ impl UpdateState {
             phase: UpdatePhase::Idle,
             requested_at: None,
             finished_at: None,
+            available_notes: None,
+            installed_notes: None,
+            seen_notes_version: None,
         }
     }
 
@@ -68,6 +77,21 @@ pub struct UpdateCheck {
     /// `Some` when the check got no good answer.
     pub error: Option<String>,
     pub available: Option<String>,
+    /// Verified release notes for `available`, or `None` to clear.
+    pub available_notes: Option<Vec<ReleaseNoteEntry>>,
+}
+
+fn parse_notes(json: Option<String>) -> Option<Vec<ReleaseNoteEntry>> {
+    json.and_then(|s| serde_json::from_str::<Vec<ReleaseNoteEntry>>(&s).ok())
+        .filter(|v| !v.is_empty())
+}
+
+fn serialize_notes(notes: &[ReleaseNoteEntry]) -> Option<String> {
+    if notes.is_empty() {
+        None
+    } else {
+        serde_json::to_string(notes).ok()
+    }
 }
 
 impl Store {
@@ -76,7 +100,8 @@ impl Store {
             .conn()
             .query_row(
                 "SELECT mode, checked_at, checked_ok_at, result, error, available, skip, phase,
-                        requested_at, finished_at
+                        requested_at, finished_at, available_notes, installed_notes,
+                        seen_notes_version
                  FROM update_state WHERE id = 1",
                 [],
                 |row| {
@@ -91,6 +116,9 @@ impl Store {
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<i64>>(8)?,
                         row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
                     ))
                 },
             )
@@ -106,6 +134,9 @@ impl Store {
             phase,
             requested_at,
             finished_at,
+            available_notes,
+            installed_notes,
+            seen_notes_version,
         )) = row
         else {
             return Ok(UpdateState::unset());
@@ -132,6 +163,9 @@ impl Store {
             phase,
             requested_at,
             finished_at,
+            available_notes: parse_notes(available_notes),
+            installed_notes: parse_notes(installed_notes),
+            seen_notes_version,
         })
     }
 
@@ -147,17 +181,27 @@ impl Store {
     /// Records a finished check. A check with no error is a good answer.
     pub fn record_update_check(&self, check: &UpdateCheck) -> Result<()> {
         let ok_at = check.error.is_none().then_some(check.at);
+        let available_notes = check.available_notes.as_deref().and_then(serialize_notes);
         self.conn().execute(
-            "INSERT INTO update_state (id, checked_at, checked_ok_at, result, error, available)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO update_state
+                 (id, checked_at, checked_ok_at, result, error, available, available_notes)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET
                  checked_at = excluded.checked_at,
                  checked_ok_at = COALESCE(excluded.checked_ok_at, update_state.checked_ok_at),
                  result = excluded.result,
                  error = excluded.error,
                  available = excluded.available,
+                 available_notes = excluded.available_notes,
                  finished_at = NULL",
-            params![check.at, ok_at, check.result, check.error, check.available],
+            params![
+                check.at,
+                ok_at,
+                check.result,
+                check.error,
+                check.available,
+                available_notes
+            ],
         )?;
         Ok(())
     }
@@ -208,7 +252,7 @@ impl Store {
 
     /// Ends a phase with the words of how the update ended and when, in one step and only when the
     /// phase is still `expected` (the trial's cap: the helper may have written its own end). `true`
-    /// when it changed.
+    /// when it changed. When moving to `Done`, promotes `available_notes` into `installed_notes`.
     pub fn end_update_phase(
         &self,
         expected: &UpdatePhase,
@@ -216,10 +260,21 @@ impl Store {
         result: &str,
         at: i64,
     ) -> Result<bool> {
+        let is_done = matches!(to, UpdatePhase::Done { .. });
         let changed = self.conn().execute(
-            "UPDATE update_state SET phase = ?2, result = ?3, error = NULL, finished_at = ?4
+            "UPDATE update_state SET
+                 phase = ?2,
+                 result = ?3,
+                 error = NULL,
+                 finished_at = ?4,
+                 available = CASE WHEN ?5 THEN NULL ELSE available END,
+                 installed_notes = CASE
+                     WHEN ?5 AND available_notes IS NOT NULL THEN available_notes
+                     ELSE installed_notes
+                 END,
+                 available_notes = CASE WHEN ?5 THEN NULL ELSE available_notes END
              WHERE id = 1 AND phase = ?1",
-            params![expected.to_text(), to.to_text(), result, at],
+            params![expected.to_text(), to.to_text(), result, at, is_done],
         )?;
         Ok(changed == 1)
     }
@@ -267,6 +322,29 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Records the last version whose "What's new" banner was dismissed (`plan/37`).
+    pub fn dismiss_update_notes(&self, version: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO update_state (id, seen_notes_version) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET seen_notes_version = excluded.seen_notes_version",
+            [version],
+        )?;
+        Ok(())
+    }
+
+    /// Stores verified installed notes after an in-process CLI update (`plan/37`).
+    pub fn set_installed_update_notes(&self, notes: &[ReleaseNoteEntry]) -> Result<()> {
+        let json = serialize_notes(notes);
+        self.conn().execute(
+            "INSERT INTO update_state (id, available_notes, installed_notes) VALUES (1, NULL, ?1)
+             ON CONFLICT (id) DO UPDATE SET
+                 available_notes = NULL,
+                 installed_notes = excluded.installed_notes",
+            [json],
+        )?;
+        Ok(())
+    }
 }
 
 /// What the update helper writes about how an update went (`plan/10` §4).
@@ -298,6 +376,7 @@ pub fn write_update_outcome(home: &Path, outcome: &HelperOutcome<'_>) -> Result<
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64)
     });
+    let is_done = matches!(outcome.phase, UpdatePhase::Done { .. });
     conn.execute(
         "INSERT INTO update_state (id, phase, result, error, skip, finished_at)
          VALUES (1, ?1, ?2, ?3, ?4, ?5)
@@ -307,8 +386,23 @@ pub fn write_update_outcome(home: &Path, outcome: &HelperOutcome<'_>) -> Result<
              result = COALESCE(excluded.result, update_state.result),
              error = CASE WHEN excluded.result IS NULL THEN update_state.error ELSE excluded.error END,
              available = CASE WHEN excluded.result IS NULL THEN update_state.available ELSE NULL END,
+             installed_notes = CASE
+                 WHEN ?6 AND update_state.available_notes IS NOT NULL THEN update_state.available_notes
+                 ELSE update_state.installed_notes
+             END,
+             available_notes = CASE
+                 WHEN ?6 OR excluded.result IS NOT NULL THEN NULL
+                 ELSE update_state.available_notes
+             END,
              skip = COALESCE(excluded.skip, update_state.skip)",
-        params![outcome.phase.to_text(), result, error, outcome.skip, finished_at],
+        params![
+            outcome.phase.to_text(),
+            result,
+            error,
+            outcome.skip,
+            finished_at,
+            is_done
+        ],
     )?;
     Ok(())
 }
@@ -623,6 +717,7 @@ mod tests {
             result: result.into(),
             error: None,
             available: None,
+            available_notes: None,
         }
     }
 
@@ -739,6 +834,7 @@ mod tests {
                 result: "Could not reach zerohead.app.".into(),
                 error: Some("Could not reach zerohead.app.".into()),
                 available: None,
+                available_notes: None,
             })
             .unwrap();
         let bad = store.update_state().unwrap();
@@ -751,6 +847,7 @@ mod tests {
                 result: "0.2.0 is available.".into(),
                 error: None,
                 available: Some("0.2.0".into()),
+                available_notes: None,
             })
             .unwrap();
         let good = store.update_state().unwrap();
@@ -773,6 +870,7 @@ mod tests {
                 result: "Up to date.".into(),
                 error: None,
                 available: None,
+                available_notes: None,
             })
             .unwrap();
         let state = store.update_state().unwrap();
@@ -844,5 +942,89 @@ mod tests {
             assert_eq!(UpdateMode::parse(word), Some(mode));
         }
         assert_eq!(UpdateMode::parse("automatic"), None);
+    }
+
+    #[test]
+    fn release_notes_round_trip_promote_on_done_and_dismiss() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let notes = vec![ReleaseNoteEntry {
+            version: "0.15.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: "### Added\n- Changelog.".into(),
+        }];
+        store
+            .record_update_check(&UpdateCheck {
+                at: 100,
+                result: "0.15.0 is available.".into(),
+                error: None,
+                available: Some("0.15.0".into()),
+                available_notes: Some(notes.clone()),
+            })
+            .unwrap();
+        let state = store.update_state().unwrap();
+        assert_eq!(state.available_notes.as_deref(), Some(notes.as_slice()));
+        assert_eq!(state.installed_notes, None);
+
+        // Trial -> Done promotes available_notes to installed_notes and clears available_notes.
+        let trial = UpdatePhase::Trial {
+            version: "0.15.0".into(),
+        };
+        let done = UpdatePhase::Done {
+            version: "0.15.0".into(),
+        };
+        store.set_update_phase(&trial).unwrap();
+        assert!(
+            store
+                .end_update_phase(&trial, &done, "Updated to 0.15.0.", 200)
+                .unwrap()
+        );
+        let state = store.update_state().unwrap();
+        assert_eq!(state.available_notes, None);
+        assert_eq!(state.installed_notes.as_deref(), Some(notes.as_slice()));
+
+        // A subsequent UpToDate check clears available_notes without touching installed_notes.
+        store
+            .record_update_check(&check(300, "Up to date."))
+            .unwrap();
+        let state = store.update_state().unwrap();
+        assert_eq!(state.installed_notes.as_deref(), Some(notes.as_slice()));
+
+        // Dismiss records seen_notes_version.
+        store.dismiss_update_notes("0.15.0").unwrap();
+        assert_eq!(
+            store.update_state().unwrap().seen_notes_version.as_deref(),
+            Some("0.15.0")
+        );
+
+        // Helper write_update_outcome on Done also promotes available_notes -> installed_notes.
+        let next = vec![ReleaseNoteEntry {
+            version: "0.16.0".into(),
+            date: None,
+            notes: "### Fixed\n- Helper.".into(),
+        }];
+        store
+            .record_update_check(&UpdateCheck {
+                at: 400,
+                result: "0.16.0 is available.".into(),
+                error: None,
+                available: Some("0.16.0".into()),
+                available_notes: Some(next.clone()),
+            })
+            .unwrap();
+        write_update_outcome(
+            dir.path(),
+            &HelperOutcome {
+                phase: &UpdatePhase::Done {
+                    version: "0.16.0".into(),
+                },
+                words: Some(("Updated to 0.16.0.", false)),
+                skip: None,
+            },
+        )
+        .unwrap();
+        let state = store.update_state().unwrap();
+        assert_eq!(state.available_notes, None);
+        assert_eq!(state.installed_notes.as_deref(), Some(next.as_slice()));
     }
 }

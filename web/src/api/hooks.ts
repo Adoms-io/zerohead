@@ -16,12 +16,15 @@ import {
   hasAssistants,
   hasComposio,
   hasComposioCli,
+  hasFallbackModels,
   hasHarnesses,
   hasInbox,
   hasModelCatalog,
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
+  hasSkills,
+  hasTemplates,
   hasTeams, hasTeamTasks,
   hasSeenMark,
   hasTaskCosts,
@@ -51,6 +54,8 @@ import type {
   TriggersDeleteParams,
   TriggersUpdateParams,
   OpenRouterModelsResult,
+  AdapterCooldown,
+  FallbackClearCooldownParams,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
   OpenRouterStatus,
@@ -85,6 +90,30 @@ import type {
   AssistantsSendMessageResult,
   AssistantsUpdateThreadParams,
   AssistantsUpdateThreadResult,
+  SkillDetail,
+  SkillScanEntry,
+  SkillSource,
+  SkillSourcesAddParams,
+  SkillSourcesAddResult,
+  SkillSourcesRemoveParams,
+  SkillSourcesSyncParams,
+  SkillSourcesSyncResult,
+  SkillSummary,
+  SkillsFeedbackParams,
+  SkillsFeedbackResult,
+  SkillsImportParams,
+  SkillsImportResult,
+  SkillsRunContextResult,
+  SkillsSaveParams,
+  SkillsSaveResult,
+  SkillsScanParams,
+  CompaniesExportParams,
+  CompaniesExportResult,
+  CompaniesImportParams,
+  CompaniesImportPreviewParams,
+  CompaniesImportPreviewResult,
+  ImportResult,
+  TemplateSummary,
 } from "./types";
 import type {
   Agent,
@@ -1586,6 +1615,37 @@ export function useClearUsageWindow() {
   });
 }
 
+/** Active install-wide adapter cooldowns (`plan/32`, API level 33). */
+export function useFallbackCooldowns() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const supported = hasFallbackModels(connection.server);
+  return useQuery<AdapterCooldown[]>({
+    queryKey: queryKeys.fallbackCooldowns(),
+    queryFn: async () => (await client.rpc("fallback.cooldowns")).cooldowns,
+    enabled: connected && supported,
+  });
+}
+
+/** Clears an adapter cooldown ("Try primary now", local only; `plan/32`). */
+export function useClearFallbackCooldown() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: FallbackClearCooldownParams) =>
+      (await client.rpc("fallback.clear_cooldown", params)).cooldowns,
+    onSuccess: (cooldowns) => {
+      queryClient.setQueryData<AdapterCooldown[]>(queryKeys.fallbackCooldowns(), cooldowns);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.fallbackCooldowns() });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent"] });
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.fallbackCooldowns() });
+    },
+  });
+}
+
 // Agent tools (harnesses)
 
 /**
@@ -1739,6 +1799,12 @@ export function useApplyUpdate() {
 export function useSetUpdateMode() {
   const { client } = useApi();
   return useUpdateCall<UpdateMode>((mode) => client.rpc("update.set_mode", { mode }));
+}
+
+/** Marks the post-update "What's new" banner as seen for `version` (`update.dismiss_notes`). */
+export function useDismissUpdateNotes() {
+  const { client } = useApi();
+  return useUpdateCall<string>((version) => client.rpc("update.dismiss_notes", { version }));
 }
 
 // Connectors
@@ -2647,7 +2713,218 @@ export function usePromoteAssistantThread() {
   });
 }
 
-// Per-task Git worktrees & execution sandboxes (`plan/34`, API level 34)
+// Company Skills & learning loop (`plan/33`, API level 35)
+
+export function useSkills(
+  companyId: CompanyId | null,
+  filter?: { agent_id?: string | null; team_id?: string | null; include_external?: boolean },
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<SkillSummary[]>({
+    queryKey: companyId ? queryKeys.skills(companyId, filter) : ["skills", "none"],
+    queryFn: async () => {
+      const res = await client.rpc("skills.list", {
+        company_id: companyId!,
+        ...(filter?.agent_id ? { agent_id: filter.agent_id } : {}),
+        ...(filter?.team_id ? { team_id: filter.team_id } : {}),
+        ...(filter?.include_external !== undefined
+          ? { include_external: filter.include_external }
+          : {}),
+      });
+      return res.skills;
+    },
+    enabled: connected && hasSkills(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useSkillDetail(
+  companyId: CompanyId | null,
+  path: string | null,
+  agentId?: string | null,
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<SkillDetail>({
+    queryKey:
+      companyId && path
+        ? queryKeys.skillDetail(companyId, path, agentId)
+        : ["skill-detail", "none"],
+    queryFn: async () => {
+      const res = await client.rpc("skills.get", {
+        company_id: companyId!,
+        path: path!,
+        ...(agentId ? { agent_id: agentId } : {}),
+      });
+      return res.skill;
+    },
+    enabled: connected && hasSkills(connection.server) && Boolean(companyId) && Boolean(path),
+  });
+}
+
+export function useSaveSkill() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<SkillsSaveResult, unknown, SkillsSaveParams>({
+    mutationFn: async (params) => await client.rpc("skills.save", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<SkillDetail>(
+        queryKeys.skillDetail(params.company_id, params.path, params.agent_id ?? null),
+        res.skill,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id ?? null),
+      });
+    },
+  });
+}
+
+export function useRunSkillContext(companyId: CompanyId | null, runId: string | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<SkillsRunContextResult>({
+    queryKey:
+      companyId && runId
+        ? queryKeys.skillRunContext(companyId, runId)
+        : ["skill-run-context", "none"],
+    queryFn: async () =>
+      await client.rpc("skills.run_context", {
+        company_id: companyId!,
+        run_id: runId!,
+      }),
+    enabled: connected && hasSkills(connection.server) && Boolean(companyId) && Boolean(runId),
+  });
+}
+
+export function useRunFeedback() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<SkillsFeedbackResult, unknown, SkillsFeedbackParams>({
+    mutationFn: async (params) => await client.rpc("skills.feedback", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<SkillsRunContextResult>(
+        queryKeys.skillRunContext(params.company_id, params.run_id),
+        (prev) => ({
+          feedback: res.feedback,
+          used_skills: prev?.used_skills ?? [],
+        }),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: ["skill-detail", params.company_id] });
+    },
+  });
+}
+
+export function useScanSkills() {
+  const { client } = useApi();
+  return useMutation<SkillScanEntry[], unknown, SkillsScanParams>({
+    mutationFn: async (params) => (await client.rpc("skills.scan", params)).entries,
+  });
+}
+
+export function useImportSkills() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<SkillsImportResult, unknown, SkillsImportParams>({
+    mutationFn: async (params) => await client.rpc("skills.import", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id, null),
+      });
+    },
+  });
+}
+
+export function useSkillSources(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<SkillSource[]>({
+    queryKey: companyId ? queryKeys.skillSources(companyId) : ["skill-sources", "none"],
+    queryFn: async () =>
+      (await client.rpc("skills.sources.list", { company_id: companyId! })).sources,
+    enabled: connected && hasSkills(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useAddSkillSource() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<SkillSourcesAddResult, unknown, SkillSourcesAddParams>({
+    mutationFn: async (params) => await client.rpc("skills.sources.add", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+    },
+  });
+}
+
+export function useRemoveSkillSource() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<unknown, unknown, SkillSourcesRemoveParams>({
+    mutationFn: async (params) => await client.rpc("skills.sources.remove", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+    },
+  });
+}
+
+export function useSyncSkillSources() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<SkillSourcesSyncResult, unknown, SkillSourcesSyncParams>({
+    mutationFn: async (params) => await client.rpc("skills.sources.sync", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+    },
+  });
+}
+
+export function useTemplates() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<TemplateSummary[]>({
+    queryKey: ["templates"],
+    queryFn: async () => (await client.rpc("templates.list")).templates,
+    enabled: connected && hasTemplates(connection.server),
+  });
+}
+
+export function useExportCompany() {
+  const { client } = useApi();
+  return useMutation<CompaniesExportResult, unknown, CompaniesExportParams>({
+    mutationFn: async (params) => await client.rpc("companies.export", params),
+  });
+}
+
+export function useImportPreview() {
+  const { client } = useApi();
+  return useMutation<CompaniesImportPreviewResult, unknown, CompaniesImportPreviewParams>({
+    mutationFn: async (params) => await client.rpc("companies.import_preview", params),
+  });
+}
+
+export function useImportCompany() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ImportResult, unknown, CompaniesImportParams>({
+    mutationFn: async (params) => await client.rpc("companies.import", params),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.company(res.company.id), res.company);
+      queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) => {
+        if (!prev) return prev;
+        return prev.some((c) => c.id === res.company.id) ? prev : [...prev, res.company];
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
+    },
+  });
+}
+
+// Per-task Git worktrees & execution sandboxes (`plan/34`, API level 39)
 
 export function useWorktreeDiff(companyId: CompanyId | null, taskId: TaskId | null) {
   const { client, connection } = useApi();

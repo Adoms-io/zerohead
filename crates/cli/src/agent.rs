@@ -6,7 +6,7 @@
 //! database, so it can do what the run's tools allow and nothing more, and every rule stays in
 //! the server. The token is never printed.
 
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,6 +62,9 @@ pub(crate) enum AgentAction {
         #[command(subcommand)]
         action: InstructionsAction,
     },
+    /// Bridge stdio MCP JSON-RPC to zerohead's `/mcp` endpoint using `ZEROHEAD_AGENT_SESSION`.
+    #[command(hide = true)]
+    McpStdio,
 }
 
 #[derive(Subcommand)]
@@ -147,6 +150,9 @@ pub(crate) enum InstructionsAction {
 /// Runs one command and returns the process's exit code: 0 when it worked, 1 with the reason on
 /// stderr otherwise (the tool's own words when it refused).
 pub(crate) fn run(action: AgentAction) -> i32 {
+    if matches!(action, AgentAction::McpStdio) {
+        return run_mcp_stdio();
+    }
     match outcome(action) {
         Ok(text) => {
             if !text.is_empty() {
@@ -266,6 +272,7 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             "set_my_instructions".into(),
             object([("instructions", Some(read_input(&file)?)), ("title", title)]),
         ),
+        AgentAction::McpStdio => unreachable!("handled in run()"),
     };
     session.call(&tool, arguments)
 }
@@ -291,6 +298,123 @@ fn read_input(path: &Path) -> Result<String, String> {
     }
     std::fs::read_to_string(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))
+}
+
+/// Stdio-to-HTTP MCP bridge for harnesses (such as Antigravity `agy`) whose `mcp_config.json`
+/// does not expand environment variables in HTTP URLs or headers. Reads `ZEROHEAD_AGENT_SESSION`
+/// from the run's environment so no bearer token is ever written to `mcp_config.json` or argv.
+fn run_mcp_stdio() -> i32 {
+    let session = Session::from_env().ok();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(TIMEOUT))
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .into();
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+
+        let reply: Option<String> = match &session {
+            Some(sess) => match agent
+                .post(&sess.url)
+                .header("Authorization", &sess.authorization)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .send(trimmed)
+            {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    let body = body.trim();
+                    if !body.is_empty() {
+                        Some(body.to_owned())
+                    } else if status >= 400 {
+                        id.map(|id| {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": format!("zerohead MCP returned HTTP {status}")
+                                }
+                            })
+                            .to_string()
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Err(error) => id.map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32603,
+                            "message": format!("Could not reach zerohead MCP: {error}")
+                        }
+                    })
+                    .to_string()
+                }),
+            },
+            None => id.map(|id| match req["method"].as_str() {
+                Some("initialize") => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "zerohead", "version": "0"}
+                    }
+                })
+                .to_string(),
+                Some("tools/list") => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"tools": []}
+                })
+                .to_string(),
+                Some("ping") => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                })
+                .to_string(),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": "zerohead MCP is only active inside a zerohead run"
+                    }
+                })
+                .to_string(),
+            }),
+        };
+
+        if let Some(text) = reply {
+            let one_line = text.replace(['\r', '\n'], " ");
+            if writeln!(out, "{one_line}").is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+    }
+    0
 }
 
 /// The run's tool endpoint and token.

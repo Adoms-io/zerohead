@@ -5,10 +5,10 @@
 //! is a fault: no run starts in that company until the owner acknowledges it.
 
 use zerohead_core::{
-    Actor, Agent, AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind,
-    BudgetScope, BudgetsSetParams, CompanyId, CostSummaryRow, CostsSummaryParams,
-    DEFAULT_RESERVATION_E7, Event, IncidentId, RunId, SPEND_FAULT_HOLD_REASON, SpendFault,
-    TaskCostRow,
+    Actor, AdapterKind, Agent, AgentHold, AgentId, Budget, BudgetId, BudgetIncident,
+    BudgetIncidentKind, BudgetScope, BudgetsSetParams, CompanyId, CostSummaryRow,
+    CostsSummaryParams, DEFAULT_RESERVATION_E7, Event, IncidentId, RunId, SPEND_FAULT_HOLD_REASON,
+    SpendFault, TaskCostRow,
 };
 use zerohead_store::{BudgetPosition, CompanyDb, NewCost, NewEstimate};
 
@@ -115,6 +115,8 @@ fn hold_reason(
     budget_blocked: bool,
     budget_reserved: bool,
     usage_limited: bool,
+    fallback_exhausted: bool,
+    sandbox_required: bool,
 ) -> Option<String> {
     let mut reasons = Vec::new();
     if fault {
@@ -124,8 +126,13 @@ fn hold_reason(
     } else if budget_reserved {
         reasons.push("waiting for a running run to finish");
     }
-    if usage_limited {
+    if fallback_exhausted {
+        reasons.push("primary and fallback models are unavailable");
+    } else if usage_limited {
         reasons.push("subscription usage is full");
+    }
+    if sandbox_required {
+        reasons.push("sandbox required for low-trust agent");
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
 }
@@ -383,6 +390,39 @@ impl Engine {
             .any(|(_, _, check)| *check == StartCheck::Blocked))
     }
 
+    /// Fail-closed check for `low_trust_requires_sandbox` (`plan/34` §4.2).
+    /// Returns `true` when the agent is low-trust, the company requires sandboxes (or settings
+    /// cannot be read), and the task has no project or a `Local` project.
+    pub(super) fn sandbox_required_for_task(
+        &self,
+        db: &CompanyDb,
+        agent: &Agent,
+        task: Option<&zerohead_core::Task>,
+    ) -> bool {
+        if agent.trust != zerohead_core::AgentTrust::Low {
+            return false;
+        }
+        let requires_sandbox = match db.company_settings() {
+            Ok(s) => s.low_trust_requires_sandbox,
+            Err(error) => {
+                tracing::error!(
+                    agent = %agent.id,
+                    %error,
+                    "could not read company settings for sandbox policy; failing closed"
+                );
+                true
+            }
+        };
+        if !requires_sandbox {
+            return false;
+        }
+        let sandboxed = task
+            .and_then(|t| t.project_id.as_ref())
+            .and_then(|pid| db.get_project(pid).ok())
+            .is_some_and(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local);
+        !sandboxed
+    }
+
     /// Writes the hold columns when they differ from `agent`, and publishes `agent.updated`
     /// only then.
     pub(super) fn apply_holds(
@@ -394,7 +434,9 @@ impl Engine {
     ) -> Result<Agent> {
         let fault = self.fault_in(company_id, db)?.is_some();
         let usage_hold = self.usage_hold(agent.adapter, now)?;
-        let usage_limited_until = usage_hold.as_ref().map(|(_, until)| *until);
+        let settings = db.company_settings()?;
+        let has_chain = !crate::fallback::effective_chain(agent, &settings).is_empty();
+        let mut usage_limited_until = usage_hold.as_ref().map(|(_, until)| *until);
         let mut holds = Vec::new();
         let mut budget_blocked = false;
         if fault {
@@ -421,12 +463,104 @@ impl Engine {
                 }
             }
         }
-        if let Some((label, resets_at)) = usage_hold {
+        let mut fallback_exhausted = false;
+        if has_chain {
+            match self.resolve_target(db, agent, &[], now)? {
+                crate::fallback::Resolution::Use(_) => {
+                    // Primary or an available fallback can cover; do not hold on usage window.
+                    usage_limited_until = None;
+                }
+                crate::fallback::Resolution::HoldUntil {
+                    earliest_retry_at,
+                    reasons,
+                } => {
+                    usage_limited_until = Some(earliest_retry_at);
+                    fallback_exhausted = true;
+                    holds.push(AgentHold::FallbackExhausted {
+                        earliest_retry_at,
+                        reasons,
+                    });
+                }
+                crate::fallback::Resolution::PrimaryBlocked
+                | crate::fallback::Resolution::Exhausted => {
+                    if let Some((label, resets_at)) = usage_hold {
+                        holds.push(AgentHold::UsageExhausted {
+                            adapter: agent.adapter,
+                            label,
+                            resets_at,
+                        });
+                    }
+                }
+            }
+        } else if let Some((label, resets_at)) = usage_hold {
             holds.push(AgentHold::UsageExhausted {
                 adapter: agent.adapter,
                 label,
                 resets_at,
             });
+        } else if crate::fallback::is_harness_adapter(agent.adapter) {
+            let cooldowns = self.inner.store.list_adapter_cooldowns(now)?;
+            let primary_model_key = crate::fallback::model_key_from_config(&agent.adapter_config);
+            let primary_is_openrouter =
+                crate::openrouter::uses_openrouter(agent.adapter, &agent.adapter_config);
+            if let Some(cd) = crate::fallback::cooldown_covering(
+                &cooldowns,
+                agent.adapter,
+                &primary_model_key,
+                primary_is_openrouter,
+                now,
+            ) {
+                let why = match cd.reason {
+                    zerohead_core::FallbackReason::AuthExpired => "is signed out",
+                    zerohead_core::FallbackReason::QuotaOverloaded => "is rate-limited",
+                    zerohead_core::FallbackReason::UsageWindow => "usage window is full",
+                };
+                usage_limited_until = Some(cd.until_at);
+                fallback_exhausted = true;
+                holds.push(AgentHold::FallbackExhausted {
+                    earliest_retry_at: cd.until_at,
+                    reasons: vec![format!(
+                        "{} {why}",
+                        crate::fallback::adapter_display_name(agent.adapter)
+                    )],
+                });
+            }
+        }
+        let sandbox_required = if agent.trust == zerohead_core::AgentTrust::Low
+            && settings.low_trust_requires_sandbox
+        {
+            let projects = db.list_projects()?;
+            let is_sandboxed_project = |pid: Option<&zerohead_core::ProjectId>| {
+                pid.and_then(|id| projects.iter().find(|p| &p.id == id))
+                    .is_some_and(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local)
+            };
+            let tasks = db.list_tasks(&zerohead_store::TaskFilter {
+                assignee_agent_id: Some(agent.id.clone()),
+                ..Default::default()
+            })?;
+            let open_tasks: Vec<_> = tasks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        zerohead_core::TaskStatus::Todo | zerohead_core::TaskStatus::InProgress
+                    )
+                })
+                .collect();
+            if open_tasks.is_empty() {
+                !projects
+                    .iter()
+                    .any(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local)
+            } else {
+                open_tasks
+                    .iter()
+                    .any(|t| !is_sandboxed_project(t.project_id.as_ref()))
+            }
+        } else {
+            false
+        };
+        if sandbox_required {
+            holds.push(AgentHold::SandboxRequired);
         }
         let budget_reserved = !budget_blocked
             && holds
@@ -437,6 +571,8 @@ impl Engine {
             budget_blocked,
             budget_reserved,
             usage_limited_until.is_some(),
+            fallback_exhausted,
+            sandbox_required,
         );
         if agent.budget_blocked == budget_blocked
             && agent.usage_limited_until == usage_limited_until
@@ -502,12 +638,16 @@ impl Engine {
 
     /// A `Usage` event. The cost record is written first and nothing here returns early: every
     /// failure ends in a spend fault, so spend that was reported is never lost without a trace.
+    /// Attributes spend to the run's actual `(effective_adapter, effective_model)` (`plan/32`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_usage(
         &self,
         company_id: &CompanyId,
         db: &CompanyDb,
         run_id: &RunId,
         agent_id: &AgentId,
+        effective_adapter: AdapterKind,
+        effective_model: Option<&str>,
         (input_tokens, output_tokens, cost_e7): (u64, u64, Option<i64>),
     ) {
         // A negative price is not a price, and it must never lower spend.
@@ -520,11 +660,18 @@ impl Engine {
         };
         let mut failure = None;
         let stored = db.get_agent(agent_id).and_then(|agent| {
-            let model = model_name(&agent.adapter_config).map(str::to_owned);
+            let model = effective_model
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (effective_adapter == agent.adapter)
+                        .then(|| model_name(&agent.adapter_config).map(str::to_owned))
+                        .flatten()
+                });
             db.insert_cost(&NewCost {
                 run_id,
                 agent_id,
-                adapter: agent.adapter,
+                adapter: effective_adapter,
                 model: model.as_deref(),
                 input_tokens: as_i64_tokens(input_tokens),
                 output_tokens: as_i64_tokens(output_tokens),
@@ -594,6 +741,8 @@ impl Engine {
         db: &CompanyDb,
         run_id: &RunId,
         agent_id: &AgentId,
+        effective_adapter: Option<AdapterKind>,
+        effective_model: Option<&str>,
     ) {
         let written = (|| -> Result<Option<Agent>> {
             let agent = db.get_agent(agent_id)?;
@@ -606,11 +755,19 @@ impl Engine {
             else {
                 return Ok(None);
             };
-            let model = model_name(&agent.adapter_config).map(str::to_owned);
+            let adapter = effective_adapter.unwrap_or(agent.adapter);
+            let model = effective_model
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (adapter == agent.adapter)
+                        .then(|| model_name(&agent.adapter_config).map(str::to_owned))
+                        .flatten()
+                });
             let inserted = db.insert_estimate_if_unreported(&NewEstimate {
                 run_id,
                 agent_id,
-                adapter: agent.adapter,
+                adapter,
                 model: model.as_deref(),
                 cost_e7: reservation,
             })?;
@@ -648,11 +805,31 @@ impl Engine {
             .fault_in(company_id, db)
             .map(|fault| fault.is_some())
             .unwrap_or(false);
-        let reason = hold_reason(fault, true, false, agent.usage_limited_until.is_some());
+        let fallback_exhausted = agent
+            .holds
+            .iter()
+            .any(|hold| matches!(hold, AgentHold::FallbackExhausted { .. }));
+        let sandbox_required = agent
+            .holds
+            .iter()
+            .any(|hold| matches!(hold, AgentHold::SandboxRequired));
+        let reason = hold_reason(
+            fault,
+            true,
+            false,
+            agent.usage_limited_until.is_some(),
+            fallback_exhausted,
+            sandbox_required,
+        );
         let mut holds: Vec<AgentHold> = agent
             .holds
             .iter()
-            .filter(|hold| matches!(hold, AgentHold::UsageExhausted { .. }))
+            .filter(|hold| {
+                matches!(
+                    hold,
+                    AgentHold::UsageExhausted { .. } | AgentHold::FallbackExhausted { .. }
+                )
+            })
             .cloned()
             .collect();
         if fault {

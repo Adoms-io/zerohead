@@ -14,6 +14,8 @@ pub mod mcp_bridge;
 mod openrouter;
 mod push;
 mod rpc;
+mod skills;
+mod templates;
 mod triggers;
 pub mod update;
 mod ws;
@@ -177,6 +179,7 @@ pub struct Server {
     sweeping: JoinHandle<()>,
     syncing_composio: JoinHandle<()>,
     refreshing_models: JoinHandle<()>,
+    mcp_bridges: Arc<tokio::sync::Mutex<HashMap<IpAddr, mcp_bridge::McpBridge>>>,
 }
 
 impl Server {
@@ -263,8 +266,70 @@ impl Server {
         let listener = TcpListener::bind(requested).await.map_err(bind_error)?;
         let address = listener.local_addr().map_err(bind_error)?;
 
+        let app_state_slot: Arc<std::sync::OnceLock<AppState>> =
+            Arc::new(std::sync::OnceLock::new());
+        let mcp_bridges: Arc<tokio::sync::Mutex<HashMap<IpAddr, mcp_bridge::McpBridge>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let bridge_state = app_state_slot.clone();
+        let bridge_map = mcp_bridges.clone();
+        let mcp_bridge_starter: zerohead_engine::McpBridgeStarter = Arc::new(move |mode| {
+            let bridge_state = bridge_state.clone();
+            let bridge_map = bridge_map.clone();
+            Box::pin(async move {
+                let state = bridge_state
+                    .get()
+                    .cloned()
+                    .ok_or_else(|| "server state not initialized yet".to_owned())?;
+                let (bind_ip, host_override): (IpAddr, Option<&str>) = match mode {
+                    zerohead_core::SandboxMode::Docker => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let gw = tokio::task::spawn_blocking(|| {
+                                zerohead_runner::env::inspect_docker_bridge_gateway("docker")
+                            })
+                            .await
+                            .map_err(|e| format!("docker bridge inspect join error: {e}"))?
+                            .map_err(|e| e.to_string())?;
+                            let ip: IpAddr = gw
+                                .parse()
+                                .map_err(|e| format!("invalid docker bridge IP `{gw}`: {e}"))?;
+                            if ip.is_unspecified() {
+                                return Err(
+                                    "refusing to bind MCP bridge to unspecified address".to_owned()
+                                );
+                            }
+                            (ip, Some("host.docker.internal"))
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            (
+                                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                Some("host.docker.internal"),
+                            )
+                        }
+                    }
+                    zerohead_core::SandboxMode::Ssh => (IpAddr::V4(Ipv4Addr::LOCALHOST), None),
+                    zerohead_core::SandboxMode::Local => {
+                        return Err("local mode does not use MCP bridge".to_owned());
+                    }
+                };
+                let mut guard = bridge_map.lock().await;
+                if let std::collections::hash_map::Entry::Vacant(entry) = guard.entry(bind_ip) {
+                    let bridge = mcp_bridge::McpBridge::start(bind_ip, state)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    entry.insert(bridge);
+                }
+                let bridge = guard.get(&bind_ip).expect("just inserted");
+                Ok(zerohead_engine::SandboxMcpEndpoint {
+                    url: bridge.mcp_url(host_override),
+                    local_port: bridge.addr().port(),
+                })
+            })
+        });
         let engine_config = EngineConfig {
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
+            mcp_bridge: Some(mcp_bridge_starter),
             openrouter_key: openrouter::key_source(store.clone(), connectors.clone()),
             ..config.engine
         };
@@ -330,6 +395,7 @@ impl Server {
             harnesses,
             updates: updates.clone(),
         };
+        let _ = app_state_slot.set(state.clone());
         let updating = tokio::spawn(update::supervise(updates, on_trial));
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
         let syncing_composio = tokio::spawn(composio::sync_accounts(state.clone()));
@@ -356,6 +422,7 @@ impl Server {
             sweeping,
             syncing_composio,
             refreshing_models,
+            mcp_bridges,
         })
     }
 
@@ -438,6 +505,16 @@ impl Server {
         let _ = self.sweeping.await;
         let _ = self.syncing_composio.await;
         let _ = self.refreshing_models.await;
+        let bridges: Vec<_> = self
+            .mcp_bridges
+            .lock()
+            .await
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        for bridge in bridges {
+            bridge.stop().await;
+        }
         self.state.engine.shutdown().await;
     }
 }
@@ -551,9 +628,13 @@ async fn sweep_archive(engine: Engine, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
         }
         let engine = engine.clone();
-        let swept =
-            tokio::task::spawn_blocking(move || engine.sweep_archived_at(zerohead_core::now_ms()))
-                .await;
+        let swept = tokio::task::spawn_blocking(move || {
+            let now = zerohead_core::now_ms();
+            let count = engine.sweep_archived_at(now);
+            engine.sweep_worktrees(now);
+            count
+        })
+        .await;
         match swept {
             Ok(Ok(0)) => {}
             Ok(Ok(count)) => tracing::info!(count, "deleted agents archived 30 days ago"),

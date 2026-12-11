@@ -62,11 +62,19 @@ impl AgentAdapter for ClaudeCode {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         let program = config.command.as_deref().unwrap_or("claude");
         // Reject the config and resolve the executable before creating the file, so a bad
         // config or a missing command leaves nothing behind.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         let mcp_file = match &spec.mcp {
             Some(mcp) => Some(mcp_file::write(&mcp_config(mcp)).map_err(|error| {
                 RunnerError::InvalidConfig(format!(
@@ -83,11 +91,13 @@ impl AgentAdapter for ClaudeCode {
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         let secrets = for_run(&spec, &config.secrets);
         let session = agent_session::add(&mut command, &spec)?;
+        let prompt = spec.prompt.clone();
         // The prompt is not an argument: print mode reads it from stdin when none is given.
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
-            spec.prompt,
-            spec.timeout,
+            prompt,
             Parser::default(),
             secrets,
             mcp_file.into_iter().chain(session).collect(),

@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { FolderGit2, Pencil, Plus } from "lucide-react";
 import {
   useCheckEnvironment,
+  useCompanySettings,
   useCreateProject,
   useInspectProjectGit,
   useProjects,
@@ -40,7 +41,11 @@ const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
 export function ProjectsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const worktreesSupported = hasWorktrees(connection.server);
+  const isRemoteSession = typeof __ZEROHEAD_HOSTED__ !== "undefined" && __ZEROHEAD_HOSTED__;
   const projectsQuery = useProjects(activeCompanyId);
+  const companySettingsQuery = useCompanySettings(activeCompanyId);
+  const defaultWorkspaceMode: WorkspaceMode =
+    companySettingsQuery.data?.default_workspace_mode ?? "worktree";
   const createProject = useCreateProject();
   const updateProject = useUpdateProject();
   const inspectGit = useInspectProjectGit();
@@ -72,7 +77,7 @@ export function ProjectsPage() {
     setEditing(null);
     setName("");
     setPath("");
-    setWorkspaceMode("worktree");
+    setWorkspaceMode(defaultWorkspaceMode);
     setBaseBranch("");
     setSandboxMode("local");
     setDockerImage("zerohead-agent:latest");
@@ -107,31 +112,44 @@ export function ProjectsPage() {
   }
 
   function buildEnvironmentConfig(): JsonValue | undefined {
+    const existingCfg = (editing?.environment_config ?? {}) as Record<string, JsonValue>;
     if (sandboxMode === "docker") {
-      return {
+      const out: Record<string, JsonValue> = {
         image: dockerImage.trim(),
         network: dockerNetwork,
       };
+      for (const key of ["memory_mb", "cpus", "pids_limit", "extra_mounts"] as const) {
+        if (existingCfg[key] !== undefined && existingCfg[key] !== null) {
+          out[key] = existingCfg[key]!;
+        }
+      }
+      return out;
     }
     if (sandboxMode === "ssh") {
-      return {
+      const out: Record<string, JsonValue> = {
         host: sshHost.trim(),
         ...(sshUser.trim() ? { user: sshUser.trim() } : {}),
         remote_path: sshRemotePath.trim(),
       };
+      for (const key of ["port", "identity_file"] as const) {
+        if (existingCfg[key] !== undefined && existingCfg[key] !== null) {
+          out[key] = existingCfg[key]!;
+        }
+      }
+      return out;
     }
     return undefined;
   }
 
   async function handleInspectFolder() {
     const trimmed = path.trim();
-    if (!trimmed || !worktreesSupported) return;
+    if (!trimmed || !worktreesSupported || isRemoteSession) return;
     setGitHint(null);
     try {
       const info = await inspectGit.mutateAsync({ path: trimmed });
       if (info.is_git_repo) {
         if (!editing) {
-          setWorkspaceMode("worktree");
+          setWorkspaceMode(defaultWorkspaceMode);
         }
         if (info.default_branch && !baseBranch.trim()) {
           setBaseBranch(info.default_branch);
@@ -336,7 +354,7 @@ export function ProjectsPage() {
                 onBlur={() => void handleInspectFolder()}
                 disabled={submitting}
               />
-              {worktreesSupported ? (
+              {worktreesSupported && !isRemoteSession ? (
                 <Button
                   type="button"
                   size="sm"
@@ -467,7 +485,7 @@ export function ProjectsPage() {
                 </div>
               ) : null}
 
-              {sandboxMode !== "local" ? (
+              {sandboxMode !== "local" && !isRemoteSession ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"

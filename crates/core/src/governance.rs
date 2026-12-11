@@ -161,6 +161,11 @@ pub enum AgentHold {
         label: String,
         resets_at: i64,
     },
+    /// Primary and every configured fallback target are unavailable until `earliest_retry_at`.
+    FallbackExhausted {
+        earliest_retry_at: i64,
+        reasons: Vec<String>,
+    },
     /// The company requires a container or SSH sandbox for low-trust agents (`plan/34`).
     SandboxRequired,
 }

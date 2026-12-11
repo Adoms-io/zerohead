@@ -29,6 +29,7 @@ import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
@@ -221,12 +222,16 @@ export function TaskDetailPage() {
       comments: commentsQuery.data ?? [],
       // Every run is told; only the newest `RUNS_READ` have a log (`logs` is as long as `readRuns`),
       // so an older one is its one line with nothing to open.
-      runs: runs.map((run, i) => ({
-        run,
-        agentName: names(run.agent_id),
-        adapter: agentsById.get(run.agent_id)?.adapter ?? null,
-        entries: logs[i]?.data,
-      })),
+      runs: runs.map((run, i) => {
+        const primary = agentsById.get(run.agent_id)?.adapter ?? null;
+        return {
+          run,
+          agentName: names(run.agent_id),
+          adapter: run.effective_adapter ?? primary,
+          primaryAdapter: primary,
+          entries: logs[i]?.data,
+        };
+      }),
       approvals: taskApprovals,
       nameOf: (actor) => (actor.startsWith("agent:") ? names(actor.slice("agent:".length)) : actor),
       context: {
@@ -636,7 +641,9 @@ export function TaskDetailPage() {
           </div>
 
           <div className="task-centre">
-            {activeCompanyId ? <TaskWorktreePanel companyId={activeCompanyId} task={task} /> : null}
+            {activeCompanyId ? (
+              <TaskWorktreePanel key={task.id} companyId={activeCompanyId} task={task} />
+            ) : null}
             {!onNewest && shown ? (
               <p className="round-back">
                 <span>
@@ -807,6 +814,16 @@ export function TaskDetailPage() {
                   </li>
                 ))}
               </ul>
+            ) : null}
+
+            {shownLastRun && shownLastRun.status !== "queued" && shownLastRun.status !== "running" ? (
+              <RunFeedbackBar
+                runId={shownLastRun.id}
+                agentId={shownLastRun.agent_id}
+                agentName={nameOf(shownLastRun.agent_id)}
+                taskTitle={task.title}
+                resultExcerpt={shownLastRun.result_text}
+              />
             ) : null}
 
             <details className="task-details">
