@@ -29,6 +29,7 @@ import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
@@ -809,6 +810,16 @@ export function TaskDetailPage() {
                   </li>
                 ))}
               </ul>
+            ) : null}
+
+            {shownLastRun && shownLastRun.status !== "queued" && shownLastRun.status !== "running" ? (
+              <RunFeedbackBar
+                runId={shownLastRun.id}
+                agentId={shownLastRun.agent_id}
+                agentName={nameOf(shownLastRun.agent_id)}
+                taskTitle={task.title}
+                resultExcerpt={shownLastRun.result_text}
+              />
             ) : null}
 
             <details className="task-details">

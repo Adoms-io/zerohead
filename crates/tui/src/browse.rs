@@ -232,6 +232,8 @@ pub enum Call {
     DeleteMemoryPage(MemoryDeleteParams),
     SearchMemory(MemorySearchParams),
     LoadMemoryChanges(MemoryChangesParams),
+    LoadSkills(zerohead_core::SkillsListParams),
+    ReadSkill(zerohead_core::SkillsGetParams),
     LoadMemoryDiff(MemoryChangeDiffParams),
     UndoMemoryChange(MemoryUndoParams),
     ApproveMemoryProposal(MemoryApproveParams),

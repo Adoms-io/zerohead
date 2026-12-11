@@ -180,7 +180,7 @@ describe("Settings → Updates", () => {
     expect(screen.getByText(/Do this on the computer itself/)).toBeInTheDocument();
   });
 
-  it("shows pre-update and post-update What's new disclosures and confirmation preview at level 35", async () => {
+  it("shows pre-update and post-update What's new disclosures and confirmation preview at level 36", async () => {
     const user = userEvent.setup();
     const withNotes = {
       ...AVAILABLE,
@@ -213,7 +213,7 @@ describe("Settings → Updates", () => {
         "update.status": () => withNotes,
         "update.apply": () => ({ ...withNotes, phase: { state: "checking" } }),
       },
-      35,
+      36,
     );
 
     // Pre-update disclosure

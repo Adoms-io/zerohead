@@ -178,9 +178,9 @@ ALTER TABLE update_state ADD COLUMN seen_notes_version TEXT;
   - `installed_notes: Option<Vec<ReleaseNoteEntry>>`
   - `whats_new_unseen: Option<bool>` (true when `installed_notes` is non-empty and `seen_notes_version.as_deref() != Some(&running)`)
 - New RPC method: `update.dismiss_notes` (`{ version: String }`) → returns `UpdateStatus` and broadcasts `update.changed`.
-- Client gating: `UPDATE_NOTES_API_LEVEL = 35` in `web/src/api/serverInfo.ts` and `crates/tui/src/updates.rs`. Older servers (< 35) omit the fields and clients hide `"What's new"`.
+- Client gating: `UPDATE_NOTES_API_LEVEL = 36` in `web/src/api/serverInfo.ts` and `crates/tui/src/updates.rs`. Older servers (< 36) omit the fields and clients hide `"What's new"`.
 
-> **Built:** Implemented end-to-end on branch `feature/37-update-changelog` at `API_LEVEL = 35` with instance migration `crates/store/migrations/instance/0017_update_changelog.sql` (following Plan 31 at level 33 and Plan 32 at level 34 / `0016_adapter_cooldowns.sql`). In the TUI Settings -> Updates and Home screens, the **What's new** shortcut is `[w]` (instead of `[n]`) because `[n]` is already bound to `UpdateMode::Notify` in Settings -> Updates and `New task` on Home; `[x]` dismisses the post-update banner.
+> **Built:** Implemented end-to-end on branch `feature/37-update-changelog` at `API_LEVEL = 36` with instance migration `crates/store/migrations/instance/0017_update_changelog.sql` (following Plan 31 at level 33 and Plan 32 at level 34 / `0016_adapter_cooldowns.sql`). In the TUI Settings -> Updates and Home screens, the **What's new** shortcut is `[w]` (instead of `[n]`) because `[n]` is already bound to `UpdateMode::Notify` in Settings -> Updates and `New task` on Home; `[x]` dismisses the post-update banner.
 
 ---
 

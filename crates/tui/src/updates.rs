@@ -18,7 +18,7 @@ pub const UPDATE_API_LEVEL: u32 = 8;
 
 /// From this level a computer sends release notes in `UpdateStatus` and has `update.dismiss_notes`
 /// (`UPDATE_NOTES_API_LEVEL` in the app).
-pub const UPDATE_NOTES_API_LEVEL: u32 = 35;
+pub const UPDATE_NOTES_API_LEVEL: u32 = 36;
 
 /// What the terminal says when the computer stops answering while it swaps its program in (the
 /// socket closing; the state line says the same with the version once the phase is known).
@@ -364,7 +364,7 @@ mod changelog_tests {
     #[test]
     fn home_banner_visibility_gates_on_level_unseen_notes_and_remote_dismiss() {
         let mut s = crate::updates::sample::status();
-        assert!(!should_show_home_whats_new(&s, 35, None));
+        assert!(!should_show_home_whats_new(&s, 36, None));
 
         s.whats_new_unseen = Some(true);
         s.installed_notes = Some(vec![ReleaseNoteEntry {
@@ -373,17 +373,17 @@ mod changelog_tests {
             notes: "- Added fallback".into(),
         }]);
         assert!(!should_show_home_whats_new(&s, 34, None));
-        assert!(should_show_home_whats_new(&s, 35, None));
-        assert!(!should_show_home_whats_new(&s, 35, Some(&s.running)));
+        assert!(should_show_home_whats_new(&s, 36, None));
+        assert!(!should_show_home_whats_new(&s, 36, Some(&s.running)));
 
         s.phase = UpdatePhase::Trial {
             version: "0.14.0".into(),
         };
-        assert!(!should_show_home_whats_new(&s, 35, None));
+        assert!(!should_show_home_whats_new(&s, 36, None));
         s.phase = UpdatePhase::Done {
             version: "0.14.0".into(),
         };
-        assert!(should_show_home_whats_new(&s, 35, None));
+        assert!(should_show_home_whats_new(&s, 36, None));
     }
 
     #[test]

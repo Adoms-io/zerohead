@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 135] = [
+pub const METHODS: [&str; 146] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -266,6 +266,17 @@ pub const METHODS: [&str; 135] = [
     "assistants.promote_to_task",
     "fallback.cooldowns",
     "fallback.clear_cooldown",
+    "skills.list",
+    "skills.get",
+    "skills.save",
+    "skills.feedback",
+    "skills.run_context",
+    "skills.scan",
+    "skills.import",
+    "skills.sources.list",
+    "skills.sources.add",
+    "skills.sources.remove",
+    "skills.sources.sync",
     "update.dismiss_notes",
 ];
 
@@ -600,9 +611,11 @@ pub struct CompanySettingsUpdateParams {
     pub outside_calls_need_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_delete_without_approval: Option<bool>,
-    /// Company-wide default ordered fallback chain (`plan/32`, API level 33).
+    /// Company-wide default ordered fallback chain (`plan/32`, API level 34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_skills_need_approval: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1584,6 +1597,34 @@ pub struct Methods {
         crate::fallback::FallbackClearCooldownParams,
         crate::fallback::FallbackCooldownsResult,
     >,
+    #[ts(rename = "skills.list")]
+    pub skills_list: MethodDef<crate::skills::SkillsListParams, crate::skills::SkillsListResult>,
+    #[ts(rename = "skills.get")]
+    pub skills_get: MethodDef<crate::skills::SkillsGetParams, crate::skills::SkillsGetResult>,
+    #[ts(rename = "skills.save")]
+    pub skills_save: MethodDef<crate::skills::SkillsSaveParams, crate::skills::SkillsSaveResult>,
+    #[ts(rename = "skills.feedback")]
+    pub skills_feedback:
+        MethodDef<crate::skills::SkillsFeedbackParams, crate::skills::SkillsFeedbackResult>,
+    #[ts(rename = "skills.run_context")]
+    pub skills_run_context:
+        MethodDef<crate::skills::SkillsRunContextParams, crate::skills::SkillsRunContextResult>,
+    #[ts(rename = "skills.scan")]
+    pub skills_scan: MethodDef<crate::skills::SkillsScanParams, crate::skills::SkillsScanResult>,
+    #[ts(rename = "skills.import")]
+    pub skills_import:
+        MethodDef<crate::skills::SkillsImportParams, crate::skills::SkillsImportResult>,
+    #[ts(rename = "skills.sources.list")]
+    pub skills_sources_list:
+        MethodDef<crate::skills::SkillSourcesListParams, crate::skills::SkillSourcesListResult>,
+    #[ts(rename = "skills.sources.add")]
+    pub skills_sources_add:
+        MethodDef<crate::skills::SkillSourcesAddParams, crate::skills::SkillSourcesAddResult>,
+    #[ts(rename = "skills.sources.remove")]
+    pub skills_sources_remove: MethodDef<crate::skills::SkillSourcesRemoveParams, Empty>,
+    #[ts(rename = "skills.sources.sync")]
+    pub skills_sources_sync:
+        MethodDef<crate::skills::SkillSourcesSyncParams, crate::skills::SkillSourcesSyncResult>,
 }
 
 #[cfg(test)]

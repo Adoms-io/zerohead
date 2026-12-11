@@ -128,6 +128,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
     } else {
         match app.memory.tab {
             MemoryTab::Pages => render_pages_list(frame, area, app, now_ms, palette),
+            MemoryTab::Skills => render_skills_list(frame, area, app, palette),
             MemoryTab::Search => render_search(frame, area, app, palette),
             MemoryTab::Changes => render_changes_list(frame, area, app, now_ms, palette),
             MemoryTab::Proposals => render_proposals_list(frame, area, app, now_ms, palette),
@@ -166,7 +167,14 @@ pub fn keybar(app: &AppState) -> String {
         return "Enter Search  Ctrl-U Clear  Esc Done typing".into();
     }
     match mem.tab {
-        MemoryTab::Pages => "n New  Enter Open  / Search  h Changes  v Proposals".into(),
+        MemoryTab::Pages => {
+            if app.api_level >= crate::memory::SKILLS_API_LEVEL {
+                "n New  Enter Open  s Skills  / Search  h Changes  v Proposals".into()
+            } else {
+                "n New  Enter Open  / Search  h Changes  v Proposals".into()
+            }
+        }
+        MemoryTab::Skills => "j/k Move  Enter Open  r Refresh  p Pages  v Proposals".into(),
         MemoryTab::Search => "/ Type  Enter Open  x Clear  p Pages  h Changes".into(),
         MemoryTab::Changes if mem.changes_path_filter.is_some() => {
             "Enter Diff  u Undo  x All changes  L Older  p Pages".into()
@@ -174,6 +182,83 @@ pub fn keybar(app: &AppState) -> String {
         MemoryTab::Changes => "Enter Diff  u Undo  L Older  p Pages  v Proposals".into(),
         MemoryTab::Proposals => "a Approve  d Reject  Enter Open  p Pages  h Changes".into(),
     }
+}
+
+fn render_skills_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let mem = &app.memory;
+    let subtitle = if mem.skills_loading && !mem.skills_loaded {
+        "Loading skills…".to_owned()
+    } else if mem.skills.is_empty() {
+        "No skills yet.".to_owned()
+    } else {
+        format!(
+            "{} skill{}",
+            mem.skills.len(),
+            if mem.skills.len() == 1 { "" } else { "s" }
+        )
+    };
+    let width = area.width as usize;
+    let mut lines = header("Skills", subtitle, app, width, palette);
+    if let Some(err) = &mem.skills_error {
+        lines.push(text_line(clean(err), palette));
+        lines.push(Line::raw(""));
+    }
+    if mem.skills.is_empty() && !mem.skills_loading {
+        lines.push(muted_line(
+            "Add skills under skills/ or teams/<team id>/skills/, or import from a local folder.",
+            palette,
+        ));
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+    let selected = mem.skill_index.min(mem.skills.len().saturating_sub(1));
+    let mut focus_line = lines.len();
+    for (idx, skill) in mem.skills.iter().enumerate() {
+        if idx == selected {
+            focus_line = lines.len();
+        }
+        let scope = match skill.scope {
+            zerohead_core::SkillScope::Company => "Company",
+            zerohead_core::SkillScope::Team => "Team",
+            zerohead_core::SkillScope::Agent => "Own",
+            zerohead_core::SkillScope::External => "Linked",
+        };
+        let stats = if skill.stats.runs_used == 0
+            && skill.stats.thumbs_up == 0
+            && skill.stats.thumbs_down == 0
+        {
+            "no runs".to_owned()
+        } else {
+            format!(
+                "{} runs · {} 👍 {} 👎",
+                skill.stats.runs_used, skill.stats.thumbs_up, skill.stats.thumbs_down
+            )
+        };
+        let marker = if idx == selected { "▸ " } else { "  " };
+        let title_style = if idx == selected {
+            text_style(palette)
+                .bg(palette.current_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            text_style(palette)
+        };
+        lines.push(fit_spans(
+            vec![
+                Span::styled(format!("{marker}{} ", clean(&skill.name)), title_style),
+                Span::styled(format!("[{scope}] "), muted_style(palette)),
+                Span::styled(stats, muted_style(palette)),
+            ],
+            width,
+        ));
+        if !skill.when_to_use.is_empty() {
+            lines.push(Line::from(Span::styled(
+                fit(&format!("    {}", clean(&skill.when_to_use)), width),
+                secondary_style(palette),
+            )));
+        }
+    }
+    let offset = into_view(focus_line, area.height, lines.len());
+    paint(frame, area, lines, offset, palette);
 }
 
 fn render_unloaded(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
@@ -203,12 +288,15 @@ fn tabs_line(app: &AppState, palette: &Palette) -> Line<'static> {
         };
         Span::styled(format!(" {key} {label} "), style)
     };
-    let mut spans = vec![
-        tab("p", "Pages", app.memory.tab == MemoryTab::Pages),
+    let mut spans = vec![tab("p", "Pages", app.memory.tab == MemoryTab::Pages)];
+    if app.api_level >= crate::memory::SKILLS_API_LEVEL {
+        spans.push(tab("s", "Skills", app.memory.tab == MemoryTab::Skills));
+    }
+    spans.extend([
         tab("/", "Search", app.memory.tab == MemoryTab::Search),
         tab("h", "Changes", app.memory.tab == MemoryTab::Changes),
         tab("v", "Proposals", app.memory.tab == MemoryTab::Proposals),
-    ];
+    ]);
     // Amber, because a proposal waits for the owner.
     if pending > 0 {
         spans.push(Span::styled(

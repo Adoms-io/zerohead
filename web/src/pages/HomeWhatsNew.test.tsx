@@ -32,7 +32,7 @@ describe("Home post-update What's new banner (plan/37)", () => {
     const { calls } = await renderInShell({
       entry: "/",
       routes: ROUTES,
-      serverApiLevel: 35,
+      serverApiLevel: 36,
       handlers: {
         "agents.list": () => ({ agents: [ADA] }),
         "update.status": () => status,
@@ -65,7 +65,7 @@ describe("Home post-update What's new banner (plan/37)", () => {
     const view = mountHosted(<HomePage />, {
       respond: (method) => {
         if (method === "connect.status") {
-          return { status: {}, server: { version: "0.15.0", api_level: 35, min_app_level: 1 } };
+          return { status: {}, server: { version: "0.15.0", api_level: 36, min_app_level: 1 } };
         }
         if (method === "companies.list") return { companies: [COMPANY] };
         if (method === "agents.list") return { agents: [ADA] };

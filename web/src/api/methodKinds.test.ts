@@ -4,7 +4,7 @@ import { MUTATING_METHODS, READING_METHODS } from "./methodKinds";
 
 // The generated list of every method the server has, read as text: it is a type, so it cannot be
 // listed at run time.
-const ALL = [...generated.matchAll(/"([a-z_]+\.[a-z_]+)": MethodDef/g)].map((m) => m[1]!);
+const ALL = [...generated.matchAll(/"([a-z_]+(?:\.[a-z_]+)+)": MethodDef/g)].map((m) => m[1]!);
 
 describe("what each method of the protocol does", () => {
   it("finds the generated list", () => {

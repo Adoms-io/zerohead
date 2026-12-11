@@ -17,6 +17,7 @@ import {
 import { useApi } from "../api/provider";
 import { hasIndependentAgents } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
+import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { RawLog } from "../components/run/RawLog";
 import { Parts, Story } from "../components/run/Story";
@@ -299,6 +300,16 @@ export function RunDetailPage() {
                 <p className="lead-now">{lead.text}</p>
               )}
             </section>
+          ) : null}
+
+          {run.status !== "queued" && run.status !== "running" ? (
+            <RunFeedbackBar
+              runId={run.id}
+              agentId={run.agent_id}
+              agentName={agentName}
+              taskTitle={taskQuery.data?.title}
+              resultExcerpt={run.result_text}
+            />
           ) : null}
 
           <nav className="filters" aria-label="Show the run">

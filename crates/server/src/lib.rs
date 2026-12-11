@@ -13,6 +13,7 @@ mod mcp;
 mod openrouter;
 mod push;
 mod rpc;
+mod skills;
 mod triggers;
 pub mod update;
 mod ws;

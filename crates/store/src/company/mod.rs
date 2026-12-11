@@ -11,6 +11,7 @@ mod faults;
 mod inbox;
 mod routines;
 mod runs;
+mod skills;
 mod tasks;
 mod teams;
 mod triggers;
@@ -38,6 +39,9 @@ pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RunFilter, RunFinish, RunTargetInfo};
+pub use skills::{
+    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewRunFeedback, NewSkillSource,
+};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use teams::TeamsChanged;
 pub use triggers::{
@@ -73,6 +77,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
     include_str!("../../migrations/company/0026_personal_assistants.sql"),
     include_str!("../../migrations/company/0027_fallback_models.sql"),
+    include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
 ];
 
 pub struct CompanyDb {
@@ -330,6 +335,7 @@ impl CompanyDb {
     }
 
     /// Changes the settings that are given, writes one activity row, and returns them all.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_company_settings(
         &self,
         agents_edit_own_instructions: Option<bool>,
@@ -338,6 +344,7 @@ impl CompanyDb {
         outside_calls_need_approval: Option<bool>,
         agents_delete_without_approval: Option<bool>,
         default_fallback_chain: Option<&[zerohead_core::FallbackTarget]>,
+        company_skills_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let fallback_json = default_fallback_chain
@@ -354,6 +361,7 @@ impl CompanyDb {
                  outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
                  agents_delete_without_approval = COALESCE(?6, agents_delete_without_approval),
                  default_fallback_chain = COALESCE(?7, default_fallback_chain),
+                 company_skills_need_approval = COALESCE(?8, company_skills_need_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -364,6 +372,7 @@ impl CompanyDb {
                 outside_calls_need_approval,
                 agents_delete_without_approval,
                 fallback_json,
+                company_skills_need_approval,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -380,6 +389,7 @@ impl CompanyDb {
                 "outside_calls_need_approval": settings.outside_calls_need_approval,
                 "agents_delete_without_approval": settings.agents_delete_without_approval,
                 "default_fallback_chain": settings.default_fallback_chain,
+                "company_skills_need_approval": settings.company_skills_need_approval,
             }),
             now,
         )?;
@@ -794,17 +804,19 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors, outside_approval, delete, fallback_json): (
+    let (edit, hire, all_connectors, outside_approval, delete, fallback_json, skills_approval): (
         i64,
         i64,
         i64,
         i64,
         i64,
         String,
+        i64,
     ) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
                 agents_use_all_connectors, outside_calls_need_approval,
-                agents_delete_without_approval, default_fallback_chain
+                agents_delete_without_approval, default_fallback_chain,
+                company_skills_need_approval
          FROM company_settings WHERE id = 1",
         [],
         |row| {
@@ -815,6 +827,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         },
     )?;
@@ -827,6 +840,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         outside_calls_need_approval: outside_approval != 0,
         agents_delete_without_approval: delete != 0,
         default_fallback_chain,
+        company_skills_need_approval: skills_approval != 0,
     })
 }
 

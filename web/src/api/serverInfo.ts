@@ -62,7 +62,7 @@ export function hasUpdates(server: ServerInfo | null): boolean {
  * (`available_notes`, `installed_notes`, `whats_new_unseen`) and accepts `update.dismiss_notes`
  * (`plan/37`).
  */
-export const UPDATE_NOTES_API_LEVEL = 35;
+export const UPDATE_NOTES_API_LEVEL = 36;
 
 /** Whether the computer provides signed release notes on `update.status`. */
 export function hasUpdateNotes(server: ServerInfo | null): boolean {
@@ -387,4 +387,15 @@ export const FALLBACK_MODELS_API_LEVEL = 34;
 
 export function hasFallbackModels(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= FALLBACK_MODELS_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports Company Skills, run feedback, and external skill folders
+ * (`skills.*`, `skills.sources.*`, `company_skills_need_approval`, `skill.feedback_updated`,
+ * `skill.sources_updated`; `plan/33`).
+ */
+export const SKILLS_API_LEVEL = 35;
+
+export function hasSkills(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
 }
