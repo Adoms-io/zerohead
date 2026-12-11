@@ -279,7 +279,12 @@ export function FallbackChainEditor({
                 >
                   {(connectedHarnesses.length > 0
                     ? connectedHarnesses.map((h) => h.harness)
-                    : HARNESS_ADAPTERS
+                    : HARNESS_ADAPTERS.filter(
+                        (a) =>
+                          a !== "antigravity" ||
+                          harnesses.length === 0 ||
+                          harnesses.some((h) => h.harness === "antigravity"),
+                      )
                   ).map((adapter) => (
                     <option key={adapter} value={adapter}>
                       {ADAPTER_LABELS[adapter] ?? adapter}

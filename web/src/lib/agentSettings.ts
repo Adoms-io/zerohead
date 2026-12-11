@@ -132,6 +132,7 @@ export const AVAILABLE_KINDS: readonly AdapterKind[] = [
   "opencode",
   "cursor",
   "pi",
+  "antigravity",
   "http",
   "process",
 ];
@@ -191,6 +192,15 @@ export const MODELS = {
   // Pi: the model patterns and ids of its captured help (crates/runner/tests/fixtures/pi/help/help.txt,
   // Pi 1.7.0), captured 2026-11. A pattern such as `sonnet` is matched by Pi against its providers.
   pi: ["sonnet", "haiku", "gpt-4o", "gpt-4o-mini", "openai/gpt-4o"],
+  // Antigravity: curated Gemini 4 and third-party model families from `agy models`.
+  antigravity: [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-pro-orchestrator-neon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+  ],
 } as const;
 
 /**
@@ -454,6 +464,52 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
       "Pi signs in only through API keys in its environment, for example OPENAI_API_KEY. It never uses the Pi sign-in on this computer, so add the key for your provider to the environment list above.",
     ],
   },
+  antigravity: {
+    summary: "Runs Antigravity CLI (`agy -p --output-format stream-json`) once per run.",
+    fields: [
+      command("agy"),
+      model(
+        MODELS.antigravity,
+        "The model Antigravity uses. Default leaves the choice to Antigravity.",
+        "gemini-4-neon",
+      ),
+      effortField("Optional. How much Antigravity reasons before answering."),
+      {
+        key: "mode",
+        label: "Mode",
+        hint: "Execution mode passed to `agy --mode` (`auto`, `accept-edits`, or `plan`).",
+        input: "select",
+        options: ["auto", "accept-edits", "plan"],
+        defaultLabel: "Default (auto)",
+      },
+      {
+        key: "skip_permissions",
+        label: "Skip permission prompts",
+        hint: "On by default: passes `--dangerously-skip-permissions` so unattended runs do not hang waiting for approval.",
+        input: "checkbox",
+        defaultValue: true,
+      },
+      {
+        key: "sandbox",
+        label: "Sandbox",
+        hint: "Passes `--sandbox` to run with Antigravity's terminal restrictions enabled.",
+        input: "checkbox",
+        defaultValue: false,
+      },
+      {
+        key: "disable_slash_commands",
+        label: "Disable slash commands",
+        hint: "Passes `--disable-slash-commands` to disable slash command and skill expansion in print mode.",
+        input: "checkbox",
+        defaultValue: false,
+      },
+    ],
+    list: ENV_LIST,
+    notes: [
+      "Antigravity signs in on this computer: run `agy login` once as the same user that runs zerohead. zerohead never reads or changes your Antigravity sign-in.",
+      "zerohead passes its per-run MCP endpoint via a private temporary `--settings` file that is removed as soon as the run ends.",
+    ],
+  },
   http: {
     summary: "Sends each run to an agent that listens at a web address.",
     fields: [
@@ -570,7 +626,11 @@ export function settingProblem(
   else next[field.key] = text;
   if (text !== "") {
     if (new TextEncoder().encode(text).length > MAX_TEXT) return `${field.label} is too long.`;
-    if (kind === "cursor" && field.key === "model" && (text.startsWith("-") || /\p{Cc}/u.test(text))) {
+    if (
+      (kind === "cursor" || kind === "antigravity") &&
+      field.key === "model" &&
+      (text.startsWith("-") || /\p{Cc}/u.test(text))
+    ) {
       return "A model name cannot start with - and is on one line.";
     }
   }

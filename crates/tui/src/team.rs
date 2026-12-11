@@ -39,16 +39,19 @@ pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 /// Every agent can use every enabled connector by default (`plan/25`):
 /// `agents_use_all_connectors` and `use_all_connectors`, read from this level.
 pub const ALL_CONNECTORS_API_LEVEL: u32 = 26;
+/// Antigravity (`agy`) agent harness (`plan/38`).
+pub const ANTIGRAVITY_API_LEVEL: u32 = 36;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
 /// All adapters available for new agents, in the same order as `web/src/lib/agentSettings.ts`.
-pub const AVAILABLE_KINDS: [AdapterKind; 7] = [
+pub const AVAILABLE_KINDS: [AdapterKind; 8] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Opencode,
     AdapterKind::Cursor,
     AdapterKind::Pi,
+    AdapterKind::Antigravity,
     AdapterKind::Http,
     AdapterKind::Process,
 ];
@@ -65,6 +68,7 @@ pub fn adapter_label(kind: AdapterKind) -> &'static str {
         AdapterKind::Opencode => "OpenCode",
         AdapterKind::Cursor => "Cursor",
         AdapterKind::Pi => "Pi",
+        AdapterKind::Antigravity => "Antigravity",
         AdapterKind::Http => "HTTP",
         AdapterKind::Process => "Process",
     }
@@ -378,6 +382,66 @@ const PI_FIELDS: &[SettingFieldSpec] = &[
     },
 ];
 
+const ANTIGRAVITY_MODES: &[&str] = &["auto", "accept-edits", "plan"];
+const ANTIGRAVITY_EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
+
+const ANTIGRAVITY_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "agy",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "gemini-4-neon",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: ANTIGRAVITY_EFFORTS,
+            default_label: "Default",
+        },
+    },
+    SettingFieldSpec {
+        key: "mode",
+        label: "Mode",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: ANTIGRAVITY_MODES,
+            default_label: "Default (auto)",
+        },
+    },
+    SettingFieldSpec {
+        key: "skip_permissions",
+        label: "Skip permission prompts",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: true,
+        },
+    },
+    SettingFieldSpec {
+        key: "sandbox",
+        label: "Sandbox",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: false,
+        },
+    },
+    SettingFieldSpec {
+        key: "disable_slash_commands",
+        label: "Disable slash commands",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: false,
+        },
+    },
+];
+
 const HTTP_FIELDS: &[SettingFieldSpec] = &[SettingFieldSpec {
     key: "url",
     label: "Address",
@@ -417,6 +481,11 @@ pub fn spec_for(kind: AdapterKind) -> KindSpec {
         AdapterKind::Pi => KindSpec {
             summary: "Runs the Pi command-line tool once per run.",
             fields: PI_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Antigravity => KindSpec {
+            summary: "Runs Antigravity CLI (agy) once per run.",
+            fields: ANTIGRAVITY_FIELDS,
             list: ENV_LIST,
         },
         AdapterKind::Http => KindSpec {

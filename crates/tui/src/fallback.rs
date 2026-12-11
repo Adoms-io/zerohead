@@ -20,6 +20,7 @@ pub fn adapter_name(adapter: AdapterKind) -> &'static str {
         AdapterKind::Opencode => "OpenCode",
         AdapterKind::Cursor => "Cursor",
         AdapterKind::Pi => "Pi",
+        AdapterKind::Antigravity => "Antigravity",
         AdapterKind::Http => "HTTP",
         AdapterKind::Process => "Process",
     }

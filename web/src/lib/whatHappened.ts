@@ -203,6 +203,18 @@ const BUILTIN_TOOLS: Record<string, Kind> = {
   patch: "change_file",
   apply_patch: "change_file",
   list: "search_code",
+  // Antigravity (`agy`) built-in tools.
+  view_file: "read_file",
+  read_file: "read_file",
+  replace_file_content: "change_file",
+  multi_replace_file_content: "change_file",
+  write_to_file: "change_file",
+  write_file: "change_file",
+  edit_file: "change_file",
+  run_command: "command",
+  grep_search: "search_code",
+  find_by_name: "search_code",
+  list_dir: "search_code",
 };
 
 const CONNECTOR_PREFIX = "x_";

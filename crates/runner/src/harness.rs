@@ -16,12 +16,13 @@ use crate::cursor_config;
 use crate::platform;
 
 /// The harnesses, in the order the app lists them.
-pub const HARNESSES: [AdapterKind; 5] = [
+pub const HARNESSES: [AdapterKind; 6] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Cursor,
     AdapterKind::Opencode,
     AdapterKind::Pi,
+    AdapterKind::Antigravity,
 ];
 
 /// How long `--version` and a sign-in status command may take.
@@ -107,12 +108,22 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         install_env: &[],
         homes: &[".local/bin", ".pi/bin"],
     };
+    const ANTIGRAVITY: Spec = Spec {
+        label: "Antigravity",
+        program: "agy",
+        vendor_url: "https://antigravity.google/docs/cli/reference.md",
+        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        sign_in: &["login", "--status"],
+        install_env: &[],
+        homes: &[".local/bin", ".antigravity/bin", ".gemini/bin"],
+    };
     match kind {
         AdapterKind::ClaudeCode => Some(&CLAUDE),
         AdapterKind::Codex => Some(&CODEX),
         AdapterKind::Cursor => Some(&CURSOR),
         AdapterKind::Opencode => Some(&OPENCODE),
         AdapterKind::Pi => Some(&PI),
+        AdapterKind::Antigravity => Some(&ANTIGRAVITY),
         AdapterKind::Http | AdapterKind::Process => None,
     }
 }
@@ -631,5 +642,17 @@ mod tests {
         assert_eq!(lines.len(), OUTPUT_LINES);
         assert_eq!(lines.last().unwrap(), &(OUTPUT_LINES + 29).to_string());
         assert_eq!(lines[0], "30");
+    }
+
+    #[test]
+    fn antigravity_spec_and_sign_in_fixtures() {
+        let s = spec(AdapterKind::Antigravity).expect("antigravity spec");
+        assert_eq!(s.program, "agy");
+        assert_eq!(s.sign_in, &["login", "--status"]);
+        assert!(is_harness(AdapterKind::Antigravity));
+        let signed_in = include_str!("../tests/fixtures/antigravity/models/login-signed-in.txt");
+        let signed_out = include_str!("../tests/fixtures/antigravity/models/login-signed-out.txt");
+        assert_eq!(read_sign_in(signed_in, ""), SignIn::SignedIn);
+        assert_eq!(read_sign_in("", signed_out), SignIn::NotSignedIn);
     }
 }

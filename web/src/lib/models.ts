@@ -66,6 +66,7 @@ const CLAUDE_EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 const OPENCODE_EFFORTS: EffortLevel[] = ["low", "medium", "high"];
 const PI_EFFORTS: EffortLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const ANTIGRAVITY_EFFORTS: EffortLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
 const OPENROUTER_EFFORTS: EffortLevel[] = ["low", "medium", "high"];
 
 /**
@@ -107,6 +108,16 @@ export function fallbackHarnessCatalog(harness: AdapterKind): HarnessModels {
       models = [
         fallbackModel("anthropic/claude-sonnet-4-5", "Anthropic: Claude Sonnet 4.5", PI_EFFORTS, null, true),
         fallbackModel("openai/gpt-5", "OpenAI: GPT-5", PI_EFFORTS, null, false),
+      ];
+      break;
+    case "antigravity":
+      models = [
+        fallbackModel("gemini-4-neon", "Gemini 4 Neon", ANTIGRAVITY_EFFORTS, "medium", true),
+        fallbackModel("gemini-4-carbon", "Gemini 4 Carbon", ["off", "low", "medium", "high"], "medium", false),
+        fallbackModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["off", "low", "medium", "high", "xhigh"], "medium", false),
+        fallbackModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", [], null, false),
+        fallbackModel("claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"], "medium", false),
+        fallbackModel("claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"], "medium", false),
       ];
       break;
     case "http":
@@ -164,6 +175,13 @@ const LEGACY_LABELS: Readonly<Record<string, string>> = {
   auto: "Auto",
   "gpt-5": "GPT-5",
   "sonnet-4-thinking": "Claude Sonnet 4 Thinking",
+  // Antigravity
+  "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-carbon": "Gemini 4 Carbon",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+  "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+  "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+  "gemini-pro-orchestrator-argon": "Orchestrator (Argon)",
   // OpenCode / Pi / OpenRouter common IDs
   "anthropic/claude-sonnet-4-5": "Anthropic: Claude Sonnet 4.5",
   "anthropic/claude-sonnet-5-5": "Anthropic: Claude Sonnet 5.5",

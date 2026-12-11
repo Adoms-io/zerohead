@@ -1,0 +1,38 @@
+[
+  {
+    "type": "session",
+    "id": "agy-conv-2"
+  },
+  {
+    "type": "tool_call",
+    "name": "view_file",
+    "summary": "src/lib.rs"
+  },
+  {
+    "type": "tool_result",
+    "name": "view_file",
+    "ok": true,
+    "summary": "pub fn hello() {}"
+  },
+  {
+    "type": "tool_call",
+    "name": "run_command",
+    "summary": "cargo test"
+  },
+  {
+    "type": "tool_result",
+    "name": "run_command",
+    "ok": true,
+    "summary": "test result: ok. 3 passed"
+  },
+  {
+    "type": "text",
+    "text": "All tests pass."
+  },
+  {
+    "type": "usage",
+    "input_tokens": 540,
+    "output_tokens": 88,
+    "cost_e7": null
+  }
+]

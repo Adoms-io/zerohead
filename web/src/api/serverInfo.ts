@@ -387,3 +387,13 @@ export const SKILLS_API_LEVEL = 35;
 export function hasSkills(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports the Antigravity (`agy`) agent harness
+ * (`AdapterKind::Antigravity`; `plan/38`). Below it the app does not offer Antigravity.
+ */
+export const ANTIGRAVITY_API_LEVEL = 36;
+
+export function hasAntigravity(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ANTIGRAVITY_API_LEVEL;
+}

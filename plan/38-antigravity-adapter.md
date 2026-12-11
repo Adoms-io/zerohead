@@ -1,6 +1,6 @@
 # 38. Antigravity (`agy`) agent harness
 
-Status: proposed (nothing built). Builds on `plan/05` §5 (agent adapters, harnesses, `/mcp`, secrets), `plan/30` (zero-token model & effort discovery), and `plan/32` (automatic fallback models and cooldowns).
+Status: built (2026-12-11, `API_LEVEL = 36`, zero SQLite migrations). Builds on `plan/05` §5 (agent adapters, harnesses, `/mcp`, secrets), `plan/30` (zero-token model & effort discovery), and `plan/32` (automatic fallback models and cooldowns).
 
 ## 1. Why
 

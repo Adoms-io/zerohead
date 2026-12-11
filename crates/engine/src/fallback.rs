@@ -23,7 +23,7 @@ pub const MAX_RETRY_AFTER_MS: i64 = 60 * 60 * 1000;
 /// Minimum cooldown honoured from a parsed `Retry-After` hint (10 seconds).
 const MIN_RETRY_AFTER_MS: i64 = 10 * 1000;
 
-/// Whether `adapter` is one of the five LLM CLI harnesses eligible for fallback.
+/// Whether `adapter` is one of the LLM CLI harnesses eligible for fallback.
 pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
     matches!(
         adapter,
@@ -32,6 +32,7 @@ pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
             | AdapterKind::Opencode
             | AdapterKind::Cursor
             | AdapterKind::Pi
+            | AdapterKind::Antigravity
     )
 }
 
@@ -43,6 +44,7 @@ pub fn adapter_display_name(adapter: AdapterKind) -> &'static str {
         AdapterKind::Opencode => "OpenCode",
         AdapterKind::Cursor => "Cursor",
         AdapterKind::Pi => "Pi",
+        AdapterKind::Antigravity => "Antigravity",
         AdapterKind::Http => "HTTP",
         AdapterKind::Process => "Process",
     }
@@ -295,6 +297,9 @@ pub fn classify_failure(
         "usage window",
         "5-hour limit",
         "5 hour limit",
+        "five hour limit",
+        "five-hour limit",
+        "hit your 5-hour limit",
         "7-day limit",
         "weekly limit",
         "session limit reached",
@@ -309,6 +314,9 @@ pub fn classify_failure(
     // 2. Authentication / signed-out failure (real HTTP/CLI status markers)
     const AUTH_PATTERNS: &[&str] = &[
         "not logged in",
+        "not signed in",
+        "run 'agy login'",
+        "agy login",
         "not authenticated",
         "authentication required",
         "authentication failed",
@@ -350,6 +358,8 @@ pub fn classify_failure(
         "quota exceeded",
         "quota_exceeded",
         "insufficient_quota",
+        "resource_exhausted",
+        "resource exhausted",
         "capacity exceeded",
         "http 429",
         "status 429",
