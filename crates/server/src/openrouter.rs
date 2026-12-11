@@ -5,6 +5,7 @@
 //! event, an error, a log or the activity log. Setting, testing and removing it is done on the
 //! computer itself; a remote session sees only whether a key is set.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
@@ -13,12 +14,14 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use zerohead_connectors as zc;
 use zerohead_core::{
-    Actor, AgentStatus, OpenRouterSetKeyResult, OpenRouterStatus, OpenRouterTestKeyResult,
-    OpenRouterWaiting, OpenRouterWaitingParams, OpenRouterWaitingResult, RpcError, now_ms,
+    Actor, AgentStatus, CompanyId, EffortLevel, Event, ModelOption, ModelSource,
+    OpenRouterModelsParams, OpenRouterModelsResult, OpenRouterSetKeyResult, OpenRouterStatus,
+    OpenRouterTestKeyResult, OpenRouterWaiting, OpenRouterWaitingParams, OpenRouterWaitingResult,
+    RpcError, now_ms,
 };
 use zerohead_engine::OpenRouterKeySource;
 use zerohead_engine::openrouter::needs_install_key;
-use zerohead_store::{Store, StoreError};
+use zerohead_store::{CachedModelCatalog, Store, StoreError};
 
 use crate::AppState;
 use crate::composio::{blocking, take_api_key};
@@ -34,6 +37,8 @@ const UNREACHABLE: &str = "OpenRouter could not be reached. Try again later.";
 pub(crate) struct OpenRouterRuntime {
     client: StdMutex<zc::OpenRouterClient>,
     changes: broadcast::Sender<OpenRouterStatus>,
+    /// Coalesced in-flight model catalog fetch.
+    model_refresh: StdMutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl OpenRouterRuntime {
@@ -41,6 +46,7 @@ impl OpenRouterRuntime {
         Ok(Self {
             client: StdMutex::new(zc::OpenRouterClient::new(&zc::Limits::default())?),
             changes: broadcast::channel(16).0,
+            model_refresh: StdMutex::new(None),
         })
     }
 
@@ -93,6 +99,10 @@ pub(crate) async fn dispatch(
             let store = state.store.clone();
             rpc::result(blocking(move || waiting(&store, &p)).await?)
         }
+        "openrouter.models" => {
+            let p: OpenRouterModelsParams = rpc::params(raw)?;
+            rpc::result(models(state, p, cancel).await?)
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -142,7 +152,181 @@ async fn set_key(
     })
     .await?;
     state.openrouter.notify(status.clone());
+    // Kick off an async OpenRouter model catalog refresh without blocking key save.
+    let bg = state.clone();
+    tokio::spawn(async move {
+        let cancel = bg.shutdown.child_token();
+        let _ = refresh_models(&bg, &cancel).await;
+    });
     Ok(OpenRouterSetKeyResult { status })
+}
+
+const OPENROUTER_CATALOG_KEY: &str = "openrouter";
+
+fn cached_openrouter_models(store: &Store) -> Outcome<OpenRouterModelsResult> {
+    match store.model_catalog(OPENROUTER_CATALOG_KEY)? {
+        Some(row) => Ok(OpenRouterModelsResult {
+            source: row.source,
+            fetched_at: Some(row.fetched_at),
+            models: row.models,
+            problem: row.problem,
+        }),
+        None => Ok(OpenRouterModelsResult {
+            source: ModelSource::Fallback,
+            fetched_at: None,
+            models: zerohead_runner::models::fallback_openrouter_models(),
+            problem: None,
+        }),
+    }
+}
+
+async fn models(
+    state: &AppState,
+    params: OpenRouterModelsParams,
+    cancel: &CancellationToken,
+) -> Outcome<OpenRouterModelsResult> {
+    if params.refresh.unwrap_or(false) {
+        return refresh_models(state, cancel).await;
+    }
+    let store = state.store.clone();
+    blocking(move || cached_openrouter_models(&store)).await
+}
+
+/// Refreshes the cached OpenRouter model catalog with in-flight coalescing.
+/// Preserves the last `discovered` models when the fetch fails, recording `problem`.
+pub(crate) async fn refresh_models(
+    state: &AppState,
+    cancel: &CancellationToken,
+) -> Outcome<OpenRouterModelsResult> {
+    let waiter = {
+        let mut slot = state
+            .openrouter
+            .model_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            Some(existing.clone())
+        } else {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            *slot = Some(notify);
+            None
+        }
+    };
+    if let Some(notify) = waiter {
+        notify.notified().await;
+        let store = state.store.clone();
+        return blocking(move || cached_openrouter_models(&store)).await;
+    }
+
+    struct RefreshGuard<'a> {
+        slot: &'a StdMutex<Option<Arc<tokio::sync::Notify>>>,
+    }
+    impl Drop for RefreshGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(notify) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                notify.notify_waiters();
+            }
+        }
+    }
+    let _guard = RefreshGuard {
+        slot: &state.openrouter.model_refresh,
+    };
+
+    // Open optional sealed key if present; OpenRouter's /api/v1/models works without one too.
+    let opening = state.clone();
+    let secret = blocking(move || {
+        let Some(sealed) = opening.store.get_openrouter_config()?.api_key_sealed else {
+            return Ok(None);
+        };
+        let Ok(vault) = opening.connectors.key() else {
+            return Ok(None);
+        };
+        Ok(zc::open_openrouter_secret(&vault, &sealed).ok())
+    })
+    .await?;
+
+    match state
+        .openrouter
+        .client()
+        .list_models(secret.as_ref(), cancel)
+        .await
+    {
+        Ok(raw_models) => {
+            let models: Vec<ModelOption> = raw_models
+                .into_iter()
+                .map(|m| ModelOption {
+                    id: m.id,
+                    label: m.name,
+                    resolved_id: None,
+                    description: m.description,
+                    context_window: m.context_length,
+                    effort_levels: if m.supports_reasoning {
+                        vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+                    } else {
+                        Vec::new()
+                    },
+                    default_effort: None,
+                    effort_model_ids: BTreeMap::new(),
+                    is_default: false,
+                    secondary: false,
+                    subscription_note: None,
+                    source: ModelSource::Discovered,
+                })
+                .collect();
+            let fetched_at = now_ms();
+            let row = CachedModelCatalog {
+                catalog_key: OPENROUTER_CATALOG_KEY.to_owned(),
+                source: ModelSource::Discovered,
+                account_note: None,
+                cli_version: None,
+                models: models.clone(),
+                fetched_at,
+                problem: None,
+            };
+            let store = state.store.clone();
+            blocking(move || {
+                store.upsert_model_catalog(&row)?;
+                Ok(())
+            })
+            .await?;
+            state
+                .engine
+                .publish(&CompanyId::from(""), Event::OpenRouterModelsUpdated {});
+            Ok(OpenRouterModelsResult {
+                source: ModelSource::Discovered,
+                fetched_at: Some(fetched_at),
+                models,
+                problem: None,
+            })
+        }
+        Err(raw_problem) => {
+            let problem = zerohead_runner::models::scrub_secrets(&raw_problem);
+            let store = state.store.clone();
+            let p_clone = problem.clone();
+            blocking(move || {
+                if let Some(mut row) = store.model_catalog(OPENROUTER_CATALOG_KEY)?
+                    && row.source == ModelSource::Discovered
+                {
+                    let _ =
+                        store.set_model_catalog_problem(OPENROUTER_CATALOG_KEY, Some(&p_clone))?;
+                    row.problem = Some(p_clone);
+                    return Ok(OpenRouterModelsResult {
+                        source: row.source,
+                        fetched_at: Some(row.fetched_at),
+                        models: row.models,
+                        problem: row.problem,
+                    });
+                }
+                Ok(OpenRouterModelsResult {
+                    source: ModelSource::Fallback,
+                    fetched_at: None,
+                    models: zerohead_runner::models::fallback_openrouter_models(),
+                    problem: Some(p_clone),
+                })
+            })
+            .await
+        }
+    }
 }
 
 async fn remove_key(state: &AppState) -> Outcome<OpenRouterStatus> {

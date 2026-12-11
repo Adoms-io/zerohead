@@ -1,5 +1,6 @@
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import type {
+  AdapterKind,
   Agent,
   AgentId,
   Approval,
@@ -122,6 +123,9 @@ export const queryKeys = {
   ) => ["costs", companyId, from, to, groupBy] as const,
   usageWindows: () => ["usage-windows"] as const,
   harnesses: () => ["harnesses"] as const,
+  harnessModelsAll: () => ["harness-models"] as const,
+  harnessModels: (harness?: AdapterKind) => ["harness-models", harness ?? "all"] as const,
+  openRouterModels: () => ["openrouter-models"] as const,
   updateStatus: () => ["update-status"] as const,
   composioStatus: () => ["composio-status"] as const,
   composioCli: () => ["composio-cli"] as const,
@@ -711,6 +715,16 @@ export function applyEventToQueryCache(
       // Usage windows belong to the whole install, not to one company.
       void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+
+    case "harness.models_updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.harnessModelsAll() });
+      return;
+    }
+
+    case "openrouter.models_updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.openRouterModels() });
       return;
     }
   }

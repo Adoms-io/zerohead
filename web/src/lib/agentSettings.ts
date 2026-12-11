@@ -1,4 +1,5 @@
 import type { AdapterKind, JsonValue } from "../api/types";
+import { EFFORT_LEVELS } from "./models";
 import { modelSlug, slugProblem } from "./openrouter";
 
 /**
@@ -259,12 +260,24 @@ function model(options: readonly string[], hint: string, placeholder: string): S
   };
 }
 
+function effortField(hint = "Optional. How much the agent reasons before answering."): SettingField {
+  return {
+    key: "effort",
+    label: "Effort",
+    hint,
+    input: "select",
+    options: EFFORT_LEVELS,
+    defaultLabel: "Default",
+  };
+}
+
 export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
   claude_code: {
     summary: "Runs the Claude Code command-line tool once per run.",
     fields: [
       command("claude"),
       model(MODELS.claude_code, "The model Claude Code uses. Default leaves the choice to Claude Code.", "claude-sonnet-5-5"),
+      effortField("Optional. How much Claude Code reasons before answering."),
       {
         key: "permission_mode",
         label: "Permission mode",
@@ -309,6 +322,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
     fields: [
       command("codex"),
       model(MODELS.codex, "The model Codex uses. Default leaves the choice to Codex.", "gpt-6.2-sol"),
+      effortField("Optional. How much Codex reasons before answering."),
       {
         key: "sandbox",
         label: "Sandbox",
@@ -337,6 +351,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         "In `provider/model` form, for a provider OpenCode is signed in to. Default leaves the choice to OpenCode.",
         "provider/model",
       ),
+      effortField("Optional. How much OpenCode reasons before answering."),
       {
         key: "agent",
         label: "OpenCode agent",
@@ -368,6 +383,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         "The model Cursor uses, from the ones your Cursor account has. Default is the model set in Cursor.",
         "gpt-5",
       ),
+      effortField("Optional. How much Cursor reasons before answering."),
     ],
     list: ENV_LIST,
     notes: [
@@ -400,14 +416,7 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
         "Pi's model: a name Pi can match, or `provider/id`, or an id with a provider chosen above. Default leaves the choice to Pi.",
         "provider/id",
       ),
-      {
-        key: "thinking",
-        label: "Thinking level",
-        hint: "Optional. How much Pi reasons before answering.",
-        input: "select",
-        options: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-        defaultLabel: "Pi's default",
-      },
+      effortField("Optional. How much Pi reasons before answering."),
       {
         key: "tools",
         label: "Tools allowed",
@@ -552,12 +561,13 @@ export function settingProblem(
 }
 
 /** The name of the line each key of `adapter_config` is set on. */
-const LINE_NAMES = new Map<string, string>(
-  Object.values(KIND_SPECS).flatMap((spec) => [
+const LINE_NAMES = new Map<string, string>([
+  ...Object.values(KIND_SPECS).flatMap((spec) => [
     ...spec.fields.map((field): [string, string] => [field.key, field.label]),
     [spec.list.key, spec.list.label] as [string, string],
   ]),
-);
+  ["thinking", "Effort"],
+]);
 
 /**
  * The computer's refusal of a setting (`adapter_config.model: is too long`) in the page's words

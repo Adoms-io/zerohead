@@ -19,8 +19,20 @@ const OPENROUTER_BASE_URL: &str = "https://openrouter.ai";
 const KEY_CONTEXT: [&str; 2] = ["instance", "openrouter_key"];
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 64 * 1024;
+/// Maximum response body size for `GET /api/v1/models` (4 MiB).
+const MAX_MODELS_BODY: usize = 4 * 1024 * 1024;
 /// The longest key zerohead accepts (OpenRouter's are about 70 characters).
 const MAX_KEY_LEN: usize = 1024;
+
+/// One model entry returned by OpenRouter's `GET /api/v1/models` (`plan/30`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRouterModel {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub context_length: Option<u32>,
+    pub supports_reasoning: bool,
+}
 
 /// What OpenRouter said of a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,5 +132,165 @@ impl OpenRouterClient {
             }
             _ => KeyCheck::Unreachable,
         }
+    }
+
+    /// Fetches the OpenRouter model catalog (`GET /api/v1/models`), capped at 10 seconds and 4 MiB.
+    /// Sends the optional key as a sensitive bearer header when provided, and never logs or
+    /// returns it.
+    pub async fn list_models(
+        &self,
+        key: Option<&Secret>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<OpenRouterModel>, String> {
+        let mut request = self
+            .http
+            .get(format!("{}/api/v1/models", self.base_url))
+            .header(ACCEPT, "application/json")
+            .timeout(TIMEOUT);
+        if let Some(key) = key
+            && let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+        {
+            bearer.set_sensitive(true);
+            request = request.header(AUTHORIZATION, bearer);
+        }
+        let work = async {
+            let mut response = request
+                .send()
+                .await
+                .map_err(|_| "could not reach OpenRouter".to_owned())?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("OpenRouter returned HTTP {}", status.as_u16()));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| "OpenRouter closed the connection early".to_owned())?
+            {
+                if body.len() + chunk.len() > MAX_MODELS_BODY {
+                    return Err("OpenRouter model list exceeded 4 MiB".to_owned());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            parse_openrouter_models(&body)
+        };
+        tokio::select! {
+            () = cancel.cancelled() => Err("OpenRouter model fetch was cancelled".to_owned()),
+            res = tokio::time::timeout(TIMEOUT, work) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err("OpenRouter model fetch timed out".to_owned()),
+            },
+        }
+    }
+}
+
+/// Parses OpenRouter's `GET /api/v1/models` JSON payload.
+pub fn parse_openrouter_models(body: &[u8]) -> Result<Vec<OpenRouterModel>, String> {
+    let parsed: Value = serde_json::from_slice(body)
+        .map_err(|_| "OpenRouter returned invalid JSON for models".to_owned())?;
+    let data = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "OpenRouter models response had no data array".to_owned())?;
+    let mut out = Vec::with_capacity(data.len());
+    for item in data {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let context_length = item
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let supports_reasoning = item
+            .get("supported_parameters")
+            .and_then(Value::as_array)
+            .is_some_and(|params| {
+                params.iter().any(|p| {
+                    p.as_str() == Some("reasoning") || p.as_str() == Some("include_reasoning")
+                })
+            });
+        out.push(OpenRouterModel {
+            id: id.to_owned(),
+            name,
+            description,
+            context_length,
+            supports_reasoning,
+        });
+    }
+    if out.is_empty() {
+        return Err("OpenRouter returned an empty model list".to_owned());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn list_models_parses_reasoning_and_context_length() {
+        let app = Router::new().route(
+            "/api/v1/models",
+            get(|| async {
+                r#"{
+                    "data": [
+                        {
+                            "id": "anthropic/claude-sonnet-5.5",
+                            "name": "Anthropic: Claude Sonnet 5.5",
+                            "description": "Fast reasoning model",
+                            "context_length": 200000,
+                            "supported_parameters": ["temperature", "reasoning"]
+                        },
+                        {
+                            "id": "meta-llama/llama-3.3-70b",
+                            "name": "Meta: Llama 3.3 70B",
+                            "context_length": 131072,
+                            "supported_parameters": ["temperature"]
+                        }
+                    ]
+                }"#
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = OpenRouterClient::for_test(format!("http://{addr}"), &Limits::default())
+            .expect("client");
+        let models = client
+            .list_models(None, &CancellationToken::new())
+            .await
+            .expect("models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "anthropic/claude-sonnet-5.5");
+        assert_eq!(models[0].name, "Anthropic: Claude Sonnet 5.5");
+        assert_eq!(models[0].context_length, Some(200_000));
+        assert!(models[0].supports_reasoning);
+        assert!(!models[1].supports_reasoning);
+
+        server.abort();
     }
 }

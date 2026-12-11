@@ -101,6 +101,9 @@ const PERMISSION_MODES: &[&str] = &[
 ];
 const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LEVELS: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 #[derive(Clone, Copy)]
 enum Ty {
@@ -135,6 +138,7 @@ const fn req(key: &'static str, ty: Ty) -> Setting {
 const CLAUDE_CODE: &[Setting] = &[
     opt("command", Ty::Text),
     opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
     opt("permission_mode", Ty::OneOf(PERMISSION_MODES)),
     opt("allowed_tools", Ty::Text),
     opt("disallowed_tools", Ty::Text),
@@ -146,12 +150,14 @@ const RETIRED: &[&str] = &["max_turns", "inherit_user_mcp", "inherit_user_settin
 const CODEX: &[Setting] = &[
     opt("command", Ty::Text),
     opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
     opt("sandbox", Ty::OneOf(SANDBOXES)),
     opt("bypass_approvals_and_sandbox", Ty::Bool),
 ];
 const OPENCODE: &[Setting] = &[
     opt("command", Ty::Text),
     opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
     opt("agent", Ty::Text),
     opt("auto_approve", Ty::Bool),
 ];
@@ -159,6 +165,7 @@ const PI: &[Setting] = &[
     opt("command", Ty::Text),
     opt("provider", Ty::Text),
     opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
     opt("thinking", Ty::OneOf(THINKING_LEVELS)),
     opt("tools", Ty::Text),
     opt("exclude_tools", Ty::Text),
@@ -166,7 +173,11 @@ const PI: &[Setting] = &[
 ];
 const HTTP: &[Setting] = &[req("url", Ty::Url)];
 const PROCESS: &[Setting] = &[req("command", Ty::Text)];
-const CURSOR: &[Setting] = &[opt("command", Ty::Text), opt("model", Ty::Text)];
+const CURSOR: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("model", Ty::Text),
+    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
+];
 
 fn settings(kind: AdapterKind) -> &'static [Setting] {
     match kind {
@@ -358,6 +369,15 @@ fn prepare_in(
     }
     if kind == AdapterKind::Pi && out.contains_key("provider") && !out.contains_key("model") {
         return Err("adapter_config.provider: needs `model` as well for a pi agent".to_owned());
+    }
+    if kind == AdapterKind::Pi && out.contains_key("effort") {
+        // Keep stored config single-source when the unified `effort` key is sent.
+        out.remove("thinking");
+    }
+    if kind == AdapterKind::Opencode && out.contains_key("effort") && !out.contains_key("model") {
+        return Err(
+            "adapter_config.effort: needs `model` as well for an opencode agent".to_owned(),
+        );
     }
     let settings_so_far = Value::Object(out.clone());
     if let Some(problem) = crate::openrouter::model_slug(kind, &settings_so_far)
@@ -1050,8 +1070,10 @@ mod tests {
                 for sample in samples {
                     let mut config = base(kind);
                     config[setting.key] = sample;
-                    // `provider` is only valid together with `model`.
-                    if setting.key == "provider" {
+                    // `provider` (Pi) and `effort` (OpenCode) are only valid together with `model`.
+                    if setting.key == "provider"
+                        || (kind == AdapterKind::Opencode && setting.key == "effort")
+                    {
                         config["model"] = json!("m");
                     }
                     // What this module accepts, the runner accepts.
@@ -1225,5 +1247,39 @@ mod tests {
             redact("failed with alpha-secret and short", &config),
             "failed with [redacted] and short"
         );
+    }
+
+    #[test]
+    fn effort_is_accepted_across_all_five_harnesses_and_pi_drops_legacy_thinking() {
+        for kind in [
+            AdapterKind::ClaudeCode,
+            AdapterKind::Codex,
+            AdapterKind::Cursor,
+            AdapterKind::Pi,
+        ] {
+            let saved = ok(kind, None, json!({"effort": "high"}));
+            assert_eq!(saved["effort"], json!("high"));
+            assert!(err(kind, None, json!({"effort": "galaxy"})).contains("effort"));
+        }
+
+        // OpenCode requires `model` when `effort` is set.
+        assert!(err(AdapterKind::Opencode, None, json!({"effort": "high"})).contains("model"));
+        let saved = ok(
+            AdapterKind::Opencode,
+            None,
+            json!({"model": "anthropic/claude-sonnet-5-5", "effort": "high"}),
+        );
+        assert_eq!(saved["effort"], json!("high"));
+
+        // Pi accepts legacy `thinking` alone, and drops `thinking` when `effort` is sent.
+        let legacy = ok(AdapterKind::Pi, None, json!({"thinking": "medium"}));
+        assert_eq!(legacy["thinking"], json!("medium"));
+        let unified = ok(
+            AdapterKind::Pi,
+            Some(&legacy),
+            json!({"effort": "xhigh", "thinking": "medium"}),
+        );
+        assert_eq!(unified["effort"], json!("xhigh"));
+        assert!(unified.get("thinking").is_none());
     }
 }

@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use zerohead_core::rpc::HarnessWaiting;
 use zerohead_core::{
-    AdapterKind, HarnessCheck, HarnessConnection, HarnessInfo, HarnessInstall, HarnessInstallRun,
-    HarnessState, InstallState, RpcError, now_ms,
+    AdapterKind, CompanyId, Event, HarnessCheck, HarnessConnection, HarnessInfo, HarnessInstall,
+    HarnessInstallRun, HarnessModels, HarnessModelsParams, HarnessModelsResult, HarnessState,
+    InstallState, ModelSource, RpcError, enum_str, now_ms,
 };
 use zerohead_runner::harness::{self, InstallPlan};
-use zerohead_store::Store;
+use zerohead_store::{CachedModelCatalog, Store};
 
 /// What differs between a real install and a test: where "home" is, and what installs.
 #[derive(Clone, Default)]
@@ -36,6 +37,8 @@ pub struct Harnesses {
     options: HarnessOptions,
     checks: Mutex<HashMap<AdapterKind, HarnessCheck>>,
     installs: Mutex<HashMap<AdapterKind, HarnessInstallRun>>,
+    /// Coalesced in-flight model discovery probes, keyed by harness.
+    model_refreshes: Mutex<HashMap<AdapterKind, Arc<tokio::sync::Notify>>>,
     /// How many [`InstallHold`]s exist: an update holds installs as it holds runs.
     held: AtomicUsize,
 }
@@ -67,8 +70,14 @@ impl Harnesses {
             options,
             checks: Mutex::default(),
             installs: Mutex::default(),
+            model_refreshes: Mutex::default(),
             held: AtomicUsize::new(0),
         }
+    }
+
+    /// True while an update hold is active (used to skip background model refreshes).
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire) > 0
     }
 
     /// Refuses every install from now on, until the hold is dropped. An install that was
@@ -260,6 +269,149 @@ impl Harnesses {
             tracing::error!(%error.message, "could not drop old wake-ups after a connect");
         }
         self.info(kind)
+    }
+
+    /// Reads the cached model catalog for `kind`, or returns the built-in curated fallback
+    /// catalog when nothing has been cached yet. Never runs a CLI probe.
+    pub fn cached_models(&self, kind: AdapterKind) -> Outcome<HarnessModels> {
+        Self::spec(kind)?;
+        let key = enum_str(&kind);
+        match self.store.model_catalog(&key).map_err(internal)? {
+            Some(row) => Ok(HarnessModels {
+                harness: kind,
+                source: row.source,
+                account_note: row.account_note,
+                fetched_at: Some(row.fetched_at),
+                models: row.models,
+                problem: row.problem,
+            }),
+            None => Ok(zerohead_runner::models::fallback_catalog(kind)),
+        }
+    }
+
+    /// Serves `harness.models`. Without `refresh: true`, reads instantly from SQLite/fallback.
+    /// With `refresh: true`, runs coalesced discovery for connected target harness(es).
+    pub async fn models(
+        &self,
+        params: HarnessModelsParams,
+        engine: Option<&zerohead_engine::Engine>,
+    ) -> Outcome<HarnessModelsResult> {
+        let targets: Vec<AdapterKind> = match params.harness {
+            Some(kind) => {
+                Self::spec(kind)?;
+                vec![kind]
+            }
+            None => harness::HARNESSES.to_vec(),
+        };
+        let refresh = params.refresh.unwrap_or(false);
+        let mut catalogs = Vec::with_capacity(targets.len());
+        for kind in targets {
+            let catalog = if refresh {
+                self.refresh_models(kind, engine).await?
+            } else {
+                self.cached_models(kind)?
+            };
+            catalogs.push(catalog);
+        }
+        Ok(HarnessModelsResult { catalogs })
+    }
+
+    /// Runs zero-token model discovery for a connected harness, coalescing concurrent refreshes
+    /// for the same harness. On failure, preserves the last `discovered` models while recording
+    /// `problem`.
+    pub async fn refresh_models(
+        &self,
+        kind: AdapterKind,
+        engine: Option<&zerohead_engine::Engine>,
+    ) -> Outcome<HarnessModels> {
+        Self::spec(kind)?;
+        let Some(conn) = self.store.harness_connection(kind).map_err(internal)? else {
+            return self.cached_models(kind);
+        };
+
+        let waiter = {
+            let mut map = lock(&self.model_refreshes);
+            if let Some(existing) = map.get(&kind) {
+                Some(existing.clone())
+            } else {
+                map.insert(kind, Arc::new(tokio::sync::Notify::new()));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            notify.notified().await;
+            return self.cached_models(kind);
+        }
+
+        struct RefreshGuard<'a> {
+            map: &'a Mutex<HashMap<AdapterKind, Arc<tokio::sync::Notify>>>,
+            kind: AdapterKind,
+        }
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(notify) = lock(self.map).remove(&self.kind) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let _guard = RefreshGuard {
+            map: &self.model_refreshes,
+            kind,
+        };
+
+        let key = enum_str(&kind);
+        match zerohead_runner::models::discover(kind, Path::new(&conn.path)).await {
+            Ok(discovered) => {
+                let fetched_at = now_ms();
+                let row = CachedModelCatalog {
+                    catalog_key: key,
+                    source: ModelSource::Discovered,
+                    account_note: discovered.account_note.clone(),
+                    cli_version: discovered.cli_version.clone().or(Some(conn.version)),
+                    models: discovered.models.clone(),
+                    fetched_at,
+                    problem: None,
+                };
+                self.store.upsert_model_catalog(&row).map_err(internal)?;
+                if let Some(engine) = engine {
+                    engine.publish(
+                        &CompanyId::from(""),
+                        Event::HarnessModelsUpdated { harness: kind },
+                    );
+                }
+                Ok(HarnessModels {
+                    harness: kind,
+                    source: ModelSource::Discovered,
+                    account_note: row.account_note,
+                    fetched_at: Some(fetched_at),
+                    models: row.models,
+                    problem: None,
+                })
+            }
+            Err(problem) => {
+                let existing = self.store.model_catalog(&key).map_err(internal)?;
+                if let Some(mut row) = existing
+                    && row.source == ModelSource::Discovered
+                {
+                    let _ = self
+                        .store
+                        .set_model_catalog_problem(&key, Some(&problem))
+                        .map_err(internal)?;
+                    row.problem = Some(problem);
+                    return Ok(HarnessModels {
+                        harness: kind,
+                        source: row.source,
+                        account_note: row.account_note,
+                        fetched_at: Some(row.fetched_at),
+                        models: row.models,
+                        problem: row.problem,
+                    });
+                }
+                let mut fallback = zerohead_runner::models::fallback_catalog(kind);
+                fallback.problem = Some(problem);
+                Ok(fallback)
+            }
+        }
     }
 
     /// How many agent tool installs are running. A restart would cut each, so an update waits for

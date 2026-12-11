@@ -20,7 +20,10 @@ use zerohead_core::governance::{
     BudgetsListResult, BudgetsSetParams, CostGroup, CostsByTaskParams, CostsByTaskResult,
     CostsSummaryParams, CostsSummaryResult,
 };
-use zerohead_core::harness::HarnessInfo;
+use zerohead_core::harness::{
+    HarnessInfo, HarnessModels, HarnessModelsParams, HarnessModelsResult, OpenRouterModelsParams,
+    OpenRouterModelsResult,
+};
 use zerohead_core::rpc::{
     AgentResult, AgentsCreateParams, AgentsListParams, AgentsListResult, AgentsRunNowParams,
     AgentsUpdateParams, AuthLoginParams, AuthLoginResult, CommentResult, CompaniesCreateParams,
@@ -37,8 +40,8 @@ use zerohead_core::rpc::{
     TasksUpdateParams,
 };
 use zerohead_core::{
-    Agent, AgentStatus, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, MemoryChange,
-    MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
+    AdapterKind, Agent, AgentStatus, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame,
+    MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
     OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry,
     RunStatus, Task, TaskComment,
 };
@@ -542,6 +545,51 @@ impl RpcClient {
             Ok(result) => Ok(Some(result.harnesses)),
             Err(_) => Ok(None),
         }
+    }
+
+    /// `harness.models` (API level 32). `None` below that level or on error.
+    pub async fn load_harness_models(
+        &self,
+        api_level: u32,
+        harness: Option<AdapterKind>,
+        refresh: bool,
+    ) -> Result<Option<Vec<HarnessModels>>, TuiError> {
+        if api_level < crate::models::MODEL_CATALOG_API_LEVEL {
+            return Ok(None);
+        }
+        match self
+            .call::<HarnessModelsParams, HarnessModelsResult>(
+                "harness.models",
+                &HarnessModelsParams {
+                    harness,
+                    refresh: refresh.then_some(true),
+                },
+            )
+            .await
+        {
+            Ok(result) => Ok(Some(result.catalogs)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// `openrouter.models` (API level 32). `None` below that level or on error.
+    pub async fn load_openrouter_models(
+        &self,
+        api_level: u32,
+        refresh: bool,
+    ) -> Result<Option<OpenRouterModelsResult>, TuiError> {
+        if api_level < crate::models::MODEL_CATALOG_API_LEVEL {
+            return Ok(None);
+        }
+        Ok(self
+            .call::<OpenRouterModelsParams, OpenRouterModelsResult>(
+                "openrouter.models",
+                &OpenRouterModelsParams {
+                    refresh: refresh.then_some(true),
+                },
+            )
+            .await
+            .ok())
     }
 
     /// `update.status` (API level 8). `None` below it, and when the call fails: Home says

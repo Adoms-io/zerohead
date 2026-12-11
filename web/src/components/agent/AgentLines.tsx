@@ -9,7 +9,17 @@ import {
   type ReactNode,
 } from "react";
 import { Link } from "react-router";
-import type { AdapterKind, Agent, AgentTrust, AgentsUpdateParams, JsonValue, Team } from "../../api/types";
+import type {
+  AdapterKind,
+  Agent,
+  AgentTrust,
+  AgentsUpdateParams,
+  EffortLevel,
+  HarnessModels,
+  JsonValue,
+  OpenRouterModelsResult,
+  Team,
+} from "../../api/types";
 import {
   AVAILABLE_KINDS,
   KIND_SPECS,
@@ -31,6 +41,19 @@ import { formatErrorMessage } from "../../lib/errors";
 import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord, getAgentSubtreeIds } from "../../lib/format";
 import { limitNote } from "../../lib/limitNote";
 import {
+  catalogCaption,
+  defaultEffortLabel,
+  effectiveModelOption,
+  effortLabel,
+  fallbackHarnessCatalog,
+  fallbackOpenRouterCatalog,
+  modelLabel,
+  openRouterCatalogCaption,
+  resolveModelOption,
+  savedEffortValue,
+  validEffortLevels,
+} from "../../lib/models";
+import {
   KEY_VAR,
   OPENROUTER_ADAPTERS,
   OPENROUTER_SETTINGS_PATH,
@@ -50,6 +73,7 @@ import { ConfirmDialog } from "../memory/ConfirmDialog";
 import { ToolNotice } from "../ToolNotice";
 import { Ticked } from "../ui";
 import { useUnsavedGuard } from "../UnsavedGuard";
+import { ModelPicker, type ModelPickerValue } from "./ModelPicker";
 import { SecretListEditor } from "./SecretListEditor";
 
 /**
@@ -630,6 +654,10 @@ export function savedSettings(agent: Agent): Record<string, JsonValue> {
       out[key] = value;
     }
   }
+  // Legacy Pi agents may still carry `thinking` before `effort` is saved.
+  if (agent.adapter === "pi" && out.effort === undefined && typeof config.thinking === "string" && config.thinking !== "") {
+    out.thinking = config.thinking;
+  }
   const list = config[spec.list.key];
   if (typeof list === "object" && list !== null && !Array.isArray(list) && Object.keys(list).length > 0) {
     out[spec.list.key] = list as JsonValue;
@@ -704,6 +732,14 @@ export interface AgentLinesProps {
   /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
    * is drawn and Reports to is a line to change, as before. */
   teams?: Team[] | undefined;
+  /** Discovered or fallback model catalog for this agent's harness (`plan/30`, API level 32). */
+  modelCatalog?: HarnessModels | undefined;
+  onRefreshModels?: (() => void) | undefined;
+  refreshingModels?: boolean | undefined;
+  /** OpenRouter model catalog (`plan/30`, API level 32). */
+  openRouterCatalog?: OpenRouterModelsResult | undefined;
+  onRefreshOpenRouterModels?: (() => void) | undefined;
+  refreshingOpenRouterModels?: boolean | undefined;
 }
 
 export function AgentLines({
@@ -722,6 +758,12 @@ export function AgentLines({
   ownInstructions,
   useAllConnectors,
   teams,
+  modelCatalog,
+  onRefreshModels,
+  refreshingModels = false,
+  openRouterCatalog,
+  onRefreshOpenRouterModels,
+  refreshingOpenRouterModels = false,
 }: AgentLinesProps) {
   const editor = useLineEditor(readOnly);
 
@@ -787,10 +829,160 @@ export function AgentLines({
   }
 
   const names = savedNames(agent);
+  const effectiveHarnessCatalog = modelCatalog ?? fallbackHarnessCatalog(agent.adapter);
+  const effectiveOpenRouterCatalog = openRouterCatalog ?? fallbackOpenRouterCatalog();
+  const [effortResetNote, setEffortResetNote] = useState<string | null>(null);
+  useEffect(() => {
+    setEffortResetNote(null);
+  }, [agent.id, agent.adapter]);
 
   function setting(field: SettingField) {
     const stored = config[field.key];
     const hint = () => <Ticked text={field.hint} />;
+    if (field.key === "model" && field.input === "choice") {
+      const models = effectiveHarnessCatalog.models;
+      const saved = typeof stored === "string" ? stored : "";
+      const refused = (value: string) =>
+        value === saved ? null : settingProblem(agent.adapter, field, value, savedSettings(now.current));
+      const clean = (draft: Picked): Picked => ({
+        value: draft.other?.trim() || draft.value,
+        other: null,
+      });
+      const currentEffort = savedEffortValue(agent.adapter, config);
+      const resetNoteFor = (nextModel: string): string | null => {
+        if (!currentEffort || nextModel === saved) return null;
+        const nextLevels = validEffortLevels(nextModel, models);
+        if (nextLevels.includes(currentEffort as EffortLevel)) return null;
+        return `Effort reset to Default — ${modelLabel(nextModel, models)} does not use ${effortLabel(currentEffort)}.`;
+      };
+      return (
+        <Line<Picked>
+          key={field.key}
+          {...line}
+          id={`setting-${field.key}`}
+          label={field.label}
+          shown={saved !== "" ? <span>{modelLabel(saved, models)}</span> : quiet(modelLabel("", models))}
+          saved={{ value: saved, other: null }}
+          clean={clean}
+          check={(draft) => {
+            if (draft.other !== null && draft.other.trim() === "") return field.otherEmpty;
+            return refused(clean(draft).value);
+          }}
+          field={({ draft, set, id, busy }) => (
+            <ModelPicker
+              id={id}
+              label={field.label}
+              models={models}
+              draft={draft}
+              onChange={set}
+              allowDefault={!refused("")}
+              placeholder={field.placeholder}
+              disabled={busy}
+              caption={catalogCaption(effectiveHarnessCatalog)}
+              onRefresh={onRefreshModels}
+              refreshing={refreshingModels}
+              filterOption={(id) => !refused(id)}
+            />
+          )}
+          hint={(draft) => {
+            const nextModel = clean(draft).value;
+            const note = resetNoteFor(nextModel);
+            const missing = models.map((m) => refused(m.id)).find(Boolean) ?? refused("");
+            return (
+              <>
+                {note ? (
+                  <p className="line-note" role="status">
+                    {note}
+                  </p>
+                ) : null}
+                <p>
+                  <Ticked text={field.hint} />
+                </p>
+                {missing ? <p>{missing}</p> : null}
+              </>
+            );
+          }}
+          save={({ value }) => {
+            const note = resetNoteFor(value);
+            return settingsWith((settings) => {
+              if (value === "") delete settings[field.key];
+              else settings[field.key] = value;
+              if (note) {
+                delete settings.effort;
+                if (agent.adapter === "pi") delete settings.thinking;
+              }
+            }).then((res) => {
+              setEffortResetNote(note);
+              return res;
+            });
+          }}
+        />
+      );
+    }
+    if (field.key === "effort" && field.input === "select") {
+      const savedEffort = savedEffortValue(agent.adapter, config);
+      const activeModels =
+        slug !== null ? effectiveOpenRouterCatalog.models : effectiveHarnessCatalog.models;
+      const activeModelId = slug !== null ? slug : plainModel;
+      const levels = validEffortLevels(activeModelId, activeModels);
+      if (levels.length === 0 && savedEffort === "") return null;
+      const effectiveModel = effectiveModelOption(activeModelId, activeModels);
+      const matchedEffort =
+        savedEffort === "" && slug === null
+          ? resolveModelOption(plainModel, activeModels)?.matchedEffort ?? null
+          : null;
+      const defLabel = defaultEffortLabel(effectiveModel);
+      const shown =
+        savedEffort !== ""
+          ? effortLabel(savedEffort)
+          : matchedEffort
+            ? effortLabel(matchedEffort)
+            : quiet(defLabel);
+      return (
+        <Line<string>
+          key={field.key}
+          {...line}
+          id={`setting-${field.key}`}
+          label={field.label}
+          shown={shown}
+          saved={savedEffort}
+          clean={(draft) => draft.trim()}
+          field={({ draft, set, id, busy }) => (
+            <Pick id={id} value={draft} onChange={(e) => set(e.target.value)} disabled={busy}>
+              <option value="">{defLabel}</option>
+              {levels.map((level) => (
+                <option key={level} value={level}>
+                  {effortLabel(level)}
+                </option>
+              ))}
+              {savedEffort !== "" && !levels.includes(savedEffort as EffortLevel) ? (
+                <option value={savedEffort}>{effortLabel(savedEffort)}</option>
+              ) : null}
+            </Pick>
+          )}
+          hint={() => (
+            <>
+              {effortResetNote ? (
+                <p className="line-note" role="status">
+                  {effortResetNote}
+                </p>
+              ) : null}
+              <p>
+                <Ticked text={field.hint} />
+              </p>
+            </>
+          )}
+          save={(value) => {
+            setEffortResetNote(null);
+            return settingsWith((settings) => {
+              if (value === "") delete settings.effort;
+              else settings.effort = value;
+              if (agent.adapter === "pi") delete settings.thinking;
+            });
+          }}
+        />
+      );
+    }
     if (field.input === "checkbox") {
       const saved = typeof stored === "boolean" ? stored : field.defaultValue;
       return (
@@ -1341,15 +1533,28 @@ export function AgentLines({
             }
           />
           {offersOpenRouter ? (
-            <Line<{ on: boolean; model: string }>
+            <Line<{ on: boolean; model: ModelPickerValue }>
               {...line}
               id="openrouter"
               label="Use OpenRouter"
               group
-              shown={slug !== null ? <>On {quiet(slug)}</> : quiet("Off")}
-              saved={{ on: slug !== null, model: savedModel }}
-              clean={(draft) => ({ on: draft.on, model: draft.model.trim() })}
-              check={(draft) => (draft.on ? slugProblem(draft.model.trim()) : null)}
+              shown={
+                slug !== null ? (
+                  <>On {quiet(modelLabel(slug, effectiveOpenRouterCatalog.models))}</>
+                ) : (
+                  quiet("Off")
+                )
+              }
+              saved={{ on: slug !== null, model: { value: savedModel, other: null } }}
+              clean={(draft) => {
+                const raw = draft.model.other !== null ? draft.model.other.trim() : draft.model.value.trim();
+                return { on: draft.on, model: { value: raw, other: null } };
+              }}
+              check={(draft) => {
+                if (!draft.on) return null;
+                const raw = draft.model.other !== null ? draft.model.other.trim() : draft.model.value.trim();
+                return slugProblem(raw);
+              }}
               field={({ draft, set, id, busy }) => (
                 <>
                   <Switch
@@ -1358,7 +1563,9 @@ export function AgentLines({
                     checked={draft.on}
                     // Off hides the model, and a hidden field holds nothing: what was typed
                     // there is neither saved nor counted as a change.
-                    onChange={(on) => set(on ? { ...draft, on } : { on, model: savedModel })}
+                    onChange={(on) =>
+                      set(on ? { ...draft, on } : { on, model: { value: savedModel, other: null } })
+                    }
                     disabled={busy}
                   />
                   {draft.on ? (
@@ -1366,17 +1573,18 @@ export function AgentLines({
                       <label className="line-sub" htmlFor={`${id}-model`}>
                         OpenRouter model
                       </label>
-                      <input
+                      <ModelPicker
                         id={`${id}-model`}
-                        className="line-input"
-                        type="text"
+                        label="OpenRouter model"
+                        models={effectiveOpenRouterCatalog.models}
+                        draft={draft.model}
+                        onChange={(model) => set({ ...draft, model })}
+                        allowDefault={false}
                         placeholder="anthropic/claude-sonnet-4-5"
-                        autoComplete="off"
-                        autoCapitalize="off"
-                        spellCheck={false}
-                        value={draft.model}
-                        onChange={(e) => set({ ...draft, model: e.target.value })}
                         disabled={busy}
+                        caption={openRouterCatalogCaption(effectiveOpenRouterCatalog)}
+                        onRefresh={onRefreshOpenRouterModels}
+                        refreshing={refreshingOpenRouterModels}
                       />
                     </>
                   ) : null}
@@ -1395,11 +1603,13 @@ export function AgentLines({
               save={(value) => {
                 const settings = savedSettings(now.current);
                 if (value.on) {
-                  return onUpdate({ adapter_config: configForOpenRouter(agent.adapter, value.model, settings) });
+                  return onUpdate({
+                    adapter_config: configForOpenRouter(agent.adapter, value.model.value, settings),
+                  });
                 }
                 // Off: the tool's own provider and model again.
                 delete settings.provider;
-                if (value.model) settings.model = value.model;
+                if (value.model.value) settings.model = value.model.value;
                 else delete settings.model;
                 return onUpdate({ adapter_config: settings });
               }}

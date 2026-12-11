@@ -12,7 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
 use zerohead_core::governance::BudgetScope;
-use zerohead_core::{Actor, Agent, AgentStatus, AgentTrust, Run, RunStatus};
+use zerohead_core::{Actor, AdapterKind, Agent, AgentStatus, AgentTrust, Run, RunStatus};
+
+use crate::memory_ui::{clean, popup_block};
 
 use crate::state::{
     AgentLineContext, AppState, ConnectionStatus, FaceRing, Screen, agent_line, ago_words,
@@ -252,18 +254,23 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
             None => ("○ ", muted_style(palette)),
         };
 
-        let model = agent
-            .adapter_config
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty());
-        let adapter_text = match (
-            crate::openrouter::model_slug(agent.adapter, &agent.adapter_config),
-            model,
-        ) {
-            (Some(slug), _) => crate::openrouter::line(adapter_label(agent.adapter), slug),
-            (None, Some(m)) => format!("{} · {m}", adapter_label(agent.adapter)),
-            (None, None) => adapter_label(agent.adapter).to_owned(),
+        let (uses_or, raw_model) =
+            crate::models::config_model_for_catalog(agent.adapter, &agent.adapter_config);
+        let adapter_text = match (uses_or, raw_model) {
+            (true, Some(slug)) => {
+                let label = crate::models::openrouter_display_label(
+                    &app.model_catalogs.openrouter_models(),
+                    slug,
+                );
+                crate::openrouter::line(adapter_label(agent.adapter), &label)
+            }
+            (true, None) => crate::openrouter::line(adapter_label(agent.adapter), ""),
+            (false, Some(m)) => {
+                let catalog = app.model_catalogs.harness_catalog(agent.adapter);
+                let label = crate::models::model_display_label(agent.adapter, &catalog.models, m);
+                format!("{} · {label}", adapter_label(agent.adapter))
+            }
+            (false, None) => adapter_label(agent.adapter).to_owned(),
         };
         let status_word = match agent.status {
             AgentStatus::Active => "Active",
@@ -527,18 +534,23 @@ fn render_agent_detail(
     lines.push(Line::raw(""));
 
     // Metadata
-    let model = agent
-        .adapter_config
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    let adapter_text = match (
-        crate::openrouter::model_slug(agent.adapter, &agent.adapter_config),
-        model,
-    ) {
-        (Some(slug), _) => crate::openrouter::line(adapter_label(agent.adapter), slug),
-        (None, Some(m)) => format!("{} ({m})", adapter_label(agent.adapter)),
-        (None, None) => adapter_label(agent.adapter).to_owned(),
+    let (uses_or, raw_model) =
+        crate::models::config_model_for_catalog(agent.adapter, &agent.adapter_config);
+    let adapter_text = match (uses_or, raw_model) {
+        (true, Some(slug)) => {
+            let label = crate::models::openrouter_display_label(
+                &app.model_catalogs.openrouter_models(),
+                slug,
+            );
+            crate::openrouter::line(adapter_label(agent.adapter), &label)
+        }
+        (true, None) => crate::openrouter::line(adapter_label(agent.adapter), ""),
+        (false, Some(m)) => {
+            let catalog = app.model_catalogs.harness_catalog(agent.adapter);
+            let label = crate::models::model_display_label(agent.adapter, &catalog.models, m);
+            format!("{} ({label})", adapter_label(agent.adapter))
+        }
+        (false, None) => adapter_label(agent.adapter).to_owned(),
     };
     let manager_name = agent
         .reports_to
@@ -641,12 +653,43 @@ fn render_agent_detail(
     let spec = spec_for(agent.adapter);
     let mut any_setting = false;
     for field in spec.fields {
-        let Some(val) = agent.adapter_config.get(field.key) else {
+        let val = if field.key == "effort" && agent.adapter == AdapterKind::Pi {
+            agent
+                .adapter_config
+                .get("effort")
+                .or_else(|| agent.adapter_config.get("thinking"))
+        } else {
+            agent.adapter_config.get(field.key)
+        };
+        let Some(val) = val else {
             continue;
         };
         let display = match val {
             Value::Bool(b) => if *b { "On" } else { "Off" }.to_owned(),
-            Value::String(s) if !s.is_empty() => s.clone(),
+            Value::String(s) if !s.is_empty() => {
+                if field.key == "model" {
+                    let (uses_or, slug_or_id) = crate::models::config_model_for_catalog(
+                        agent.adapter,
+                        &agent.adapter_config,
+                    );
+                    if uses_or {
+                        let slug = slug_or_id.unwrap_or("");
+                        crate::models::openrouter_display_label(
+                            &app.model_catalogs.openrouter_models(),
+                            slug,
+                        )
+                    } else {
+                        let catalog = app.model_catalogs.harness_catalog(agent.adapter);
+                        crate::models::model_display_label(agent.adapter, &catalog.models, s)
+                    }
+                } else if field.key == "effort" {
+                    crate::models::effort_str_label(s)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| s.clone())
+                } else {
+                    s.clone()
+                }
+            }
             Value::Number(n) => n.to_string(),
             _ => continue,
         };
@@ -1300,6 +1343,93 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
             continue;
         }
         let is_f = focused == AgentFormField::Setting(idx);
+        if field.key == "model"
+            && form.can_model_catalog
+            && crate::state::is_harness_adapter(form.adapter)
+        {
+            let cur = form
+                .text_values
+                .get("model")
+                .map(String::as_str)
+                .unwrap_or("");
+            if form.custom_model {
+                push_field(
+                    is_f,
+                    field.label,
+                    input_value(cur, field.placeholder, is_f, palette),
+                    &mut body,
+                    &mut focus_row,
+                );
+                body.push(muted_line(
+                    "  Custom model ID (Esc to pick from list)",
+                    palette,
+                ));
+            } else {
+                let display = form.model_display_label();
+                push_field(
+                    is_f,
+                    field.label,
+                    picker_value(&display, is_f, palette),
+                    &mut body,
+                    &mut focus_row,
+                );
+                if form.uses_openrouter() {
+                    let note = match form.model_catalogs.openrouter.as_ref().map(|r| r.source) {
+                        Some(zerohead_core::harness::ModelSource::Discovered) => {
+                            "  From OpenRouter"
+                        }
+                        _ => "  Using built-in list",
+                    };
+                    body.push(muted_line(note, palette));
+                } else {
+                    let catalog = form.model_catalogs.harness_catalog(form.adapter);
+                    let note = match (catalog.account_note.as_deref(), catalog.source) {
+                        (Some(plan), _) if !plan.trim().is_empty() => {
+                            format!("  From your {} plan", clean(plan))
+                        }
+                        (_, zerohead_core::harness::ModelSource::Discovered) => {
+                            "  From your installed tool".to_owned()
+                        }
+                        _ => "  Using built-in list".to_owned(),
+                    };
+                    body.push(muted_line(note, palette));
+                }
+                if is_f {
+                    body.push(muted_line("  ←/→ cycle · / or Space for list", palette));
+                }
+            }
+            continue;
+        }
+        if field.key == "effort" {
+            if form.can_model_catalog {
+                let shown = form.effort_display_label();
+                push_field(
+                    is_f,
+                    field.label,
+                    picker_value(&shown, is_f, palette),
+                    &mut body,
+                    &mut focus_row,
+                );
+                if let Some(note) = form.effort_reset_note.as_deref() {
+                    body.push(muted_line(format!("  {}", clean(note)), palette));
+                }
+            } else {
+                let cur = form
+                    .text_values
+                    .get("effort")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let shown = if cur.is_empty() { "Pi's default" } else { cur };
+                push_field(
+                    is_f,
+                    "Thinking level",
+                    picker_value(shown, is_f, palette),
+                    &mut body,
+                    &mut focus_row,
+                );
+            }
+            continue;
+        }
         match field.kind {
             SettingInputKind::Checkbox { default_value } => {
                 let checked = form
@@ -1531,6 +1661,92 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
     if let Some(confirm) = form.confirm_adapter.as_ref() {
         render_adapter_confirm(frame, form, confirm, palette);
     }
+    if let Some(picker) = form.model_picker.as_ref() {
+        render_model_picker(frame, form, picker, palette);
+    }
+}
+
+fn render_model_picker(
+    frame: &mut Frame,
+    form: &AgentFormDialog,
+    picker: &team::ModelPickerState,
+    palette: &Palette,
+) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(8).clamp(36, 66);
+    let h = area.height.saturating_sub(6).clamp(10, 22);
+    let popup = centered(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = popup_block(" Model ".to_owned(), palette);
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let items = form.model_picker_items(&picker.filter, picker.show_secondary);
+    let selected = picker.index.min(items.len().saturating_sub(1));
+    let current_id = form.active_model_id();
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(input_value(
+        &picker.filter,
+        "Type to filter models…",
+        true,
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    let mut focus_row = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        let is_sel = i == selected;
+        if is_sel {
+            focus_row = lines.len();
+        }
+        let (label, active) = match item {
+            team::ModelPickerItem::Default { label } => (label.clone(), current_id.is_empty()),
+            team::ModelPickerItem::Model {
+                id,
+                label,
+                secondary,
+                ..
+            } => {
+                let text = if *secondary {
+                    format!("{label} (older)")
+                } else {
+                    label.clone()
+                };
+                (text, id == current_id)
+            }
+            team::ModelPickerItem::ToggleSecondary { hidden_count } => {
+                let text = if picker.show_secondary {
+                    "Hide older models".to_owned()
+                } else {
+                    format!("Show older models ({hidden_count})")
+                };
+                (text, false)
+            }
+            team::ModelPickerItem::OtherModel => ("Other model…".to_owned(), form.custom_model),
+        };
+        let mark = if active { "● " } else { "  " };
+        let style = if is_sel {
+            text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            text_style(palette)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{mark}{}", clean(&label)),
+            style,
+        )));
+    }
+    let foot = vec![muted_line("↑/↓ move · Enter pick · Esc close", palette)];
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let scroll = into_view(focus_row, split[0].height);
+    paint_on(frame, split[0], lines, scroll, palette.raised_bg);
+    paint_on(frame, split[1], foot, 0, palette.raised_bg);
 }
 
 fn render_adapter_confirm(

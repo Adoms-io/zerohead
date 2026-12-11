@@ -18,7 +18,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use zerohead_core::connect::{ConnectStatus, PairingPhase};
 use zerohead_core::connectors::Credential;
-use zerohead_core::harness::{HarnessInfo, HarnessState};
+use zerohead_core::harness::{
+    HarnessInfo, HarnessModels, HarnessModelsParams, HarnessModelsResult, HarnessState,
+};
 use zerohead_core::rpc::{
     ConnectAccountMode, ConnectDeviceParams, ConnectPairStartResult, ConnectStatusResult,
     DevicesListResult, DevicesRevokeParams, Empty, HarnessConnectParams, HarnessInstallParams,
@@ -363,6 +365,10 @@ pub enum SettingsCall {
         harness: AdapterKind,
         command: String,
     },
+    /// `harness.models { harness, refresh: true }` (API level 32).
+    RefreshModels {
+        harness: AdapterKind,
+    },
     /// `update.status`, `update.check`, `update.apply` and `update.set_mode` (API level 8).
     Update(UpdateCall),
     /// `openrouter.status`, `set_key`, `test_key` and `remove_key` (API level 13).
@@ -414,6 +420,11 @@ pub enum SettingsResult {
         harness: AdapterKind,
         action: ToolAction,
         result: Result<Box<(HarnessInfo, Option<String>)>, String>,
+    },
+    /// `harness.models` refresh answer (API level 32).
+    Models {
+        harness: AdapterKind,
+        result: Result<Vec<HarnessModels>, String>,
     },
     /// What every `update.*` call answers: the status.
     Update(UpdateCall, Result<Box<UpdateStatus>, String>),
@@ -592,6 +603,20 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 )
                 .await,
         ),
+        SettingsCall::RefreshModels { harness } => SettingsResult::Models {
+            harness,
+            result: client
+                .call::<_, HarnessModelsResult>(
+                    "harness.models",
+                    &HarnessModelsParams {
+                        harness: Some(harness),
+                        refresh: Some(true),
+                    },
+                )
+                .await
+                .map(|r| r.catalogs)
+                .map_err(words),
+        },
     }
 }
 
@@ -1386,6 +1411,28 @@ impl Settings {
                     }
                 }
             }
+            SettingsResult::Models { harness, result } => {
+                if self.busy_tool == Some(harness) {
+                    self.busy_tool = None;
+                }
+                match result {
+                    Ok(catalogs) => {
+                        let problem = catalogs
+                            .iter()
+                            .find(|c| c.harness == harness)
+                            .and_then(|c| c.problem.clone());
+                        applied.notice =
+                            Some(problem.unwrap_or_else(|| "Models refreshed.".into()));
+                    }
+                    Err(message) => {
+                        applied.notice = Some(if message.trim().is_empty() {
+                            "Could not refresh models.".into()
+                        } else {
+                            message
+                        });
+                    }
+                }
+            }
         }
         applied
     }
@@ -1486,8 +1533,14 @@ impl Settings {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return None;
         }
-        // `r` reads what the open section shows again (and is how a failed load is retried).
+        // `r` reads what the open section shows again (and is how a failed load is retried),
+        // except on a connected tool at API level 32+ where `r` refreshes its discovered models.
         if key.code == KeyCode::Char('r') {
+            if self.section == Section::Tools
+                && let Some(effect) = self.tools_key(key, view)
+            {
+                return Some(effect);
+            }
             self.latch = Some(key.code);
             if self.section == Section::Computers {
                 return Some(SettingsEffect::Computers(vec![ComputersCall::List]));
@@ -1976,7 +2029,6 @@ impl Settings {
             .run
             .as_ref()
             .is_some_and(|r| r.state == zerohead_core::harness::InstallState::Running);
-        let _ = view;
         match key.code {
             KeyCode::Char('c') if present => {
                 if busy {
@@ -1985,6 +2037,19 @@ impl Settings {
                 self.busy_tool = Some(tool.harness);
                 self.latch = Some(key.code);
                 Some(SettingsEffect::Calls(vec![SettingsCall::CheckTool {
+                    harness: tool.harness,
+                }]))
+            }
+            KeyCode::Char('r')
+                if tool.state == HarnessState::Connected
+                    && view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL =>
+            {
+                if busy {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.busy_tool = Some(tool.harness);
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::RefreshModels {
                     harness: tool.harness,
                 }]))
             }
@@ -3770,5 +3835,47 @@ mod tests {
             );
         }
         assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn tools_r_refreshes_connected_models_only_at_api_level_32() {
+        let mut s = Settings::default();
+        s.section = Section::Tools;
+        s.apply(SettingsResult::Tools(Ok(vec![
+            tool(AdapterKind::ClaudeCode, HarnessState::Connected, true),
+            tool(AdapterKind::Codex, HarnessState::NotConnected, false),
+        ])));
+
+        // Below API level 32: `r` falls back to reloading the tools list.
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('r')), &view_at(31, false))),
+            vec![SettingsCall::LoadTools]
+        );
+        s.latch = None;
+
+        // At API level 32 on a connected tool: `r` requests RefreshModels.
+        let v32 = view_at(crate::models::MODEL_CATALOG_API_LEVEL, false);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('r')), &v32)),
+            vec![SettingsCall::RefreshModels {
+                harness: AdapterKind::ClaudeCode
+            }]
+        );
+
+        // Answer clears busy_tool and sets a notice.
+        let applied = s.apply(SettingsResult::Models {
+            harness: AdapterKind::ClaudeCode,
+            result: Ok(vec![]),
+        });
+        assert!(s.busy_tool.is_none());
+        assert_eq!(applied.notice.as_deref(), Some("Models refreshed."));
+
+        // On a not-connected tool: `r` reloads the tools list rather than RefreshModels.
+        s.on_key(press(KeyCode::Down), &v32);
+        s.latch = None;
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('r')), &v32)),
+            vec![SettingsCall::LoadTools]
+        );
     }
 }

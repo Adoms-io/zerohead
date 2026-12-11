@@ -15,7 +15,8 @@ const HINT: &str = "Install the Codex CLI so `codex` is on PATH, or set `command
 config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, sandbox, bypass_approvals_and_sandbox, env, secrets";
+const CONFIG_KEYS: &str =
+    "command, model, effort, sandbox, bypass_approvals_and_sandbox, env, secrets";
 
 /// Name of the environment variable that holds this run's MCP bearer token.
 /// The value is never placed on the command line.
@@ -32,6 +33,8 @@ struct Config {
     /// The program to run instead of `codex`.
     command: Option<String>,
     model: Option<String>,
+    /// Passed as `-c model_reasoning_effort="<effort>"`.
+    effort: Option<String>,
     /// Defaults to `workspace-write`. Ignored when `bypass_approvals_and_sandbox` is set.
     sandbox: Option<String>,
     /// When true, pass `--dangerously-bypass-approvals-and-sandbox` instead of `--sandbox`.
@@ -88,6 +91,13 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     if config.sandbox.is_some() {
         sandbox_mode(&config)?;
     }
+    if let Some(effort) = config.effort.as_deref()
+        && zerohead_core::EffortLevel::from_name(effort).is_none()
+    {
+        return Err(RunnerError::InvalidConfig(format!(
+            "effort `{effort}` is not a valid effort level"
+        )));
+    }
     Ok(config)
 }
 
@@ -131,6 +141,12 @@ fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError
     }
     if let Some(model) = &config.model {
         args.extend(["-m".to_owned(), model.clone()]);
+    }
+    if let Some(effort) = &config.effort {
+        args.extend([
+            "-c".to_owned(),
+            format!("model_reasoning_effort={}", toml_basic(effort)),
+        ]);
     }
     if config.bypass_approvals_and_sandbox {
         args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
@@ -427,5 +443,32 @@ mod tests {
     #[test]
     fn toml_strings_escape_quotes() {
         assert_eq!(toml_basic(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn effort_passes_config_flag_on_exec_and_resume() {
+        let mut run = spec();
+        let fresh = line(
+            &run,
+            serde_json::json!({"model": "gpt-6-luna", "effort": "high"}),
+        );
+        assert!(
+            fresh
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == r#"model_reasoning_effort="high""#),
+            "{fresh:?}"
+        );
+        run.resume_session = Some("thread-1".into());
+        let resumed = line(
+            &run,
+            serde_json::json!({"model": "gpt-6-luna", "effort": "xhigh"}),
+        );
+        assert!(
+            resumed
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == r#"model_reasoning_effort="xhigh""#),
+            "{resumed:?}"
+        );
+        assert!(parse_config(&serde_json::json!({"effort": "bogus"})).is_err());
     }
 }

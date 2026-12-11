@@ -144,6 +144,12 @@ pub enum Event {
     /// Every unread Inbox item was marked read (`inbox.mark_all_read`, API level 31).
     #[serde(rename = "inbox.bulk_read")]
     InboxBulkRead { read_at: i64 },
+    /// A harness's cached model catalog was refreshed (`plan/30`, API level 32).
+    #[serde(rename = "harness.models_updated")]
+    HarnessModelsUpdated { harness: AdapterKind },
+    /// The cached OpenRouter model catalog was refreshed (`plan/30`, API level 32).
+    #[serde(rename = "openrouter.models_updated")]
+    OpenRouterModelsUpdated {},
 }
 
 impl Event {
@@ -152,7 +158,10 @@ impl Event {
     pub fn is_company_level(&self) -> bool {
         matches!(
             self,
-            Self::CompanyCreated { .. } | Self::CompanyUpdated { .. }
+            Self::CompanyCreated { .. }
+                | Self::CompanyUpdated { .. }
+                | Self::HarnessModelsUpdated { .. }
+                | Self::OpenRouterModelsUpdated {}
         )
     }
 }

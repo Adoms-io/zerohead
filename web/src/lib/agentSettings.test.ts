@@ -192,7 +192,7 @@ describe("shownFields: the Claude Code lines an agent's page draws", () => {
     shownFields("claude_code", config, canBlockTools).map((field) => field.key);
 
   it("draws Tools blocked, and Tools allowed without asking only where it does something", () => {
-    expect(keys({})).toEqual(["command", "model", "permission_mode", "disallowed_tools"]);
+    expect(keys({})).toEqual(["command", "model", "effort", "permission_mode", "disallowed_tools"]);
     expect(keys({ permission_mode: "bypassPermissions" })).not.toContain("allowed_tools");
     expect(keys({ permission_mode: "dontAsk" })).toContain("allowed_tools");
     expect(keys({ allowed_tools: "Read" })).toContain("allowed_tools");

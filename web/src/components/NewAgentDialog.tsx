@@ -18,6 +18,7 @@ import type {
   AgentsCreateParams,
   CompanyId,
   HarnessInfo,
+  OpenRouterModelsResult,
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS } from "../lib/format";
@@ -29,6 +30,8 @@ import {
   configForOpenRouter,
   slugProblem,
 } from "../lib/openrouter";
+import { fallbackOpenRouterCatalog, openRouterCatalogCaption } from "../lib/models";
+import { ModelPicker } from "./agent/ModelPicker";
 import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -142,6 +145,10 @@ export interface NewAgentDialogProps {
    * undefined while `openrouter.status` loads or when it failed). Left out below it, and then
    * there is no OpenRouter card. */
   openRouter?: { keySet: boolean | undefined } | undefined;
+  /** OpenRouter model catalog (`plan/30`, API level 32). */
+  openRouterCatalog?: OpenRouterModelsResult | undefined;
+  onRefreshOpenRouterModels?: (() => void) | undefined;
+  refreshingOpenRouterModels?: boolean | undefined;
 }
 
 /**
@@ -175,6 +182,9 @@ function NewAgentDialogBody({
   everyTool = false,
   canWorkOnItsOwn = false,
   openRouter,
+  openRouterCatalog,
+  onRefreshOpenRouterModels,
+  refreshingOpenRouterModels = false,
 }: NewAgentDialogProps) {
   const navigate = useNavigate();
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
@@ -229,6 +239,7 @@ function NewAgentDialogBody({
   const [roleSentence, setRoleSentence] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
   const [model, setModel] = useState("");
+  const [modelOther, setModelOther] = useState<string | null>(null);
   const [waitFirst, setWaitFirst] = useState(false);
   const [through, setThrough] = useState<AdapterKind | null>(null);
   const [reportsTo, setReportsTo] = useState<string>(firstRootId);
@@ -292,7 +303,9 @@ function NewAgentDialogBody({
   const selectedToolInfo = onOpenRouter
     ? null
     : (connectedTools.find((h) => h.harness === chosenAdapter) ?? null);
-  const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
+  const effectiveOpenRouterCatalog = openRouterCatalog ?? fallbackOpenRouterCatalog();
+  const effectiveModel = modelOther !== null ? modelOther : model;
+  const modelProblem = onOpenRouter ? slugProblem(effectiveModel.trim()) : null;
   // Only a tool on the list has a limit line: not the fallback.
   const note =
     chosenAdapter && tools.some((t) => t.harness === chosenAdapter)
@@ -321,7 +334,7 @@ function NewAgentDialogBody({
 
   const dirty =
     createdAgent === null &&
-    (name.trim().length > 0 || roleSentence.trim().length > 0 || model.trim().length > 0);
+    (name.trim().length > 0 || roleSentence.trim().length > 0 || effectiveModel.trim().length > 0);
 
   useEffect(() => {
     setUnsavedGuard(dirty);
@@ -503,7 +516,7 @@ function NewAgentDialogBody({
         title: roleSentence.trim(),
         ...(manager ? { reports_to: manager.id } : {}),
         adapter: chosenAdapter,
-        ...(onOpenRouter ? { adapter_config: configForOpenRouter(chosenAdapter, model) } : {}),
+        ...(onOpenRouter ? { adapter_config: configForOpenRouter(chosenAdapter, effectiveModel) } : {}),
         trust: "trusted",
         ...(independent ? { independent: true } : {}),
         ...(introduces ? { introduce: true } : {}),
@@ -543,7 +556,7 @@ function NewAgentDialogBody({
 
   const progressValue = createdAgent ? "done" : `${safeIndex + 1}/${steps.length}`;
   const stepLabel = createdAgent ? "Ready" : `${safeIndex + 1} of ${steps.length}`;
-  const typedModel = model.trim() !== "";
+  const typedModel = effectiveModel.trim() !== "";
 
   function renderLeavingPreview(prev: StepId) {
     return (
@@ -820,23 +833,26 @@ function NewAgentDialogBody({
                                   <label htmlFor="onboard-agent-model" className="onboard-label">
                                     Model
                                   </label>
-                                  <input
+                                  <ModelPicker
                                     id="onboard-agent-model"
-                                    className="onboard-input"
-                                    type="text"
-                                    placeholder="anthropic/claude-sonnet-4-5"
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    value={model}
-                                    onChange={(e) => {
-                                      setModel(e.target.value);
+                                    label="Model"
+                                    models={effectiveOpenRouterCatalog.models}
+                                    draft={{ value: model, other: modelOther }}
+                                    onChange={(next) => {
+                                      setModel(next.value);
+                                      setModelOther(next.other);
                                       setError(null);
                                     }}
-                                    aria-invalid={typedModel && modelProblem !== null}
-                                    aria-describedby={
+                                    allowDefault={false}
+                                    placeholder="anthropic/claude-sonnet-4-5"
+                                    disabled={submitting}
+                                    caption={openRouterCatalogCaption(effectiveOpenRouterCatalog)}
+                                    onRefresh={onRefreshOpenRouterModels}
+                                    refreshing={refreshingOpenRouterModels}
+                                    ariaInvalid={typedModel && modelProblem !== null}
+                                    ariaDescribedBy={
                                       typedModel && modelProblem ? "onboard-model-problem" : undefined
                                     }
-                                    disabled={submitting}
                                   />
                                   {typedModel && modelProblem ? (
                                     <p className="onboard-note" id="onboard-model-problem">

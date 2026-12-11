@@ -1,6 +1,6 @@
 # 30. Model selector and effort levels (discovered from each tool)
 
-Draft plan (2026-12-11), nothing built. Priority #1.
+Built 2026-12-11 (API level 32, instance migration `0015_model_catalogs.sql`).
 
 ## 1. Why
 

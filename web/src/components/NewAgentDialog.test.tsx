@@ -679,10 +679,11 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     const create = within(dialog).getByRole("button", { name: "Create" });
     // The model is needed, and must look like vendor/model.
     expect(create).toBeDisabled();
-    await user.type(within(dialog).getByLabelText("Model"), "claude");
+    await user.selectOptions(within(dialog).getByLabelText("Model"), "__other__");
+    await user.type(within(dialog).getByLabelText("Other model"), "claude");
     expect(within(dialog).getByText(/looks like vendor\/model/)).toBeInTheDocument();
     expect(create).toBeDisabled();
-    await user.type(within(dialog).getByLabelText("Model"), "/x");
+    await user.type(within(dialog).getByLabelText("Other model"), "/x");
     expect(create).toBeEnabled();
     // The limit line, the way to the key, and what the first run waits for.
     expect(within(dialog).getByTestId("limit-note")).toHaveTextContent(
@@ -721,7 +722,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     await first.user.click(within(first.dialog).getByRole("radio", { name: "OpenRouter" }));
     expect(within(first.dialog).getByText("Through Pi")).toBeInTheDocument();
     expect(within(first.dialog).queryByRole("link", { name: /OpenRouter key/ })).toBeNull();
-    await first.user.type(within(first.dialog).getByLabelText("Model"), "anthropic/claude-sonnet-4-5");
+    await first.user.selectOptions(within(first.dialog).getByLabelText("Model"), "anthropic/claude-sonnet-4-5");
     expect(
       within(first.dialog).getByText(
         "It starts by reading your company's memory and writing its own instructions.",

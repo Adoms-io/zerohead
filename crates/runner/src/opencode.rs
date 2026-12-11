@@ -19,7 +19,7 @@ const HINT: &str = "Install OpenCode so `opencode` is on PATH, or set `command` 
 config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, agent, auto_approve, env, secrets";
+const CONFIG_KEYS: &str = "command, model, effort, agent, auto_approve, env, secrets";
 
 /// Environment variable holding this run's MCP bearer token. Referenced by `{env:ZEROHEAD_MCP_TOKEN}`
 /// in the one-run `opencode.json` file; the secret is never written into the file or arguments.
@@ -35,6 +35,8 @@ struct Config {
     command: Option<String>,
     /// Passed to `--model`, in `provider/model#variant` form.
     model: Option<String>,
+    /// Appended as `#<effort>` when `model` is set without `#`.
+    effort: Option<String>,
     /// Passed to `--agent`.
     agent: Option<String>,
     /// Defaults to true: passes `--auto` to auto-approve permissions not explicitly denied.
@@ -112,7 +114,16 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
             "free-form arguments are not supported; the config keys are {CONFIG_KEYS}"
         )));
     }
-    Config::deserialize(config).map_err(|error| RunnerError::InvalidConfig(error.to_string()))
+    let config = Config::deserialize(config)
+        .map_err(|error| RunnerError::InvalidConfig(error.to_string()))?;
+    if let Some(effort) = config.effort.as_deref()
+        && zerohead_core::EffortLevel::from_name(effort).is_none()
+    {
+        return Err(RunnerError::InvalidConfig(format!(
+            "effort `{effort}` is not a valid effort level"
+        )));
+    }
+    Ok(config)
 }
 
 /// The prompt is a bare argument, and `opencode run --help` does not say a `--` before it is
@@ -140,7 +151,11 @@ fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
         args.push("--auto".to_owned());
     }
     if let Some(model) = &config.model {
-        args.extend(["--model".to_owned(), model.clone()]);
+        let model_arg = match config.effort.as_deref() {
+            Some(effort) if !model.contains('#') => format!("{model}#{effort}"),
+            _ => model.clone(),
+        };
+        args.extend(["--model".to_owned(), model_arg]);
     }
     if let Some(agent) = &config.agent {
         args.extend(["--agent".to_owned(), agent.clone()]);
@@ -308,5 +323,27 @@ mod tests {
         let err = parse_config(&json!({"typo": 1})).unwrap_err().to_string();
         assert!(err.contains("typo"), "{err}");
         assert!(parse_config(&Value::Null).unwrap().command.is_none());
+    }
+
+    #[test]
+    fn effort_appends_variant_when_model_has_no_hash() {
+        let run = spec();
+        let cfg = parse_config(&json!({
+            "model": "anthropic/claude-sonnet-5-5",
+            "effort": "high"
+        }))
+        .unwrap();
+        let args = arguments(&run, &cfg);
+        let pos = args.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#high");
+
+        let with_hash = parse_config(&json!({
+            "model": "anthropic/claude-sonnet-5-5#low",
+            "effort": "high"
+        }))
+        .unwrap();
+        let args = arguments(&run, &with_hash);
+        let pos = args.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#low");
     }
 }

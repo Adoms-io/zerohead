@@ -965,3 +965,61 @@ textarea.routine-long {
     min-height: 44px;
   }
 }
+
+/* Model picker: searchable popover for large catalogs, older-models toggle, and catalog caption (`plan/30`). */
+.model-combo {
+  position: relative;
+  display: grid;
+  gap: 6px;
+}
+.model-popover {
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+}
+.model-search-input {
+  height: 34px;
+}
+.model-listbox {
+  display: grid;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.model-option {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  justify-content: space-between;
+}
+.model-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-option-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text);
+}
+.model-empty {
+  margin: 0;
+  padding: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.model-older-row,
+.model-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--text-muted);
+}

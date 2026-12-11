@@ -136,6 +136,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "remotes.list",
   "harness.list",
   "harness.waiting",
+  "harness.models",
   // Asks the site and records the answer: asking again is harmless.
   "update.status",
   "update.check",
@@ -150,6 +151,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "openrouter.status",
   "openrouter.test_key",
   "openrouter.waiting",
+  "openrouter.models",
   "triggers.list",
   "triggers.types",
   "triggers.events",

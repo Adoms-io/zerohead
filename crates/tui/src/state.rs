@@ -388,6 +388,7 @@ pub struct AppState {
     pub active_company_id: Option<CompanyId>,
     pub company_data: CompanyData,
     pub harnesses: Option<Vec<HarnessInfo>>,
+    pub model_catalogs: crate::models::ModelCatalogs,
     pub screen: Screen,
     pub first_company: FirstCompanyForm,
     pub dialog: Option<Dialog>,
@@ -587,6 +588,8 @@ pub enum EventSideEffect {
     None,
     RefreshCompanySummary,
     LoadRunLog,
+    RefreshHarnessModels(zerohead_core::AdapterKind),
+    RefreshOpenRouterModels,
 }
 
 impl Default for AppState {
@@ -600,6 +603,7 @@ impl Default for AppState {
             active_company_id: None,
             company_data: CompanyData::default(),
             harnesses: None,
+            model_catalogs: crate::models::ModelCatalogs::default(),
             screen: Screen::Home,
             first_company: FirstCompanyForm::default(),
             dialog: None,
@@ -2347,6 +2351,17 @@ impl AppState {
                 }
             }
             ActionResult::Settings(result) => {
+                if let crate::settings::SettingsResult::Models {
+                    result: Ok(catalogs),
+                    ..
+                } = result.as_ref()
+                {
+                    for catalog in catalogs {
+                        self.model_catalogs
+                            .harnesses
+                            .insert(catalog.harness, catalog.clone());
+                    }
+                }
                 let applied = self.settings.apply(*result);
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
@@ -3569,6 +3584,7 @@ impl AppState {
                 teams: &self.company_data.teams,
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
+                model_catalogs: Some(&self.model_catalogs),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
         };
@@ -3593,6 +3609,7 @@ impl AppState {
                 teams: &self.company_data.teams,
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
+                model_catalogs: Some(&self.model_catalogs),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
         };
@@ -4218,6 +4235,10 @@ impl AppState {
                 }
                 EventSideEffect::None
             }
+            Event::HarnessModelsUpdated { harness } => {
+                EventSideEffect::RefreshHarnessModels(*harness)
+            }
+            Event::OpenRouterModelsUpdated {} => EventSideEffect::RefreshOpenRouterModels,
             _ => EventSideEffect::None,
         }
     }

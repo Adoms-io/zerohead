@@ -680,6 +680,30 @@ impl Engine {
                     .or_insert_with(|| serde_json::Value::String(program));
             }
         }
+        // For Cursor, resolve `(model, effort)` through the cached catalog's `effort_model_ids`
+        // so `cursor-agent --model` always receives a concrete CLI ID rather than bracket syntax.
+        if agent.adapter == zerohead_core::AdapterKind::Cursor
+            && let Some(object) = run_config.as_object_mut()
+            && let Some(model) = object
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        {
+            let effort = object
+                .get("effort")
+                .and_then(serde_json::Value::as_str)
+                .and_then(zerohead_core::EffortLevel::from_name);
+            if let Ok(Some(cached)) = self.inner.store.model_catalog("cursor") {
+                let resolved =
+                    zerohead_runner::models::resolve_cursor_model(&cached.models, &model, effort);
+                if resolved != model {
+                    object.insert(
+                        "resolved_model".to_owned(),
+                        serde_json::Value::String(resolved),
+                    );
+                }
+            }
+        }
         if let Some(program) = &config.zerohead_bin {
             env.push((
                 zerohead_runner::BIN_VAR.to_owned(),

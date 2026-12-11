@@ -361,3 +361,11 @@ export type { InboxMarkAllReadParams } from "./generated/InboxMarkAllReadParams"
 export type { InboxMarkAllReadResult } from "./generated/InboxMarkAllReadResult";
 export type { InboxMarkReadParams } from "./generated/InboxMarkReadParams";
 export type { InboxMarkReadResult } from "./generated/InboxMarkReadResult";
+export type { EffortLevel } from "./generated/EffortLevel";
+export type { ModelSource } from "./generated/ModelSource";
+export type { ModelOption } from "./generated/ModelOption";
+export type { HarnessModels } from "./generated/HarnessModels";
+export type { HarnessModelsParams } from "./generated/HarnessModelsParams";
+export type { HarnessModelsResult } from "./generated/HarnessModelsResult";
+export type { OpenRouterModelsParams } from "./generated/OpenRouterModelsParams";
+export type { OpenRouterModelsResult } from "./generated/OpenRouterModelsResult";

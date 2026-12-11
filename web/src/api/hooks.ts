@@ -17,6 +17,7 @@ import {
   hasComposioCli,
   hasHarnesses,
   hasInbox,
+  hasModelCatalog,
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
@@ -47,6 +48,7 @@ import type {
   TriggersCreateParams,
   TriggersDeleteParams,
   TriggersUpdateParams,
+  OpenRouterModelsResult,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
   OpenRouterStatus,
@@ -113,9 +115,11 @@ import type {
   CostGroup,
   CostSummaryRow,
   DeviceId,
+  AdapterKind,
   HarnessConnectParams,
   HarnessInfo,
   HarnessInstallParams,
+  HarnessModels,
   HarnessParams,
   HarnessWaiting,
   TaskCostRow,
@@ -1642,6 +1646,34 @@ export function useHarnessWaiting(companyId: CompanyId | null, enabled: boolean)
   });
 }
 
+/**
+ * Discovered or fallback model catalogs for connected harnesses (`plan/30`, API level 32).
+ * Below MODEL_CATALOG_API_LEVEL, makes zero calls and returns undefined so callers fall back.
+ */
+export function useHarnessModels(harness?: AdapterKind) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<HarnessModels[]>({
+    queryKey: queryKeys.harnessModels(harness),
+    queryFn: async () => (await client.rpc("harness.models", harness ? { harness } : {})).catalogs,
+    enabled: connected && hasModelCatalog(connection.server),
+  });
+}
+
+/** Refreshes one or all harness model catalogs on demand. */
+export function useRefreshHarnessModels() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<HarnessModels[], unknown, AdapterKind | undefined>({
+    mutationFn: async (harness) =>
+      (await client.rpc("harness.models", { ...(harness ? { harness } : {}), refresh: true })).catalogs,
+    onSuccess: (catalogs, harness) => {
+      queryClient.setQueryData<HarnessModels[]>(queryKeys.harnessModels(harness), catalogs);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.harnessModelsAll() });
+    },
+  });
+}
+
 // Updates (`plan/10`)
 
 /**
@@ -2381,6 +2413,29 @@ export function useOpenRouterWaiting(companyId: CompanyId | null, enabled: boole
       (await client.rpc("openrouter.waiting", { company_id: companyId! })).agents,
     enabled: Boolean(companyId) && connected && enabled && hasOpenRouter(connection.server),
     refetchInterval: 15_000,
+  });
+}
+
+/** OpenRouter's model catalog (`plan/30`, API level 32). Gated on MODEL_CATALOG_API_LEVEL. */
+export function useOpenRouterModels() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<OpenRouterModelsResult>({
+    queryKey: queryKeys.openRouterModels(),
+    queryFn: async () => await client.rpc("openrouter.models", {}),
+    enabled: connected && hasModelCatalog(connection.server),
+  });
+}
+
+/** Refreshes the OpenRouter model catalog on demand. */
+export function useRefreshOpenRouterModels() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<OpenRouterModelsResult, unknown, void>({
+    mutationFn: async () => await client.rpc("openrouter.models", { refresh: true }),
+    onSuccess: (result) => {
+      queryClient.setQueryData<OpenRouterModelsResult>(queryKeys.openRouterModels(), result);
+    },
   });
 }
 
