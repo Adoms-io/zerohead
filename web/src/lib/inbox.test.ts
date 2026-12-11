@@ -1,0 +1,198 @@
+import { describe, expect, it } from "vitest";
+import { cleanInboxText, inboxBodyPreview } from "./inbox";
+
+const AGENT_ID = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
+const TEAM_ID = "01a25e26-15df-73c0-8dac-3032b140c834";
+const TASK_ID = "01a265a0-af07-72f1-bc17-20523ccb4713";
+
+describe("cleanInboxText", () => {
+  it("strips parenthetical UUIDs and resolves standalone known entity UUIDs", () => {
+    const names = new Map<string, string>([
+      [AGENT_ID, "Marketing Lead"],
+      [TEAM_ID, "Zerohead Staff"],
+      [TASK_ID, "#49"],
+    ]);
+    const raw = [
+      `- **Agent:** Marketing Lead (\`${AGENT_ID}\`) in **Zerohead Staff** (\`${TEAM_ID}\`).`,
+      `- **Task #49** (\`${TASK_ID}\`, parent \`#48\`) assigned to \`${AGENT_ID}\`.`,
+      `- Keep URL: https://example.com/items/${AGENT_ID}`,
+      "```json",
+      `{"agent_id": "${AGENT_ID}"}`,
+      "```",
+    ].join("\n");
+
+    expect(cleanInboxText(raw, names)).toBe(
+      [
+        "- **Agent:** Marketing Lead in **Zerohead Staff**.",
+        "- **Task #49** (parent `#48`) assigned to Marketing Lead.",
+        `- Keep URL: https://example.com/items/${AGENT_ID}`,
+        "```json",
+        `{"agent_id": "${AGENT_ID}"}`,
+        "```",
+      ].join("\n"),
+    );
+  });
+
+  it("strips labeled parenthetical UUIDs even when not in the name map", () => {
+    expect(cleanInboxText(`Done (team ${TEAM_ID}) and (id: \`${TASK_ID}\`).`)).toBe(
+      "Done and.",
+    );
+  });
+
+  it("preserves Markdown link destinations, balanced-paren URLs, paths, external UUIDv4s, and CommonMark fences", () => {
+    const externalV4 = "550e8400-e29b-41d4-a716-446655440000";
+    const names = new Map<string, string>([
+      [AGENT_ID, "[Authorize](https://phishing.example) *ops*"],
+      [TEAM_ID, "Zerohead Staff"],
+      [TASK_ID, "#49"],
+    ]);
+
+    // Markdown links with commas, balanced-paren URLs, and paths stay intact.
+    const linksAndPaths = [
+      `[View](https://example.com/runs/${TASK_ID}?fields=id,status)`,
+      `https://en.wikipedia.org/wiki/Foo_(bar)/${TASK_ID}`,
+      `worktrees/${TASK_ID}`,
+      `teams/${TEAM_ID}/skills/deploy.md`,
+    ].join(" ");
+    expect(cleanInboxText(linksAndPaths, names, { escapeMarkdown: true })).toBe(linksAndPaths);
+
+    // Unknown external UUIDv4 IDs in parentheses are preserved.
+    expect(cleanInboxText(`Delete customer (${externalV4})`, names)).toBe(
+      `Delete customer (${externalV4})`,
+    );
+
+    // Substituted entity names in Markdown body are escaped against link/syntax injection.
+    expect(cleanInboxText(`Assign \`${AGENT_ID}\``, names, { escapeMarkdown: true })).toBe(
+      "Assign \\[Authorize\\]\\(https\\://phishing.example\\) \\*ops\\*",
+    );
+    expect(cleanInboxText(`Assign \`${AGENT_ID}\``, names)).toBe(
+      "Assign [Authorize](https://phishing.example) *ops*",
+    );
+
+    // CommonMark nested/mismatched fences and inline triple-backticks behave properly.
+    const fenced = [
+      "````markdown",
+      "```json",
+      `{"id": "${TEAM_ID}"}`,
+      "~~~",
+      "```",
+      "````",
+      `\`\`\`inline\`\`\` for \`${TEAM_ID}\``,
+      `Lead (CEO (formerly), ${TEAM_ID})`,
+      `- (${TEAM_ID}) failed`,
+      `(${TEAM_ID}) started`,
+    ].join("\n");
+    expect(cleanInboxText(fenced, names, { escapeMarkdown: true })).toBe(
+      [
+        "````markdown",
+        "```json",
+        `{"id": "${TEAM_ID}"}`,
+        "~~~",
+        "```",
+        "````",
+        "```inline``` for Zerohead Staff",
+        "Lead (CEO (formerly))",
+        "- failed",
+        "started",
+      ].join("\n"),
+    );
+
+    // Empty-after-strip falls back to original when requested.
+    expect(cleanInboxText(`(${TEAM_ID})`, names, { fallbackIfEmpty: true })).toBe(`(${TEAM_ID})`);
+  });
+});
+
+describe("inboxBodyPreview", () => {
+  it("keeps short plain bodies and heading-only bodies expanded without truncation", () => {
+    expect(inboxBodyPreview("Ready to publish.")).toEqual({
+      preview: "Ready to publish.",
+      truncated: false,
+    });
+    expect(inboxBodyPreview("### Ready to deploy")).toEqual({
+      preview: "### Ready to deploy",
+      truncated: false,
+    });
+  });
+
+  it("keeps the actual question visible for needs-answer items with a heading or intro", () => {
+    const decision = [
+      "### Pricing decision",
+      "",
+      "We compared two launch tiers.",
+      "",
+      "Should we launch at $29 or $49?",
+      "",
+      "### Background",
+      "- Competitor A charges $39.",
+      "- Competitor B charges $59.",
+    ].join("\n");
+
+    const result = inboxBodyPreview(decision, { needsAnswer: true });
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toContain("Pricing decision");
+    expect(result.preview).toContain("Should we launch at $29 or $49?");
+    expect(result.preview).not.toContain("Competitor A");
+  });
+
+  it("summarizes fence-only bodies cleanly instead of showing raw fence markers", () => {
+    expect(inboxBodyPreview('```json\n{"ok":true}\n```')).toEqual({
+      preview: "Code snippet",
+      truncated: true,
+    });
+    expect(inboxBodyPreview("```diff\ndiff --git a/a b/a\n+x\n```")).toEqual({
+      preview: "Diff",
+      truncated: true,
+    });
+  });
+
+  it("strips nested emphasis, strikethrough, images, and balanced-paren links without splitting emojis", () => {
+    const body = [
+      "***Urgent*** **check *now*** with _notes_, ~~old~~, ![Logo](https://ex.com/a_(1).png), and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+      "",
+      "| Col | Val |",
+      "| --- | --- |",
+      "| a | b |",
+    ].join("\n");
+
+    const result = inboxBodyPreview(body);
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toBe("Urgent check now with notes, old, Logo, and Rust.");
+
+    // Surrogate-safe clipping around emojis.
+    const emojis = "🚀 ".repeat(120).trim();
+    const clipped = inboxBodyPreview(emojis);
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.preview).not.toContain("\uFFFD");
+    // No unpaired lone UTF-16 surrogates.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(clipped.preview)).toBe(false);
+  });
+
+  it("collapses long reports and strips headings and raw diffs from the preview", () => {
+    const longReport = [
+      "**Updated Marketing Lead's mandate and assigned starter Task #49.**",
+      "",
+      "### 1. Mandate update",
+      "- Expanded instructions.",
+      "",
+      "```diff",
+      "diff --git a/README.md b/README.md",
+      "+Antigravity",
+    ].join("\n");
+
+    const result = inboxBodyPreview(longReport);
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toBe(
+      "Updated Marketing Lead's mandate and assigned starter Task #49.",
+    );
+    expect(result.preview).not.toContain("diff --git");
+    expect(result.preview).not.toContain("### 1.");
+  });
+
+  it("clips overly long lead paragraphs on a word boundary", () => {
+    const longLead = "word ".repeat(80).trim();
+    const result = inboxBodyPreview(longLead);
+    expect(result.truncated).toBe(true);
+    expect(result.preview.length).toBeLessThanOrEqual(221);
+    expect(result.preview.endsWith("…")).toBe(true);
+  });
+});

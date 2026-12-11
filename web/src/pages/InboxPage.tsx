@@ -20,6 +20,8 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
 import {
   INBOX_KIND_LABEL,
+  cleanInboxText,
+  inboxBodyPreview,
   inboxSubtitle,
   inboxTargetLink,
   needsAnswer,
@@ -53,8 +55,22 @@ export function InboxPage() {
 
   const [error, setError] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const busyAll = useRef(false);
   const busyItems = useRef<Set<string>>(new Set());
+
+  const entityNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of known.data ?? []) {
+      map.set(agent.id.toLowerCase(), agent.name);
+    }
+    return map;
+  }, [known.data]);
+
+  const independentAgentIds = useMemo(
+    () => new Set((known.data ?? []).filter((a) => a.independent).map((a) => a.id)),
+    [known.data],
+  );
 
   if (connection.server && !hasInbox(connection.server)) {
     return (
@@ -152,9 +168,6 @@ export function InboxPage() {
 
   function renderItem(item: InboxItem, mode: "needs" | "to_read" | "earlier") {
     const isNeeds = mode === "needs";
-    const independentAgentIds = new Set(
-      (known.data ?? []).filter((a) => a.independent).map((a) => a.id),
-    );
     const isIndependentProposal = Boolean(item.agent_id && independentAgentIds.has(item.agent_id));
     const isUnread = item.read_at == null && item.done_at == null;
     const target = inboxTargetLink(item, chatAgentByThread, independentAgentIds);
@@ -162,6 +175,10 @@ export function InboxPage() {
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =
       isNeeds && (item.kind === "question" || item.kind === "decision");
+    const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
+    const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
+    const { preview, truncated } = inboxBodyPreview(displayBody, { needsAnswer: isNeeds });
+    const isExpanded = Boolean(expanded[item.id]);
 
     return (
       <li
@@ -198,16 +215,22 @@ export function InboxPage() {
           ) : null}
         </div>
 
-        <h3 className="inbox-item-title">{item.title}</h3>
+        <h3 className="inbox-item-title">{displayTitle}</h3>
 
-        {item.body ? (
-          <div className="inbox-item-body">
-            <SafeMarkdown content={item.body} className="needs-md" />
-          </div>
+        {displayBody ? (
+          truncated && !isExpanded ? (
+            <p className="inbox-item-preview" data-needs={isNeeds ? "true" : undefined}>
+              {preview}
+            </p>
+          ) : (
+            <div className="inbox-item-body">
+              <SafeMarkdown content={displayBody} className="needs-md" />
+            </div>
+          )
         ) : null}
 
         {canAnswerInline && item.kind === "decision" && (item.options?.length ?? 0) > 0 ? (
-          <div className="inbox-options" role="group" aria-label={`Options for ${item.title}`}>
+          <div className="inbox-options" role="group" aria-label={`Options for ${displayTitle}`}>
             {item.options!.map((option) => (
               <button
                 key={option}
@@ -216,7 +239,7 @@ export function InboxPage() {
                 disabled={answer.isPending}
                 onClick={() => void onAnswer(item, option)}
               >
-                {option}
+                {cleanInboxText(option, entityNames, { fallbackIfEmpty: true })}
               </button>
             ))}
           </div>
@@ -233,7 +256,7 @@ export function InboxPage() {
             <textarea
               className="inbox-reply-input"
               rows={2}
-              aria-label={`Answer ${item.title}`}
+              aria-label={`Answer ${displayTitle}`}
               placeholder="Write your answer…"
               value={drafts[item.id] ?? ""}
               onChange={(e) =>
@@ -248,7 +271,7 @@ export function InboxPage() {
         ) : null}
 
         {isNeeds && item.kind === "skill_proposal" && item.proposal_id ? (
-          <div className="inbox-options" role="group" aria-label={`Review ${item.title}`}>
+          <div className="inbox-options" role="group" aria-label={`Review ${displayTitle}`}>
             <button
               type="button"
               className="btn btn-main"
@@ -297,27 +320,41 @@ export function InboxPage() {
             runId={item.run_id}
             agentId={item.agent_id}
             agentName={who}
-            taskTitle={item.title}
-            resultExcerpt={item.body}
+            taskTitle={displayTitle}
+            resultExcerpt={displayBody}
             inboxItemId={item.id}
           />
         ) : null}
 
-        {target ? (
+        {truncated || target ? (
           <div className="inbox-item-actions">
-            {isUnread ? (
+            {truncated ? (
               <button
                 type="button"
                 className="btn btn-plain"
-                onClick={() => void onMarkOneRead(item, target.to)}
+                aria-expanded={isExpanded}
+                onClick={() =>
+                  setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                }
               >
-                {target.label}
+                {isExpanded ? "Show less" : "Show more"}
               </button>
-            ) : (
-              <Link to={target.to} className="btn btn-plain">
-                {target.label}
-              </Link>
-            )}
+            ) : null}
+            {target ? (
+              isUnread ? (
+                <button
+                  type="button"
+                  className="btn btn-plain"
+                  onClick={() => void onMarkOneRead(item, target.to)}
+                >
+                  {target.label}
+                </button>
+              ) : (
+                <Link to={target.to} className="btn btn-plain">
+                  {target.label}
+                </Link>
+              )
+            ) : null}
           </div>
         ) : null}
       </li>

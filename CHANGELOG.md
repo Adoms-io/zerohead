@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Inbox: strip redundant internal UUIDs and resolve known agent, team, task, connector, and routine UUIDs to human names; collapse verbose multi-section updates and code/diff blocks to a concise lead preview with **Show more** / **Show less** (`e` in TUI); and instruct agents to keep owner-facing summaries short and UUID-free.
+
 ## [0.15.1] - 2026-12-11
 
 ### Fixed
