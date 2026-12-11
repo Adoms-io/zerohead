@@ -80,7 +80,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 32: model discovery and unified effort (`harness.models`, `openrouter.models`,
 /// `harness.models_updated`, `openrouter.models_updated`, and `effort` across all five harnesses;
 /// `plan/30`).
-pub const API_LEVEL: u32 = 32;
+/// 33: Personal Assistants (`assistants.*`, `Task.last_message_at`, `Task.promoted_from_task_id`,
+/// `kind` and `include_chat` on `tasks.list`; `plan/31`).
+pub const API_LEVEL: u32 = 33;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

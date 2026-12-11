@@ -670,11 +670,12 @@ async fn the_introduction_of_an_agent_on_its_own_points_at_its_own_memory() {
         .client
         .ok(
             "tasks.list",
-            json!({"company_id": s.company_id, "assignee_agent_id": bo["id"]}),
+            json!({"company_id": s.company_id, "assignee_agent_id": bo["id"], "kind": "chat"}),
         )
         .await;
     let title = tasks["tasks"][0]["title"].as_str().unwrap();
-    assert_eq!(title, "Get to know the owner and write your instructions");
+    assert_eq!(title, "Meet Bo");
+    assert_eq!(tasks["tasks"][0]["kind"], "chat");
     s.server.stop().await;
 }
 

@@ -689,6 +689,8 @@ impl RpcClient {
             assignee_agent_id: None,
             project_id: None,
             routine_id: None,
+            kind: None,
+            include_chat: None,
         };
         let projects_params = ProjectsListParams {
             company_id: company_id.clone(),

@@ -815,18 +815,28 @@ async fn an_agent_on_its_own_runs_its_introduction_once_and_writes_its_instructi
     let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
     assert_eq!(created["agent"]["independent"], true);
 
-    let tasks = client
+    // Independent agent's introduction is an opening chat thread, excluded from default tasks.list.
+    let work_tasks = client
         .ok("tasks.list", json!({"company_id": company_id}))
+        .await["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(work_tasks.is_empty(), "chat intro stays off the work board");
+
+    let tasks = client
+        .ok(
+            "tasks.list",
+            json!({"company_id": company_id, "kind": "chat"}),
+        )
         .await["tasks"]
         .as_array()
         .unwrap()
         .clone();
     assert_eq!(tasks.len(), 1);
     let intro_task = &tasks[0];
-    assert_eq!(
-        intro_task["title"],
-        "Get to know the owner and write your instructions"
-    );
+    assert_eq!(intro_task["title"], "Meet Bo");
+    assert_eq!(intro_task["kind"], "chat");
     assert_eq!(intro_task["assignee_agent_id"], agent_id);
     // The app finds the introduction by this (`introductionUnderway` in `web/src/lib/team.ts`).
     assert_eq!(intro_task["created_at"], created["agent"]["created_at"]);
@@ -878,7 +888,7 @@ async fn an_agent_on_its_own_runs_its_introduction_once_and_writes_its_instructi
         )
         .await["task"]
         .clone();
-    assert_eq!(task_after["status"], "done");
+    assert_eq!(task_after["status"], "in_progress");
 
     // The control: a team agent's introduction does list the page, so the check above can fail.
     client

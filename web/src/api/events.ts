@@ -69,6 +69,11 @@ export const queryKeys = {
     ["task", companyId, taskId] as const,
   taskComments: (companyId: CompanyId, taskId: TaskId) =>
     ["task-comments", companyId, taskId] as const,
+  assistantThreadsAll: (companyId: CompanyId) => ["assistant-threads", companyId] as const,
+  assistantThreads: (
+    companyId: CompanyId,
+    filter?: { agent_id?: AgentId; include_archived?: boolean },
+  ) => ["assistant-threads", companyId, filter ?? {}] as const,
   runsAll: (companyId: CompanyId) => ["runs", companyId] as const,
   runs: (companyId: CompanyId, filter?: RunsFilter) =>
     ["runs", companyId, filter ?? {}] as const,
@@ -351,11 +356,15 @@ export function applyEventToQueryCache(
     case "task.updated": {
       const task: Task = frame.data.task;
       queryClient.setQueryData<Task>(queryKeys.task(companyId, task.id), task);
-      // Update loaded unfiltered task list immediately and invalidate all task lists
-      queryClient.setQueryData<Task[]>(queryKeys.tasks(companyId, {}), (prev) =>
-        upsertIfLoaded(prev, task),
-      );
+      // Update loaded unfiltered task list immediately and invalidate all task lists.
+      // Chat threads (`task.kind === "chat"`) never belong in the work tasks list (`plan/31`).
+      if (task.kind !== "chat") {
+        queryClient.setQueryData<Task[]>(queryKeys.tasks(companyId, {}), (prev) =>
+          upsertIfLoaded(prev, task),
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.assistantThreadsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
@@ -367,6 +376,7 @@ export function applyEventToQueryCache(
         queryKeys.taskComments(companyId, comment.task_id),
         (prev) => upsertIfLoaded(prev, comment),
       );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.assistantThreadsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
@@ -376,6 +386,7 @@ export function applyEventToQueryCache(
       const run: Run = frame.data.run;
       queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
       replaceInLoadedRunLists(queryClient, companyId, run);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.assistantThreadsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
@@ -393,6 +404,7 @@ export function applyEventToQueryCache(
       queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
       updateLoadedRunLists(queryClient, companyId, run);
       void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.assistantThreadsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
       if (frame.event === "run.finished") {

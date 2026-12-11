@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import {
   useAnswerInbox,
+  useAssistantThreads,
   useInbox,
   useKnownAgents,
   useMarkAllInboxRead,
@@ -32,6 +33,14 @@ export function InboxPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const inbox = useInbox(activeCompanyId);
   const known = useKnownAgents(activeCompanyId);
+  const assistantThreads = useAssistantThreads(activeCompanyId, { include_archived: true });
+  const chatAgentByThread = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const thread of assistantThreads.data ?? []) {
+      map.set(thread.id, thread.agent_id);
+    }
+    return map;
+  }, [assistantThreads.data]);
   const markRead = useMarkInboxRead();
   const markAllRead = useMarkAllInboxRead();
   const answer = useAnswerInbox();
@@ -139,7 +148,7 @@ export function InboxPage() {
   function renderItem(item: InboxItem, mode: "needs" | "to_read" | "earlier") {
     const isNeeds = mode === "needs";
     const isUnread = item.read_at == null && item.done_at == null;
-    const target = inboxTargetLink(item);
+    const target = inboxTargetLink(item, chatAgentByThread);
     const who = item.agent_id ? agentNameOf(known.data, item.agent_id) : null;
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =

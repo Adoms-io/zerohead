@@ -12,11 +12,12 @@ import {
   Plus,
   Repeat,
   Settings,
+  Users,
   Wallet,
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasInbox, hasRemotes, hasRoutines } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes, hasRoutines } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -59,11 +60,14 @@ export function MoreMenu({
   const { hosted, connection, localConnection, remotes, activeRemoteId, selectComputer } = useApi();
   const routinesOn = hasRoutines(connection.server);
   const inboxOn = hasInbox(connection.server);
+  const assistantsOn = hasAssistants(connection.server);
   const { confirmLeave } = useUnsavedGuard();
   const memoryInMore = variant === "tab" && inboxOn;
+  const teamInMore = variant === "tab" && assistantsOn;
   const current =
     isMorePath(pathname) ||
-    (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/")));
+    (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/"))) ||
+    (teamInMore && (pathname === "/agents" || pathname.startsWith("/agents/")));
 
   const showPhoneComputers =
     variant === "tab" &&
@@ -102,6 +106,19 @@ export function MoreMenu({
           sideOffset={8}
           collisionPadding={8}
         >
+          {teamInMore ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/agents"
+                className="menu-item"
+                data-current={pathname === "/agents" || pathname.startsWith("/agents/") ? "true" : undefined}
+                aria-current={pathname === "/agents" || pathname.startsWith("/agents/") ? "page" : undefined}
+              >
+                <Users className="icon" aria-hidden="true" />
+                Team
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
           {memoryInMore ? (
             <DropdownMenu.Item asChild>
               <Link

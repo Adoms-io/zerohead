@@ -44,9 +44,18 @@ export function partitionInbox(items: readonly InboxItem[]): InboxSections {
 }
 
 /** Where opening an Inbox item navigates, if it points to another screen. */
-export function inboxTargetLink(item: InboxItem): { to: string; label: string } | null {
+export function inboxTargetLink(
+  item: InboxItem,
+  chatThreads?: ReadonlyMap<string, string>,
+): { to: string; label: string } | null {
   if (item.approval_id) return { to: `/approvals/${item.approval_id}`, label: "Open approval" };
-  if (item.task_id) return { to: `/tasks/${item.task_id}`, label: "Open task" };
+  if (item.task_id) {
+    const chatAgentId = chatThreads?.get(item.task_id);
+    if (chatAgentId) {
+      return { to: `/assistants/${chatAgentId}/${item.task_id}`, label: "Open chat" };
+    }
+    return { to: `/tasks/${item.task_id}`, label: "Open task" };
+  }
   if (item.run_id) return { to: `/runs/${item.run_id}`, label: "Open run" };
   if (item.routine_id) return { to: `/routines/${item.routine_id}`, label: "Open routine" };
   if (item.connector_id) return { to: `/connectors/${item.connector_id}`, label: "Open connector" };

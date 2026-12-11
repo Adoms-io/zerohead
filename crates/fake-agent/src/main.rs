@@ -480,11 +480,13 @@ fn try_introduce(format: Format, args: &[String], prompt: &str) -> Result<(), St
         "task_comment",
         json!({"task_id": task_id, "body": "Read company memory and wrote my instructions."}),
     )?;
-    mcp.tool(
-        format,
-        "task_set_status",
-        json!({"task_id": task_id, "status": "done"}),
-    )?;
+    if !prompt.contains("ongoing 1-on-1 conversation") {
+        mcp.tool(
+            format,
+            "task_set_status",
+            json!({"task_id": task_id, "status": "done"}),
+        )?;
+    }
     Ok(())
 }
 
