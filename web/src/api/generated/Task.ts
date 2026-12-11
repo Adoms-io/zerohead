@@ -35,4 +35,12 @@ status_version: number,
 /**
  * Tasks that must close before this one can be done.
  */
-blocked_by: Array<TaskId>, created_at: number, updated_at: number, };
+blocked_by: Array<TaskId>, 
+/**
+ * When a chat thread last had a message or assistant reply (Unix ms; `plan/31`, API level 33).
+ */
+last_message_at?: number, 
+/**
+ * Source chat thread when this work task was promoted from a chat (`plan/31`, API level 33).
+ */
+promoted_from_task_id?: TaskId, created_at: number, updated_at: number, };

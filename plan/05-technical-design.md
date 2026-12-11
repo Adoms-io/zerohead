@@ -184,6 +184,8 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Triggers | `triggers.list`, `triggers.types`, `triggers.create`, `triggers.update`, `triggers.delete`, `triggers.events` (`plan/11` §6, API level 12) |
 | Teams | `teams.list`, `teams.create`, `teams.update`, `teams.delete` (`plan/22`, API level 19) |
 | Routines | `routines.list`, `routines.create`, `routines.update`, `routines.pause`, `routines.resume`, `routines.delete`, `routines.run_now` (`plan/20`, API level 17) |
+| Inbox | `inbox.list`, `inbox.mark_read`, `inbox.mark_all_read`, `inbox.answer` (`plan/29`, API level 31) |
+| Assistants | `assistants.list_threads`, `assistants.create_thread`, `assistants.send_message`, `assistants.update_thread`, `assistants.promote_to_task` (`plan/31`, API level 33) |
 | Connect | `connect.status`, `connect.refuse`, `connect.allow` (section 9) |
 | Updates | `update.status`, `update.check`, `update.apply`, `update.set_mode` (section 7, "Updates") |
 | Agent tools | `harness.list`, `harness.check`, `harness.connect`, `harness.disconnect`, `harness.install`, `harness.waiting` (section 5, "Harnesses") |

@@ -4681,6 +4681,8 @@ mod tests {
             checkout_run_id: None,
             status_version: 1,
             blocked_by: vec![],
+            last_message_at: None,
+            promoted_from_task_id: None,
             created_at: 1,
             updated_at: 1,
         }

@@ -54,7 +54,7 @@ pub struct TaskPatch {
     pub blocked_by: Option<Vec<TaskId>>,
 }
 
-/// Which tasks `list_tasks` returns. Empty means all of them.
+/// Which tasks `list_tasks` returns. Empty means all non-chat tasks.
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
     pub status: Option<TaskStatus>,
@@ -62,6 +62,10 @@ pub struct TaskFilter {
     pub project_id: Option<ProjectId>,
     /// Only the tasks this routine made.
     pub routine_id: Option<zerohead_core::RoutineId>,
+    /// Filter to one task kind. When `None` and `include_chat` is false, `TaskKind::Chat` is excluded.
+    pub kind: Option<TaskKind>,
+    /// Include `TaskKind::Chat` threads when `kind` is `None`.
+    pub include_chat: bool,
 }
 
 impl CompanyDb {
@@ -91,9 +95,10 @@ impl CompanyDb {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
+                 last_message_at)
              VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11)",
+                 ?7, ?8, ?9, ?10, ?11, ?11, ?11)",
             params![
                 id.as_str(),
                 new.title,
@@ -117,20 +122,25 @@ impl CompanyDb {
         get_task(&self.conn(), id)
     }
 
-    /// Tasks in number order.
+    /// Tasks in number order. Excludes `TaskKind::Chat` unless `filter.kind == Some(TaskKind::Chat)`
+    /// or `filter.include_chat` is true.
     pub fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
         let status = filter.status.as_ref().map(enum_str);
         let assignee = filter.assignee_agent_id.as_ref().map(AgentId::as_str);
         let project = filter.project_id.as_ref().map(ProjectId::as_str);
         let routine = filter.routine_id.as_ref().map(|id| id.as_str());
+        let kind = filter.kind.as_ref().map(enum_str);
+        let include_chat = i64::from(filter.include_chat || filter.kind == Some(TaskKind::Chat));
         select_tasks(
             &self.conn(),
             "WHERE (?1 IS NULL OR status = ?1)
                AND (?2 IS NULL OR assignee_agent_id = ?2)
                AND (?3 IS NULL OR project_id = ?3)
                AND (?4 IS NULL OR routine_id = ?4)
+               AND (?5 IS NULL OR kind = ?5)
+               AND (?6 = 1 OR kind != 'chat')
              ORDER BY number",
-            params![status, assignee, project, routine],
+            params![status, assignee, project, routine, kind, include_chat],
         )
     }
 
@@ -284,6 +294,7 @@ impl CompanyDb {
             .query_row(
                 "SELECT 1 FROM tasks t
                  WHERE t.id = ?1 AND t.assignee_agent_id = ?2
+                   AND t.kind != 'chat'
                    AND t.status IN ('backlog', 'todo', 'in_progress')
                    AND NOT EXISTS (SELECT 1 FROM activity
                        WHERE entity_type = 'task' AND entity_id = t.id AND actor = ?3
@@ -416,6 +427,12 @@ impl CompanyDb {
             "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![comment.id.as_str(), task_id.as_str(), actor.to_string(), body, comment.created_at],
         )?;
+        if task.kind == TaskKind::Chat {
+            tx.execute(
+                "UPDATE tasks SET last_message_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![task_id.as_str(), comment.created_at],
+            )?;
+        }
         insert_activity(
             &tx,
             actor,
@@ -533,9 +550,9 @@ pub(super) fn insert_task_bundle(
     tx.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
              project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-             assignee_team_id, asked_agent_id)
+             assignee_team_id, asked_agent_id, last_message_at)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
+             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11)",
         params![
             id.as_str(),
             new.title,
@@ -644,6 +661,10 @@ pub(super) fn update_task_inner(
     if let Some(parent) = patch.parent_task_id {
         after.parent_task_id = parent;
     }
+    if let Some(blocked_by) = &patch.blocked_by {
+        after.blocked_by = blocked_by.clone();
+    }
+    super::assistants::validate_chat_invariant(tx, &after)?;
     tx.execute(
         "UPDATE tasks SET title = ?2, description = ?3, status = ?4, priority = ?5,
              project_id = ?6, assignee_agent_id = ?7, parent_task_id = ?8,
@@ -801,6 +822,8 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         checkout_run_id: get_opt_id(row, "checkout_run_id")?,
         status_version: row.get("status_version")?,
         blocked_by: Vec::new(),
+        last_message_at: row.get("last_message_at")?,
+        promoted_from_task_id: get_opt_id(row, "promoted_from_task_id")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

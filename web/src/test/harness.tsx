@@ -73,6 +73,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.list": { items: [], unread_count: 0, needs_count: 0 },
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
+  "assistants.list_threads": { threads: [] },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

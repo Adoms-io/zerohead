@@ -357,6 +357,13 @@ impl CompanyDb {
             params![id.as_str(), now],
         )?;
         let run = get_run(&tx, id)?;
+        if let Some(task_id) = &run.task_id {
+            tx.execute(
+                "UPDATE tasks SET last_message_at = ?2, updated_at = ?2
+                 WHERE id = ?1 AND kind = 'chat'",
+                params![task_id.as_str(), now],
+            )?;
+        }
         super::inbox::record_failed_run_inbox(&tx, &run, now)?;
         super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
         tx.commit()?;

@@ -475,13 +475,31 @@ impl Engine {
             }
         };
         let brief = match task {
-            Some(task) => Some(TaskBrief {
-                comments: db.list_comments(&task.id)?,
-                blockers: db.blockers_of(&task.id)?,
-                last_run: last_run(db, &task),
-                team: team_task_brief(db, &task, &agent.id)?,
-                task,
-            }),
+            Some(task) => {
+                let comments = db.list_comments(&task.id)?;
+                let is_chat = task.kind == zerohead_core::TaskKind::Chat;
+                let chat_turns = if is_chat {
+                    build_chat_turns(db, &task.id, &comments)
+                } else {
+                    Vec::new()
+                };
+                Some(TaskBrief {
+                    comments,
+                    blockers: if is_chat {
+                        Vec::new()
+                    } else {
+                        db.blockers_of(&task.id)?
+                    },
+                    last_run: if is_chat { None } else { last_run(db, &task) },
+                    team: if is_chat {
+                        None
+                    } else {
+                        team_task_brief(db, &task, &agent.id)?
+                    },
+                    chat_turns,
+                    task,
+                })
+            }
             None => None,
         };
         // The team folders of memory it reaches (`plan/22` §6). When they cannot be read the
@@ -962,6 +980,51 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
         .unwrap_or(agent.created_at)
         .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+/// Assembles chronological owner messages and finished assistant replies for a `TaskKind::Chat`
+/// prompt (`plan/31` §5). System notes are omitted.
+fn build_chat_turns(
+    db: &CompanyDb,
+    task_id: &zerohead_core::TaskId,
+    comments: &[zerohead_core::TaskComment],
+) -> Vec<prompt::ChatTurn> {
+    let mut turns: Vec<prompt::ChatTurn> = comments
+        .iter()
+        .filter(|c| c.author != zerohead_core::Actor::System && !c.body.trim().is_empty())
+        .map(|c| prompt::ChatTurn {
+            from_owner: c.author == zerohead_core::Actor::User,
+            created_at: c.created_at,
+            body: c.body.clone(),
+        })
+        .collect();
+    if let Ok(runs) = db.list_runs(
+        &zerohead_store::RunFilter {
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        },
+        100,
+    ) {
+        for run in runs {
+            if run.status != RunStatus::Succeeded {
+                continue;
+            }
+            let Some(text) = run.result_text.as_deref().map(str::trim) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            turns.push(prompt::ChatTurn {
+                from_owner: false,
+                created_at: run.finished_at.unwrap_or(run.updated_at),
+                body: text.to_owned(),
+            });
+        }
+    }
+    // Oldest first; on equal millisecond timestamps, owner messages sort before assistant replies.
+    turns.sort_by_key(|turn| (turn.created_at, !turn.from_owner));
+    turns
 }
 
 /// What the last finished run on the task ended with, for the next run's prompt. It replaces

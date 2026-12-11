@@ -8,8 +8,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event, InboxAnswerParams,
-    InboxAnswerResult, InboxListParams, InboxListResult, InboxMarkAllReadParams,
+    Actor, AdapterKind, Agent, AgentId, AgentTrust, AssistantsCreateThreadParams,
+    AssistantsCreateThreadResult, AssistantsListThreadsParams, AssistantsListThreadsResult,
+    AssistantsPromoteToTaskParams, AssistantsSendMessageParams, AssistantsSendMessageResult,
+    AssistantsUpdateThreadParams, AssistantsUpdateThreadResult, CompanyId, DeviceId, Event,
+    InboxAnswerParams, InboxAnswerResult, InboxListParams, InboxListResult, InboxMarkAllReadParams,
     InboxMarkAllReadResult, InboxMarkReadParams, InboxMarkReadResult, MemoryProposalResolution,
     RoutineParams, RoutineResult, RoutineRunNowResult, RoutinesCreateParams, RoutinesListParams,
     RoutinesListResult, RoutinesUpdateParams, RpcError, TaskKind, TaskPriority, TaskStatus, TeamId,
@@ -250,6 +253,11 @@ pub(crate) fn dispatch(
         "inbox.mark_read" => call(raw, |p| inbox_mark_read(state, p)),
         "inbox.mark_all_read" => call(raw, |p| inbox_mark_all_read(state, p)),
         "inbox.answer" => call(raw, |p| inbox_answer(state, p)),
+        "assistants.list_threads" => call(raw, |p| assistants_list_threads(state, p)),
+        "assistants.create_thread" => call(raw, |p| assistants_create_thread(state, p)),
+        "assistants.send_message" => call(raw, |p| assistants_send_message(state, p)),
+        "assistants.update_thread" => call(raw, |p| assistants_update_thread(state, p)),
+        "assistants.promote_to_task" => call(raw, |p| assistants_promote_to_task(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -414,9 +422,6 @@ fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<Project
 /// Maximum character length of an agent's title, enforced on both RPC and `set_my_instructions`.
 pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 200;
 
-/// The introduction of an agent that works on its own: it works for the owner, not a company.
-const INTRO_TASK_TITLE_ON_ITS_OWN: &str = "Get to know the owner and write your instructions";
-
 fn check_agent_title(text: &str) -> Outcome<String> {
     let title = required(text, "title")?;
     if title.chars().count() > MAX_AGENT_TITLE_CHARS {
@@ -428,22 +433,20 @@ fn check_agent_title(text: &str) -> Outcome<String> {
     Ok(title)
 }
 
-/// The introduction of an agent that works on its own (`plan/14` §3): its own memory, empty at
-/// first, and the owner to ask.
+/// The introduction of an agent that works on its own (`plan/14` §3, `plan/31` §10 Q5):
+/// an opening chat thread where it greets the owner and asks what to remember.
 fn intro_task_description_on_its_own(title: &str) -> String {
     format!(
         "You have just started working directly for the owner as \"{title}\". You work on your \
          own: you have a memory of your own, which only you can read.\n\
          \n\
-         1. Read your own memory using memory_list, memory_search and memory_read. It is empty \
+         1. Check your own memory using memory_list, memory_search and memory_read. It is empty \
          at first.\n\
-         2. Ask the owner, with task_comment, what you should know: what they want from you, how \
-         they like to work, and anything you should remember.\n\
-         3. Call set_my_instructions with clear, concise starting instructions for your future \
+         2. Call set_my_instructions with clear, concise starting instructions for your future \
          runs (and an updated title if helpful).\n\
-         4. Set this task to in_review with task_set_status while you wait. When the owner \
-         answers you are run again: save what they told you with memory_write, update your \
-         instructions if needed, and mark this task done."
+         3. Greet the owner in your reply and ask what you should know: what they want from you, \
+         how they like to work, and anything you should remember. When the owner replies, save \
+         what they tell you with memory_write and update your instructions if needed."
     )
 }
 
@@ -617,16 +620,16 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
     let agent = if p.introduce == Some(true) {
         let (intro_title, description) = if independent {
             (
-                INTRO_TASK_TITLE_ON_ITS_OWN,
+                format!("Meet {}", new.name),
                 intro_task_description_on_its_own(&title),
             )
         } else {
             (
-                zerohead_engine::hiring::INTRO_TASK_TITLE,
+                zerohead_engine::hiring::INTRO_TASK_TITLE.to_owned(),
                 zerohead_engine::hiring::intro_task_description(&title),
             )
         };
-        let (agent, task) = db.create_agent_with_introduction(new, intro_title, &description)?;
+        let (agent, task) = db.create_agent_with_introduction(new, &intro_title, &description)?;
         state.engine.publish(
             &p.company_id,
             Event::AgentCreated {
@@ -911,10 +914,116 @@ fn tasks_list(state: &AppState, p: TasksListParams) -> Outcome<TasksListResult> 
         assignee_agent_id: p.assignee_agent_id,
         project_id: p.project_id,
         routine_id: p.routine_id,
+        kind: p.kind,
+        include_chat: p.include_chat.unwrap_or(false),
     };
     Ok(TasksListResult {
         tasks: state.store.company(&p.company_id)?.list_tasks(&filter)?,
     })
+}
+
+// Personal Assistants (API level 33)
+
+fn assistants_list_threads(
+    state: &AppState,
+    p: AssistantsListThreadsParams,
+) -> Outcome<AssistantsListThreadsResult> {
+    let db = state.store.company(&p.company_id)?;
+    let threads = db.list_chat_threads(p.agent_id.as_ref(), p.include_archived == Some(true))?;
+    Ok(AssistantsListThreadsResult { threads })
+}
+
+fn assistants_create_thread(
+    state: &AppState,
+    p: AssistantsCreateThreadParams,
+) -> Outcome<AssistantsCreateThreadResult> {
+    let message = required(&p.message, "message")?;
+    let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let db = state.store.company(&p.company_id)?;
+    let (thread, comment) = db.create_chat_thread(&p.agent_id, &message, title)?;
+    state.engine.publish(
+        &p.company_id,
+        Event::TaskCreated {
+            task: thread.clone(),
+        },
+    );
+    state.engine.publish(
+        &p.company_id,
+        Event::CommentCreated {
+            comment: comment.clone(),
+        },
+    );
+    Ok(AssistantsCreateThreadResult { thread, comment })
+}
+
+fn assistants_send_message(
+    state: &AppState,
+    p: AssistantsSendMessageParams,
+) -> Outcome<AssistantsSendMessageResult> {
+    let body = required(&p.body, "body")?;
+    let db = state.store.company(&p.company_id)?;
+    let (thread, comment) = db.send_chat_message(&p.thread_id, &body)?;
+    state
+        .engine
+        .publish(&p.company_id, Event::TaskUpdated { task: thread });
+    state.engine.publish(
+        &p.company_id,
+        Event::CommentCreated {
+            comment: comment.clone(),
+        },
+    );
+    Ok(AssistantsSendMessageResult { comment })
+}
+
+fn assistants_update_thread(
+    state: &AppState,
+    p: AssistantsUpdateThreadParams,
+) -> Outcome<AssistantsUpdateThreadResult> {
+    let title = match p.title.as_deref() {
+        Some(raw) => Some(required(raw, "title")?),
+        None => None,
+    };
+    let db = state.store.company(&p.company_id)?;
+    let (_before, thread) = db.update_chat_thread(&p.thread_id, title.as_deref(), p.archived)?;
+    state.engine.publish(
+        &p.company_id,
+        Event::TaskUpdated {
+            task: thread.clone(),
+        },
+    );
+    Ok(AssistantsUpdateThreadResult { thread })
+}
+
+fn assistants_promote_to_task(
+    state: &AppState,
+    p: AssistantsPromoteToTaskParams,
+) -> Outcome<TaskResult> {
+    let title = required(&p.title, "title")?;
+    let db = state.store.company(&p.company_id)?;
+    if let Some(project_id) = &p.project_id {
+        db.get_project(project_id)?;
+    }
+    if let Some(assignee) = &p.assignee_agent_id {
+        db.get_working_agent(assignee)?;
+    }
+    let new = NewTask {
+        title,
+        description: p.description.unwrap_or_default(),
+        status: TaskStatus::Todo,
+        kind: TaskKind::Work,
+        priority: p.priority.unwrap_or(TaskPriority::Medium),
+        project_id: p.project_id,
+        assignee_agent_id: p.assignee_agent_id,
+        assignee_team_id: p.assignee_team_id,
+        parent_task_id: None,
+        created_by: Actor::User,
+        blocked_by: Vec::new(),
+    };
+    let task = db.promote_chat_to_task(&p.thread_id, new)?;
+    state
+        .engine
+        .publish(&p.company_id, Event::TaskCreated { task: task.clone() });
+    Ok(TaskResult { task })
 }
 
 fn tasks_get(state: &AppState, p: TasksGetParams) -> Outcome<TaskResult> {

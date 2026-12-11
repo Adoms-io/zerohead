@@ -3,6 +3,7 @@
 
 mod approvals;
 mod archive;
+mod assistants;
 mod budgets;
 mod connectors;
 mod costs;
@@ -70,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0023_composio_direct.sql"),
     include_str!("../../migrations/company/0024_delete_without_approval.sql"),
     include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
+    include_str!("../../migrations/company/0026_personal_assistants.sql"),
 ];
 
 pub struct CompanyDb {
@@ -721,17 +723,23 @@ pub(super) fn insert_agent_with_introduction(
         serde_json::json!({}),
         now,
     )?;
+    let (intro_status, intro_kind) = if new.independent {
+        (TaskStatus::InProgress, TaskKind::Chat)
+    } else {
+        (TaskStatus::Todo, TaskKind::Work)
+    };
     conn.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
+             last_message_at)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             NULL, ?7, NULL, ?8, ?9, ?9)",
+             NULL, ?7, NULL, ?8, ?9, ?9, ?9)",
         params![
             task_id.as_str(),
             intro_title,
             intro_description,
-            enum_str(&TaskStatus::Todo),
-            enum_str(&TaskKind::Work),
+            enum_str(&intro_status),
+            enum_str(&intro_kind),
             enum_str(&TaskPriority::Medium),
             agent_id.as_str(),
             Actor::User.to_string(),

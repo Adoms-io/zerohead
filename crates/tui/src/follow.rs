@@ -694,6 +694,8 @@ mod tests {
                 checkout_run_id: None,
                 parent_task_id: None,
                 blocked_by: vec![],
+                last_message_at: None,
+                promoted_from_task_id: None,
                 status_version: 1,
                 created_by: zerohead_core::Actor::User,
                 created_at: 1,

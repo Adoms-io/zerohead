@@ -22,6 +22,9 @@ const HomePage = lazy(() =>
 const InboxPage = lazy(() =>
   import("./pages/InboxPage").then((m) => ({ default: m.InboxPage })),
 );
+const AssistantsPage = lazy(() =>
+  import("./pages/AssistantsPage").then((m) => ({ default: m.AssistantsPage })),
+);
 const TasksPage = lazy(() =>
   import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
 );
@@ -353,6 +356,30 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <InboxPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "assistants",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AssistantsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "assistants/:agentId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AssistantsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "assistants/:agentId/:threadId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AssistantsPage />
           </Suspense>
         ),
       },

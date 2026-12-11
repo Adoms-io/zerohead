@@ -1181,6 +1181,8 @@ impl Caller<'_> {
             assignee_agent_id: Some(self.context.agent_id.clone()),
             project_id: None,
             routine_id: None,
+            kind: None,
+            include_chat: false,
         };
         let tasks = self
             .db
@@ -1212,6 +1214,12 @@ impl Caller<'_> {
     fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
         let status = parse_status(&args.status)?;
         let task = self.task_in_scope(&args.task_id)?;
+        if task.kind == TaskKind::Chat {
+            return Err(
+                "This is a chat thread. Reply in your message instead of changing its status."
+                    .into(),
+            );
+        }
         // The agent asked about a team's task reads it and comments, and picks who does it; its
         // status stays the owner's and the agent's who gets it.
         if task.assignee_agent_id.is_none() {

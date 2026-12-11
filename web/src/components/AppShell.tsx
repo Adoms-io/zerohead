@@ -6,6 +6,7 @@ import {
   Inbox,
   ListChecks,
   Loader2,
+  MessageSquare,
   Plus,
   RefreshCw,
   Users,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import {
+  useAssistantThreads,
   useCostsSummary,
   useInbox,
   useMemoryPages,
@@ -22,7 +24,7 @@ import {
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasInbox, hasRemotes } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes } from "../api/serverInfo";
 import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
 import { formatMoneyE7 } from "../lib/money";
@@ -222,8 +224,15 @@ export function AppShell({ companies }: { companies: Company[] }) {
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
   const inboxOn = hasInbox(connection.server);
+  const assistantsOn = hasAssistants(connection.server);
   const inboxQuery = useInbox(activeCompanyId);
   const inboxUnread = inboxQuery.data?.unread_count ?? 0;
+  const assistantThreadsQuery = useAssistantThreads(activeCompanyId);
+  const activeChatsCount = useMemo(() => {
+    const threads = assistantThreadsQuery.data ?? [];
+    return threads.filter((t) => t.has_running_run || t.pending_approvals > 0 || t.unseen_failed)
+      .length;
+  }, [assistantThreadsQuery.data]);
 
   // Keep the PWA app badge in sync with unread Inbox items where the platform supports it (`plan/29` §6).
   useEffect(() => {
@@ -244,6 +253,8 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const drawn =
     isHome ||
     location.pathname === "/inbox" ||
+    location.pathname === "/assistants" ||
+    location.pathname.startsWith("/assistants/") ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
     location.pathname === "/runs" ||
@@ -269,13 +280,28 @@ export function AppShell({ companies }: { companies: Company[] }) {
           },
         ]
       : []),
+    ...(assistantsOn
+      ? [
+          {
+            to: "/assistants",
+            label: "Assistants",
+            icon: MessageSquare,
+            end: false,
+            count: activeChatsCount > 0 ? activeChatsCount : null,
+          },
+        ]
+      : []),
     { to: "/tasks", label: "Tasks", icon: ListChecks, end: false, count: openTasks },
     { to: "/agents", label: "Team", icon: Users, end: false, count: result ? state.agents.length : null },
     { to: "/memory", label: "Memory", icon: BookOpen, end: false, count: pagesQuery.data?.length ?? null },
   ];
 
-  // On phones, Inbox takes a primary tab and Memory moves under More (`plan/29` §8.4).
-  const tabItems = inboxOn ? navItems.filter((item) => item.to !== "/memory") : navItems;
+  // On phones, Assistants joins Home/Inbox/Tasks/More (moving Team & Memory under More at level 33; `plan/31` §6).
+  const tabItems = assistantsOn
+    ? navItems.filter((item) => item.to !== "/memory" && item.to !== "/agents")
+    : inboxOn
+      ? navItems.filter((item) => item.to !== "/memory")
+      : navItems;
 
   return (
     <UnsavedGuardProvider>
@@ -346,7 +372,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
                   >
                     {teamRows.map(({ agent, line }) => (
                       <li key={agent.id}>
-                        <Link to={`/agents/${agent.id}`} className="agent-row">
+                        <Link
+                          to={assistantsOn && agent.independent ? `/assistants/${agent.id}` : `/agents/${agent.id}`}
+                          className="agent-row"
+                        >
                           <AgentFace name={agent.name} ring={line.ring} />
                           <span className="agent-text">
                             <span className="agent-name">{agent.name}</span>

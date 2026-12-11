@@ -353,3 +353,14 @@ export const MODEL_CATALOG_API_LEVEL = 32;
 export function hasModelCatalog(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= MODEL_CATALOG_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports chat-first Personal Assistants (`assistants.*`,
+ * `Task.last_message_at`, `Task.promoted_from_task_id`, `kind`/`include_chat` on `tasks.list`;
+ * `plan/31`).
+ */
+export const ASSISTANTS_API_LEVEL = 33;
+
+export function hasAssistants(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ASSISTANTS_API_LEVEL;
+}
