@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 146] = [
+pub const METHODS: [&str; 150] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -278,6 +278,10 @@ pub const METHODS: [&str; 146] = [
     "skills.sources.remove",
     "skills.sources.sync",
     "update.dismiss_notes",
+    "templates.list",
+    "companies.export",
+    "companies.import_preview",
+    "companies.import",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1625,6 +1629,19 @@ pub struct Methods {
     #[ts(rename = "skills.sources.sync")]
     pub skills_sources_sync:
         MethodDef<crate::skills::SkillSourcesSyncParams, crate::skills::SkillSourcesSyncResult>,
+    #[ts(rename = "templates.list")]
+    pub templates_list: MethodDef<Empty, crate::templates::TemplatesListResult>,
+    #[ts(rename = "companies.export")]
+    pub companies_export:
+        MethodDef<crate::templates::CompaniesExportParams, crate::templates::CompaniesExportResult>,
+    #[ts(rename = "companies.import_preview")]
+    pub companies_import_preview: MethodDef<
+        crate::templates::CompaniesImportPreviewParams,
+        crate::templates::CompaniesImportPreviewResult,
+    >,
+    #[ts(rename = "companies.import")]
+    pub companies_import:
+        MethodDef<crate::templates::CompaniesImportParams, crate::templates::ImportResult>,
 }
 
 #[cfg(test)]

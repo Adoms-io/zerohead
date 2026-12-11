@@ -14,6 +14,7 @@ mod openrouter;
 mod push;
 mod rpc;
 mod skills;
+mod templates;
 mod triggers;
 pub mod update;
 mod ws;

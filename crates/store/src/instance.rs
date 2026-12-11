@@ -103,6 +103,21 @@ impl Store {
 
     /// Creates the company's folder and database, then lists it in the install database.
     pub fn create_company(&self, name: &str) -> Result<Company> {
+        self.create_company_atomic::<StoreError, _>(name, |_, _, _| Ok(()))
+    }
+
+    /// Creates a company inside a staging directory, runs `init` against the staging database and
+    /// directory, and only moves the directory into `companies/<id>` and registers it in
+    /// `instance.sqlite` if everything succeeds. On any error, the staging directory is removed.
+    pub fn create_company_atomic<E, F>(
+        &self,
+        name: &str,
+        init: F,
+    ) -> std::result::Result<Company, E>
+    where
+        E: From<StoreError>,
+        F: FnOnce(&Company, &CompanyDb, &Path) -> std::result::Result<(), E>,
+    {
         self.writable()?;
         let now = now_ms();
         let company = Company {
@@ -111,13 +126,43 @@ impl Store {
             created_at: now,
             updated_at: now,
         };
-        let dir = self.company_dir(&company.id);
-        std::fs::create_dir_all(&dir)?;
-        let company_db = Arc::new(CompanyDb::open(&dir)?);
-        self.conn().execute(
+        let staging_dir = self
+            .root
+            .join("companies")
+            .join(format!(".staging-{}", company.id.as_str()));
+        if staging_dir.exists() {
+            std::fs::remove_dir_all(&staging_dir).map_err(StoreError::from)?;
+        }
+        std::fs::create_dir_all(&staging_dir).map_err(StoreError::from)?;
+        let init_result = (|| -> std::result::Result<(), E> {
+            let company_db = CompanyDb::open(&staging_dir)?;
+            init(&company, &company_db, &staging_dir)?;
+            Ok(())
+        })();
+        if let Err(err) = init_result {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        let final_dir = self.company_dir(&company.id);
+        if let Err(err) = std::fs::rename(&staging_dir, &final_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(StoreError::from(err).into());
+        }
+        let company_db = match CompanyDb::open(&final_dir) {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&final_dir);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = self.conn().execute(
             "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
             params![company.id.as_str(), company.name, now],
-        )?;
+        ) {
+            drop(company_db);
+            let _ = std::fs::remove_dir_all(&final_dir);
+            return Err(StoreError::from(err).into());
+        }
         self.cache().insert(company.id.clone(), company_db);
         Ok(company)
     }
@@ -158,6 +203,21 @@ impl Store {
         self.get_company(id)?;
         let company_db = Arc::new(CompanyDb::open(&self.company_dir(id))?);
         Ok(self.cache().entry(id.clone()).or_insert(company_db).clone())
+    }
+
+    /// Opens the company's database for read-only inspection (used by `zerohead company export`
+    /// with `Store::open_read_only`). Never creates or migrates anything.
+    pub fn company_read_only(&self, id: &CompanyId) -> Result<Arc<CompanyDb>> {
+        if !self.read_only {
+            return self.company(id);
+        }
+        self.get_company(id)?;
+        let path = self.company_dir(id).join("company.sqlite");
+        if !path.is_file() {
+            return Err(StoreError::NotFound(format!("company {id} database")));
+        }
+        let conn = db::open_read_only(&path, crate::company::MIGRATIONS)?;
+        Ok(Arc::new(CompanyDb::from_conn(conn)))
     }
 
     fn cache(&self) -> MutexGuard<'_, HashMap<CompanyId, Arc<CompanyDb>>> {

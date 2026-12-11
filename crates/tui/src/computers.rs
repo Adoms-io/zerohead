@@ -375,6 +375,7 @@ pub struct Opened {
     pub api_level: u32,
     pub companies: Vec<Company>,
     pub harnesses: Option<Vec<HarnessInfo>>,
+    pub templates: Vec<zerohead_core::TemplateSummary>,
     /// `update.status` at API level 8, so Home can say when new runs are held.
     pub update: Option<zerohead_core::update::UpdateStatus>,
     pub first: Option<(CompanyId, Box<CompanyData>)>,
@@ -444,6 +445,7 @@ pub async fn open_computer(
             api_level: read.api_level,
             companies: read.companies,
             harnesses: read.harnesses,
+            templates: read.templates,
             update: read.update,
             first: read.first,
             remote_name: read.remote_name,
@@ -467,6 +469,7 @@ struct Read {
     api_level: u32,
     companies: Vec<Company>,
     harnesses: Option<Vec<HarnessInfo>>,
+    templates: Vec<zerohead_core::TemplateSummary>,
     update: Option<zerohead_core::update::UpdateStatus>,
     first: Option<(CompanyId, Box<CompanyData>)>,
     remote_name: Option<String>,
@@ -496,6 +499,7 @@ async fn read_computer(
     let api_level = server.as_ref().map_or(0, |info| info.api_level);
     let companies = client.load_companies().await?;
     let harnesses = client.load_harnesses(api_level).await?;
+    let templates = client.load_templates(api_level).await.unwrap_or_default();
     let update = client.load_update_status(api_level).await?;
     let first = match companies.first() {
         Some(first) => {
@@ -514,6 +518,7 @@ async fn read_computer(
         api_level,
         companies,
         harnesses,
+        templates,
         update,
         first,
         connect_device_id: login.remote.as_ref().map(|b| b.connect_device_id.clone()),
@@ -537,6 +542,8 @@ pub fn state_for(prev: &AppState, opened: &Opened, target: Option<RemoteId>) -> 
     app.connection = crate::state::ConnectionStatus::Connected;
     app.companies = opened.companies.clone();
     app.harnesses = opened.harnesses.clone();
+    app.templates = opened.templates.clone();
+    app.first_company.templates = opened.templates.clone();
     if let Some(update) = &opened.update {
         app.settings.note_update_status(update);
     }

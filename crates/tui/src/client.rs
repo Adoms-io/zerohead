@@ -40,10 +40,11 @@ use zerohead_core::rpc::{
     TasksUpdateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentStatus, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame,
-    MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
-    OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry,
-    RunStatus, Task, TaskComment,
+    AdapterKind, Agent, AgentStatus, CompaniesExportParams, CompaniesExportResult,
+    CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, ImportResult,
+    InstallEventFrame, MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus,
+    OpenRouterWaitingParams, OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run,
+    RunId, RunLogEntry, RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
 };
 
 use crate::TuiError;
@@ -358,6 +359,28 @@ impl RpcClient {
     ) -> Result<Company, TuiError> {
         let result: CompanyResult = self.call("companies.create", params).await?;
         Ok(result.company)
+    }
+
+    pub async fn load_templates(&self, api_level: u32) -> Result<Vec<TemplateSummary>, TuiError> {
+        if api_level < crate::actions::TEMPLATES_API_LEVEL {
+            return Ok(Vec::new());
+        }
+        let result: TemplatesListResult = self.call("templates.list", &Empty {}).await?;
+        Ok(result.templates)
+    }
+
+    pub async fn import_company(
+        &self,
+        params: &CompaniesImportParams,
+    ) -> Result<ImportResult, TuiError> {
+        self.call("companies.import", params).await
+    }
+
+    pub async fn export_company(
+        &self,
+        params: &CompaniesExportParams,
+    ) -> Result<CompaniesExportResult, TuiError> {
+        self.call("companies.export", params).await
     }
 
     pub async fn decide_approval(

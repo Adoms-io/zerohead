@@ -412,6 +412,7 @@ async fn event_loop(
                                 });
                             }
                             app.active_company_id = Some(next_id);
+                            app.sync_export_company();
                             app.company_data = CompanyData::default();
                             app.browse = crate::browse::Browse::default();
                             app.follow = crate::follow::Follow::default();
@@ -436,6 +437,14 @@ async fn event_loop(
                             tokio::spawn(async move {
                                 let res = c.create_company(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateCompany(res));
+                            });
+                        }
+                        KeyAction::ImportCompany(params) => {
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c.import_company(&params).await.map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::ImportCompany(res));
                             });
                         }
                         KeyAction::DecideApproval(params) => {

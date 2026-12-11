@@ -1,0 +1,108 @@
+schema_version = 1
+
+[company]
+name = "Software Engineering Team"
+description = "Tech Lead managing an Engineering team across backend, frontend, and QA & code review."
+
+[settings]
+agents_edit_own_instructions = false
+agents_hire_without_approval = false
+agents_use_all_connectors = true
+outside_calls_need_approval = true
+agents_delete_without_approval = false
+
+[[projects]]
+slug = "main"
+name = "Main repository"
+
+[[teams]]
+slug = "engineering"
+name = "Engineering"
+parent_agent = "ada"
+
+[[agents]]
+slug = "ada"
+name = "Ada"
+title = "Tech Lead"
+trust = "trusted"
+heartbeat_interval_s = 3600
+instructions_file = "agents/ada/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[agents]]
+slug = "bo"
+name = "Bo"
+title = "Backend Engineer"
+team = "engineering"
+trust = "trusted"
+instructions_file = "agents/bo/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "codex"
+  recommended_model = "gpt-5"
+
+[[agents]]
+slug = "cy"
+name = "Cy"
+title = "Frontend Engineer"
+team = "engineering"
+trust = "trusted"
+instructions_file = "agents/cy/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[agents]]
+slug = "dee"
+name = "Dee"
+title = "QA & Review"
+team = "engineering"
+trust = "trusted"
+instructions_file = "agents/dee/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[routines]]
+slug = "daily-triage"
+title = "Daily issue & PR triage"
+agent = "ada"
+schedule = { kind = "daily", at = "09:00" }
+time_zone = "local"
+notify = "each_time"
+paused = false
+instructions = """
+Review open tasks assigned to the Engineering team, assign unassigned team tasks with `task_assign`, and flag architectural or product decisions for the owner with `flag_for_owner`.
+"""
+
+[[routines]]
+slug = "weekly-test-health"
+title = "Weekly dependency & test health check"
+agent = "dee"
+schedule = { kind = "weekdays", days = ["mon"], at = "09:30" }
+time_zone = "local"
+notify = "only_when_needed"
+paused = false
+instructions = """
+Run the repository test suite and check for flaky tests or outdated dependencies. File concrete follow-up tasks via `task_create` or `report_up` to Ada if action is needed.
+"""
+
+[[budgets]]
+scope = "company"
+limit_dollars = 80.00
+warn_percent = 80
+hard_stop = true
+reservation_dollars = 0.50
+
+[[budgets]]
+scope = "team"
+team = "engineering"
+limit_dollars = 60.00
+warn_percent = 80
+hard_stop = true
+reservation_dollars = 0.50

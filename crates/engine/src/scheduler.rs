@@ -519,14 +519,21 @@ impl Engine {
         };
         let cwd = match project {
             Some(project) => {
-                let folder = PathBuf::from(&project.path);
-                if folder.is_dir() {
-                    Ok(folder)
-                } else {
+                if project.path.trim().is_empty() {
                     Err(format!(
-                        "the project folder {} does not exist",
-                        project.path
+                        "project \"{}\" has no local folder set yet; attach one in Projects",
+                        project.name
                     ))
+                } else {
+                    let folder = PathBuf::from(&project.path);
+                    if folder.is_dir() {
+                        Ok(folder)
+                    } else {
+                        Err(format!(
+                            "the project folder {} does not exist",
+                            project.path
+                        ))
+                    }
                 }
             }
             // Without a project the agent works in its own folder.

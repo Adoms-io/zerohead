@@ -21,6 +21,7 @@ import { ComposioCard } from "../components/ComposioCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { OtherComputersCard } from "../components/OtherComputersCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
+import { ExportCompanyCard } from "../components/ExportCompanyCard";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
 import { HiringCard } from "../components/HiringCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
@@ -279,6 +280,7 @@ export function SettingsPage() {
       <ConnectorsForAgentsCard />
       <OutsideToolsCard />
       <DefaultFallbackCard />
+      <ExportCompanyCard />
 
       <ComposioCard />
 
