@@ -492,11 +492,19 @@ async fn imported_account_events_and_expiry_route_without_zh_user_id() {
         .ok("composio.set_triggers", json!({"on": true}))
         .await;
 
-    // Import the external account (whose user_id is NOT `zh-<company_id>`).
+    // Import the external account into two companies (external user_id is NOT `zh-<company_id>`).
+    let company_b = client.ok("companies.create", json!({"name": "Beta"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let imported = client
         .ok("composio.import", json!({"company_id": company}))
         .await;
     assert_eq!(imported["imported"].as_array().unwrap().len(), 1);
+    let imported_b = client
+        .ok("composio.import", json!({"company_id": company_b}))
+        .await;
+    assert_eq!(imported_b["imported"].as_array().unwrap().len(), 1);
     let connectors = client
         .ok("connectors.list", json!({"company_id": company}))
         .await["connectors"]
@@ -569,23 +577,30 @@ async fn imported_account_events_and_expiry_route_without_zh_user_id() {
     assert_eq!(tasks[0]["title"], "Imported mail: Works now");
     let run = next_run(&mut specs).await;
     assert_eq!(run.agent_id.as_str(), agent);
+    // Company B shares the imported account but does not own the trigger, so it receives no event.
+    assert!(events(&mut client, &company_b).await.is_empty());
 
-    // Expiry event for the imported account routes by connected_account_id and marks it expired.
+    // Expiry event for the imported account routes by connected_account_id to BOTH companies.
     let (headers, body) = standin.signed_expired_event("ca_imported_1", "msg_imp_exp", now_s());
     assert_eq!(standin.deliver(&headers, &body).await, 200);
     tokio::time::timeout(PATIENCE, async {
         loop {
-            let list = client
+            let list_a = client
                 .ok("composio.accounts", json!({"company_id": company}))
                 .await;
-            if list["accounts"][0]["status"] == "expired" {
+            let list_b = client
+                .ok("composio.accounts", json!({"company_id": company_b}))
+                .await;
+            if list_a["accounts"][0]["status"] == "expired"
+                && list_b["accounts"][0]["status"] == "expired"
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
     .await
-    .expect("imported account was never marked expired");
+    .expect("imported account was never marked expired in both companies");
 
     tokio::time::timeout(PATIENCE, server.shutdown())
         .await

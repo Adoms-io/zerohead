@@ -170,6 +170,8 @@ struct Shared {
     toolkit_get_pause: Option<(String, Arc<Notify>, Arc<Notify>)>,
     /// Refuse the next webhook subscription with a 404 that quotes the address it was given.
     refuse_subscription: bool,
+    /// Refuse the next webhook subscription with a 400 validation error (not a duplicate).
+    refuse_subscription_bad_request: Option<String>,
     /// Refuse `POST /api/v3/webhook_subscriptions` with HTTP 400 when a subscription already exists.
     reject_duplicate_subscription: bool,
     /// Refuse the next `POST /api/v3/trigger_instances/{slug}/upsert` with HTTP 400 and this message.
@@ -204,6 +206,7 @@ impl Shared {
             duplicate_accounts_across_pages: false,
             toolkit_get_pause: None,
             refuse_subscription: false,
+            refuse_subscription_bad_request: None,
             reject_duplicate_subscription: false,
             refuse_next_trigger_create: None,
             account_get_count: 0,
@@ -347,6 +350,11 @@ impl ComposioStandin {
     /// Reject `POST /api/v3/webhook_subscriptions` with HTTP 400 when a subscription already exists.
     pub fn set_reject_duplicate_subscription(&self, on: bool) {
         self.shared.lock().unwrap().reject_duplicate_subscription = on;
+    }
+
+    /// Refuse the next webhook subscription with HTTP 400 and the given message.
+    pub fn refuse_subscription_bad_request(&self, message: impl Into<String>) {
+        self.shared.lock().unwrap().refuse_subscription_bad_request = Some(message.into());
     }
 
     /// Reject the next trigger instance creation with HTTP 400 and the given Composio error message.
@@ -1650,6 +1658,13 @@ async fn create_subscription(
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": {"message": format!("No endpoint answers at {url}")}})),
+        )
+            .into_response();
+    }
+    if let Some(msg) = guard.refuse_subscription_bad_request.take() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": msg}})),
         )
             .into_response();
     }

@@ -736,7 +736,26 @@ async fn composio_client_manages_triggers_and_the_webhook_subscription() {
     assert_eq!(stored.version.as_deref(), Some("V3"));
     assert_eq!(stored.id, first_subscription.id);
 
-    // Replacing an existing project subscription succeeds even when Composio rejects duplicates.
+    // An unrelated HTTP 400 validation error must NOT delete the existing working subscription,
+    // and must redact the trailing hook token even if quoted without the full URL.
+    let hook_token = ["hook", "secret", "token", "9876543210abcdef"].join("-");
+    standin.refuse_subscription_bad_request(format!("Invalid webhook path /hooks/a/{hook_token}"));
+    let err = client
+        .create_webhook_subscription(
+            &secret,
+            &format!("http://127.0.0.1:9/hooks/a/{hook_token}"),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.detail.contains(&hook_token), "{}", err.detail);
+    assert_eq!(
+        standin.subscription().unwrap().id,
+        first_subscription.id,
+        "unrelated 400 must preserve existing subscription"
+    );
+
+    // Replacing an existing project subscription succeeds when Composio reports a duplicate.
     standin.set_reject_duplicate_subscription(true);
     let subscription = client
         .create_webhook_subscription(&secret, "http://127.0.0.1:9/hooks/a/c", &cancel)

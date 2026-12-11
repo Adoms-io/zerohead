@@ -146,14 +146,18 @@ impl ComposioClient {
                 cancel,
             )
             .await?;
-        body["trigger_id"]
-            .as_str()
-            .or_else(|| body["id"].as_str())
-            .or_else(|| body["data"]["trigger_id"].as_str())
-            .or_else(|| body["data"]["id"].as_str())
-            .filter(|id| !id.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::protocol(Stage::Connect, COMPOSIO_UNREACHABLE_MSG))
+        [
+            &body["trigger_id"],
+            &body["id"],
+            &body["data"]["trigger_id"],
+            &body["data"]["id"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::protocol(Stage::Connect, COMPOSIO_UNREACHABLE_MSG))
     }
 
     /// Turns a trigger instance on or off at Composio.
@@ -199,9 +203,10 @@ impl ComposioClient {
 
     /// Sets the project's webhook address and answers the subscription and its signing secret.
     ///
-    /// Composio allows one webhook subscription per project; if creating one fails with a client
-    /// error because a subscription already exists, we list and remove the existing subscription(s)
-    /// and create the new one once so this computer receives a fresh verified signing secret.
+    /// Composio allows one webhook subscription per project; only when creating one fails with an
+    /// explicit duplicate/already-exists error do we list and remove existing subscription(s) and
+    /// retry once so this computer receives a fresh verified signing secret without risking
+    /// deleting a working subscription on an unrelated 400 validation error.
     pub async fn create_webhook_subscription(
         &self,
         api_key: &Secret,
@@ -209,9 +214,19 @@ impl ComposioClient {
         cancel: &CancellationToken,
     ) -> Result<ComposioWebhookSubscription, Failure> {
         let url = self.url(&["api", "v3", "webhook_subscriptions"], Stage::Connect)?;
-        // The address carries the hook's own token: never shown, even if Composio quotes it.
+        // The address and its trailing hook token segment are both secret: never shown, even if
+        // Composio quotes only the path or token.
         let address = Secret::new(webhook_url);
-        let redactor = Redactor::new([api_key, &address]);
+        let token_secret = webhook_url
+            .split('?')
+            .next()
+            .and_then(|path| path.trim_end_matches('/').rsplit('/').next())
+            .filter(|seg| !seg.is_empty())
+            .map(Secret::new);
+        let redactor = match token_secret.as_ref() {
+            Some(tok) => Redactor::new([api_key, &address, tok]),
+            None => Redactor::new([api_key, &address]),
+        };
         let payload = json!({
             "webhook_url": webhook_url,
             "version": "V3",
@@ -230,19 +245,18 @@ impl ComposioClient {
             .await
         {
             Ok(body) => body,
-            Err(first_err) if first_err.kind == crate::upstream::FailureKind::Protocol => {
-                // Check whether the project already has a webhook subscription and replace it.
+            Err(first_err) if is_duplicate_subscription_error(&first_err) => {
+                // Only replace an existing subscription when Composio explicitly indicates one
+                // already exists; propagate cancellation/auth/delete failures instead of swallowing.
                 let existing = self
                     .list_webhook_subscription_ids(api_key, &redactor, cancel)
-                    .await
-                    .unwrap_or_default();
+                    .await?;
                 if existing.is_empty() {
                     return Err(first_err);
                 }
                 for existing_id in existing {
-                    let _ = self
-                        .delete_webhook_subscription(api_key, &existing_id, cancel)
-                        .await;
+                    self.delete_webhook_subscription(api_key, &existing_id, cancel)
+                        .await?;
                 }
                 self.post_json(
                     url.as_str(),
@@ -257,8 +271,16 @@ impl ComposioClient {
             }
             Err(err) => return Err(err),
         };
-        let id = body["id"].as_str().filter(|id| !id.trim().is_empty());
-        let secret = body["secret"].as_str().filter(|s| !s.trim().is_empty());
+        let id = [&body["id"], &body["data"]["id"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|id| !id.is_empty());
+        let secret = [&body["secret"], &body["data"]["secret"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty());
         match (id, secret) {
             (Some(id), Some(secret)) => Ok(ComposioWebhookSubscription {
                 id: id.to_owned(),
@@ -288,16 +310,31 @@ impl ComposioClient {
         let mut ids = Vec::new();
         let collect_from = |arr: &[Value], out: &mut Vec<String>| {
             for item in arr {
-                if let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !out.iter().any(|existing| existing == id)
+                {
                     out.push(id.to_owned());
                 }
             }
         };
         if let Some(items) = body["items"].as_array() {
             collect_from(items, &mut ids);
+        } else if let Some(items) = body["data"]["items"].as_array() {
+            collect_from(items, &mut ids);
+        } else if let Some(items) = body["data"].as_array() {
+            collect_from(items, &mut ids);
+        } else if let Some(items) = body["subscriptions"].as_array() {
+            collect_from(items, &mut ids);
+        } else if let Some(items) = body["webhook_subscriptions"].as_array() {
+            collect_from(items, &mut ids);
         } else if let Some(items) = body.as_array() {
             collect_from(items, &mut ids);
-        } else if let Some(id) = body["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(id) = [&body["id"], &body["data"]["id"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        {
             ids.push(id.to_owned());
         }
         Ok(ids)
@@ -479,31 +516,69 @@ pub fn parse_composio_event(body: &[u8]) -> Option<ComposioEvent> {
     })
 }
 
+/// Whether a `POST /api/v3/webhook_subscriptions` failure explicitly indicates a duplicate or
+/// already-existing project webhook subscription (safe to replace), rather than an unrelated
+/// validation error (such as an invalid URL or event list).
+fn is_duplicate_subscription_error(failure: &Failure) -> bool {
+    if failure.kind != crate::upstream::FailureKind::Protocol {
+        return false;
+    }
+    let detail = failure.detail.to_ascii_lowercase();
+    detail.contains("http 409")
+        || detail.contains("already exists")
+        || detail.contains("duplicate")
+        || detail.contains("one webhook")
+        || detail.contains("subscription exists")
+}
+
 /// Normalizes a trigger type's `config` field into a JSON Schema object (`type: "object"`,
 /// `properties`, `required`). Composio v3 returns either a JSON Schema object or a flat map of
 /// `{field_name: {type, required, description, default, ...}}`.
 fn normalize_trigger_config_schema(raw: &Value) -> Value {
+    const JSON_SCHEMA_META_KEYS: &[&str] = &[
+        "additionalProperties",
+        "items",
+        "patternProperties",
+        "$defs",
+        "definitions",
+    ];
+    let is_field_def = |v: &Value| {
+        v.as_object().is_some_and(|field| {
+            field.get("type").is_some_and(Value::is_string)
+                || field.get("description").is_some_and(Value::is_string)
+                || field.get("title").is_some_and(Value::is_string)
+                || field.contains_key("default")
+                || field.get("required").is_some_and(Value::is_boolean)
+                || field.get("enum").is_some_and(Value::is_array)
+                || field.get("options").is_some_and(Value::is_array)
+        })
+    };
+
     let Some(obj) = raw.as_object() else {
         return json!({"type": "object", "properties": {}});
     };
-    if obj.get("properties").is_some_and(Value::is_object) {
-        return raw.clone();
-    }
     if obj.is_empty() {
         return json!({"type": "object", "properties": {}});
     }
-    // Check if the object is a flat field-definition map (each value is a schema object).
-    let looks_like_flat_fields = obj.values().all(|v| {
-        v.as_object().is_some_and(|field| {
-            field.contains_key("type")
-                || field.contains_key("description")
-                || field.contains_key("title")
-                || field.contains_key("default")
-                || field.contains_key("required")
-                || field.contains_key("enum")
-                || field.contains_key("options")
-        })
-    });
+    // Treat as standard JSON Schema when `properties` is an object AND either `type: "object"`
+    // is declared or `properties` is not itself a flat field definition alongside other fields.
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        let is_schema_object = obj.get("type").and_then(Value::as_str) == Some("object")
+            || !is_field_def(&Value::Object(props.clone()));
+        if is_schema_object {
+            return raw.clone();
+        }
+    }
+    // Do not misclassify `properties`-less JSON Schema meta-objects (`additionalProperties`,
+    // `items`, `$defs`, ...) as flat trigger config fields.
+    if obj
+        .keys()
+        .all(|k| JSON_SCHEMA_META_KEYS.contains(&k.as_str()))
+        || obj.get("type").is_some_and(Value::is_string)
+    {
+        return raw.clone();
+    }
+    let looks_like_flat_fields = obj.values().all(is_field_def);
     if !looks_like_flat_fields {
         return raw.clone();
     }
@@ -511,11 +586,15 @@ fn normalize_trigger_config_schema(raw: &Value) -> Value {
     let mut required = Vec::new();
     for (name, def) in obj {
         if let Some(field) = def.as_object() {
+            let mut clean = field.clone();
             if field.get("required").and_then(Value::as_bool) == Some(true) {
                 required.push(Value::String(name.clone()));
             }
-            let mut clean = field.clone();
-            clean.remove("required");
+            // Only strip boolean `required` flags from flat field definitions; keep JSON Schema
+            // `required: [...]` arrays intact on nested object properties.
+            if clean.get("required").is_some_and(Value::is_boolean) {
+                clean.remove("required");
+            }
             properties.insert(name.clone(), Value::Object(clean));
         }
     }
@@ -720,7 +799,8 @@ mod tests {
     fn flat_trigger_config_map_is_normalized_to_json_schema() {
         let flat = json!({
             "channel_id": {"type": "string", "required": true, "description": "Slack channel"},
-            "interval": {"type": "integer", "default": 5}
+            "interval": {"type": "integer", "default": 5},
+            "filter": {"type": "object", "required": ["tag"]}
         });
         let normalized = normalize_trigger_config_schema(&flat);
         assert_eq!(normalized["type"], "object");
@@ -732,5 +812,30 @@ mod tests {
                 .is_none()
         );
         assert_eq!(normalized["properties"]["interval"]["default"], 5);
+        assert_eq!(
+            normalized["properties"]["filter"]["required"],
+            json!(["tag"])
+        );
+
+        // A flat map with a field literally named "properties" is normalized, not misparsed.
+        let named_props = json!({
+            "properties": {"type": "array", "title": "Properties"},
+            "database_id": {"type": "string", "required": true}
+        });
+        let normalized_props = normalize_trigger_config_schema(&named_props);
+        assert_eq!(normalized_props["type"], "object");
+        assert_eq!(normalized_props["required"], json!(["database_id"]));
+        assert_eq!(
+            normalized_props["properties"]["properties"]["type"],
+            "array"
+        );
+        assert_eq!(
+            normalized_props["properties"]["database_id"]["type"],
+            "string"
+        );
+
+        // A properties-less JSON Schema meta-object is not misclassified as flat fields.
+        let meta_only = json!({"additionalProperties": {"type": "string"}});
+        assert_eq!(normalize_trigger_config_schema(&meta_only), meta_only);
     }
 }
