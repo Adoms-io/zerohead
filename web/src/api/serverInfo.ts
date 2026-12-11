@@ -364,3 +364,14 @@ export const ASSISTANTS_API_LEVEL = 33;
 export function hasAssistants(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ASSISTANTS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports per-task Git worktrees and optional execution sandboxes
+ * (`projects.inspect_git`, `tasks.worktree_*`, `environments.check`, `task.worktree_updated`;
+ * `plan/34`).
+ */
+export const WORKTREES_API_LEVEL = 34;
+
+export function hasWorktrees(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= WORKTREES_API_LEVEL;
+}

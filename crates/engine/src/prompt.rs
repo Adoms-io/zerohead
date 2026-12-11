@@ -538,6 +538,14 @@ This run ends when you finish your reply. You are run again when the owner sends
     );
 }
 
+/// Prompt notice added when a run executes in a per-task git worktree (`plan/34` §2.4).
+pub(crate) fn worktree_notice(branch: &str, base_branch: &str) -> String {
+    format!(
+        "\nWorkspace: isolated git worktree on branch `{branch}` (from `{base_branch}`). \
+         Commit your changes on this branch; do not check out `{base_branch}` or force-push.\n"
+    )
+}
+
 fn task_section(prompt: &mut String, brief: &TaskBrief) {
     let task = &brief.task;
     // The fake agent finds the task by the "Task ID: " line.
@@ -731,6 +739,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            workspace_mode: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -756,6 +765,8 @@ mod tests {
             blocked_by: Vec::new(),
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: 0,
             updated_at: 0,
         }

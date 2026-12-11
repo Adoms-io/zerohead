@@ -20,9 +20,9 @@ pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb,
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
     NewAgent, NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate,
-    NewRoutine, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
-    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish,
-    StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
+    NewRoutine, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
+    ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter,
+    RunFinish, StoredConnector, TaskFilter, TaskPatch, TeamsChanged, UpsertTaskWorktree,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

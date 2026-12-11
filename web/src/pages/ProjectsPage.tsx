@@ -2,12 +2,15 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { FolderGit2, Pencil, Plus } from "lucide-react";
 import {
+  useCheckEnvironment,
   useCreateProject,
+  useInspectProjectGit,
   useProjects,
   useUpdateProject,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Project } from "../api/types";
+import { hasWorktrees } from "../api/serverInfo";
+import type { JsonValue, Project, SandboxMode, WorkspaceMode } from "../api/types";
 import { Sheet } from "../components/Sheet";
 import {
   Button,
@@ -23,16 +26,40 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
 
+const SANDBOX_LABELS: Record<SandboxMode, string> = {
+  local: "This computer",
+  docker: "Docker container",
+  ssh: "SSH machine",
+};
+
+const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
+  worktree: "Worktree",
+  in_place: "In place",
+};
+
 export function ProjectsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
+  const worktreesSupported = hasWorktrees(connection.server);
   const projectsQuery = useProjects(activeCompanyId);
   const createProject = useCreateProject();
   const updateProject = useUpdateProject();
+  const inspectGit = useInspectProjectGit();
+  const checkEnvironment = useCheckEnvironment();
 
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("worktree");
+  const [baseBranch, setBaseBranch] = useState("");
+  const [sandboxMode, setSandboxMode] = useState<SandboxMode>("local");
+  const [dockerImage, setDockerImage] = useState("zerohead-agent:latest");
+  const [dockerNetwork, setDockerNetwork] = useState("bridge");
+  const [sshHost, setSshHost] = useState("");
+  const [sshUser, setSshUser] = useState("");
+  const [sshRemotePath, setSshRemotePath] = useState("");
+  const [gitHint, setGitHint] = useState<string | null>(null);
+  const [envCheckMsg, setEnvCheckMsg] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   const projects = projectsQuery.data ?? [];
@@ -45,6 +72,16 @@ export function ProjectsPage() {
     setEditing(null);
     setName("");
     setPath("");
+    setWorkspaceMode("worktree");
+    setBaseBranch("");
+    setSandboxMode("local");
+    setDockerImage("zerohead-agent:latest");
+    setDockerNetwork("bridge");
+    setSshHost("");
+    setSshUser("");
+    setSshRemotePath("");
+    setGitHint(null);
+    setEnvCheckMsg(null);
     setFormError(null);
     setSheetOpen(true);
   }
@@ -53,8 +90,79 @@ export function ProjectsPage() {
     setEditing(project);
     setName(project.name);
     setPath(project.path);
+    setWorkspaceMode(project.workspace_mode ?? "in_place");
+    setBaseBranch(project.base_branch ?? "");
+    const sb: SandboxMode = project.sandbox_mode ?? "local";
+    setSandboxMode(sb);
+    const cfg = (project.environment_config ?? {}) as Record<string, unknown>;
+    setDockerImage(typeof cfg.image === "string" ? cfg.image : "zerohead-agent:latest");
+    setDockerNetwork(typeof cfg.network === "string" ? cfg.network : "bridge");
+    setSshHost(typeof cfg.host === "string" ? cfg.host : "");
+    setSshUser(typeof cfg.user === "string" ? cfg.user : "");
+    setSshRemotePath(typeof cfg.remote_path === "string" ? cfg.remote_path : "");
+    setGitHint(null);
+    setEnvCheckMsg(null);
     setFormError(null);
     setSheetOpen(true);
+  }
+
+  function buildEnvironmentConfig(): JsonValue | undefined {
+    if (sandboxMode === "docker") {
+      return {
+        image: dockerImage.trim(),
+        network: dockerNetwork,
+      };
+    }
+    if (sandboxMode === "ssh") {
+      return {
+        host: sshHost.trim(),
+        ...(sshUser.trim() ? { user: sshUser.trim() } : {}),
+        remote_path: sshRemotePath.trim(),
+      };
+    }
+    return undefined;
+  }
+
+  async function handleInspectFolder() {
+    const trimmed = path.trim();
+    if (!trimmed || !worktreesSupported) return;
+    setGitHint(null);
+    try {
+      const info = await inspectGit.mutateAsync({ path: trimmed });
+      if (info.is_git_repo) {
+        if (!editing) {
+          setWorkspaceMode("worktree");
+        }
+        if (info.default_branch && !baseBranch.trim()) {
+          setBaseBranch(info.default_branch);
+        }
+        setGitHint(
+          info.default_branch
+            ? `Git repository detected (default branch: ${info.default_branch}).`
+            : "Git repository detected.",
+        );
+      } else {
+        if (!editing) {
+          setWorkspaceMode("in_place");
+        }
+        setGitHint("Not a git repository. Tasks will run in place.");
+      }
+    } catch (err) {
+      setGitHint(formatErrorMessage(err, "Could not inspect folder."));
+    }
+  }
+
+  async function handleCheckEnvironment() {
+    setEnvCheckMsg(null);
+    try {
+      const res = await checkEnvironment.mutateAsync({
+        kind: sandboxMode,
+        ...(buildEnvironmentConfig() ? { config: buildEnvironmentConfig() } : {}),
+      });
+      setEnvCheckMsg(res.detail);
+    } catch (err) {
+      setEnvCheckMsg(formatErrorMessage(err, "Could not check environment."));
+    }
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -71,6 +179,7 @@ export function ProjectsPage() {
       return;
     }
     setFormError(null);
+    const envConfig = buildEnvironmentConfig();
     try {
       if (editing) {
         await updateProject.mutateAsync({
@@ -78,12 +187,28 @@ export function ProjectsPage() {
           project_id: editing.id,
           name: trimmedName,
           path: trimmedPath,
+          ...(worktreesSupported
+            ? {
+                workspace_mode: workspaceMode,
+                base_branch: baseBranch.trim() || null,
+                sandbox_mode: sandboxMode,
+                environment_config: envConfig ?? null,
+              }
+            : {}),
         });
       } else {
         await createProject.mutateAsync({
           company_id: activeCompanyId,
           name: trimmedName,
           path: trimmedPath,
+          ...(worktreesSupported
+            ? {
+                workspace_mode: workspaceMode,
+                ...(baseBranch.trim() ? { base_branch: baseBranch.trim() } : {}),
+                sandbox_mode: sandboxMode,
+                ...(envConfig ? { environment_config: envConfig } : {}),
+              }
+            : {}),
         });
       }
       setSheetOpen(false);
@@ -144,8 +269,16 @@ export function ProjectsPage() {
                     {project.name}
                   </span>
                   <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-muted)]">
-                    {project.environment}
+                    {SANDBOX_LABELS[project.sandbox_mode ?? "local"]}
                   </span>
+                  {worktreesSupported ? (
+                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-muted)]">
+                      {WORKSPACE_LABELS[project.workspace_mode ?? "in_place"]}
+                      {project.workspace_mode === "worktree" && project.base_branch
+                        ? ` (${project.base_branch})`
+                        : ""}
+                    </span>
+                  ) : null}
                 </div>
                 <p className="break-all font-mono text-xs text-[var(--text-secondary)]">
                   {project.path}
@@ -193,15 +326,165 @@ export function ProjectsPage() {
             htmlFor="project-path"
             hint="Must be an absolute path on the machine running zerohead (e.g. /home/you/projects/app or C:\\dev\\app)."
           >
-            <Input
-              id="project-path"
-              placeholder="/home/user/projects/my-app"
-              className="font-mono"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              disabled={submitting}
-            />
+            <div className="flex gap-2">
+              <Input
+                id="project-path"
+                placeholder="/home/user/projects/my-app"
+                className="font-mono"
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                onBlur={() => void handleInspectFolder()}
+                disabled={submitting}
+              />
+              {worktreesSupported ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={inspectGit.isPending || !path.trim()}
+                  onClick={() => void handleInspectFolder()}
+                >
+                  Check folder
+                </Button>
+              ) : null}
+            </div>
+            {gitHint ? (
+              <p className="mt-1 text-xs text-[var(--text-secondary)]">{gitHint}</p>
+            ) : null}
           </Field>
+
+          {worktreesSupported ? (
+            <>
+              <Field
+                label="Workspace mode"
+                htmlFor="project-workspace-mode"
+                hint="Worktree gives every task its own git branch and folder so parallel agents never collide."
+              >
+                <select
+                  id="project-workspace-mode"
+                  value={workspaceMode}
+                  onChange={(e) => setWorkspaceMode(e.target.value as WorkspaceMode)}
+                  disabled={submitting}
+                  className="w-full rounded-lg border border-[var(--field-line)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]"
+                >
+                  <option value="worktree">Worktree (isolated per task)</option>
+                  <option value="in_place">In place (shared folder)</option>
+                </select>
+              </Field>
+
+              {workspaceMode === "worktree" ? (
+                <Field
+                  label="Base branch"
+                  htmlFor="project-base-branch"
+                  hint="Leave blank to auto-detect from origin/HEAD or the current branch."
+                >
+                  <Input
+                    id="project-base-branch"
+                    placeholder="main"
+                    className="font-mono"
+                    value={baseBranch}
+                    onChange={(e) => setBaseBranch(e.target.value)}
+                    disabled={submitting}
+                  />
+                </Field>
+              ) : null}
+
+              <Field label="Environment" htmlFor="project-sandbox-mode">
+                <select
+                  id="project-sandbox-mode"
+                  value={sandboxMode}
+                  onChange={(e) => {
+                    setSandboxMode(e.target.value as SandboxMode);
+                    setEnvCheckMsg(null);
+                  }}
+                  disabled={submitting}
+                  className="w-full rounded-lg border border-[var(--field-line)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]"
+                >
+                  <option value="local">This computer</option>
+                  <option value="docker">Docker container</option>
+                  <option value="ssh">SSH machine</option>
+                </select>
+              </Field>
+
+              {sandboxMode === "docker" ? (
+                <div className="space-y-3 rounded-lg border border-[var(--line)] p-3">
+                  <Field label="Container image" htmlFor="docker-image">
+                    <Input
+                      id="docker-image"
+                      className="font-mono"
+                      value={dockerImage}
+                      onChange={(e) => setDockerImage(e.target.value)}
+                      disabled={submitting}
+                    />
+                  </Field>
+                  <Field label="Network" htmlFor="docker-network">
+                    <select
+                      id="docker-network"
+                      value={dockerNetwork}
+                      onChange={(e) => setDockerNetwork(e.target.value)}
+                      disabled={submitting}
+                      className="w-full rounded-lg border border-[var(--field-line)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]"
+                    >
+                      <option value="bridge">Bridge (API access)</option>
+                      <option value="none">None (offline / local model)</option>
+                    </select>
+                  </Field>
+                </div>
+              ) : null}
+
+              {sandboxMode === "ssh" ? (
+                <div className="space-y-3 rounded-lg border border-[var(--line)] p-3">
+                  <Field label="SSH host" htmlFor="ssh-host">
+                    <Input
+                      id="ssh-host"
+                      placeholder="dev.example.com"
+                      className="font-mono"
+                      value={sshHost}
+                      onChange={(e) => setSshHost(e.target.value)}
+                      disabled={submitting}
+                    />
+                  </Field>
+                  <Field label="SSH user (optional)" htmlFor="ssh-user">
+                    <Input
+                      id="ssh-user"
+                      placeholder="deploy"
+                      className="font-mono"
+                      value={sshUser}
+                      onChange={(e) => setSshUser(e.target.value)}
+                      disabled={submitting}
+                    />
+                  </Field>
+                  <Field label="Remote folder path" htmlFor="ssh-remote-path">
+                    <Input
+                      id="ssh-remote-path"
+                      placeholder="/srv/repos/my-app"
+                      className="font-mono"
+                      value={sshRemotePath}
+                      onChange={(e) => setSshRemotePath(e.target.value)}
+                      disabled={submitting}
+                    />
+                  </Field>
+                </div>
+              ) : null}
+
+              {sandboxMode !== "local" ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={checkEnvironment.isPending}
+                    onClick={() => void handleCheckEnvironment()}
+                  >
+                    {checkEnvironment.isPending ? "Checking…" : "Test connection"}
+                  </Button>
+                  {envCheckMsg ? (
+                    <span className="text-xs text-[var(--text-secondary)]">{envCheckMsg}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : null}
 
           {formError ? <InlineAlert>{formError}</InlineAlert> : null}
 

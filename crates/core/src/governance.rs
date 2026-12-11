@@ -161,6 +161,8 @@ pub enum AgentHold {
         label: String,
         resets_at: i64,
     },
+    /// The company requires a container or SSH sandbox for low-trust agents (`plan/34`).
+    SandboxRequired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]

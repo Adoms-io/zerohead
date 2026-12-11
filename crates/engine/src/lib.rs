@@ -21,6 +21,7 @@ pub mod tree;
 mod triggers;
 mod update;
 mod usage;
+pub mod worktrees;
 
 pub use approvals::ApprovalAsk;
 pub use archive::ARCHIVE_KEEP_MS;
@@ -183,6 +184,10 @@ struct Inner {
     /// Ids that zerohead's own Composio calls returned in the last minutes, per company, for the
     /// triggers' loop check (`triggers.rs`). Kept in memory only.
     own_actions: Mutex<HashMap<CompanyId, Vec<(i64, String)>>>,
+    /// Per-project mutexes serializing git worktree/merge operations (`plan/34` §2.4).
+    project_git_locks: Mutex<HashMap<zerohead_core::ProjectId, Arc<Mutex<()>>>>,
+    /// Last timestamp (Unix ms) the periodic worktree retention sweep ran.
+    last_worktree_sweep_ms: Mutex<i64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -209,6 +214,8 @@ impl Engine {
                 announced_faults: Mutex::default(),
                 unsaved_windows: Mutex::default(),
                 own_actions: Mutex::default(),
+                project_git_locks: Mutex::default(),
+                last_worktree_sweep_ms: Mutex::new(0),
             }),
         }
     }

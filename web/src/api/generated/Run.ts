@@ -18,4 +18,8 @@ estimated_cost_e7?: number | null,
  * When the owner first opened this run after it finished (`runs.mark_seen`). A failed run
  * needs the owner until this is set. Omitted from the API while unset.
  */
-seen_at?: number | null, created_at: number, updated_at: number, };
+seen_at?: number | null, 
+/**
+ * Git branch used when this run executed in a per-task worktree (`plan/34`, API level 34).
+ */
+worktree_branch?: string, created_at: number, updated_at: number, };

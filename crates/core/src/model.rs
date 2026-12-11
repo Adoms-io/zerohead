@@ -5,6 +5,7 @@ use ts_rs::TS;
 
 use crate::governance::AgentHold;
 use crate::ids::*;
+use crate::worktrees::{SandboxMode, TaskWorktree, WorkspaceMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +182,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_workspace_mode() -> WorkspaceMode {
+    WorkspaceMode::Worktree
+}
+
 /// A company's own settings, kept in its database (`companies.settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -207,6 +212,14 @@ pub struct CompanySettings {
     /// off).
     #[serde(default)]
     pub agents_delete_without_approval: bool,
+    /// Default workspace mode for newly created git projects (`plan/34`, API level 34).
+    /// Defaults to `worktree`.
+    #[serde(default = "default_workspace_mode")]
+    pub default_workspace_mode: WorkspaceMode,
+    /// When on, low-trust agents assigned to a local project stay held until moved to a Docker
+    /// or SSH sandbox (`plan/34`, API level 34). Off by default.
+    #[serde(default)]
+    pub low_trust_requires_sandbox: bool,
 }
 
 impl Default for CompanySettings {
@@ -217,6 +230,8 @@ impl Default for CompanySettings {
             agents_use_all_connectors: false,
             outside_calls_need_approval: true,
             agents_delete_without_approval: false,
+            default_workspace_mode: WorkspaceMode::Worktree,
+            low_trust_requires_sandbox: false,
         }
     }
 }
@@ -236,15 +251,31 @@ pub struct Device {
     pub connect_device_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
     /// The working folder agents run in.
     pub path: String,
-    /// Where agents run. Only `local` for now.
+    /// Where agents run (`local`, `docker`, or `ssh`).
     pub environment: String,
+    /// Whether runs use per-task git worktrees or run in place (`plan/34`, API level 34).
+    #[serde(default)]
+    #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
+    pub workspace_mode: WorkspaceMode,
+    /// Base branch for per-task worktrees (optional; auto-detected when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_branch: Option<String>,
+    /// Typed execution environment matching `environment` (`local`, `docker`, or `ssh`).
+    #[serde(default)]
+    #[ts(optional = nullable, as = "Option<SandboxMode>")]
+    pub sandbox_mode: SandboxMode,
+    /// Optional environment-specific configuration (Docker or SSH settings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_config: Option<serde_json::Value>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -322,6 +353,10 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deleted_at: Option<i64>,
+    /// Optional per-agent workspace mode override (`plan/34`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_mode: Option<WorkspaceMode>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -365,6 +400,14 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub promoted_from_task_id: Option<TaskId>,
+    /// Optional per-task workspace mode override (`plan/34`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_mode: Option<WorkspaceMode>,
+    /// Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree: Option<TaskWorktree>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -417,6 +460,10 @@ pub struct Run {
     /// needs the owner until this is set. Omitted from the API while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<i64>,
+    /// Git branch used when this run executed in a per-task worktree (`plan/34`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_branch: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -1,6 +1,6 @@
 # 34. Per-task Git worktrees and optional sandboxes
 
-Status: proposed 2026-12-11. Builds on the runner and scheduler (`crates/runner`, `crates/engine/src/scheduler.rs`), delivery architecture (`plan/03`), cross-platform support (`plan/19`), and the redrawn task page (`plan/24`).
+Status: built 2026-12-11 (API level 34 on branch `feature/34-worktrees-and-sandboxes`, company migration `0029_task_worktrees.sql`). Builds on the runner and scheduler (`crates/runner`, `crates/engine/src/scheduler.rs`), delivery architecture (`plan/03`), cross-platform support (`plan/19`), and the redrawn task page (`plan/24`).
 
 ## 1. Why
 

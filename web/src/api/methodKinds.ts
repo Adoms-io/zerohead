@@ -98,6 +98,9 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "assistants.send_message",
   "assistants.update_thread",
   "assistants.promote_to_task",
+  "tasks.worktree_merge",
+  "tasks.worktree_open_pr",
+  "tasks.worktree_discard",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -164,6 +167,10 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "inbox.list",
   "composio.cli_status",
   "assistants.list_threads",
+  "projects.inspect_git",
+  "tasks.worktree_diff",
+  "tasks.worktree_file_diff",
+  "environments.check",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

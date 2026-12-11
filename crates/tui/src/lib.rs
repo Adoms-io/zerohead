@@ -38,6 +38,7 @@ pub mod triggers;
 pub mod ui;
 pub mod updates;
 pub mod what_happened;
+pub mod worktrees;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

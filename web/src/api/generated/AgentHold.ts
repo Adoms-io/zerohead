@@ -6,4 +6,4 @@ import type { BudgetScope } from "./BudgetScope";
 /**
  * One typed reason an agent is not starting runs right now.
  */
-export type AgentHold = { "type": "budget_reached", budget_id: BudgetId, scope: BudgetScope, } | { "type": "budget_reserved", budget_id: BudgetId, scope: BudgetScope, } | { "type": "spend_fault" } | { "type": "usage_exhausted", adapter: AdapterKind, label: string, resets_at: number, };
+export type AgentHold = { "type": "budget_reached", budget_id: BudgetId, scope: BudgetScope, } | { "type": "budget_reserved", budget_id: BudgetId, scope: BudgetScope, } | { "type": "spend_fault" } | { "type": "usage_exhausted", adapter: AdapterKind, label: string, resets_at: number, } | { "type": "sandbox_required" };

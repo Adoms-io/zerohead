@@ -10,6 +10,7 @@ pub mod harness;
 mod http;
 mod live;
 mod mcp;
+pub mod mcp_bridge;
 mod openrouter;
 mod push;
 mod rpc;
@@ -401,6 +402,14 @@ impl Server {
 
     pub fn engine(&self) -> &Engine {
         &self.state.engine
+    }
+
+    /// Starts a dedicated MCP-only listener on `bind_ip:0` for sandboxed runs (`plan/34` §4.3).
+    pub async fn start_mcp_bridge(
+        &self,
+        bind_ip: IpAddr,
+    ) -> Result<mcp_bridge::McpBridge, ServerError> {
+        mcp_bridge::McpBridge::start(bind_ip, self.state.clone()).await
     }
 
     /// Sends `count` `connect.changed` events at once, more than a connection can hold, to test

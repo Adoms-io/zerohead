@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use serde_json::json;
 use tokio::sync::mpsc::{self, Receiver};
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentStatus, Approval, CompanyId, Event, Run, RunEvent, RunId,
-    RunOutcome, RunStatus, Task, WakeReason, now_ms,
+    Actor, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId, Event, Project, Run,
+    RunEvent, RunId, RunOutcome, RunStatus, SandboxMode, Task, WakeReason, WorkspaceMode, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
 use zerohead_store::{CompanyDb, RunFinish, new_token};
@@ -31,6 +31,9 @@ struct Planned {
     decisions: Vec<Approval>,
     /// Where the agent runs, or why it can't.
     cwd: std::result::Result<PathBuf, String>,
+    /// When the task should run in a per-task git worktree, prepared in `launch()` before
+    /// `start_adapter` and `mark_started` (`plan/34` §2.4).
+    worktree_target: Option<(Project, Task)>,
     /// The scheduler clock when this run was planned.
     clock: i64,
 }
@@ -70,6 +73,7 @@ impl Engine {
         for company in self.inner.store.list_companies()? {
             let db = self.inner.store.company(&company.id)?;
             self.kill_orphaned_processes(&db);
+            self.kill_orphaned_runtimes(&db);
             // A run lost in a crash may have spent money without reporting it. It is charged
             // before it is marked failed, so a second crash cannot lose the charge, and the
             // charge is written once however often recovery runs. A run that was only queued
@@ -133,7 +137,46 @@ impl Engine {
         }
     }
 
+    /// Kills external sandbox runtimes (e.g. Docker containers) left behind by a crash (`plan/34` §4.2).
+    fn kill_orphaned_runtimes(&self, db: &CompanyDb) {
+        let recorded = match db.orphaned_runtimes() {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(%error, "could not list sandbox runtimes left by a restart");
+                return;
+            }
+        };
+        for rt in recorded {
+            if rt.kind == "docker" {
+                match std::process::Command::new("docker")
+                    .args(["rm", "-f", &rt.handle])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => tracing::warn!(
+                        run = %rt.run_id,
+                        container = %rt.handle,
+                        "removed an orphaned Docker container left behind by a restart"
+                    ),
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        if !stderr.contains("No such container") {
+                            let note =
+                                format!("could not remove container {}: {stderr}", rt.handle);
+                            record_kill_failure(db, &rt.run_id, &note);
+                        }
+                    }
+                    Err(error) => {
+                        let note = format!("could not remove container {}: {error}", rt.handle);
+                        record_kill_failure(db, &rt.run_id, &note);
+                    }
+                }
+            }
+        }
+    }
+
     fn plan(&self, now: i64) -> (Vec<Planned>, Option<EngineError>) {
+        // Periodic safe cleanup sweep for finished worktrees (never interrupts active runs).
+        self.sweep_worktrees(now);
         // Spend that could not be recorded is recorded whenever it can be, held or not.
         self.store_pending_faults();
         // Held by an update, or on trial after one: the pass claims nothing and changes no
@@ -403,6 +446,22 @@ impl Engine {
                     continue;
                 }
             }
+            // Optional low-trust sandbox policy (`plan/34` §4.2): when enabled, low-trust agents
+            // assigned to a local project stay held until moved to a Docker or SSH project.
+            if agent.trust == AgentTrust::Low
+                && db
+                    .company_settings()
+                    .is_ok_and(|s| s.low_trust_requires_sandbox)
+            {
+                let sandboxed = task
+                    .as_ref()
+                    .and_then(|t| t.project_id.as_ref())
+                    .and_then(|pid| db.get_project(pid).ok())
+                    .is_some_and(|p| p.sandbox_mode != SandboxMode::Local);
+                if !sandboxed {
+                    continue;
+                }
+            }
             // Checks the task out. `None` means another run still holds it: try again later.
             let Some(run) = db.claim_wakeup(&wakeup)? else {
                 continue;
@@ -422,13 +481,14 @@ impl Engine {
                 }
             };
             match self.brief(company_id, db, &agent, task, &notes) {
-                Ok((prompt, cwd)) => {
+                Ok((prompt, cwd, worktree_target)) => {
                     planned.push(Planned {
                         context,
                         agent,
                         prompt,
                         decisions: notes,
                         cwd,
+                        worktree_target,
                         clock: now,
                     });
                 }
@@ -439,7 +499,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The prompt and the working folder for a run.
+    /// The prompt, working folder, and optional worktree target for a run.
+    #[allow(clippy::type_complexity)]
     fn brief(
         &self,
         company_id: &CompanyId,
@@ -447,10 +508,24 @@ impl Engine {
         agent: &Agent,
         task: Option<Task>,
         approvals: &[Approval],
-    ) -> Result<(String, std::result::Result<PathBuf, String>)> {
+    ) -> Result<(
+        String,
+        std::result::Result<PathBuf, String>,
+        Option<(Project, Task)>,
+    )> {
         let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
             Some(project_id) => Some(db.get_project(project_id)?),
             None => None,
+        };
+        let worktree_target = match (&project, &task) {
+            (Some(project), Some(task))
+                if task.kind != zerohead_core::TaskKind::Chat
+                    && crate::worktrees::resolve_workspace_mode(task, agent, project)
+                        == WorkspaceMode::Worktree =>
+            {
+                Some((project.clone(), task.clone()))
+            }
+            _ => None,
         };
         let cwd = match project {
             Some(project) => {
@@ -542,6 +617,7 @@ impl Engine {
                 has_reports,
             ),
             cwd,
+            worktree_target,
         ))
     }
 
@@ -550,11 +626,39 @@ impl Engine {
         let Planned {
             context,
             agent,
-            prompt,
+            mut prompt,
             decisions,
-            cwd,
+            mut cwd,
+            worktree_target,
             clock,
         } = planned;
+        // Prepare or reuse per-task git worktree off the async threads, before `start_adapter`
+        // and `mark_started`, so a failed worktree setup never records spend (`plan/34` §2.4).
+        if let (Ok(_), Some((project, task))) = (&cwd, worktree_target) {
+            let engine = self.clone();
+            let company_id = context.company_id.clone();
+            let run_id = context.run_id.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let wt = engine.prepare_task_worktree(&company_id, &project, &task)?;
+                if let Ok(db) = engine.inner.store.company(&company_id) {
+                    let _ = db.set_run_worktree_branch(&run_id, &wt.branch);
+                }
+                Ok::<_, EngineError>(wt)
+            })
+            .await;
+            match prepared {
+                Ok(Ok(wt)) => {
+                    cwd = Ok(PathBuf::from(&wt.path));
+                    prompt.push_str(&prompt::worktree_notice(&wt.branch, &wt.base_branch));
+                }
+                Ok(Err(err)) => {
+                    cwd = Err(err.to_string());
+                }
+                Err(join_err) => {
+                    cwd = Err(format!("worktree preparation failed: {join_err}"));
+                }
+            }
+        }
         // The token must work before the agent's first tool call, so the run is registered
         // before the process starts.
         let token = new_token();
@@ -1210,6 +1314,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            workspace_mode: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };

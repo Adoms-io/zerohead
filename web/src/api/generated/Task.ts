@@ -7,7 +7,9 @@ import type { TaskId } from "./TaskId";
 import type { TaskKind } from "./TaskKind";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
+import type { TaskWorktree } from "./TaskWorktree";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 
 export type Task = { id: TaskId, 
 /**
@@ -43,4 +45,12 @@ last_message_at?: number,
 /**
  * Source chat thread when this work task was promoted from a chat (`plan/31`, API level 33).
  */
-promoted_from_task_id?: TaskId, created_at: number, updated_at: number, };
+promoted_from_task_id?: TaskId, 
+/**
+ * Optional per-task workspace mode override (`plan/34`, API level 34).
+ */
+workspace_mode?: WorkspaceMode, 
+/**
+ * Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
+ */
+worktree?: TaskWorktree, created_at: number, updated_at: number, };

@@ -153,6 +153,7 @@ pub(crate) fn dispatch(
         "projects.list" => call(raw, |p| projects_list(state, p)),
         "projects.create" => call(raw, |p| projects_create(state, p)),
         "projects.update" => call(raw, |p| projects_update(state, p)),
+        "projects.inspect_git" => call(raw, projects_inspect_git),
         "agents.list" => call(raw, |p| agents_list(state, p)),
         "agents.get" => call(raw, |p| agents_get(state, p)),
         "agents.create" => call(raw, |p| agents_create(state, p)),
@@ -258,6 +259,12 @@ pub(crate) fn dispatch(
         "assistants.send_message" => call(raw, |p| assistants_send_message(state, p)),
         "assistants.update_thread" => call(raw, |p| assistants_update_thread(state, p)),
         "assistants.promote_to_task" => call(raw, |p| assistants_promote_to_task(state, p)),
+        "tasks.worktree_diff" => call(raw, |p| tasks_worktree_diff(state, p)),
+        "tasks.worktree_file_diff" => call(raw, |p| tasks_worktree_file_diff(state, p)),
+        "tasks.worktree_merge" => call(raw, |p| tasks_worktree_merge(state, p)),
+        "tasks.worktree_open_pr" => call(raw, |p| tasks_worktree_open_pr(state, p)),
+        "tasks.worktree_discard" => call(raw, |p| tasks_worktree_discard(state, p)),
+        "environments.check" => call(raw, environments_check),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -359,12 +366,14 @@ fn companies_update_settings(
     p: CompanySettingsUpdateParams,
 ) -> Outcome<CompanySettingsResult> {
     let db = state.store.company(&p.company_id)?;
-    let settings = db.update_company_settings(
+    let settings = db.update_company_settings_ext(
         p.agents_edit_own_instructions,
         p.agents_hire_without_approval,
         p.agents_use_all_connectors,
         p.outside_calls_need_approval,
         p.agents_delete_without_approval,
+        p.default_workspace_mode,
+        p.low_trust_requires_sandbox,
     )?;
     state
         .engine
@@ -388,9 +397,66 @@ fn projects_list(state: &AppState, p: ProjectsListParams) -> Outcome<ProjectsLis
     })
 }
 
+fn projects_inspect_git(
+    p: zerohead_core::ProjectsInspectGitParams,
+) -> Outcome<zerohead_core::ProjectsInspectGitResult> {
+    let path = project_path(&p.path)?;
+    Ok(zerohead_engine::worktrees::inspect_git(Path::new(path)))
+}
+
 fn projects_create(state: &AppState, p: ProjectsCreateParams) -> Outcome<ProjectResult> {
     let db = state.store.company(&p.company_id)?;
-    let project = db.create_project(&required(&p.name, "name")?, project_path(&p.path)?)?;
+    let name = required(&p.name, "name")?;
+    let path = project_path(&p.path)?;
+    let git = zerohead_engine::worktrees::inspect_git(Path::new(path));
+
+    let workspace_mode = match p.workspace_mode {
+        Some(zerohead_core::WorkspaceMode::Worktree) => {
+            if !git.is_git_repo {
+                return Err(RpcError::invalid(
+                    "This folder is not a git repository, so it cannot use per-task worktrees.",
+                )
+                .into());
+            }
+            zerohead_core::WorkspaceMode::Worktree
+        }
+        Some(zerohead_core::WorkspaceMode::InPlace) => zerohead_core::WorkspaceMode::InPlace,
+        None => {
+            if git.is_git_repo
+                && db.company_settings()?.default_workspace_mode
+                    == zerohead_core::WorkspaceMode::Worktree
+            {
+                zerohead_core::WorkspaceMode::Worktree
+            } else {
+                zerohead_core::WorkspaceMode::InPlace
+            }
+        }
+    };
+    let base_branch = p
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(if git.is_git_repo {
+            git.default_branch
+        } else {
+            None
+        });
+    let sandbox_mode = p.sandbox_mode.unwrap_or(zerohead_core::SandboxMode::Local);
+    if sandbox_mode != zerohead_core::SandboxMode::Local {
+        zerohead_runner::env::driver_for(sandbox_mode, p.environment_config.as_ref())
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+    }
+
+    let project = db.create_project_with_options(
+        &name,
+        path,
+        workspace_mode,
+        base_branch.as_deref(),
+        sandbox_mode,
+        p.environment_config.as_ref(),
+    )?;
     log(&db, "project.created", "project", project.id.as_str())?;
     let event = Event::ProjectCreated {
         project: project.clone(),
@@ -401,14 +467,48 @@ fn projects_create(state: &AppState, p: ProjectsCreateParams) -> Outcome<Project
 
 fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<ProjectResult> {
     let db = state.store.company(&p.company_id)?;
-    db.get_project(&p.project_id)?;
+    let existing = db.get_project(&p.project_id)?;
     let name = p
         .name
         .as_deref()
         .map(|name| required(name, "name"))
         .transpose()?;
     let path = p.path.as_deref().map(project_path).transpose()?;
-    let project = db.update_project(&p.project_id, name.as_deref(), path)?;
+    let effective_path = path.unwrap_or(existing.path.as_str());
+    let effective_mode = p.workspace_mode.unwrap_or(existing.workspace_mode);
+    if effective_mode == zerohead_core::WorkspaceMode::Worktree {
+        let git = zerohead_engine::worktrees::inspect_git(Path::new(effective_path));
+        if !git.is_git_repo {
+            return Err(RpcError::invalid(
+                "This folder is not a git repository, so it cannot use per-task worktrees.",
+            )
+            .into());
+        }
+    }
+    let effective_sandbox = p.sandbox_mode.unwrap_or(existing.sandbox_mode);
+    let effective_config = match &p.environment_config {
+        Some(cfg) => cfg.as_ref(),
+        None => existing.environment_config.as_ref(),
+    };
+    if effective_sandbox != zerohead_core::SandboxMode::Local {
+        zerohead_runner::env::driver_for(effective_sandbox, effective_config)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+    }
+
+    let base_branch_patch = p
+        .base_branch
+        .as_ref()
+        .map(|opt| opt.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let env_config_patch = p.environment_config.as_ref().map(|opt| opt.as_ref());
+    let project = db.update_project_with_options(
+        &p.project_id,
+        name.as_deref(),
+        path,
+        p.workspace_mode,
+        base_branch_patch,
+        p.sandbox_mode,
+        env_config_patch,
+    )?;
     log(&db, "project.updated", "project", project.id.as_str())?;
     let event = Event::ProjectUpdated {
         project: project.clone(),
@@ -664,6 +764,7 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         && p.can_edit_own_instructions.is_none()
         && p.use_all_connectors.is_none()
         && p.team_id.is_none()
+        && p.workspace_mode.is_none()
     {
         let agent = state
             .engine
@@ -728,6 +829,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(use_all) = p.use_all_connectors {
         agent.use_all_connectors = use_all;
+    }
+    if let Some(ws_mode) = p.workspace_mode {
+        agent.workspace_mode = ws_mode;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {
@@ -1026,6 +1130,7 @@ fn assistants_promote_to_task(
         parent_task_id: None,
         created_by: Actor::User,
         blocked_by: Vec::new(),
+        workspace_mode: None,
     };
     let task = db.promote_chat_to_task(&p.thread_id, new)?;
     state
@@ -1058,6 +1163,7 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         parent_task_id: p.parent_task_id,
         created_by: Actor::User,
         blocked_by: p.blocked_by.unwrap_or_default(),
+        workspace_mode: p.workspace_mode,
     };
     Ok(TaskResult {
         task: state.engine.create_task(&p.company_id, new)?,
@@ -1075,6 +1181,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
+        workspace_mode: p.workspace_mode,
     };
     let task = state
         .engine
@@ -1542,6 +1649,84 @@ fn inbox_answer(state: &AppState, p: InboxAnswerParams) -> Outcome<InboxAnswerRe
             .publish(&p.company_id, Event::TaskUpdated { task: task.clone() });
     }
     Ok(answered)
+}
+
+// Per-task Git worktrees & execution environments (`plan/34`, API level 34)
+
+fn tasks_worktree_diff(
+    state: &AppState,
+    p: zerohead_core::TasksWorktreeDiffParams,
+) -> Outcome<zerohead_core::TasksWorktreeDiffResult> {
+    let diff = state.engine.worktree_diff(&p.company_id, &p.task_id)?;
+    Ok(zerohead_core::TasksWorktreeDiffResult { diff })
+}
+
+fn tasks_worktree_file_diff(
+    state: &AppState,
+    p: zerohead_core::TasksWorktreeFileDiffParams,
+) -> Outcome<zerohead_core::TasksWorktreeFileDiffResult> {
+    Ok(state
+        .engine
+        .worktree_file_diff(&p.company_id, &p.task_id, &p.path)?)
+}
+
+fn tasks_worktree_merge(
+    state: &AppState,
+    p: zerohead_core::TasksWorktreeMergeParams,
+) -> Outcome<zerohead_core::WorktreeMergeResult> {
+    let strategy = p.strategy.unwrap_or_default();
+    let cleanup = p.cleanup.unwrap_or(true);
+    Ok(state.engine.worktree_merge(
+        &p.company_id,
+        &p.task_id,
+        strategy,
+        p.commit_message.as_deref(),
+        cleanup,
+    )?)
+}
+
+fn tasks_worktree_open_pr(
+    state: &AppState,
+    p: zerohead_core::TasksWorktreeOpenPrParams,
+) -> Outcome<zerohead_core::TasksWorktreeOpenPrResult> {
+    Ok(state.engine.worktree_open_pr(
+        &p.company_id,
+        &p.task_id,
+        p.title.as_deref(),
+        p.body.as_deref(),
+        p.draft.unwrap_or(false),
+    )?)
+}
+
+fn tasks_worktree_discard(
+    state: &AppState,
+    p: zerohead_core::TasksWorktreeDiscardParams,
+) -> Outcome<zerohead_core::TasksWorktreeDiscardResult> {
+    Ok(state
+        .engine
+        .worktree_discard(&p.company_id, &p.task_id, p.force)?)
+}
+
+fn environments_check(
+    p: zerohead_core::EnvironmentsCheckParams,
+) -> Outcome<zerohead_core::EnvironmentsCheckResult> {
+    let driver = match zerohead_runner::env::driver_for(p.kind, p.config.as_ref()) {
+        Ok(driver) => driver,
+        Err(err) => {
+            return Ok(zerohead_core::EnvironmentsCheckResult {
+                ok: false,
+                detail: err.to_string(),
+            });
+        }
+    };
+    let res = tokio::runtime::Handle::current().block_on(driver.check());
+    match res {
+        Ok(detail) => Ok(zerohead_core::EnvironmentsCheckResult { ok: true, detail }),
+        Err(err) => Ok(zerohead_core::EnvironmentsCheckResult {
+            ok: false,
+            detail: err.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]

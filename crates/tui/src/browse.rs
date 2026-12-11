@@ -1111,6 +1111,7 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
         assignee_team_id: None,
         parent_task_id: None,
         blocked_by: None,
+        workspace_mode: None,
     };
     let title = draft.title.trim().to_owned();
     if title != task.title {
@@ -1463,6 +1464,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: updated_at,
             updated_at,
         }
@@ -1493,6 +1496,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1515,6 +1519,7 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            worktree_branch: None,
             created_at: 1_000,
             updated_at: 2_000,
         }
@@ -1915,6 +1920,10 @@ mod tests {
             name: "Alpha proj".into(),
             path: "/work/a".into(),
             environment: Default::default(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -1923,6 +1932,10 @@ mod tests {
             name: "Beta proj".into(),
             path: "/work/b".into(),
             environment: Default::default(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 2,
             updated_at: 2,
         };

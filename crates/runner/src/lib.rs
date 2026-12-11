@@ -10,6 +10,7 @@ mod codex_stream;
 mod cursor;
 mod cursor_config;
 pub mod cursor_stream;
+pub mod env;
 pub mod harness;
 pub mod http;
 mod mcp_file;

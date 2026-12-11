@@ -21,6 +21,7 @@ pub mod run_event;
 pub mod teams;
 pub mod triggers;
 pub mod update;
+pub mod worktrees;
 
 pub use assistants::*;
 pub use composio::*;
@@ -39,6 +40,7 @@ pub use run_event::{RunEvent, RunLogEntry, RunOutcome};
 pub use teams::*;
 pub use triggers::*;
 pub use update::*;
+pub use worktrees::*;
 
 use serde::{Serialize, de::DeserializeOwned};
 

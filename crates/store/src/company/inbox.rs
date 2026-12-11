@@ -1525,6 +1525,7 @@ impl CompanyDb {
                 parent_task_id: params.task_id.clone(),
                 created_by: Actor::Agent(agent.id.clone()),
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
             None,
             now,

@@ -7,6 +7,7 @@ import type { TaskKind } from "./TaskKind";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 
 export type TasksCreateParams = { company_id: CompanyId, title: string, description?: string, 
 /**
@@ -24,4 +25,8 @@ priority?: TaskPriority, project_id?: ProjectId, assignee_agent_id?: AgentId,
 /**
  * Gives the task to a team instead of an agent (API level 21).
  */
-assignee_team_id?: TeamId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>, };
+assignee_team_id?: TeamId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>, 
+/**
+ * Optional per-task workspace mode override (`plan/34`, API level 34).
+ */
+workspace_mode?: WorkspaceMode, };

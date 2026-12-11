@@ -655,6 +655,7 @@ async fn a_routine_never_makes_more_than_its_day_allows() {
                     parent_task_id: None,
                     created_by: zerohead_core::Actor::User,
                     blocked_by: Vec::new(),
+                    workspace_mode: None,
                 },
             )
             .unwrap();

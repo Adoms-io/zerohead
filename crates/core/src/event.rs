@@ -150,6 +150,12 @@ pub enum Event {
     /// The cached OpenRouter model catalog was refreshed (`plan/30`, API level 32).
     #[serde(rename = "openrouter.models_updated")]
     OpenRouterModelsUpdated {},
+    /// A task's git worktree was created, merged, discarded, or had its PR URL updated (`plan/34`, API level 34).
+    #[serde(rename = "task.worktree_updated")]
+    WorktreeUpdated {
+        task_id: TaskId,
+        worktree: crate::worktrees::TaskWorktree,
+    },
 }
 
 impl Event {

@@ -77,6 +77,7 @@ pub enum StoppedBy {
     CompanyBudget,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum NeedItem {
     SpendFault {
@@ -4562,6 +4563,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -4585,6 +4587,7 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            worktree_branch: None,
             created_at: 1_000,
             updated_at: 61_000,
         }
@@ -7302,6 +7305,10 @@ mod tests {
             name: "Web".into(),
             path: "/tmp/web".into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 1,
             updated_at: 1,
         }];
@@ -7325,6 +7332,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: 1,
             updated_at: 1,
         }];

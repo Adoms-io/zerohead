@@ -190,6 +190,7 @@ Things built against mocks, captured output or documentation only, because they 
 - **Script and HTTP agents.** Both have run only against the test agent and a test server on this machine.
 - **Connectors.** Nothing has contacted GitHub, Slack, Google or any real outside server. Every test uses a stand-in server on this machine. Only the test agent has called a connector's tool or run an approved call.
 - **Composio's CLI** (`plan/28`, 2026-12-10). The version pin and the JSON shapes are from Composio's CLI source at 0.6.6 and a stand-in program. No test runs the real `composio` or signs in to a Composio account. Unobserved: that `login --no-wait` on a real 0.6.6 prints the prose the parser expects, that `link`, `toolkits list`, `tools list`, `connected-accounts list` and `execute` print the JSON the stand-in prints, and that a consumer-project login cannot see accounts from a pasted project key.
+- **Docker and SSH sandboxes** (`plan/34` Phase 2, 2026-12-11). Per-task Git worktrees, diff, squash/merge/ff-only, clean conflict abort, safe discard, and the dedicated MCP-only bridge listener are integration-tested against real temporary Git repositories and loopback HTTP. `DockerDriver` and `SshDriver` command construction, hardening flags, env-file secret isolation, and isolated clone `sync_back` are unit-tested without requiring a live Docker daemon or remote SSH host; live Docker container and live SSH agent runs have not been verified yet.
 
 ## What the secret scanner flags
 

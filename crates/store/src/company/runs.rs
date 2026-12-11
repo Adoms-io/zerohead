@@ -39,6 +39,14 @@ pub struct RecordedProcess {
     pub started_at: String,
 }
 
+/// A sandbox runtime (e.g. Docker container ID) recorded on a run for crash recovery (`plan/34`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRuntime {
+    pub run_id: RunId,
+    pub kind: String,
+    pub handle: String,
+}
+
 impl CompanyDb {
     // Wakeups
 
@@ -275,6 +283,44 @@ impl CompanyDb {
             });
         }
         Ok(recorded)
+    }
+
+    /// Records the git worktree branch used by this run.
+    pub fn set_run_worktree_branch(&self, id: &RunId, branch: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET worktree_branch = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), branch, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Records an external sandbox runtime handle (e.g. `docker` container ID) for crash recovery.
+    pub fn record_run_runtime(&self, id: &RunId, kind: &str, handle: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE runs SET runtime_kind = ?2, runtime_handle = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id.as_str(), kind, handle, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Queued or running runs that have an external runtime handle (e.g. Docker container).
+    pub fn orphaned_runtimes(&self) -> Result<Vec<RecordedRuntime>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id, runtime_kind, runtime_handle FROM runs
+             WHERE status IN ('queued', 'running')
+               AND runtime_kind != 'local'
+               AND runtime_handle IS NOT NULL
+               AND runtime_handle != ''",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(RecordedRuntime {
+                run_id: RunId::from(row.get::<_, String>(0)?),
+                kind: row.get(1)?,
+                handle: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Appends `note` to the run's error without changing its status.
@@ -515,6 +561,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         cost_e7: row.get("cost_e7")?,
         estimated_cost_e7: row.get("estimated_cost_e7")?,
         seen_at: row.get("seen_at")?,
+        worktree_branch: row.get("worktree_branch")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

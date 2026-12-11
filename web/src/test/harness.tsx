@@ -74,6 +74,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
+  "tasks.worktree_diff": { diff: null },
+  "projects.inspect_git": { is_git_repo: false },
+  "environments.check": { ok: true, detail: "Local environment ready." },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

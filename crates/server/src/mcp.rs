@@ -1301,6 +1301,7 @@ impl Caller<'_> {
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
             blocked_by: Vec::new(),
+            workspace_mode: None,
         };
         let engine = &self.state.engine;
         let task = engine

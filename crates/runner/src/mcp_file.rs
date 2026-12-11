@@ -14,7 +14,8 @@ use std::path::Path;
 
 /// `file` is dropped first, which closes and deletes it, and then `dir` is removed. On Windows a
 /// directory cannot be removed while a file inside it is still open.
-pub(crate) struct PrivateFile {
+#[derive(Debug)]
+pub struct PrivateFile {
     file: tempfile::NamedTempFile,
     dir: tempfile::TempDir,
 }

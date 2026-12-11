@@ -2386,6 +2386,7 @@ pub(crate) mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         }

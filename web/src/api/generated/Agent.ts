@@ -6,6 +6,7 @@ import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type Agent = { id: AgentId, name: string, title: string, reports_to: AgentId | null, adapter: AdapterKind, 
@@ -74,4 +75,8 @@ archived_at?: number,
  * When the agent was deleted for good (Unix ms). Only `agents.get` answers a deleted agent,
  * so a past run can still show its name. Omitted when unset.
  */
-deleted_at?: number, created_at: number, updated_at: number, };
+deleted_at?: number, 
+/**
+ * Optional per-agent workspace mode override (`plan/34`, API level 34).
+ */
+workspace_mode?: WorkspaceMode, created_at: number, updated_at: number, };
