@@ -1001,7 +1001,11 @@ async fn handle(
             .await?;
             crate::connect::pairing::dispatch(&state, &method, raw, session.remote).await
         }
-        "update.status" | "update.check" | "update.apply" | "update.set_mode" => {
+        "update.status"
+        | "update.check"
+        | "update.apply"
+        | "update.set_mode"
+        | "update.dismiss_notes" => {
             let checked = state.clone();
             blocking(move || {
                 if !checked.store.device_exists(&device)? {

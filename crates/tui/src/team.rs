@@ -40,7 +40,7 @@ pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 /// `agents_use_all_connectors` and `use_all_connectors`, read from this level.
 pub const ALL_CONNECTORS_API_LEVEL: u32 = 26;
 /// Antigravity (`agy`) agent harness (`plan/38`).
-pub const ANTIGRAVITY_API_LEVEL: u32 = 36;
+pub const ANTIGRAVITY_API_LEVEL: u32 = 37;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 

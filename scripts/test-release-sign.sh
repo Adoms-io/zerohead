@@ -193,6 +193,27 @@ d="$(build mode)"
 out="$(PATH="$tmp/wrap:$PATH" TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" linux-x86_64 2>&1)"
 check "the key file is mode 600 while it exists" [ "$(cat "$tmp/keymode" 2>/dev/null)" = 600 ]
 
+# Release notes signing (`plan/37`).
+d="$(build notes)"
+printf '[{"version":"0.2.0","date":"2026-12-11","notes":"### Added\\n- Notes."}]\n' >"$d/releases/0.2.0/notes.json"
+run "$d" "$ed"
+ns="$d/releases/0.2.0/notes.json.signed"
+check "notes.json.signed is written alongside archive .signed when notes.json exists" [ "$rc" = 0 -a -f "$ns" ]
+notes_sum="$(sha256sum "$d/releases/0.2.0/notes.json" | cut -d' ' -f1)"
+printf 'zerohead release notes\nkey=%s\nversion=0.2.0\nfile=notes.json\nsha256=%s\n' \
+  "$want_key" "$notes_sum" >"$tmp/want-notes"
+head -n 5 "$ns" >"$tmp/got-notes"
+check "the notes statement has the exact 5 header lines" cmp -s "$tmp/want-notes" "$tmp/got-notes"
+check "the notes statement has 6 lines ending with signature=" [ "$(wc -l <"$ns")" = 6 -a "$(sed -n 6p "$ns" | cut -c1-10)" = "signature=" ]
+sed -n '6s/^signature=//p' "$ns" | openssl base64 -d -A >"$tmp/notes-sig"
+check "openssl verifies notes.json.signed over the first five lines" \
+  openssl pkeyutl -verify -rawin -pubin -inkey "$tmp/keys/ed.pub" -in "$tmp/got-notes" -sigfile "$tmp/notes-sig" >/dev/null
+
+d="$(build bignotes)"
+python3 -c "print('x' * 70000)" >"$d/releases/0.2.0/notes.json"
+run "$d" "$ed"
+check "an oversized notes.json (> 64 KiB) writes no .signed file" refused "$d"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed."
   exit 1

@@ -329,6 +329,73 @@ fn skipped_words(version: &Version) -> String {
     )
 }
 
+fn sanitize_plain_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                // Strip ANSI CSI (`\x1b[...`) or OSC (`\x1b]...`) sequences cleanly.
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            '\t' => out.push_str("    "),
+            '\n' | '\r' => {}
+            c if c.is_control() => {}
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            '\u{feff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn print_notes(out: &mut dyn Write, notes: &[zerohead_update::ReleaseNoteEntry]) -> Result<()> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    writeln!(out)?;
+    for (idx, entry) in notes.iter().enumerate() {
+        if idx > 0 {
+            writeln!(out)?;
+        }
+        let ver = sanitize_plain_line(&entry.version);
+        let header = match entry.date.as_deref() {
+            Some(date) => format!("What's new in {ver} ({}):", sanitize_plain_line(date)),
+            None => format!("What's new in {ver}:"),
+        };
+        writeln!(out, "{header}")?;
+        for line in entry.notes.lines() {
+            writeln!(out, "{}", sanitize_plain_line(line))?;
+        }
+    }
+    if notes.len() >= zerohead_update::MAX_NOTE_ENTRIES {
+        writeln!(out, "Earlier releases omitted.")?;
+    }
+    Ok(())
+}
+
 fn check(env: &Env, out: &mut dyn Write) -> Result<()> {
     let store = Store::open(&env.home)?;
     let found = ask(env, &store)?;
@@ -350,6 +417,7 @@ fn check(env: &Env, out: &mut dyn Write) -> Result<()> {
                     "{} is available. Run zerohead update to install it.",
                     release.version()
                 )?;
+                print_notes(out, release.notes())?;
             }
         }
         Outcome::NotSigned { version } => {
@@ -384,6 +452,7 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         bail!("{}", skipped_words(&version));
     }
     writeln!(out, "{version} is available.")?;
+    print_notes(out, release.notes())?;
     match env.host.service() {
         // The service's own server does it: it waits for the runs going and never cuts one
         // short (`plan/10` §5). This command only asks and follows.
@@ -419,9 +488,20 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         result: words.clone(),
         error: None,
         available: None,
+        available_notes: None,
     })?;
     // The end of an update, with its time, as the helper writes it.
     store.set_update_end(&words, None, at)?;
+    let core_notes: Vec<zerohead_core::ReleaseNoteEntry> = release
+        .notes()
+        .iter()
+        .map(|entry| zerohead_core::ReleaseNoteEntry {
+            version: entry.version.clone(),
+            date: entry.date.clone(),
+            notes: entry.notes.clone(),
+        })
+        .collect();
+    store.set_installed_update_notes(&core_notes)?;
     writeln!(out, "Updated the program to {version}.")?;
     if env.host.serve_answers() {
         writeln!(out, "Restart zerohead serve to use it.")?;
@@ -1618,5 +1698,48 @@ mod tests {
                 .unwrap_err()
                 .contains("off, notify or auto")
         );
+    }
+
+    #[test]
+    fn check_and_apply_print_sanitized_release_notes() {
+        let mut release = Release::good("0.2.0");
+        release.notes = Some(vec![zerohead_update::ReleaseNoteEntry {
+            version: "0.2.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: "### Added\n- \x1b[31mSafe\x1b[0m\x1b]0;evil\x07\u{202e} notes.".into(),
+        }]);
+        let fixture = Fixture::new(Some(release));
+        let (check_res, check_out) =
+            fixture.go(Action::Check, fixture.env(ServiceFacts::None, false));
+        check_res.unwrap();
+        assert!(check_out.contains("0.2.0 is available."), "{check_out}");
+        assert!(
+            check_out.contains("What's new in 0.2.0 (2026-12-11):"),
+            "{check_out}"
+        );
+        assert!(check_out.contains("- Safe notes."), "{check_out}");
+        assert!(
+            !check_out.contains('\x1b'),
+            "no escape sequences: {check_out:?}"
+        );
+        assert!(
+            !check_out.contains('\u{202e}'),
+            "no bidi overrides: {check_out:?}"
+        );
+
+        let (apply_res, apply_out) =
+            fixture.go(Action::Apply, fixture.env(ServiceFacts::None, false));
+        apply_res.unwrap();
+        assert!(
+            apply_out.contains("What's new in 0.2.0 (2026-12-11):"),
+            "{apply_out}"
+        );
+        assert!(
+            apply_out.contains("Updated the program to 0.2.0."),
+            "{apply_out}"
+        );
+        let state = fixture.state();
+        assert_eq!(state.installed_notes.as_ref().map(|n| n.len()), Some(1));
+        assert_eq!(state.installed_notes.as_ref().unwrap()[0].version, "0.2.0");
     }
 }

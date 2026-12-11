@@ -108,6 +108,8 @@ export type { IncidentId } from "./generated/IncidentId";
 export type { InstallEvent } from "./generated/InstallEvent";
 export type { InstallEventFrame } from "./generated/InstallEventFrame";
 export type { RelayState } from "./generated/RelayState";
+export type { ReleaseNoteEntry } from "./generated/ReleaseNoteEntry";
+export type { UpdateDismissNotesParams } from "./generated/UpdateDismissNotesParams";
 export type { UpdateMode } from "./generated/UpdateMode";
 export type { UpdatePhase } from "./generated/UpdatePhase";
 export type { UpdateSetModeParams } from "./generated/UpdateSetModeParams";

@@ -94,4 +94,35 @@ describe("the update notice", () => {
     expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
     expect(screen.getByRole("button", { name: "Dismiss update notice for 0.2.0" })).toBeInTheDocument();
   });
+
+  it("expands What's new safely via SafeMarkdown at API level 36 and omits it below level 36", async () => {
+    const user = userEvent.setup();
+    const withNotes = {
+      ...AVAILABLE,
+      available_notes: [
+        {
+          version: "0.2.0",
+          date: "2026-12-11",
+          notes:
+            "### Added\n- Signed changelog.\n\n[Bad](javascript:alert(1)) ![Tracker](https://evil.example/px.png)",
+        },
+      ],
+    };
+
+    // Below level 36: no What's new button even if available_notes is present.
+    await shell({ "update.status": () => withNotes }, 34);
+    expect(await screen.findByTestId("update-notice")).toHaveTextContent("zerohead 0.2.0 is available.");
+    expect(screen.queryByRole("button", { name: /What's new/i })).toBeNull();
+
+    // At level 36: collapsed initially, expands on click, sanitizes hostile Markdown.
+    await shell({ "update.status": () => withNotes }, 36);
+    const toggle = (await screen.findAllByRole("button", { name: /What's new/i })).pop()!;
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("update-notice-notes")).toBeNull();
+    await user.click(toggle);
+    const panel = await screen.findByTestId("update-notice-notes");
+    expect(panel).toHaveTextContent("Signed changelog.");
+    expect(panel.querySelector("img")).toBeNull();
+    expect(panel.querySelector("a[href^='javascript:']")).toBeNull();
+  });
 });
