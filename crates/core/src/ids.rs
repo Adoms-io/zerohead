@@ -64,6 +64,7 @@ id!(
     TriggerEventId,
     RoutineId,
     TeamId,
+    InboxItemId,
 );
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Wakeups and runs.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     AgentId, Run, RunId, RunStatus, TaskId, WakeReason, Wakeup, WakeupId, enum_str, now_ms,
 };
@@ -179,13 +179,20 @@ impl CompanyDb {
     /// left alone (it can still fail, and then it must need the owner). Touches nothing else:
     /// not `updated_at`, no wakeup, no checkout.
     pub fn mark_run_seen(&self, id: &RunId) -> Result<(Run, bool)> {
-        let conn = self.conn();
-        let changed = conn.execute(
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE runs SET seen_at = ?2
              WHERE id = ?1 AND seen_at IS NULL AND status NOT IN ('queued', 'running')",
-            params![id.as_str(), now_ms()],
+            params![id.as_str(), now],
         )? == 1;
-        Ok((get_run(&conn, id)?, changed))
+        if changed {
+            super::inbox::mark_failed_run_inbox_seen(&tx, id, now)?;
+        }
+        let run = get_run(&tx, id)?;
+        tx.commit()?;
+        Ok((run, changed))
     }
 
     /// Runs that were claimed and have not finished, oldest first.
@@ -349,8 +356,11 @@ impl CompanyDb {
             "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE run_id = ?1",
             params![id.as_str(), now],
         )?;
+        let run = get_run(&tx, id)?;
+        super::inbox::record_failed_run_inbox(&tx, &run, now)?;
+        super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
         tx.commit()?;
-        get_run(&conn, id)
+        Ok(run)
     }
 
     /// Whether the agent has a run that is queued or running.
@@ -406,6 +416,17 @@ impl CompanyDb {
         };
         // A team's task whose asked agent's run is cut short: the ask is spent, as when the run
         // ends (`plan/22` milestone 3), so the owner is asked and nobody is woken again.
+        let released_team_tasks: Vec<TaskId> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM tasks
+                 WHERE assignee_team_id IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM runs WHERE runs.task_id = tasks.id
+                         AND runs.agent_id = tasks.asked_agent_id
+                         AND runs.status IN ('queued', 'running'))",
+            )?;
+            let ids = stmt.query_map([], |row| get_id(row, "id"))?;
+            ids.collect::<rusqlite::Result<_>>()?
+        };
         tx.execute(
             "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?1
              WHERE assignee_team_id IS NOT NULL AND EXISTS (
@@ -433,15 +454,21 @@ impl CompanyDb {
             "UPDATE wakeups SET status = 'done', updated_at = ?1 WHERE status = 'claimed'",
             [now],
         )?;
+        let mut failed_runs = Vec::with_capacity(orphans.len());
+        for id in orphans {
+            let run = get_run(&tx, &RunId::from(id))?;
+            super::inbox::record_failed_run_inbox(&tx, &run, now)?;
+            failed_runs.push(run);
+        }
+        for tid in released_team_tasks {
+            super::inbox::sync_team_task_inbox_by_id(&tx, &tid, now)?;
+        }
         tx.commit()?;
-        orphans
-            .into_iter()
-            .map(|id| get_run(&conn, &RunId::from(id)))
-            .collect()
+        Ok(failed_runs)
     }
 }
 
-fn get_run(conn: &Connection, id: &RunId) -> Result<Run> {
+pub(super) fn get_run(conn: &Connection, id: &RunId) -> Result<Run> {
     conn.query_row(
         "SELECT * FROM runs WHERE id = ?1",
         [id.as_str()],

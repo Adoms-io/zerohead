@@ -19,6 +19,9 @@ const HostedProblemScreen = __ZEROHEAD_HOSTED__
 const HomePage = lazy(() =>
   import("./pages/HomePage").then((m) => ({ default: m.HomePage })),
 );
+const InboxPage = lazy(() =>
+  import("./pages/InboxPage").then((m) => ({ default: m.InboxPage })),
+);
 const TasksPage = lazy(() =>
   import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
 );
@@ -342,6 +345,14 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <HomePage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "inbox",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <InboxPage />
           </Suspense>
         ),
       },

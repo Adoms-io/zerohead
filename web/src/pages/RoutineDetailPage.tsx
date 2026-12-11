@@ -12,8 +12,8 @@ import {
   useUpdateRoutine,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasRoutines } from "../api/serverInfo";
-import type { RoutinesUpdateParams } from "../api/types";
+import { hasInbox, hasRoutines } from "../api/serverInfo";
+import type { RoutineNotify, RoutinesUpdateParams } from "../api/types";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { Line, Pick, useLineEditor } from "../components/agent/AgentLines";
 import { ScheduleField } from "../components/routines/ScheduleField";
@@ -21,10 +21,12 @@ import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { TASK_STATUS_LABELS } from "../lib/format";
 import {
+  ROUTINE_NOTIFY_OPTIONS,
   draftOf,
   dueWords,
   knownZones,
   nextWords,
+  notifyWords,
   scheduleOf,
   scheduleProblem,
   scheduleWords,
@@ -296,6 +298,35 @@ export function RoutineDetailPage() {
                 hint={() => "Its times are in this zone, summer time included."}
                 save={(value) => save({ time_zone: value })}
               />
+              {hasInbox(connection.server) ? (
+                <Line<RoutineNotify>
+                  editor={editor}
+                  readOnly={false}
+                  id="notify"
+                  label="Tell me"
+                  shown={notifyWords(routine.notify)}
+                  saved={routine.notify ?? "each_time"}
+                  field={({ draft, set, id, busy }) => (
+                    <Pick
+                      id={id}
+                      value={draft}
+                      onChange={(e) => set(e.target.value as RoutineNotify)}
+                      disabled={busy}
+                    >
+                      {ROUTINE_NOTIFY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </Pick>
+                  )}
+                  hint={(draft) =>
+                    ROUTINE_NOTIFY_OPTIONS.find((opt) => opt.value === draft)?.hint ??
+                    "When to send a notification for this routine."
+                  }
+                  save={(value) => save({ notify: value })}
+                />
+              ) : null}
             </ul>
           </section>
 

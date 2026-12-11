@@ -7,6 +7,7 @@ import {
   useCancelRun,
   useConnectors,
   useMarkFailedRunsSeen,
+  useMarkInboxReadForTarget,
   useMemoryPages,
   useProjects,
   useRun,
@@ -82,8 +83,9 @@ export function RunDetailPage() {
 
   const run = runQuery.data;
   const shownRuns = useMemo(() => (run ? [run] : undefined), [run]);
-  // Opening a failed run is what marks it seen.
+  // Opening a failed run marks it seen and marks its Inbox items read.
   useMarkFailedRunsSeen(activeCompanyId, shownRuns);
+  useMarkInboxReadForTarget(activeCompanyId, runId ? { run_id: runId } : {});
   const agentQuery = useAgent(activeCompanyId, run?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, run?.task_id ?? null);
   const approvals = useApprovals(activeCompanyId, "pending").data;

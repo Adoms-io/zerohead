@@ -294,6 +294,15 @@ impl CompanyDb {
         if patch.retire_approvals {
             retire_approvals(&tx, id, now)?;
         }
+        match comp.account_status {
+            zerohead_core::ComposioAccountStatus::Expired => {
+                super::inbox::record_expired_account_inbox(&tx, id, &stored.connector.name, now)?;
+            }
+            zerohead_core::ComposioAccountStatus::Active => {
+                super::inbox::close_expired_account_inbox(&tx, id, now)?;
+            }
+            _ => {}
+        }
         tx.commit()?;
         drop(conn);
         self.get_connector(id)
@@ -437,6 +446,7 @@ impl CompanyDb {
         if removed == 0 {
             return Err(StoreError::NotFound(format!("connector {id}")));
         }
+        super::inbox::close_expired_account_inbox(&tx, id, now)?;
         tx.commit()?;
         Ok(())
     }

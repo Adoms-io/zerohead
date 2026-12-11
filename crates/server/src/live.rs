@@ -8,8 +8,8 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use zerohead_core::{
     Agent, AgentHold, AgentStatus, ApprovalStatus, BudgetScope, CompanyId, Connector,
-    ConnectorKind, Event, Run, RunEvent, RunId, RunStatus, Task, TaskId, TaskStatus, TriggerRule,
-    enum_str, now_ms,
+    ConnectorKind, Event, InboxItem, InboxItemKind, InboxItemSource, RoutineNotify, Run, RunEvent,
+    RunId, RunStatus, Task, TaskId, TaskStatus, TriggerRule, enum_str, now_ms,
 };
 use zerohead_engine::Published;
 use zerohead_engine::openrouter::needs_install_key;
@@ -75,6 +75,7 @@ struct Picture {
     questions: Vec<Alert>,
     team_tasks: Vec<Alert>,
     accounts: Vec<Alert>,
+    inbox: Vec<Alert>,
 }
 
 #[derive(Clone)]
@@ -181,6 +182,7 @@ struct AlertBook {
     questions: HashSet<String>,
     team_tasks: HashSet<String>,
     accounts: HashSet<String>,
+    inbox: HashSet<String>,
 }
 
 impl AlertBook {
@@ -198,6 +200,11 @@ impl AlertBook {
         }
         for alert in &picture.accounts {
             if self.accounts.insert(alert.id.clone()) && announce {
+                out.push(alert.notice.clone());
+            }
+        }
+        for alert in &picture.inbox {
+            if self.inbox.insert(alert.id.clone()) && announce {
                 out.push(alert.notice.clone());
             }
         }
@@ -650,17 +657,188 @@ fn load(
         }
     }
 
-    let questions = questions_of(&db, &agents, &tasks, &recent);
+    let inbox_items = db
+        .list_inbox_items(false, now_ms())
+        .map(|list| list.items)
+        .unwrap_or_default();
+    let (inbox_alerts, agent_flagged_tasks, extra_questions, to_read) =
+        inbox_summary(&db, &agents, &inbox_items);
+    let questions = questions_of(&db, &agents, &tasks, &recent, &agent_flagged_tasks);
     let working = workers_of(state, company, &agents, &running, steps);
 
     Ok(compose(
         spend_fault || company_budget,
         needs,
         questions,
+        extra_questions,
+        to_read,
         working,
         team_tasks,
         accounts,
+        inbox_alerts,
     ))
+}
+
+/// Derives push alerts (agent question/decision/review flags, routine completion/paused per
+/// `RoutineNotify`) and unread counts from the company's open Inbox items (`plan/29` §5–§6).
+fn inbox_summary(
+    db: &zerohead_store::CompanyDb,
+    agents: &[Agent],
+    items: &[InboxItem],
+) -> (Vec<Alert>, HashSet<TaskId>, usize, usize) {
+    let mut alerts = Vec::new();
+    let mut flagged_tasks = HashSet::new();
+    let mut extra_questions = 0usize;
+    let mut to_read = 0usize;
+
+    let routines_by_id: HashMap<_, _> = db
+        .list_routines(None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+
+    for item in items {
+        if item.done_at.is_some() {
+            continue;
+        }
+        let agent_name = item
+            .agent_id
+            .as_ref()
+            .and_then(|id| agents.iter().find(|a| a.id == *id))
+            .map(|a| a.name.as_str())
+            .unwrap_or("An agent");
+
+        match (item.source, item.kind) {
+            (InboxItemSource::Agent, InboxItemKind::Question) => {
+                extra_questions += 1;
+                if let Some(tid) = &item.task_id {
+                    flagged_tasks.insert(tid.clone());
+                }
+                let nav = item
+                    .task_id
+                    .as_ref()
+                    .map(|tid| format!("/tasks/{tid}"))
+                    .unwrap_or_else(|| "/inbox".into());
+                alerts.push(Alert {
+                    id: format!("inbox:{}", item.id),
+                    notice: Notice {
+                        title: "Question".into(),
+                        body: clip(&format!("{agent_name}: {}", one_line(&item.title)), 200),
+                        navigate: nav,
+                    },
+                });
+            }
+            (InboxItemSource::Agent, InboxItemKind::Decision) => {
+                extra_questions += 1;
+                if let Some(tid) = &item.task_id {
+                    flagged_tasks.insert(tid.clone());
+                }
+                alerts.push(Alert {
+                    id: format!("inbox:{}", item.id),
+                    notice: Notice {
+                        title: "Decision needed".into(),
+                        body: clip(&format!("{agent_name}: {}", one_line(&item.title)), 200),
+                        navigate: "/inbox".into(),
+                    },
+                });
+            }
+            (InboxItemSource::Agent, InboxItemKind::Review) => {
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+                let nav = item
+                    .task_id
+                    .as_ref()
+                    .map(|tid| format!("/tasks/{tid}"))
+                    .unwrap_or_else(|| "/inbox".into());
+                alerts.push(Alert {
+                    id: format!("inbox:{}", item.id),
+                    notice: Notice {
+                        title: "Review requested".into(),
+                        body: clip(&format!("{agent_name}: {}", one_line(&item.title)), 200),
+                        navigate: nav,
+                    },
+                });
+            }
+            (InboxItemSource::Agent, InboxItemKind::Note) => {
+                // Notes never send a push (`plan/29` §4, §6); counted in the live summary only.
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+            }
+            (_, InboxItemKind::RoutineResult) => {
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+                let notify = item
+                    .routine_id
+                    .as_ref()
+                    .and_then(|rid| routines_by_id.get(rid))
+                    .map(|r| r.notify)
+                    .unwrap_or(RoutineNotify::EachTime);
+                if notify == RoutineNotify::EachTime {
+                    let first = item
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty());
+                    let body = match first {
+                        Some(line) => format!("{} · {}", one_line(&item.title), one_line(line)),
+                        None => one_line(&item.title),
+                    };
+                    let nav = item
+                        .task_id
+                        .as_ref()
+                        .map(|tid| format!("/tasks/{tid}"))
+                        .unwrap_or_else(|| "/inbox".into());
+                    alerts.push(Alert {
+                        id: format!("routine_result:{}", item.id),
+                        notice: Notice {
+                            title: "Routine done".into(),
+                            body: clip(&body, 200),
+                            navigate: nav,
+                        },
+                    });
+                }
+            }
+            (_, InboxItemKind::RoutinePaused) => {
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+                let notify = item
+                    .routine_id
+                    .as_ref()
+                    .and_then(|rid| routines_by_id.get(rid))
+                    .map(|r| r.notify)
+                    .unwrap_or(RoutineNotify::EachTime);
+                if notify != RoutineNotify::Never {
+                    let nav = item
+                        .routine_id
+                        .as_ref()
+                        .map(|rid| format!("/routines/{rid}"))
+                        .unwrap_or_else(|| "/inbox".into());
+                    alerts.push(Alert {
+                        id: format!("routine_paused:{}", item.id),
+                        notice: Notice {
+                            title: "Routine paused".into(),
+                            body: clip(
+                                &format!("{}: {}", one_line(&item.title), one_line(&item.body)),
+                                200,
+                            ),
+                            navigate: nav,
+                        },
+                    });
+                }
+            }
+            (_, InboxItemKind::InReview) if item.read_at.is_none() => {
+                to_read += 1;
+            }
+            _ => {}
+        }
+    }
+
+    (alerts, flagged_tasks, extra_questions, to_read)
 }
 
 fn questions_of(
@@ -668,10 +846,15 @@ fn questions_of(
     agents: &[Agent],
     tasks: &[Task],
     recent: &[Run],
+    agent_flagged_tasks: &HashSet<TaskId>,
 ) -> Vec<Alert> {
     let mut out = Vec::new();
     for task in tasks {
-        if task.status != TaskStatus::Blocked || task_busy(task, recent) {
+        if task.status != TaskStatus::Blocked
+            || task_busy(task, recent)
+            || agent_flagged_tasks.contains(&task.id)
+            || db.task_waiting_on_manager(&task.id).unwrap_or(false)
+        {
             continue;
         }
         let blocked_by_open = task.blocked_by.iter().any(|id| {
@@ -758,13 +941,17 @@ fn logged_step(state: &AppState, company: &CompanyId, run: &RunId) -> Option<Str
         .find_map(|entry| step_text(&entry.event))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose(
     stopped: bool,
     needs: Vec<Need>,
     questions: Vec<Alert>,
+    extra_questions: usize,
+    to_read: usize,
     working: Vec<Worker>,
     team_tasks: Vec<Alert>,
     accounts: Vec<Alert>,
+    inbox: Vec<Alert>,
 ) -> Picture {
     let phase = if stopped {
         Phase::Stopped
@@ -775,12 +962,16 @@ fn compose(
     } else {
         Phase::Quiet
     };
+    let total_questions = questions.len() + extra_questions;
     let title = title_of(phase, needs.len(), working.len()).unwrap_or_default();
-    let body = body_of(&needs, questions.len(), &working);
-    let navigate = navigate_of(&needs, &working, questions.len());
+    let body = body_of(&needs, total_questions, to_read, &working);
+    let navigate = navigate_of(&needs, &working, total_questions);
     let mut need_keys: BTreeSet<String> = needs.iter().map(|need| need.key.clone()).collect();
     for question in &questions {
         need_keys.insert(format!("question:{}", question.id));
+    }
+    for alert in &inbox {
+        need_keys.insert(alert.id.clone());
     }
     let fingerprint = format!("{title}\n{body}\n{navigate}");
     Picture {
@@ -796,6 +987,7 @@ fn compose(
         questions,
         team_tasks,
         accounts,
+        inbox,
     }
 }
 
@@ -826,7 +1018,7 @@ fn title_of(phase: Phase, needs: usize, working: usize) -> Option<String> {
     }
 }
 
-fn body_of(needs: &[Need], questions: usize, working: &[Worker]) -> String {
+fn body_of(needs: &[Need], questions: usize, to_read: usize, working: &[Worker]) -> String {
     let mut lines = Vec::new();
     if needs.iter().any(|need| need.kind == NeedKind::SpendFault) {
         lines.push("Spend could not be recorded.".into());
@@ -836,7 +1028,7 @@ fn body_of(needs: &[Need], questions: usize, working: &[Worker]) -> String {
     {
         lines.push("The company's budget is spent.".into());
     }
-    if let Some(counts) = count_line(needs, questions) {
+    if let Some(counts) = count_line(needs, questions, to_read) {
         lines.push(counts);
     }
     for worker in working {
@@ -853,7 +1045,7 @@ fn body_of(needs: &[Need], questions: usize, working: &[Worker]) -> String {
     lines.join("\n")
 }
 
-fn count_line(needs: &[Need], questions: usize) -> Option<String> {
+fn count_line(needs: &[Need], questions: usize, to_read: usize) -> Option<String> {
     let mut parts = Vec::new();
     let push = |parts: &mut Vec<String>, n: usize, one: &str, many: &str| {
         if n > 0 {
@@ -921,6 +1113,10 @@ fn count_line(needs: &[Need], questions: usize) -> Option<String> {
         "OpenRouter key",
         "OpenRouter keys",
     );
+    if to_read > 0 {
+        parts.push(format!("{to_read} to read"));
+        return Some(parts.join(", "));
+    }
     if parts.is_empty() {
         None
     } else {
@@ -1119,7 +1315,7 @@ mod tests {
                 task_id: None,
             },
         ];
-        let body = body_of(&needs, 1, &working);
+        let body = body_of(&needs, 1, 0, &working);
         let lines: Vec<_> = body.lines().collect();
         assert_eq!(lines[0], "1 approval, 1 question waiting");
         assert_eq!(lines[1], "Ada · Editing landing.md");
@@ -1238,6 +1434,7 @@ mod tests {
             questions: vec![question],
             team_tasks: vec![team],
             accounts: vec![account],
+            inbox: vec![],
         };
         let mut book = AlertBook::default();
         assert!(

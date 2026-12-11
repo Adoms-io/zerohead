@@ -550,6 +550,10 @@ fn render_main(
         crate::activity::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::Inbox {
+        crate::inbox::render(frame, inner, app, now_ms, palette);
+        return;
+    }
 
     render_home(frame, inner, app, result, now_ms, palette);
 }
@@ -1419,6 +1423,12 @@ fn render_keybar(
         }
     } else if app.screen == Screen::Activity {
         format!("{}  q Quit", crate::activity::keybar(app))
+    } else if app.screen == Screen::Inbox {
+        if app.inbox.is_capturing_text() {
+            crate::inbox::keybar(app)
+        } else {
+            format!("{}  q Quit", crate::inbox::keybar(app))
+        }
     } else if app.screen == Screen::Settings {
         let bar = crate::settings_ui::keybar(app);
         if app.settings.is_capturing() {

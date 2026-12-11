@@ -242,6 +242,7 @@ impl CompanyDb {
         {
             insert_wakeup(&tx, agent, Some(id), WakeReason::Reopened, now)?;
         }
+        super::inbox::sync_task_inbox(&tx, Some(&before), &after, actor, now)?;
         tx.commit()?;
         Ok((before, after))
     }
@@ -249,11 +250,18 @@ impl CompanyDb {
     /// The asked agent's run on a team's task ended: the ask is spent, so the task waits for the
     /// owner from now on (`plan/22` milestone 3). `true` when it changed.
     pub fn release_ask(&self, task_id: &TaskId, agent_id: &AgentId) -> Result<bool> {
-        let changed = self.conn().execute(
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE tasks SET asked_agent_id = NULL, updated_at = ?3
              WHERE id = ?1 AND asked_agent_id = ?2 AND assignee_team_id IS NOT NULL",
-            params![task_id.as_str(), agent_id.as_str(), now_ms()],
+            params![task_id.as_str(), agent_id.as_str(), now],
         )?;
+        if changed == 1 {
+            super::inbox::sync_team_task_inbox_by_id(&tx, task_id, now)?;
+        }
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -348,6 +356,7 @@ impl CompanyDb {
             json!({"comment_id": comment.id}),
             now,
         )?;
+        super::inbox::sync_task_inbox(&tx, Some(&before), &task, &Actor::System, now)?;
         tx.commit()?;
         Ok(Some((task, comment)))
     }
@@ -359,7 +368,19 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
     ) -> Result<TaskComment> {
-        self.add_comment_bundle(task_id, actor, body, None)
+        Ok(self.add_comment_bundle(task_id, actor, body, None)?.0)
+    }
+
+    /// Like [`Self::add_comment_with_side_effects`], also returning any propagated reply to an
+    /// employee's waiting task when a manager answers a `report_up` task.
+    pub fn add_comment_with_report_reply(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        tool_run: Option<&RunId>,
+    ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
+        self.add_comment_bundle(task_id, actor, body, tool_run)
     }
 
     pub fn add_comment_with_tool_activity(
@@ -369,7 +390,9 @@ impl CompanyDb {
         body: &str,
         run_id: &RunId,
     ) -> Result<TaskComment> {
-        self.add_comment_bundle(task_id, actor, body, Some(run_id))
+        Ok(self
+            .add_comment_bundle(task_id, actor, body, Some(run_id))?
+            .0)
     }
 
     fn add_comment_bundle(
@@ -378,7 +401,7 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
         tool_run: Option<&RunId>,
-    ) -> Result<TaskComment> {
+    ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = get_task(&tx, task_id)?;
@@ -426,8 +449,18 @@ impl CompanyDb {
                 comment.created_at,
             )?;
         }
+        if actor == &Actor::User {
+            super::inbox::close_open_questions_for_task(&tx, task_id, comment.created_at)?;
+        }
+        let propagated = super::inbox::handle_report_task_comment(
+            &tx,
+            task_id,
+            actor,
+            body,
+            comment.created_at,
+        )?;
         tx.commit()?;
-        Ok(comment)
+        Ok((comment, propagated))
     }
     /// Checks the task out for a run. One atomic update that only succeeds while nobody else has
     /// it, so `false` means another run holds the task.
@@ -552,6 +585,8 @@ pub(super) fn insert_task_bundle(
     if let Some(agent) = &asked {
         insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
     }
+    let created = get_task(tx, &id)?;
+    super::inbox::sync_task_inbox(tx, None, &created, &new.created_by, now)?;
     Ok(id)
 }
 

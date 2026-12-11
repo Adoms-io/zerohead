@@ -138,6 +138,12 @@ pub enum Event {
     TeamUpdated { team: crate::teams::Team },
     #[serde(rename = "team.deleted")]
     TeamDeleted { team_id: crate::ids::TeamId },
+    /// An Inbox item was created, updated, marked read or closed (API level 31, `plan/29`).
+    #[serde(rename = "inbox.updated")]
+    InboxUpdated { item: Box<crate::inbox::InboxItem> },
+    /// Every unread Inbox item was marked read (`inbox.mark_all_read`, API level 31).
+    #[serde(rename = "inbox.bulk_read")]
+    InboxBulkRead { read_at: i64 },
 }
 
 impl Event {

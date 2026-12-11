@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentStatus, AgentTrust, Event, RpcError, Task, TaskId, TaskKind,
-    TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, parse_enum,
+    Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, Event, RpcError, Task, TaskId,
+    TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -28,7 +28,9 @@ use zerohead_engine::memory::{
 };
 use zerohead_engine::{EngineError, RunContext, tree};
 use zerohead_memory::MemoryRepo;
-use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
+use zerohead_store::{
+    AgentNoticeParams, CompanyDb, NewTask, ReportUpOutcome, TaskFilter, TaskPatch,
+};
 
 use crate::AppState;
 
@@ -161,7 +163,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 24] = [
+const TOOLS: [Tool; 26] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -348,6 +350,31 @@ const TOOLS: [Tool; 24] = [
         properties: r#"{"agent_id": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["agent_id", "reason"],
     },
+    Tool {
+        name: "flag_for_owner",
+        description: "Put an item in the owner's Inbox. Use it only when the owner's eyes change \
+                      what happens next: a question only the owner can answer, a choice that costs \
+                      money or cannot be undone (decision, with 2 to 4 options), work about to \
+                      leave the company (review), or something they would be upset to learn late \
+                      (note, never sends a push). Do not use it for progress, for work done as \
+                      asked, or for what your result already says. Pass wait: true on a question \
+                      or decision to block your current task until they answer. At most 5 unread \
+                      items per agent; a new flag on the same task replaces the older unread one.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        required: &["kind", "title"],
+    },
+    Tool {
+        name: "report_up",
+        description: "Report a question, decision (2 to 4 options), review or note to your \
+                      manager. Prefer this over flag_for_owner whenever your manager can decide. \
+                      If you report to another agent, zerohead creates one task for that manager \
+                      and wakes it once (not the owner's Inbox); if wait: true, your task waits \
+                      blocked until the manager comments. If you report directly to the owner or \
+                      work on your own, it goes to the owner's Inbox. Never skips a layer; use \
+                      task_create for people below you.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        required: &["kind", "title"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -412,6 +439,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "agent_archive" => parse(arguments).and_then(|args| caller.agent_archive(args)),
         "agent_restore" => parse(arguments).and_then(|args| caller.agent_restore(args)),
         "delete_agent" => parse(arguments).and_then(|args| caller.delete_agent(args)),
+        "flag_for_owner" => parse(arguments).and_then(|args| caller.flag_for_owner(args)),
+        "report_up" => parse(arguments).and_then(|args| caller.report_up(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -447,6 +476,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "agent_archive"
                 | "agent_restore"
                 | "delete_agent"
+                | "flag_for_owner"
+                | "report_up"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -636,6 +667,19 @@ struct AgentOptionalReasonArgs {
 #[derive(Deserialize)]
 struct AgentArgs {
     agent_id: AgentId,
+}
+
+#[derive(Deserialize)]
+struct FlagOrReportArgs {
+    kind: AgentFlagKind,
+    title: String,
+    #[serde(default)]
+    body: String,
+    task_id: Option<TaskId>,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    wait: bool,
 }
 
 /// The place a tool names, when it names one. Both is the store's refusal.
@@ -1291,6 +1335,140 @@ impl Caller<'_> {
         Ok((repo, scope, agent))
     }
 
+    fn resolve_notice_task(&self, task_id: Option<TaskId>) -> Result<Option<TaskId>, String> {
+        match task_id {
+            Some(tid) => {
+                self.task_in_scope(&tid)?;
+                Ok(Some(tid))
+            }
+            None => Ok(self.context.task_id.clone()),
+        }
+    }
+
+    fn flag_for_owner(&self, args: FlagOrReportArgs) -> ToolOutcome {
+        let task_id = self.resolve_notice_task(args.task_id)?;
+        let params = AgentNoticeParams {
+            agent_id: self.context.agent_id.clone(),
+            run_id: Some(self.context.run_id.clone()),
+            kind: args.kind,
+            title: args.title,
+            body: args.body,
+            task_id,
+            options: args.options,
+            wait: args.wait,
+        };
+        let outcome = self
+            .db
+            .flag_for_owner(params, now_ms())
+            .map_err(|error| error.to_string())?;
+        self.state.engine.publish(
+            &self.context.company_id,
+            Event::InboxUpdated {
+                item: Box::new(outcome.item.clone()),
+            },
+        );
+        if let Some(task) = outcome.blocked_task {
+            self.state
+                .engine
+                .publish(&self.context.company_id, Event::TaskUpdated { task });
+        }
+        let action = if outcome.replaced {
+            "Replaced your earlier item in the owner's Inbox."
+        } else {
+            "Added to the owner's Inbox."
+        };
+        if args.wait {
+            Ok(format!(
+                "{action} Your task is blocked until the owner answers."
+            ))
+        } else {
+            Ok(action.into())
+        }
+    }
+
+    fn report_up(&self, args: FlagOrReportArgs) -> ToolOutcome {
+        let task_id = self.resolve_notice_task(args.task_id)?;
+        let params = AgentNoticeParams {
+            agent_id: self.context.agent_id.clone(),
+            run_id: Some(self.context.run_id.clone()),
+            kind: args.kind,
+            title: args.title,
+            body: args.body,
+            task_id,
+            options: args.options,
+            wait: args.wait,
+        };
+        let outcome = self
+            .db
+            .report_up(params, now_ms())
+            .map_err(|error| error.to_string())?;
+        match outcome {
+            ReportUpOutcome::ToOwner(owner) => {
+                self.state.engine.publish(
+                    &self.context.company_id,
+                    Event::InboxUpdated {
+                        item: Box::new(owner.item.clone()),
+                    },
+                );
+                if let Some(task) = owner.blocked_task {
+                    self.state
+                        .engine
+                        .publish(&self.context.company_id, Event::TaskUpdated { task });
+                }
+                let action = if owner.replaced {
+                    "Replaced your earlier item in the owner's Inbox."
+                } else {
+                    "Added to the owner's Inbox."
+                };
+                if args.wait {
+                    Ok(format!(
+                        "{action} Your task is blocked until the owner answers."
+                    ))
+                } else {
+                    Ok(action.into())
+                }
+            }
+            ReportUpOutcome::ToManager {
+                manager_name,
+                manager_task,
+                replaced,
+                superseded_task,
+                blocked_task,
+                ..
+            } => {
+                let number = manager_task.number;
+                if let Some(old) = superseded_task {
+                    self.state
+                        .engine
+                        .publish(&self.context.company_id, Event::TaskUpdated { task: *old });
+                }
+                self.state.engine.publish(
+                    &self.context.company_id,
+                    Event::TaskCreated {
+                        task: *manager_task,
+                    },
+                );
+                if let Some(task) = blocked_task {
+                    self.state
+                        .engine
+                        .publish(&self.context.company_id, Event::TaskUpdated { task: *task });
+                }
+                let verb = if replaced {
+                    format!("Replaced your earlier report to {manager_name} with task #{number}.")
+                } else {
+                    format!("Reported to {manager_name} as task #{number}.")
+                };
+                if args.wait {
+                    Ok(format!(
+                        "{verb} Your task is blocked until {manager_name} answers."
+                    ))
+                } else {
+                    Ok(verb)
+                }
+            }
+        }
+    }
+
     /// The team folders the caller reaches (`plan/22` §6); when they cannot be read, no team page.
     fn team_memory(&self, agent: &Agent) -> Result<TeamMemory, String> {
         TeamMemory::for_agent(self.db, agent).map_err(|error| {
@@ -1568,6 +1746,8 @@ mod tests {
                 "agent_archive",
                 "agent_restore",
                 "delete_agent",
+                "flag_for_owner",
+                "report_up",
             ]
         );
         for tool in &tools {

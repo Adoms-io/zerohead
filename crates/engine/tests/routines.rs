@@ -138,6 +138,7 @@ impl Rig {
                     schedule,
                     time_zone: zone.into(),
                     paused: None,
+                    notify: None,
                 },
                 now,
             )
@@ -722,6 +723,7 @@ async fn bad_settings_are_refused_in_plain_words() {
                     schedule,
                     time_zone: zone.into(),
                     paused: None,
+                    notify: None,
                 },
                 at("2026-12-09T00:00:00Z"),
             )
@@ -775,6 +777,7 @@ async fn bad_settings_are_refused_in_plain_words() {
                 agent_id: None,
                 schedule: None,
                 time_zone: Some("Nowhere/Here".into()),
+                notify: None,
             },
             at("2026-12-09T01:00:00Z"),
         )
@@ -791,6 +794,7 @@ async fn bad_settings_are_refused_in_plain_words() {
                 agent_id: None,
                 schedule: Some(daily("08:00")),
                 time_zone: Some("Europe/Paris".into()),
+                notify: None,
             },
             at("2026-12-09T08:00:00Z"),
         )

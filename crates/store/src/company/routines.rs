@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde_json::json;
 use zerohead_core::{
     Actor, AgentId, AgentStatus, ROUTINE_MAX_PER_DAY, ROUTINE_MIN_GAP_MS, Routine, RoutineId,
-    RoutineOutcome, RoutineSchedule, Task, TaskId, TaskKind, TaskPriority, TaskStatus, Weekday,
-    enum_str, format_clock, parse_clock,
+    RoutineNotify, RoutineOutcome, RoutineSchedule, Task, TaskId, TaskKind, TaskPriority,
+    TaskStatus, Weekday, enum_str, format_clock, parse_clock,
 };
 
 use super::CompanyDb;
@@ -34,6 +34,7 @@ pub struct NewRoutine {
     pub schedule: RoutineSchedule,
     pub time_zone: String,
     pub paused: bool,
+    pub notify: RoutineNotify,
     /// When the schedule was saved: `every_hours` counts from here.
     pub anchor_at: i64,
 }
@@ -46,6 +47,7 @@ pub struct RoutinePatch {
     pub schedule: Option<RoutineSchedule>,
     pub time_zone: Option<String>,
     pub paused: Option<bool>,
+    pub notify: Option<RoutineNotify>,
 }
 
 /// One due time of a routine, or a press of Run now, as the engine hands it over.
@@ -109,8 +111,8 @@ impl CompanyDb {
         };
         tx.execute(
             "INSERT INTO routines (id, title, instructions, agent_id, kind, at_minute, days,
-                 every_hours, time_zone, anchor_at, paused, next_due_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                 every_hours, time_zone, anchor_at, paused, notify, next_due_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
             params![
                 id.as_str(),
                 new.title,
@@ -123,6 +125,7 @@ impl CompanyDb {
                 new.time_zone,
                 new.anchor_at,
                 new.paused,
+                enum_str(&new.notify),
                 next_due_at,
                 now,
             ],
@@ -238,10 +241,11 @@ impl CompanyDb {
         } else {
             before.next_due_at
         };
+        let notify = patch.notify.unwrap_or(before.notify);
         tx.execute(
             "UPDATE routines SET title = ?2, instructions = ?3, agent_id = ?4, kind = ?5,
                  at_minute = ?6, days = ?7, every_hours = ?8, time_zone = ?9,
-                 anchor_at = ?10, paused = ?11, next_due_at = ?12, updated_at = ?13
+                 anchor_at = ?10, paused = ?11, notify = ?12, next_due_at = ?13, updated_at = ?14
              WHERE id = ?1",
             params![
                 id.as_str(),
@@ -255,10 +259,14 @@ impl CompanyDb {
                 time_zone,
                 anchor_at,
                 paused,
+                enum_str(&notify),
                 next_due_at,
                 now,
             ],
         )?;
+        if !paused {
+            super::inbox::close_routine_paused_inbox(&tx, id, now)?;
+        }
         insert_activity(
             &tx,
             &Actor::User,
@@ -281,6 +289,7 @@ impl CompanyDb {
         if removed == 0 {
             return Err(StoreError::NotFound(format!("routine {id}")));
         }
+        super::inbox::close_routine_paused_inbox(&tx, id, now)?;
         insert_activity(
             &tx,
             &Actor::User,
@@ -641,20 +650,22 @@ fn note(
     Ok(())
 }
 
-fn pause(conn: &Connection, id: &RoutineId, why: &str, now: i64) -> Result<()> {
-    conn.execute(
+fn pause(tx: &Transaction<'_>, id: &RoutineId, why: &str, now: i64) -> Result<()> {
+    let info: Option<(String, AgentId)> = tx
+        .query_row(
+            "SELECT title, agent_id FROM routines WHERE id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, get_id(row, "agent_id")?)),
+        )
+        .optional()?;
+    tx.execute(
         "UPDATE routines SET paused = 1, next_due_at = NULL, updated_at = ?2 WHERE id = ?1",
         params![id.as_str(), now],
     )?;
-    note(
-        conn,
-        id,
-        RoutineOutcome::Paused,
-        &format!("Paused: {why}"),
-        now,
-    )?;
+    let words = format!("Paused: {why}");
+    note(tx, id, RoutineOutcome::Paused, &words, now)?;
     insert_activity(
-        conn,
+        tx,
         &Actor::System,
         "routine.paused",
         "routine",
@@ -662,6 +673,9 @@ fn pause(conn: &Connection, id: &RoutineId, why: &str, now: i64) -> Result<()> {
         json!({"why": why}),
         now,
     )?;
+    if let Some((title, agent_id)) = info {
+        super::inbox::record_routine_paused_inbox(tx, id, &title, &agent_id, &words, now)?;
+    }
     Ok(())
 }
 
@@ -810,6 +824,11 @@ fn view(conn: &Connection, id: &RoutineId) -> Result<Routine> {
                 schedule: schedule_from_row(row)?,
                 time_zone: row.get("time_zone")?,
                 paused: row.get("paused")?,
+                notify: {
+                    let text: String = row.get("notify")?;
+                    zerohead_core::parse_enum(&text)
+                        .ok_or_else(|| crate::db::bad_value("notify", &text))?
+                },
                 next_due_at: row.get("next_due_at")?,
                 last_outcome,
                 last_note: row.get("last_note")?,
@@ -844,6 +863,7 @@ mod tests {
                 schedule: RoutineSchedule::Daily { at: "09:00".into() },
                 time_zone: "UTC".into(),
                 paused,
+                notify: RoutineNotify::EachTime,
                 anchor_at: 0,
             },
             0,
@@ -1144,6 +1164,7 @@ mod tests {
                 schedule: RoutineSchedule::Daily { at: "09:00".into() },
                 time_zone: "UTC".into(),
                 paused: false,
+                notify: RoutineNotify::EachTime,
                 anchor_at: 0,
             },
             0,

@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
+  BookOpen,
   Check,
   ClipboardCheck,
   Ellipsis,
@@ -15,7 +16,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasRemotes, hasRoutines } from "../api/serverInfo";
+import { hasInbox, hasRemotes, hasRoutines } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -57,8 +58,12 @@ export function MoreMenu({
   const navigate = useNavigate();
   const { hosted, connection, localConnection, remotes, activeRemoteId, selectComputer } = useApi();
   const routinesOn = hasRoutines(connection.server);
+  const inboxOn = hasInbox(connection.server);
   const { confirmLeave } = useUnsavedGuard();
-  const current = isMorePath(pathname);
+  const memoryInMore = variant === "tab" && inboxOn;
+  const current =
+    isMorePath(pathname) ||
+    (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/")));
 
   const showPhoneComputers =
     variant === "tab" &&
@@ -97,6 +102,19 @@ export function MoreMenu({
           sideOffset={8}
           collisionPadding={8}
         >
+          {memoryInMore ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/memory"
+                className="menu-item"
+                data-current={pathname === "/memory" || pathname.startsWith("/memory/") ? "true" : undefined}
+                aria-current={pathname === "/memory" || pathname.startsWith("/memory/") ? "page" : undefined}
+              >
+                <BookOpen className="icon" aria-hidden="true" />
+                Memory
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
           {MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines").map(({ to, label, icon: Icon, match }) => {
             const here = match.some((m) => pathname === m || pathname.startsWith(`${m}/`));
             return (

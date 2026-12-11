@@ -128,7 +128,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 121] = [
+pub const METHODS: [&str; 125] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -250,6 +250,10 @@ pub const METHODS: [&str; 121] = [
     "teams.create",
     "teams.update",
     "teams.delete",
+    "inbox.list",
+    "inbox.mark_read",
+    "inbox.mark_all_read",
+    "inbox.answer",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1501,6 +1505,16 @@ pub struct Methods {
     pub openrouter_test_key: MethodDef<Empty, OpenRouterTestKeyResult>,
     #[ts(rename = "openrouter.waiting")]
     pub openrouter_waiting: MethodDef<OpenRouterWaitingParams, OpenRouterWaitingResult>,
+    #[ts(rename = "inbox.list")]
+    pub inbox_list: MethodDef<crate::inbox::InboxListParams, crate::inbox::InboxListResult>,
+    #[ts(rename = "inbox.mark_read")]
+    pub inbox_mark_read:
+        MethodDef<crate::inbox::InboxMarkReadParams, crate::inbox::InboxMarkReadResult>,
+    #[ts(rename = "inbox.mark_all_read")]
+    pub inbox_mark_all_read:
+        MethodDef<crate::inbox::InboxMarkAllReadParams, crate::inbox::InboxMarkAllReadResult>,
+    #[ts(rename = "inbox.answer")]
+    pub inbox_answer: MethodDef<crate::inbox::InboxAnswerParams, crate::inbox::InboxAnswerResult>,
 }
 
 #[cfg(test)]

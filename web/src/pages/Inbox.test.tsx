@@ -1,0 +1,174 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { InboxItem, Routine } from "../api/types";
+import { INBOX_API_LEVEL } from "../api/serverInfo";
+import { ADA, renderInShell } from "../test/harness";
+import { InboxPage } from "./InboxPage";
+import { RoutineDetailPage } from "./RoutineDetailPage";
+
+function inboxItem(overrides: Partial<InboxItem> = {}): InboxItem {
+  return {
+    id: "in-1",
+    kind: "review",
+    source: "agent",
+    title: "Check launch post",
+    body: "Ready to publish.",
+    options: [],
+    agent_id: ADA.id,
+    task_id: "task-1",
+    created_at: Date.now() - 60_000,
+    updated_at: Date.now() - 60_000,
+    ...overrides,
+  };
+}
+
+const ROUTINE: Routine = {
+  id: "r-1",
+  title: "Daily briefing",
+  instructions: "Summarize signups.",
+  agent_id: ADA.id,
+  schedule: { kind: "daily", at: "09:00" },
+  time_zone: "UTC",
+  paused: false,
+  notify: "each_time",
+  next_due_at: Date.now() + 3_600_000,
+  created_at: 1,
+  updated_at: 1,
+};
+
+afterEach(() => {
+  window.localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("Inbox screen and routine Tell me", () => {
+  it("asks nothing of a computer below INBOX_API_LEVEL", async () => {
+    const calls: string[] = [];
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: INBOX_API_LEVEL - 1,
+      handlers: {
+        "inbox.list": () => {
+          calls.push("inbox.list");
+          return { items: [], unread_count: 0, needs_count: 0 };
+        },
+      },
+    });
+    expect(await screen.findByText(/Update zerohead on this computer/i)).toBeInTheDocument();
+    expect(calls).toEqual([]);
+  });
+
+  it("splits Needs you, To read, and Earlier, answers decisions, and marks all read", async () => {
+    const user = userEvent.setup();
+    const answered: Array<Record<string, unknown>> = [];
+    let markedAll = false;
+    let items: InboxItem[] = [
+      inboxItem({
+        id: "dec-1",
+        kind: "decision",
+        title: "Pricing tier",
+        body: "Pick a starting price.",
+        options: ["$29", "$49"],
+      }),
+      inboxItem({
+        id: "rev-1",
+        kind: "routine_result",
+        source: "system",
+        title: "Daily briefing",
+        body: "3 new signups, 1 refund",
+      }),
+      inboxItem({
+        id: "old-1",
+        kind: "note",
+        title: "Earlier note",
+        read_at: Date.now() - 1000,
+        done_at: Date.now() - 1000,
+      }),
+    ];
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: INBOX_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "inbox.list": () => ({
+          items,
+          unread_count: items.filter((i) => i.read_at == null && i.done_at == null).length,
+          needs_count: items.filter(
+            (i) => i.done_at == null && (i.kind === "decision" || i.kind === "question"),
+          ).length,
+        }),
+        "inbox.answer": (params) => {
+          answered.push(params);
+          items = items.map((i) =>
+            i.id === params.item_id ? { ...i, read_at: Date.now(), done_at: Date.now() } : i,
+          );
+          return { item: items.find((i) => i.id === params.item_id) };
+        },
+        "inbox.mark_all_read": () => {
+          markedAll = true;
+          items = items.map((i) => ({ ...i, read_at: Date.now(), done_at: Date.now() }));
+          return { marked: 1 };
+        },
+      },
+    });
+
+    const needsList = await screen.findByTestId("inbox-needs-list");
+    expect(within(needsList).getByText("Pricing tier")).toBeInTheDocument();
+
+    const toReadList = screen.getByTestId("inbox-toread-list");
+    expect(within(toReadList).getByText("Daily briefing")).toBeInTheDocument();
+
+    const earlier = screen.getByTestId("inbox-earlier");
+    expect(within(earlier).getByText(/Earlier \(1\)/)).toBeInTheDocument();
+
+    // Press decision option button -> calls inbox.answer with choice "$49"
+    await user.click(within(needsList).getByRole("button", { name: "$49" }));
+    await waitFor(() => {
+      expect(answered).toHaveLength(1);
+      expect(answered[0]).toMatchObject({ item_id: "dec-1", choice: "$49" });
+    });
+
+    // Press Mark all read
+    await user.click(screen.getByRole("button", { name: "Mark all read" }));
+    await waitFor(() => expect(markedAll).toBe(true));
+  });
+
+  it("saves the routine Tell me setting in place", async () => {
+    const user = userEvent.setup();
+    let routine = { ...ROUTINE };
+    const updates: Array<Record<string, unknown>> = [];
+
+    await renderInShell({
+      entry: "/routines/r-1",
+      routes: [{ path: "routines/:routineId", element: <RoutineDetailPage /> }],
+      serverApiLevel: INBOX_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "routines.list": () => ({ routines: [routine] }),
+        "routines.update": (params) => {
+          updates.push(params);
+          routine = { ...routine, notify: (params.notify as Routine["notify"]) ?? routine.notify };
+          return { routine };
+        },
+      },
+    });
+
+    const main = screen.getByRole("main");
+    const lineBtn = await within(main).findByRole("button", { name: /^Tell me/ });
+    expect(lineBtn).toHaveTextContent("Each time");
+    await user.click(lineBtn);
+
+    const select = within(main).getByRole("combobox", { name: "Tell me" });
+    await user.selectOptions(select, "only_when_needed");
+    await user.click(within(main).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toMatchObject({ routine_id: "r-1", notify: "only_when_needed" });
+    });
+  });
+});

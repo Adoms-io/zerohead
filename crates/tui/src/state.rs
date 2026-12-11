@@ -200,10 +200,11 @@ pub enum Screen {
     Activity,
     Approvals,
     Settings,
+    Inbox,
 }
 
 impl Screen {
-    pub const MORE: [Screen; 7] = [
+    pub const MORE: [Screen; 8] = [
         Screen::Runs,
         Screen::Projects,
         Screen::Spending,
@@ -211,6 +212,7 @@ impl Screen {
         Screen::Activity,
         Screen::Approvals,
         Screen::Settings,
+        Screen::Inbox,
     ];
 
     pub fn label(self) -> &'static str {
@@ -226,6 +228,7 @@ impl Screen {
             Screen::Activity => "Activity",
             Screen::Approvals => "Approvals",
             Screen::Settings => "Settings",
+            Screen::Inbox => "Inbox",
         }
     }
 
@@ -242,6 +245,7 @@ impl Screen {
             Screen::Activity => "9",
             Screen::Approvals => "0",
             Screen::Settings => ",",
+            Screen::Inbox => "I",
         }
     }
 
@@ -415,6 +419,7 @@ pub struct AppState {
     pub spending: crate::spending::Spending,
     pub connectors: crate::connectors::Connectors,
     pub activity: crate::activity::ActivityState,
+    pub inbox: crate::inbox::InboxState,
     pub settings: crate::settings::Settings,
     pub computers: crate::computers::Computers,
     /// This terminal's own device on the computer on show (to mark it in the devices list).
@@ -559,6 +564,10 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: crate::activity::ActivityResult,
     },
+    Inbox {
+        company_id: CompanyId,
+        result: crate::inbox::InboxResult,
+    },
     Settings(Box<crate::settings::SettingsResult>),
     Computers(Box<crate::settings::ComputersResult>),
 }
@@ -617,6 +626,7 @@ impl Default for AppState {
             spending: crate::spending::Spending::default(),
             connectors: crate::connectors::Connectors::default(),
             activity: crate::activity::ActivityState::default(),
+            inbox: crate::inbox::InboxState::default(),
             settings: crate::settings::Settings::default(),
             computers: crate::computers::Computers::default(),
             device_id: None,
@@ -2317,6 +2327,25 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::Inbox { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let follow_up = self.inbox.apply(result, Some(&company_id));
+                if follow_up.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(
+                        follow_up
+                            .into_iter()
+                            .map(|call| Call::Inbox {
+                                company_id: company_id.clone(),
+                                call,
+                            })
+                            .collect(),
+                    )
+                }
+            }
             ActionResult::Settings(result) => {
                 let applied = self.settings.apply(*result);
                 if let Some(notice) = applied.notice {
@@ -2747,6 +2776,11 @@ impl AppState {
         }
         if self.screen == Screen::Activity
             && let Some(action) = self.activity_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Inbox
+            && let Some(action) = self.inbox_key(key)
         {
             return action;
         }
@@ -3747,6 +3781,23 @@ impl AppState {
         })
     }
 
+    fn inbox_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = self.inbox.on_key(key, &company_id, self.api_level)?;
+        Some(match effect {
+            crate::inbox::InboxEffect::Handled => KeyAction::None,
+            crate::inbox::InboxEffect::Calls(calls) => calls_action(
+                calls
+                    .into_iter()
+                    .map(|call| Call::Inbox {
+                        company_id: company_id.clone(),
+                        call,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
     /// What a screen asks for when the owner opens it, once.
     fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
         if screen == Screen::Settings {
@@ -3810,6 +3861,15 @@ impl AppState {
                 .ensure_loaded(&company_id)
                 .into_iter()
                 .map(|call| Call::Activity {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Inbox => self
+                .inbox
+                .ensure_loaded(&company_id, self.api_level)
+                .into_iter()
+                .map(|call| Call::Inbox {
                     company_id: company_id.clone(),
                     call,
                 })
@@ -4231,6 +4291,7 @@ fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
         KeyCode::Char('9') => Some(Screen::Activity),
         KeyCode::Char('0') => Some(Screen::Approvals),
         KeyCode::Char(',') => Some(Screen::Settings),
+        KeyCode::Char('I') => Some(Screen::Inbox),
         _ => None,
     }
 }

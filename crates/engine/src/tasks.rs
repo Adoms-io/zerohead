@@ -147,16 +147,28 @@ impl Engine {
         if body.trim().is_empty() {
             return Err(EngineError::Invalid("a comment needs some text".into()));
         }
-        let comment = match tool_run {
-            Some(run_id) => db.add_comment_with_tool_activity(task_id, actor, body, run_id)?,
-            None => db.add_comment_with_side_effects(task_id, actor, body)?,
-        };
+        let (comment, propagated) =
+            db.add_comment_with_report_reply(task_id, actor, body, tool_run)?;
         self.publish(
             company_id,
             Event::CommentCreated {
                 comment: comment.clone(),
             },
         );
+        if let Some(prop) = propagated {
+            self.publish(
+                company_id,
+                Event::CommentCreated {
+                    comment: prop.copied_comment,
+                },
+            );
+            self.publish(
+                company_id,
+                Event::TaskUpdated {
+                    task: prop.source_task,
+                },
+            );
+        }
         Ok(comment)
     }
 

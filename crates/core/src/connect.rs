@@ -75,7 +75,7 @@ use crate::ids::{DeviceId, RemoteId};
 /// `{live}` on both answers. The live notification itself is a push, not a method.
 /// 30: Composio through its CLI (`composio.cli_status`, `cli_login`, `cli_logout`, `cli_install`;
 /// `plan/28`). The project key remains for triggers, Windows, and **Use a project key instead**.
-pub const API_LEVEL: u32 = 30;
+pub const API_LEVEL: u32 = 31;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

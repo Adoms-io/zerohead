@@ -7,6 +7,7 @@ mod budgets;
 mod connectors;
 mod costs;
 mod faults;
+mod inbox;
 mod routines;
 mod runs;
 mod tasks;
@@ -33,6 +34,7 @@ pub use connectors::{
     StoredConnector,
 };
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
+pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
@@ -67,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0022_use_all_connectors.sql"),
     include_str!("../../migrations/company/0023_composio_direct.sql"),
     include_str!("../../migrations/company/0024_delete_without_approval.sql"),
+    include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
 ];
 
 pub struct CompanyDb {
@@ -820,6 +823,27 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+pub(super) fn get_working_agent_in(conn: &Connection, id: &AgentId) -> Result<Agent> {
+    let agent = conn
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [id.as_str()],
+            agent_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
+    if agent.deleted_at.is_some() {
+        return Err(StoreError::NotFound(format!("agent {id}")));
+    }
+    if agent.archived_at.is_some() {
+        return Err(StoreError::Conflict(format!(
+            "{} is archived. Restore it first.",
+            agent.name
+        )));
+    }
+    Ok(agent)
 }
 
 pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {

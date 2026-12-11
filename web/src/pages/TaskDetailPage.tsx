@@ -11,6 +11,7 @@ import {
   useConnectors,
   useCreateTask,
   useMarkFailedRunsSeen,
+  useMarkInboxReadForTarget,
   useMemoryPages,
   useProjects,
   useRunAgentNow,
@@ -130,8 +131,9 @@ export function TaskDetailPage() {
   const pagesQuery = useMemoryPages(activeCompanyId, undefined, ownAgentId);
   const connectorsQuery = useConnectors(activeCompanyId);
   const costsQuery = useTaskCosts(activeCompanyId);
-  // Opening a task is opening its runs: a failed one no longer needs the owner.
+  // Opening a task is opening its runs and its Inbox items.
   useMarkFailedRunsSeen(activeCompanyId, runsQuery.data);
+  useMarkInboxReadForTarget(activeCompanyId, taskId ? { task_id: taskId } : {});
   const now = useNow(true, 30_000);
 
   const updateTask = useUpdateTask();

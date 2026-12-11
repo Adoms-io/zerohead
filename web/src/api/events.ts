@@ -138,6 +138,7 @@ export const queryKeys = {
   triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
   routines: (companyId: CompanyId) => ["routines", companyId] as const,
   teams: (companyId: CompanyId) => ["teams", companyId] as const,
+  inbox: (companyId: CompanyId) => ["inbox", companyId] as const,
   triggerEventsAll: (companyId: CompanyId) => ["trigger-events", companyId] as const,
   triggerEvents: (companyId: CompanyId, triggerId: string | null) =>
     ["trigger-events", companyId, triggerId ?? "all"] as const,
@@ -352,6 +353,7 @@ export function applyEventToQueryCache(
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -362,6 +364,7 @@ export function applyEventToQueryCache(
         (prev) => upsertIfLoaded(prev, comment),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -369,6 +372,7 @@ export function applyEventToQueryCache(
       const run: Run = frame.data.run;
       queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
       replaceInLoadedRunLists(queryClient, companyId, run);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -387,6 +391,9 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
+      if (frame.event === "run.finished") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
+      }
       return;
     }
 
@@ -533,6 +540,7 @@ export function applyEventToQueryCache(
         approval,
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       if (frame.event === "approval.decided") {
         // Deciding unblocks the task, wakes the agent and writes a memory page.
         void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
@@ -551,6 +559,7 @@ export function applyEventToQueryCache(
       // A changed address or credential retires approvals.
       void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.composioAccountsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -563,6 +572,7 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.composioAccountsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -595,6 +605,7 @@ export function applyEventToQueryCache(
         upsertIfLoaded(prev, routine),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
@@ -602,6 +613,13 @@ export function applyEventToQueryCache(
       queryClient.setQueryData<Routine[]>(queryKeys.routines(companyId), (prev) =>
         removeIfLoaded(prev, frame.data.routine_id),
       );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
+      return;
+    }
+
+    case "inbox.updated":
+    case "inbox.bulk_read": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox(companyId) });
       return;
     }
 
