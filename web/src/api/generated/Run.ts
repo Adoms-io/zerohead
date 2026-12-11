@@ -40,4 +40,8 @@ fallback_reason?: FallbackReason,
 /**
  * 1-based index in the effective fallback chain (`None` for primary runs).
  */
-fallback_index?: number, created_at: number, updated_at: number, };
+fallback_index?: number, 
+/**
+ * Git branch used when this run executed in a per-task worktree (`plan/34`, API level 39).
+ */
+worktree_branch?: string, created_at: number, updated_at: number, };

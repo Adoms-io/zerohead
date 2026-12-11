@@ -468,6 +468,7 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             fallback_chain: Vec::new(),
+            workspace_mode: None,
             fallback_mode: None,
             created_at: 0,
             updated_at: 0,

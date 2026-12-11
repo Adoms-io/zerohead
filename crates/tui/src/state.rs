@@ -78,6 +78,7 @@ pub enum StoppedBy {
     CompanyBudget,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum NeedItem {
     SpendFault {
@@ -425,6 +426,7 @@ pub struct AppState {
     /// Server API level from login. 0 until `run` stores it, so tests do not mark runs seen.
     pub api_level: u32,
     pub browse: browse::Browse,
+    pub worktrees: crate::worktrees::WorktreeState,
     pub follow: follow::Follow,
     pub team: crate::team::Team,
     pub memory: crate::memory::Memory,
@@ -473,6 +475,21 @@ pub enum ActionResult {
     Comment {
         company_id: CompanyId,
         result: Result<TaskComment, String>,
+    },
+    WorktreeDiff {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Option<zerohead_core::WorktreeDiff>, String>,
+    },
+    WorktreeMerge {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<zerohead_core::WorktreeMergeResult, String>,
+    },
+    WorktreeDiscard {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<zerohead_core::TasksWorktreeDiscardResult, String>,
     },
     UpdateTask {
         company_id: CompanyId,
@@ -651,6 +668,7 @@ impl Default for AppState {
             connect_status: None,
             api_level: 0,
             browse: browse::Browse::default(),
+            worktrees: crate::worktrees::WorktreeState::default(),
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
             memory: crate::memory::Memory::default(),
@@ -2004,6 +2022,91 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::WorktreeDiff {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(diff) => self.worktrees.apply_diff(&task_id, diff),
+                        Err(msg) => self.worktrees.apply_diff_error(&task_id, msg),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::WorktreeMerge {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    self.worktrees.close();
+                    match result {
+                        Ok(res) => {
+                            if let Some(task) =
+                                self.company_data.tasks.iter_mut().find(|t| t.id == task_id)
+                            {
+                                task.worktree = Some(res.worktree.clone());
+                            }
+                            if res.merged {
+                                self.status_notice = Some(format!(
+                                    "Merged `{}` into `{}`.",
+                                    res.worktree.branch, res.worktree.base_branch
+                                ));
+                            } else {
+                                self.status_notice = Some(format!(
+                                    "Merge aborted cleanly due to conflicts: {}",
+                                    res.conflicts.join(", ")
+                                ));
+                            }
+                        }
+                        Err(msg) => {
+                            self.status_notice = Some(format!("Merge failed: {msg}"));
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::WorktreeDiscard {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    self.worktrees.close();
+                    match result {
+                        Ok(res) => {
+                            if let Some(task) =
+                                self.company_data.tasks.iter_mut().find(|t| t.id == task_id)
+                            {
+                                task.worktree = Some(res.worktree.clone());
+                            }
+                            if res.discarded {
+                                self.status_notice =
+                                    Some(format!("Discarded worktree `{}`.", res.worktree.branch));
+                            } else if let Some(task) = self
+                                .company_data
+                                .tasks
+                                .iter()
+                                .find(|t| t.id == task_id)
+                                .cloned()
+                            {
+                                self.worktrees.open_discard_confirm(
+                                    &task,
+                                    res.dirty_files,
+                                    res.unmerged_commits,
+                                    self.api_level,
+                                );
+                            }
+                        }
+                        Err(msg) => {
+                            self.status_notice = Some(format!("Discard failed: {msg}"));
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
             ActionResult::Comment { company_id, result } => {
                 if self.same_company(&company_id) {
                     browse::comment_finished(&mut self.browse, result);
@@ -3323,6 +3426,43 @@ impl AppState {
 
     fn tasks_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
+        if self.worktrees.is_open() {
+            return Some(match self.worktrees.on_key(key, &company_id) {
+                Some(rpc) => KeyAction::Calls(vec![browse::Call::Worktree(rpc)]),
+                None => KeyAction::None,
+            });
+        }
+        if self.browse.overlay.is_none()
+            && !self.browse.comment_armed
+            && self.api_level >= crate::worktrees::WORKTREES_API_LEVEL
+            && let Some(open_id) = self.browse.open_id.as_deref()
+            && let Some(task) = self
+                .company_data
+                .tasks
+                .iter()
+                .find(|t| t.id.as_str() == open_id && t.worktree.is_some())
+                .cloned()
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    if let Some(rpc) = self.worktrees.open_diff(&company_id, &task, self.api_level)
+                    {
+                        return Some(KeyAction::Calls(vec![browse::Call::Worktree(rpc)]));
+                    }
+                }
+                KeyCode::Char('M') if self.worktrees.open_merge_confirm(&task, self.api_level) => {
+                    return Some(KeyAction::None);
+                }
+                KeyCode::Char('X')
+                    if self
+                        .worktrees
+                        .open_discard_confirm(&task, 0, 0, self.api_level) =>
+                {
+                    return Some(KeyAction::None);
+                }
+                _ => {}
+            }
+        }
         let open_before = self.browse.open_id.clone();
         let effect = {
             let view = browse::View {
@@ -4332,6 +4472,17 @@ impl AppState {
                 self.assistants.on_task_event(task);
                 EventSideEffect::None
             }
+            Event::WorktreeUpdated { task_id, worktree } => {
+                if let Some(task) = self
+                    .company_data
+                    .tasks
+                    .iter_mut()
+                    .find(|t| &t.id == task_id)
+                {
+                    task.worktree = Some(worktree.clone());
+                }
+                EventSideEffect::None
+            }
             Event::CommentCreated { comment } => {
                 browse::push_comment(&mut self.browse, comment.clone());
                 self.assistants.on_comment_event(comment);
@@ -4764,6 +4915,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -4792,6 +4944,7 @@ mod tests {
             effective_effort: None,
             fallback_reason: None,
             fallback_index: None,
+            worktree_branch: None,
             created_at: 1_000,
             updated_at: 61_000,
         }
@@ -7511,6 +7664,10 @@ mod tests {
             name: "Web".into(),
             path: "/tmp/web".into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 1,
             updated_at: 1,
         }];
@@ -7534,6 +7691,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: 1,
             updated_at: 1,
         }];

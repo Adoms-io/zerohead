@@ -95,7 +95,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// 37: Antigravity (`agy`) agent harness (`AdapterKind::Antigravity`; `plan/38`).
 /// 38: Company templates and portable export/import (`templates.list`, `companies.export`,
 /// `companies.import_preview`, `companies.import`; `plan/36`).
-pub const API_LEVEL: u32 = 38;
+/// 39: Per-task Git worktrees and optional sandboxes (`WorkspaceMode`, `SandboxMode`,
+/// `TaskWorktree`, `projects.inspect_git`, `tasks.worktree_*`, `environments.check`,
+/// `task.worktree_updated`; `plan/34`).
+pub const API_LEVEL: u32 = 39;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

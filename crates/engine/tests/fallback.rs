@@ -749,6 +749,7 @@ async fn exhausted_handed_off_wakeup_releases_team_ask_and_records_inbox_and_com
                 created_by: zerohead_core::Actor::User,
                 blocked_by: Vec::new(),
                 kind: zerohead_core::TaskKind::Work,
+                workspace_mode: None,
             },
         )
         .unwrap();

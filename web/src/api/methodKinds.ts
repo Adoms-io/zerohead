@@ -107,6 +107,9 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "skills.sources.remove",
   "skills.sources.sync",
   "companies.import",
+  "tasks.worktree_merge",
+  "tasks.worktree_open_pr",
+  "tasks.worktree_discard",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -182,6 +185,10 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "templates.list",
   "companies.export",
   "companies.import_preview",
+  "projects.inspect_git",
+  "tasks.worktree_diff",
+  "tasks.worktree_file_diff",
+  "environments.check",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

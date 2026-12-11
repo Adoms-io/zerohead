@@ -188,6 +188,19 @@ pub fn kill_process_tree(pid: u32, started_at: ProcessStartedAt) -> io::Result<b
 /// search `PATHEXT`, so the path comes from `which`. The shim is then started by path. Rust
 /// escapes batch arguments and rejects any it cannot escape, which is what stops argument
 /// injection: the arguments are never joined into one `cmd /c` string.
+/// Like [`command`], but skips local PATH resolution when running inside a remote/container
+/// environment (`DockerDriver` / `SshDriver`), since the executable lives in the sandbox.
+pub(crate) fn command_with_env(
+    program: &str,
+    hint: &str,
+    env: Option<&crate::env::RunEnvironment>,
+) -> Result<Command, RunnerError> {
+    if env.is_some() {
+        return Ok(Command::new(program));
+    }
+    command(program, hint)
+}
+
 pub(crate) fn command(program: &str, hint: &str) -> Result<Command, RunnerError> {
     let path = which::which(program).map_err(|_| RunnerError::MissingCommand {
         command: program.to_owned(),

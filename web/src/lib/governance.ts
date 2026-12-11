@@ -230,6 +230,7 @@ export type HoldRule =
   | "usage"
   | "hourly_limit"
   | "approval"
+  | "sandbox_required"
   | "unknown";
 
 export type HoldTone = "warning" | "danger" | "info";
@@ -350,6 +351,16 @@ function typedHoldToItem(
         toLabel: "Open usage",
       };
     }
+    case "sandbox_required":
+      return {
+        key: `typed:sandbox_required:${index}`,
+        rule: "sandbox_required",
+        tone: "warning",
+        title: "Held: low-trust agents require a Docker or SSH sandbox.",
+        ends: "Assign this agent's work to a project using Docker or SSH, or turn off the low-trust sandbox rule in Settings.",
+        to: "/projects",
+        toLabel: "Open projects",
+      };
     default: {
       const raw = hold as { type?: unknown };
       const label = typeof raw.type === "string" ? raw.type : "unknown hold";
@@ -370,6 +381,7 @@ export function agentHolds(
   let hasBudget = false;
   let hasReserved = false;
   let hasUsage = false;
+  let hasSandbox = false;
   let hasUnknown = false;
 
   for (let i = 0; i < typedHolds.length; i += 1) {
@@ -380,6 +392,7 @@ export function agentHolds(
     else if (item.rule === "budget") hasBudget = true;
     else if (item.rule === "budget_reserved") hasReserved = true;
     else if (item.rule === "usage") hasUsage = true;
+    else if (item.rule === "sandbox_required") hasSandbox = true;
     else if (item.rule === "unknown") hasUnknown = true;
   }
 
@@ -448,6 +461,19 @@ export function agentHolds(
             toLabel: "Open usage",
           });
           hasUsage = true;
+        }
+      } else if (part === "sandbox required for low-trust agent") {
+        if (!hasSandbox) {
+          items.push({
+            key: `reason:sandbox_required:${i}`,
+            rule: "sandbox_required",
+            tone: "warning",
+            title: "Held: low-trust agents require a Docker or SSH sandbox.",
+            ends: "Assign this agent's work to a project using Docker or SSH, or turn off the low-trust sandbox rule in Settings.",
+            to: "/projects",
+            toLabel: "Open projects",
+          });
+          hasSandbox = true;
         }
       } else {
         items.push(unknownHoldItem(part, `reason:unknown:${i}`));

@@ -356,6 +356,7 @@ pub fn move_key(d: &mut MoveDialog, key: KeyEvent, company_id: &CompanyId) -> Mo
                 team_id: Some(confirm.kind.to.clone()),
                 fallback_chain: None,
                 fallback_mode: None,
+                workspace_mode: None,
             }))),
         };
     }

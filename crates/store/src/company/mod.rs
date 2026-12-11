@@ -15,6 +15,7 @@ mod skills;
 mod tasks;
 mod teams;
 mod triggers;
+mod worktrees;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -22,8 +23,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust,
-    CompanySettings, Project, ProjectId, RunId, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
-    WakeReason, enum_str, now_ms,
+    CompanySettings, Project, ProjectId, RunId, SandboxMode, Task, TaskId, TaskKind, TaskPriority,
+    TaskStatus, WakeReason, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
@@ -38,7 +39,7 @@ pub use connectors::{
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
-pub use runs::{RecordedProcess, RunFilter, RunFinish, RunTargetInfo};
+pub use runs::{RecordedProcess, RecordedRuntime, RunFilter, RunFinish, RunTargetInfo};
 pub use skills::{
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewRunFeedback, NewSkillSource,
 };
@@ -48,6 +49,7 @@ pub use triggers::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
     TriggerRecord, TriggerWords,
 };
+pub use worktrees::UpsertTaskWorktree;
 
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0001_init.sql"),
@@ -78,6 +80,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0026_personal_assistants.sql"),
     include_str!("../../migrations/company/0027_fallback_models.sql"),
     include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
+    include_str!("../../migrations/company/0029_task_worktrees.sql"),
 ];
 
 pub struct CompanyDb {
@@ -128,11 +131,41 @@ impl CompanyDb {
     // Projects
 
     pub fn create_project(&self, name: &str, path: &str) -> Result<Project> {
+        self.create_project_with_options(
+            name,
+            path,
+            WorkspaceMode::InPlace,
+            None,
+            SandboxMode::Local,
+            None,
+        )
+    }
+
+    pub fn create_project_with_options(
+        &self,
+        name: &str,
+        path: &str,
+        workspace_mode: WorkspaceMode,
+        base_branch: Option<&str>,
+        sandbox_mode: SandboxMode,
+        environment_config: Option<&serde_json::Value>,
+    ) -> Result<Project> {
         let id = ProjectId::new();
+        let config_json = environment_config.map(ToString::to_string);
         self.conn().execute(
-            "INSERT INTO projects (id, name, path, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id.as_str(), name, path, now_ms()],
+            "INSERT INTO projects (id, name, path, environment, workspace_mode, base_branch,
+                 environment_config, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                id.as_str(),
+                name,
+                path,
+                sandbox_mode.as_environment_str(),
+                enum_str(&workspace_mode),
+                base_branch,
+                config_json,
+                now_ms(),
+            ],
         )?;
         self.get_project(&id)
     }
@@ -162,11 +195,56 @@ impl CompanyDb {
         name: Option<&str>,
         path: Option<&str>,
     ) -> Result<Project> {
+        self.update_project_with_options(id, name, path, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project_with_options(
+        &self,
+        id: &ProjectId,
+        name: Option<&str>,
+        path: Option<&str>,
+        workspace_mode: Option<WorkspaceMode>,
+        base_branch: Option<Option<&str>>,
+        sandbox_mode: Option<SandboxMode>,
+        environment_config: Option<Option<&serde_json::Value>>,
+    ) -> Result<Project> {
+        let mut project = self.get_project(id)?;
+        if let Some(name) = name {
+            project.name = name.to_owned();
+        }
+        if let Some(path) = path {
+            project.path = path.to_owned();
+        }
+        if let Some(mode) = workspace_mode {
+            project.workspace_mode = mode;
+        }
+        if let Some(branch) = base_branch {
+            project.base_branch = branch.map(ToOwned::to_owned);
+        }
+        if let Some(sandbox) = sandbox_mode {
+            project.sandbox_mode = sandbox;
+            project.environment = sandbox.as_environment_str().to_owned();
+        }
+        if let Some(config) = environment_config {
+            project.environment_config = config.cloned();
+        }
+        let config_json = project.environment_config.as_ref().map(ToString::to_string);
         self.conn().execute(
-            "UPDATE projects SET name = COALESCE(?2, name), path = COALESCE(?3, path),
-                 updated_at = ?4
+            "UPDATE projects
+             SET name = ?2, path = ?3, environment = ?4, workspace_mode = ?5,
+                 base_branch = ?6, environment_config = ?7, updated_at = ?8
              WHERE id = ?1",
-            params![id.as_str(), name, path, now_ms()],
+            params![
+                id.as_str(),
+                project.name,
+                project.path,
+                project.environment,
+                enum_str(&project.workspace_mode),
+                project.base_branch,
+                config_json,
+                now_ms(),
+            ],
         )?;
         self.get_project(id)
     }
@@ -350,6 +428,33 @@ impl CompanyDb {
         default_fallback_chain: Option<&[zerohead_core::FallbackTarget]>,
         company_skills_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
+        self.update_company_settings_ext(
+            agents_edit_own_instructions,
+            agents_hire_without_approval,
+            agents_use_all_connectors,
+            outside_calls_need_approval,
+            agents_delete_without_approval,
+            default_fallback_chain,
+            company_skills_need_approval,
+            None,
+            None,
+        )
+    }
+
+    /// Extended settings updater including workspace/sandbox defaults (`plan/34`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_company_settings_ext(
+        &self,
+        agents_edit_own_instructions: Option<bool>,
+        agents_hire_without_approval: Option<bool>,
+        agents_use_all_connectors: Option<bool>,
+        outside_calls_need_approval: Option<bool>,
+        agents_delete_without_approval: Option<bool>,
+        default_fallback_chain: Option<&[zerohead_core::FallbackTarget]>,
+        company_skills_need_approval: Option<bool>,
+        default_workspace_mode: Option<WorkspaceMode>,
+        low_trust_requires_sandbox: Option<bool>,
+    ) -> Result<CompanySettings> {
         let now = now_ms();
         let fallback_json = default_fallback_chain
             .map(|chain| serde_json::to_string(chain).unwrap_or_else(|_| "[]".to_owned()));
@@ -357,6 +462,7 @@ impl CompanyDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::from)?;
+        let default_mode_str = default_workspace_mode.map(|m| enum_str(&m));
         tx.execute(
             "UPDATE company_settings
              SET agents_edit_own_instructions = COALESCE(?1, agents_edit_own_instructions),
@@ -366,6 +472,8 @@ impl CompanyDb {
                  agents_delete_without_approval = COALESCE(?6, agents_delete_without_approval),
                  default_fallback_chain = COALESCE(?7, default_fallback_chain),
                  company_skills_need_approval = COALESCE(?8, company_skills_need_approval),
+                 default_workspace_mode = COALESCE(?9, default_workspace_mode),
+                 low_trust_requires_sandbox = COALESCE(?10, low_trust_requires_sandbox),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -377,6 +485,8 @@ impl CompanyDb {
                 agents_delete_without_approval,
                 fallback_json,
                 company_skills_need_approval,
+                default_mode_str,
+                low_trust_requires_sandbox,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -394,6 +504,8 @@ impl CompanyDb {
                 "agents_delete_without_approval": settings.agents_delete_without_approval,
                 "default_fallback_chain": settings.default_fallback_chain,
                 "company_skills_need_approval": settings.company_skills_need_approval,
+                "default_workspace_mode": settings.default_workspace_mode,
+                "low_trust_requires_sandbox": settings.low_trust_requires_sandbox,
             }),
             now,
         )?;
@@ -712,11 +824,21 @@ fn get_opt_actor(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<Actor>>
 }
 
 fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    let environment: String = row.get("environment")?;
+    let sandbox_mode = SandboxMode::from_environment_str(&environment);
+    let config_raw: Option<String> = row.get("environment_config")?;
+    let environment_config = config_raw
+        .map(|s| serde_json::from_str(&s).map_err(|_| bad_value("environment_config", &s)))
+        .transpose()?;
     Ok(Project {
         id: get_id(row, "id")?,
         name: row.get("name")?,
         path: row.get("path")?,
-        environment: row.get("environment")?,
+        environment,
+        workspace_mode: get_enum(row, "workspace_mode")?,
+        base_branch: row.get("base_branch")?,
+        sandbox_mode,
+        environment_config,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -822,19 +944,22 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors, outside_approval, delete, fallback_json, skills_approval): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        String,
-        i64,
-    ) = conn.query_row(
+    let (
+        edit,
+        hire,
+        all_connectors,
+        outside_approval,
+        delete,
+        fallback_json,
+        skills_approval,
+        ws_mode,
+        low_trust_sandbox,
+    ): (i64, i64, i64, i64, i64, String, i64, String, i64) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
                 agents_use_all_connectors, outside_calls_need_approval,
                 agents_delete_without_approval, default_fallback_chain,
-                company_skills_need_approval
+                company_skills_need_approval, default_workspace_mode,
+                low_trust_requires_sandbox
          FROM company_settings WHERE id = 1",
         [],
         |row| {
@@ -846,11 +971,15 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
             ))
         },
     )?;
     let default_fallback_chain = serde_json::from_str(&fallback_json)
         .map_err(|_| bad_value("default_fallback_chain", &fallback_json))?;
+    let default_workspace_mode =
+        parse_enum::<WorkspaceMode>(&ws_mode).unwrap_or(WorkspaceMode::Worktree);
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
@@ -859,6 +988,8 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         agents_delete_without_approval: delete != 0,
         default_fallback_chain,
         company_skills_need_approval: skills_approval != 0,
+        default_workspace_mode,
+        low_trust_requires_sandbox: low_trust_sandbox != 0,
     })
 }
 
@@ -873,7 +1004,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
              adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
              instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
              updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
-             use_all_connectors = ?16, fallback_chain = ?17, fallback_mode = ?18,
+             use_all_connectors = ?16, fallback_chain = ?17, fallback_mode = ?18, workspace_mode = ?19,
              heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
          WHERE id = ?1",
         params![
@@ -895,6 +1026,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             agent.use_all_connectors,
             fallback_chain,
             fallback_mode,
+            agent.workspace_mode.as_ref().map(enum_str),
         ],
     )?;
     Ok(())
@@ -964,6 +1096,10 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         deleted_at: row.get("deleted_at")?,
         fallback_chain,
         fallback_mode,
+        workspace_mode: row
+            .get::<_, Option<String>>("workspace_mode")?
+            .map(|s| parse_enum::<WorkspaceMode>(&s).ok_or_else(|| bad_value("workspace_mode", &s)))
+            .transpose()?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

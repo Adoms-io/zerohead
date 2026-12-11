@@ -7,6 +7,7 @@ import type { CompanyId } from "./CompanyId";
 import type { FallbackMode } from "./FallbackMode";
 import type { FallbackTarget } from "./FallbackTarget";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type AgentsUpdateParams = { company_id: CompanyId, agent_id: AgentId, name?: string, title?: string, 
@@ -41,4 +42,8 @@ fallback_chain?: Array<FallbackTarget>,
 /**
  * Fallback mode (`inherit`, `custom`, `off`), or `null` to reset to `inherit` (`plan/32`).
  */
-fallback_mode?: FallbackMode | null, };
+fallback_mode?: FallbackMode | null, 
+/**
+ * Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 39).
+ */
+workspace_mode?: WorkspaceMode | null, };

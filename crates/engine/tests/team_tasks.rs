@@ -149,6 +149,7 @@ impl Harness {
                     parent_task_id: None,
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
+                    workspace_mode: None,
                 },
             )
             .unwrap()
@@ -447,6 +448,7 @@ fn task_for(h: &Harness, title: &str, agent: &Agent) -> Task {
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
         )
         .unwrap()

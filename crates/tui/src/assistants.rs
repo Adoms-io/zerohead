@@ -1076,6 +1076,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -1217,6 +1218,7 @@ mod tests {
             effective_effort: None,
             fallback_reason: None,
             fallback_index: None,
+            worktree_branch: None,
             created_at: 1,
             updated_at: 2,
         };

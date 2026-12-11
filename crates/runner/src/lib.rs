@@ -13,6 +13,7 @@ mod codex_stream;
 mod cursor;
 mod cursor_config;
 pub mod cursor_stream;
+pub mod env;
 pub mod harness;
 pub mod http;
 mod mcp_file;
@@ -100,6 +101,17 @@ pub enum RunnerError {
 pub trait AgentAdapter: Send + Sync {
     fn kind(&self) -> AdapterKind;
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError>;
+    /// Starts a run inside an optional execution environment (`DockerDriver` / `SshDriver`).
+    /// Adapters that spawn a CLI process override this to delegate execution to the driver;
+    /// test/HTTP adapters default to [`Self::start`].
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
+        let _ = env;
+        self.start(spec).await
+    }
 }
 
 /// A started run.

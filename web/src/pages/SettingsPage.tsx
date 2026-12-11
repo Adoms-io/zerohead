@@ -23,6 +23,7 @@ import { OtherComputersCard } from "../components/OtherComputersCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { ExportCompanyCard } from "../components/ExportCompanyCard";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
+import { WorkspaceSettingsCard } from "../components/WorkspaceSettingsCard";
 import { HiringCard } from "../components/HiringCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
 import { DefaultFallbackCard } from "../components/DefaultFallbackCard";
@@ -276,6 +277,7 @@ export function SettingsPage() {
 
       <OwnInstructionsCard />
       <CompanySkillsApprovalCard />
+      <WorkspaceSettingsCard />
       <HiringCard />
       <ConnectorsForAgentsCard />
       <OutsideToolsCard />

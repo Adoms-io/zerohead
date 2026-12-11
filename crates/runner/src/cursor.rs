@@ -59,12 +59,20 @@ impl AgentAdapter for Cursor {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         resume_id(&spec)?;
         let program = config.command.as_deref().unwrap_or("cursor-agent");
         // Reject the config and resolve the executable before touching anything, so a bad
         // config or a missing command changes nothing.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         command
             .args(arguments(&spec, &config))
             .current_dir(&spec.cwd)
@@ -73,35 +81,41 @@ impl AgentAdapter for Cursor {
         let secrets = for_run(&spec, &config.secrets);
         match &spec.mcp {
             Some(mcp) => {
-                // The agent's own copy of the home folder decides which settings file it reads.
-                let home = home_of(&config, &spec).ok_or_else(|| {
-                    RunnerError::Refused(
-                        "could not find the home folder, so Cursor's settings cannot be found. \
-                         The run was not started"
-                            .to_owned(),
-                    )
-                })?;
-                let cwd = spec.cwd.clone();
-                // File reads, an fsync and a lock: not on an executor thread.
-                tokio::task::spawn_blocking(move || prepare_settings(&home, &cwd))
-                    .await
-                    .map_err(|error| {
-                        RunnerError::Refused(format!("settings check failed: {error}"))
-                    })?
-                    .map_err(RunnerError::Refused)?;
-                command.env(URL_ENV, &mcp.url).env(TOKEN_ENV, &mcp.token);
-                approve(program, &config, &spec, mcp, &secrets).await?;
+                if env.is_none() {
+                    // The agent's own copy of the home folder decides which settings file it reads.
+                    let home = home_of(&config, &spec).ok_or_else(|| {
+                        RunnerError::Refused(
+                            "could not find the home folder, so Cursor's settings cannot be found. \
+                             The run was not started"
+                                .to_owned(),
+                        )
+                    })?;
+                    let cwd = spec.cwd.clone();
+                    // File reads, an fsync and a lock: not on an executor thread.
+                    tokio::task::spawn_blocking(move || prepare_settings(&home, &cwd))
+                        .await
+                        .map_err(|error| {
+                            RunnerError::Refused(format!("settings check failed: {error}"))
+                        })?
+                        .map_err(RunnerError::Refused)?;
+                    command.env(URL_ENV, &mcp.url).env(TOKEN_ENV, &mcp.token);
+                    approve(program, &config, &spec, mcp, &secrets).await?;
+                } else {
+                    command.env(URL_ENV, &mcp.url).env(TOKEN_ENV, &mcp.token);
+                }
             }
             None => {
                 command.env_remove(URL_ENV).env_remove(TOKEN_ENV);
             }
         }
         let session = agent_session::add(&mut command, &spec)?;
+        let prompt = prompt_text(&spec);
         // The prompt is not an argument: it cannot start a flag, and it is not in the process list.
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
-            prompt_text(&spec),
-            spec.timeout,
+            prompt,
             Parser::default(),
             secrets,
             session.into_iter().collect(),

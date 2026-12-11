@@ -39,6 +39,7 @@ pub mod triggers;
 pub mod ui;
 pub mod updates;
 pub mod what_happened;
+pub mod worktrees;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -874,6 +875,66 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = c.comment_task(&params).await.map_err(format_tui_error);
                 let _ = tx.send(ActionResult::Comment { company_id, result });
+            });
+        }
+        Call::Worktree(rpc) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                match rpc {
+                    crate::worktrees::WorktreeRpc::Diff {
+                        company_id,
+                        task_id,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeDiffParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                        };
+                        let result = c.worktree_diff(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeDiff {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                    crate::worktrees::WorktreeRpc::Merge {
+                        company_id,
+                        task_id,
+                        strategy,
+                        cleanup,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeMergeParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                            strategy: Some(strategy),
+                            commit_message: None,
+                            cleanup: Some(cleanup),
+                        };
+                        let result = c.worktree_merge(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeMerge {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                    crate::worktrees::WorktreeRpc::Discard {
+                        company_id,
+                        task_id,
+                        force,
+                    } => {
+                        let params = zerohead_core::TasksWorktreeDiscardParams {
+                            company_id: company_id.clone(),
+                            task_id: task_id.clone(),
+                            force,
+                        };
+                        let result = c.worktree_discard(&params).await.map_err(format_tui_error);
+                        let _ = tx.send(ActionResult::WorktreeDiscard {
+                            company_id,
+                            task_id,
+                            result,
+                        });
+                    }
+                }
             });
         }
         Call::UpdateTask(params) => {

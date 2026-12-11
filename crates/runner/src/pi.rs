@@ -92,10 +92,18 @@ impl AgentAdapter for Pi {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         let program = config.command.as_deref().unwrap_or("pi");
         // Reject the config and resolve the executable before creating any private directory.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         // A private agent folder for this run, with only what zerohead writes. The owner's own Pi
         // folder (sign-in, settings) is never read, copied, linked or written.
         let agent_dir = mcp_file::write_named(
@@ -128,10 +136,11 @@ impl AgentAdapter for Pi {
         let secrets = for_run(&spec, &config.secrets);
         let session = agent_session::add(&mut command, &spec)?;
         // Prompt is passed after `--` so a leading dash is never parsed as a flag; stdin is closed.
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
             String::new(),
-            spec.timeout,
             NoSession::default(),
             secrets,
             std::iter::once(agent_dir).chain(session).collect(),

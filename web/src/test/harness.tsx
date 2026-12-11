@@ -90,6 +90,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
     result: "Up to date.",
     whats_new_unseen: false,
   },
+  "tasks.worktree_diff": { diff: null },
+  "projects.inspect_git": { is_git_repo: false },
+  "environments.check": { ok: true, detail: "Local environment ready." },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

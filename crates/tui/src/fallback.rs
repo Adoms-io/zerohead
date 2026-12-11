@@ -298,6 +298,7 @@ pub fn fallback_key(d: &mut FallbackDialog, key: KeyEvent, company_id: &CompanyI
                 use_all_connectors: None,
                 team_id: None,
                 fallback_chain: Some(d.chain.clone()),
+                workspace_mode: None,
                 fallback_mode: Some(Some(d.mode)),
             })))
         }
@@ -332,6 +333,7 @@ mod tests {
             effective_effort: None,
             fallback_reason: None,
             fallback_index: None,
+            worktree_branch: None,
             created_at: 1,
             updated_at: 2,
         }
@@ -402,6 +404,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: vec![],
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -460,6 +463,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: vec![],
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         };

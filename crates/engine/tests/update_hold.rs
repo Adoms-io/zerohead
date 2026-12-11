@@ -153,6 +153,7 @@ impl Fixture {
                     parent_task_id: None,
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
+                    workspace_mode: None,
                 },
             )
             .unwrap();

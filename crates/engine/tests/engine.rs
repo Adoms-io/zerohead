@@ -272,6 +272,7 @@ fn new_task(title: &str, assignee: Option<&Agent>, created_by: Actor) -> NewTask
         parent_task_id: None,
         created_by,
         blocked_by: Vec::new(),
+        workspace_mode: None,
     }
 }
 
@@ -1703,6 +1704,7 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
         )
         .unwrap();
@@ -1845,6 +1847,7 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
         )
         .unwrap();
@@ -2191,6 +2194,7 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
         )
         .unwrap();

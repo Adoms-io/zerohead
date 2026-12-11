@@ -3105,6 +3105,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             team_id: None,
             fallback_chain: None,
             fallback_mode: None,
+            workspace_mode: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -3223,6 +3224,7 @@ fn pause_key(
                 team_id: None,
                 fallback_chain: None,
                 fallback_mode: None,
+                workspace_mode: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -3295,12 +3297,20 @@ fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent)
                         project_id,
                         name: Some(name),
                         path: Some(path),
+                        workspace_mode: None,
+                        base_branch: None,
+                        sandbox_mode: None,
+                        environment_config: None,
                     })
                 } else {
                     Call::CreateProject(ProjectsCreateParams {
                         company_id: form.company_id.clone(),
                         name,
                         path,
+                        workspace_mode: None,
+                        base_branch: None,
+                        sandbox_mode: None,
+                        environment_config: None,
                     })
                 };
                 team.overlay = Some(TeamOverlay::ProjectForm(form));
@@ -3484,6 +3494,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -3516,6 +3527,10 @@ mod tests {
             name: name.into(),
             path: path.into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 1,
             updated_at: 2,
         }
@@ -4788,6 +4803,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: 1,
             updated_at: 1,
         }

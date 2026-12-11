@@ -401,6 +401,7 @@ impl CompanyDb {
                         parent_task_id: None,
                         created_by: Actor::System,
                         blocked_by: Vec::new(),
+                        workspace_mode: None,
                     },
                     None,
                     now,

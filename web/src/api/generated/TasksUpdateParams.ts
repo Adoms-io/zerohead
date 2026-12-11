@@ -6,6 +6,7 @@ import type { TaskId } from "./TaskId";
 import type { TaskPriority } from "./TaskPriority";
 import type { TaskStatus } from "./TaskStatus";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 
 export type TasksUpdateParams = { company_id: CompanyId, task_id: TaskId, title?: string, description?: string, status?: TaskStatus, priority?: TaskPriority, project_id?: ProjectId | null, 
 /**
@@ -20,4 +21,9 @@ assignee_team_id?: TeamId | null, parent_task_id?: TaskId | null,
 /**
  * Replaces the whole list of blockers.
  */
-blocked_by?: Array<TaskId>, };
+blocked_by?: Array<TaskId>, 
+/**
+ * Per-task workspace mode override, or `null` to follow the agent/project (`plan/34`).
+ * Locked once a worktree is created.
+ */
+workspace_mode?: WorkspaceMode | null, };

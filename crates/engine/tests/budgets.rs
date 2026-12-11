@@ -221,6 +221,7 @@ impl Harness {
                     parent_task_id: None,
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
+                    workspace_mode: None,
                 },
             )
             .unwrap()
@@ -242,6 +243,7 @@ impl Harness {
                 parent_task_id: Some(task.id.clone()),
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             })
             .unwrap();
     }
@@ -1580,6 +1582,7 @@ async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             },
         )
         .unwrap();
