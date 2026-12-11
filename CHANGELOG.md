@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-11
+
 ### Fixed
-- Composio triggers: route webhook and expiry events for imported accounts (`composio_trigger_id` / `connected_account_id`), verify raw UTF-8 `whsec_` HMAC signatures alongside base64 Standard Webhooks keys, send `user_id` on trigger upsert and `"version": "V3"` (replacing existing project subscriptions) on webhook setup, normalize flat trigger config schemas, and surface redacted Composio validation errors.
+- Composio triggers: route webhook and expiry events for imported accounts, verify Composio's raw UTF-8 `whsec_` webhook signatures alongside base64 keys, send `user_id` on trigger setup and `"version": "V3"` on webhook setup (safely replacing explicit duplicate subscriptions), normalize flat trigger config forms, reject CLI connectors explicitly, and surface redacted Composio validation errors.
 
 ## [0.15.0] - 2026-12-11
 
