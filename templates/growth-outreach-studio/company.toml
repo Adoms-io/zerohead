@@ -73,7 +73,7 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Review the content queue in `teams/growth/channels.md` and `knowledge/icp-and-positioning.md`, draft the next scheduled post following `skills/editorial-voice.md`, and send it to Ada via `report_up`.
+Review the content queue in your team's memory folder (`channels.md`) and `knowledge/icp-and-positioning.md`, draft the next scheduled post following `skills/editorial-voice.md`, and send it to Ada via `report_up`.
 """
 
 [[budgets]]

@@ -5,6 +5,7 @@ import { Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useUpdateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasTemplates } from "../api/serverInfo";
 import type { Company, CompanyId } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { listRouteForDetailPath } from "../lib/routes";
@@ -21,7 +22,7 @@ export function companyInitials(name: string): string {
 }
 
 export function CompanySwitcher({ companies }: { companies: Company[] }) {
-  const { activeCompanyId, setActiveCompanyId } = useApi();
+  const { activeCompanyId, setActiveCompanyId, connection } = useApi();
   const { confirmLeave } = useUnsavedGuard();
   const updateCompany = useUpdateCompany();
   const location = useLocation();
@@ -163,7 +164,11 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
         open={createOpen}
         onOpenChange={setCreateOpen}
         title="New company"
-        description="Start blank, pick a starter template, or import a portable bundle."
+        description={
+          hasTemplates(connection.server)
+            ? "Start blank, pick a starter template, or import a portable bundle."
+            : undefined
+        }
       >
         <NewCompanyFlow
           onCreated={handleCreatedCompany}

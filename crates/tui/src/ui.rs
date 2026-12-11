@@ -1307,11 +1307,16 @@ fn render_new_company_overlay(frame: &mut Frame, area: Rect, app: &AppState, pal
     let card_h = area.height.saturating_sub(2).min(13 + extra);
     let popup = centered_rect(card_w, card_h, area);
     frame.render_widget(Clear, popup);
+    let intro = if has_templates {
+        "Start blank or clone an embedded starter template (agents start paused)."
+    } else {
+        "Create a new company."
+    };
     render_company_form_card(
         frame,
         popup,
         " New company ",
-        "Start blank or clone an embedded starter template (agents start paused).",
+        intro,
         &app.new_company,
         has_templates,
         palette,
@@ -2462,8 +2467,13 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
         lines.push(Line::raw(""));
     }
     if usize::from(inner.height) > lines.len() {
+        let new_label = if app.api_level >= crate::actions::TEMPLATES_API_LEVEL {
+            "  n  New company / template"
+        } else {
+            "  n  New company"
+        };
         lines.push(Line::from(Span::styled(
-            "  n  New company / template",
+            new_label,
             Style::default()
                 .fg(palette.text_muted)
                 .bg(palette.raised_bg),

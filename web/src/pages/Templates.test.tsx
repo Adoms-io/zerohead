@@ -282,12 +282,77 @@ describe("Company templates and portable export/import", () => {
       expect(strictDry).toBeDefined();
     });
 
-    await user.click(screen.getByRole("button", { name: /Download \.zerohead\.tar\.gz/i }));
+    // Strict mode blocks download while secret warnings exist
+    expect(screen.getByTestId("export-strict-blocked-note")).toBeTruthy();
+    const downloadBtn = screen.getByRole("button", { name: /Download \.zerohead\.tar\.gz/i });
+    expect((downloadBtn as HTMLButtonElement).disabled).toBe(true);
+
+    // Unchecking strict mode re-enables download
+    await user.click(screen.getByLabelText(/Block export if anything looks like a secret/i));
+    await waitFor(() => {
+      expect((downloadBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    await user.click(downloadBtn);
 
     await waitFor(() => {
       expect(createObjectUrl).toHaveBeenCalledTimes(1);
       expect(revokeObjectUrl).toHaveBeenCalledWith("blob:zerohead-test");
       expect(screen.getByTestId("export-downloaded-note").textContent).toContain("acme.zerohead.tar.gz");
+    });
+  });
+
+  it("filters out http/process from harness options and keeps preview on override error", async () => {
+    const user = userEvent.setup();
+    let previewCalls = 0;
+
+    await renderInShell({
+      entry: "/settings",
+      serverApiLevel: TEMPLATES_API_LEVEL,
+      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      handlers: {
+        "companies.list": () => ({ companies: [COMPANY] }),
+        "templates.list": () => ({ templates: [SOLO_TEMPLATE] }),
+        "companies.import_preview": (params): CompaniesImportPreviewResult => {
+          previewCalls += 1;
+          const overrides = (params.mapping as { agent_overrides?: unknown[] } | undefined)
+            ?.agent_overrides;
+          if (overrides && overrides.length > 0) {
+            throw new Error("override failed");
+          }
+          const base = makePreviewResult();
+          return {
+            ...base,
+            connected_harnesses: ["claude_code", "codex", "http" as never],
+            agents: [
+              {
+                ...base.agents[0]!,
+                recommended_adapter: "process" as never,
+                target_adapter: "codex",
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Switch company" }));
+    await user.click(await screen.findByText("New company"));
+    await user.click(await screen.findByRole("tab", { name: /Template/i }));
+    await user.click(await screen.findByRole("button", { name: /Solo SaaS Founder/i }));
+
+    const select = (await screen.findByLabelText("Harness for Founder")) as HTMLSelectElement;
+    const optionValues = Array.from(select.options).map((o) => o.value);
+    expect(optionValues).toEqual(["claude_code", "codex"]);
+    expect(optionValues).not.toContain("http");
+    expect(optionValues).not.toContain("process");
+
+    // Triggering a failing override preserves the preview panel and shows the error
+    await user.selectOptions(select, "codex");
+    await waitFor(() => {
+      expect(previewCalls).toBe(2);
+      expect(screen.getByText(/override failed/i)).toBeTruthy();
+      expect(screen.getByTestId("bundle-preview-panel")).toBeTruthy();
     });
   });
 });

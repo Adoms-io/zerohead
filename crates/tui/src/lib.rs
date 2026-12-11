@@ -412,6 +412,7 @@ async fn event_loop(
                                 });
                             }
                             app.active_company_id = Some(next_id);
+                            app.sync_export_company();
                             app.company_data = CompanyData::default();
                             app.browse = crate::browse::Browse::default();
                             app.follow = crate::follow::Follow::default();

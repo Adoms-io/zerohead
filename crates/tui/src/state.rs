@@ -4036,7 +4036,7 @@ impl AppState {
         }
     }
 
-    fn sync_export_company(&mut self) {
+    pub(crate) fn sync_export_company(&mut self) {
         let next = self.active_company_id.as_ref().map(|id| {
             let name = self
                 .companies

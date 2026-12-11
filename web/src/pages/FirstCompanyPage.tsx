@@ -1,6 +1,7 @@
 import { ArrowLeft, Building2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
+import { hasTemplates } from "../api/serverInfo";
 import { NewCompanyFlow } from "../components/NewCompanyFlow";
 import { Button, Card } from "../components/ui";
 import { listRouteForDetailPath } from "../lib/routes";
@@ -47,7 +48,9 @@ export function FirstCompanyPage() {
                 Create your first company
               </h2>
               <p className="text-xs text-[var(--text-muted)]">
-                Start blank, pick a starter template, or import a portable bundle.
+                {hasTemplates(connection.server)
+                  ? "Start blank, pick a starter template, or import a portable bundle."
+                  : "Create a company to organize your agents, tasks, and projects."}
               </p>
             </div>
           </div>

@@ -2143,11 +2143,9 @@ impl Settings {
                 if self.export_company.is_none() {
                     return Some(SettingsEffect::Notice("Pick a company first.".into()));
                 }
-                let default_path = self
-                    .export_company
-                    .as_ref()
-                    .map(|(_, name)| format!("./{}.zerohead.tar.gz", slug_hint(name)))
-                    .unwrap_or_else(|| "./company.zerohead.tar.gz".into());
+                let default_path = default_export_path(
+                    self.export_company.as_ref().map(|(_, name)| name.as_str()),
+                );
                 self.overlay = Some(Overlay::Form(Box::new(export_form(&default_path))));
                 Some(SettingsEffect::Handled)
             }
@@ -2488,13 +2486,14 @@ impl Settings {
                         }
                     }
                     AddKind::ExportPath => {
-                        let path = form.fields[0].text_value().trim().to_owned();
-                        if path.is_empty() {
+                        let raw = form.fields[0].text_value().trim();
+                        if raw.is_empty() {
                             form.reject("Type a path ending in .zerohead.tar.gz or a directory.");
                             SettingsEffect::Handled
                         } else if self.export_busy {
                             SettingsEffect::Handled
                         } else if let Some((company_id, _)) = &self.export_company {
+                            let path = resolve_export_path(raw);
                             self.export_busy = true;
                             SettingsEffect::Calls(vec![SettingsCall::ExportCompany(
                                 CompaniesExportParams {
@@ -2578,6 +2577,28 @@ fn slug_hint(name: &str) -> String {
         "company".to_owned()
     } else {
         trimmed
+    }
+}
+
+fn default_export_path(company_name: Option<&str>) -> String {
+    let filename = company_name
+        .map(|name| format!("{}.zerohead.tar.gz", slug_hint(name)))
+        .unwrap_or_else(|| "company.zerohead.tar.gz".into());
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(&filename).display().to_string(),
+        Err(_) => filename,
+    }
+}
+
+fn resolve_export_path(input: &str) -> String {
+    let trimmed = input.trim();
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute() {
+        trimmed.to_owned()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p).display().to_string()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -4127,5 +4148,25 @@ mod tests {
             calls_of(s.on_key(press(KeyCode::Char('r')), &v32)),
             vec![SettingsCall::LoadTools]
         );
+    }
+
+    #[test]
+    fn export_path_prefills_and_resolves_relative_paths_to_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let prefill = default_export_path(Some("Acme SaaS"));
+        let prefill_path = std::path::Path::new(&prefill);
+        assert!(prefill_path.is_absolute());
+        assert_eq!(prefill_path, cwd.join("acme-saas.zerohead.tar.gz"));
+
+        let resolved_rel = resolve_export_path("out/bundle.zerohead.tar.gz");
+        assert!(std::path::Path::new(&resolved_rel).is_absolute());
+        assert_eq!(
+            std::path::Path::new(&resolved_rel),
+            cwd.join("out/bundle.zerohead.tar.gz")
+        );
+
+        let abs_input = cwd.join("already-abs.zerohead.tar.gz");
+        let abs_str = abs_input.display().to_string();
+        assert_eq!(resolve_export_path(&abs_str), abs_str);
     }
 }

@@ -33,6 +33,14 @@ const EMPTY_MAPPING: ImportMapping = {
   agent_overrides: [],
 };
 
+const HARNESS_ADAPTERS: ReadonlySet<AdapterKind> = new Set([
+  "claude_code",
+  "codex",
+  "cursor",
+  "opencode",
+  "pi",
+]);
+
 export interface NewCompanyFlowProps {
   onCreated: (companyId: CompanyId) => void;
   onCancel?: () => void;
@@ -64,8 +72,14 @@ export function NewCompanyFlow({
   const [dragOver, setDragOver] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewSeqRef = useRef(0);
 
-  async function requestPreview(nextSource: BundleSource, nextMapping: ImportMapping) {
+  async function requestPreview(
+    nextSource: BundleSource,
+    nextMapping: ImportMapping,
+    options?: { preserveOnError?: boolean },
+  ) {
+    const seq = ++previewSeqRef.current;
     setError(null);
     setSource(nextSource);
     setMapping(nextMapping);
@@ -74,10 +88,14 @@ export function NewCompanyFlow({
         source: nextSource,
         mapping: nextMapping,
       });
+      if (seq !== previewSeqRef.current) return;
       setPreviewResult(res);
       setName((prev) => (prev.trim() ? prev : res.preview.company_name));
     } catch (err) {
-      setPreviewResult(null);
+      if (seq !== previewSeqRef.current) return;
+      if (!options?.preserveOnError) {
+        setPreviewResult(null);
+      }
       setError(formatErrorMessage(err, "Could not read that company bundle."));
     }
   }
@@ -124,7 +142,7 @@ export function NewCompanyFlow({
       { agent_slug: agentSlug, adapter },
     ];
     const nextMapping: ImportMapping = { ...mapping, agent_overrides: overrides };
-    void requestPreview(source, nextMapping);
+    void requestPreview(source, nextMapping, { preserveOnError: true });
   }
 
   function applyAdapterForAll(adapter: AdapterKind) {
@@ -134,7 +152,7 @@ export function NewCompanyFlow({
       adapter_map: [],
       agent_overrides: [],
     };
-    void requestPreview(source, nextMapping);
+    void requestPreview(source, nextMapping, { preserveOnError: true });
   }
 
   async function handleSubmitBlank(e: FormEvent) {
@@ -365,6 +383,7 @@ export function NewCompanyFlow({
                 aria-label="Choose bundle archive"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = "";
                   if (file) void handleArchiveFile(file);
                 }}
               />
@@ -463,7 +482,7 @@ export function NewCompanyFlow({
                           agent.recommended_adapter,
                           agent.target_adapter,
                         ]),
-                      );
+                      ).filter((opt) => HARNESS_ADAPTERS.has(opt));
                       return (
                         <li
                           key={agent.agent_slug}

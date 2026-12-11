@@ -23,6 +23,7 @@ export function ExportCompanyCard() {
   const [downloadedName, setDownloadedName] = useState<string | null>(null);
 
   const enabled = Boolean(activeCompanyId) && hasTemplates(connection.server);
+  const strictBlocked = Boolean(strict && preview && preview.warnings.length > 0);
   const activeCompany =
     (companiesQuery.data ?? []).find((c) => c.id === activeCompanyId) ?? null;
 
@@ -169,7 +170,7 @@ export function ExportCompanyCard() {
             </div>
           ) : null}
 
-          <div className="space-y-2">
+          <div className="flex flex-col gap-2">
             <label className="line-switch" htmlFor="export-task-templates-switch">
               <input
                 id="export-task-templates-switch"
@@ -206,13 +207,20 @@ export function ExportCompanyCard() {
             </label>
           </div>
 
+          {strictBlocked ? (
+            <p className="text-xs text-[var(--danger)]" data-testid="export-strict-blocked-note">
+              Strict mode blocks download until the secret warnings above are resolved or strict
+              mode is turned off.
+            </p>
+          ) : null}
+
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => setOpen(false)}>
               Cancel
             </Button>
             <Button
               variant="primary"
-              disabled={exportCompany.isPending}
+              disabled={exportCompany.isPending || strictBlocked}
               onClick={() => void handleDownload()}
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />

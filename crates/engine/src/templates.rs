@@ -1,4 +1,4 @@
-//! Company templates and portable bundle export/import (`plan/36`, API level 36).
+//! Company templates and portable bundle export/import (`plan/36`, API level 37).
 //!
 //! One Company Bundle format serves three jobs:
 //! 1. Exporting any existing company into a secret-free, deterministic directory or `.zerohead.tar.gz`.
@@ -466,7 +466,7 @@ pub fn export_company(
     let (files, preview, stripped_counts, warnings) =
         build_export_bundle(&company, &db, &company_dir, options)?;
 
-    if options.strict && !warnings.is_empty() {
+    if !options.dry_run && options.strict && !warnings.is_empty() {
         let places: Vec<String> = warnings
             .iter()
             .map(|w| format!("{}:{} ({})", w.path, w.line, w.kind))
@@ -497,11 +497,12 @@ pub fn export_company(
     }
 
     if let Some(out_path) = options.out_path.as_deref() {
-        let dest = Path::new(out_path.trim());
-        if out_path.trim().is_empty() {
+        let trimmed = out_path.trim();
+        let dest = Path::new(trimmed);
+        if trimmed.is_empty() {
             return Err(EngineError::Invalid("out_path must not be empty".into()));
         }
-        let is_archive = out_path.ends_with(".tar.gz") || out_path.ends_with(".tgz");
+        let is_archive = trimmed.ends_with(".tar.gz") || trimmed.ends_with(".tgz");
         if is_archive {
             if let Some(parent) = dest.parent()
                 && !parent.as_os_str().is_empty()
@@ -1005,6 +1006,7 @@ fn build_export_bundle(
     manifest_teams.sort_by(|a, b| a.slug.cmp(&b.slug));
 
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut memory_page_count: u32 = 0;
     let mut manifest_agents = Vec::new();
     for a in &sorted_agents {
         let slug = agent_id_to_slug[&a.id].clone();
@@ -1062,6 +1064,7 @@ fn build_export_bundle(
                     format!("agents/{slug}/memory/{rel_path}"),
                     normalize_lf(&content).into_bytes(),
                 );
+                memory_page_count += 1;
             }
         }
     }
@@ -1132,7 +1135,6 @@ fn build_export_bundle(
     });
 
     // Company & team memory
-    let mut memory_page_count: u32 = 0;
     let company_mem =
         read_memory_folder_for_export(company_dir, options.include_handoffs, &mut stripped)?;
     for (rel_path, content) in company_mem {
@@ -1322,14 +1324,20 @@ fn read_memory_folder_for_export(
     }
 
     let mem_root = base_dir.join("memory");
-    if !mem_root.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(&mem_root) else {
+        return Ok(Vec::new());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Ok(Vec::new());
     }
 
     let mut out = Vec::new();
     for folder in TOP_FOLDERS {
         let dir = mem_root.join(folder);
-        if !dir.is_dir() {
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             continue;
         }
         let mut stack = vec![dir];
@@ -1354,6 +1362,9 @@ fn read_memory_folder_for_export(
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
+                    if validate_memory_path(&rel_str).is_err() {
+                        continue;
+                    }
                     if folder == "handoffs" && !include_handoffs {
                         stripped.handoffs_stripped += 1;
                         continue;
@@ -1580,6 +1591,10 @@ fn load_bundle_source(source: &BundleSource) -> Result<ParsedBundle> {
     }
 }
 
+const MAX_TAR_ENTRIES: usize = 2_000;
+const MAX_TAR_STREAM_BYTES: usize =
+    MAX_BUNDLE_UNCOMPRESSED_BYTES + (MAX_TAR_ENTRIES * 1024) + 65_536;
+
 /// Hardened `.zerohead.tar.gz` reader enforcing type, path traversal, file count, and size caps.
 fn read_tar_gz_bytes(compressed: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     if compressed.len() > MAX_ARCHIVE_COMPRESSED_BYTES {
@@ -1587,16 +1602,24 @@ fn read_tar_gz_bytes(compressed: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             "compressed archive exceeds 16 MiB limit".into(),
         ));
     }
-    let decoder = GzDecoder::new(compressed).take((MAX_BUNDLE_UNCOMPRESSED_BYTES + 1) as u64);
+    let decoder = GzDecoder::new(compressed).take((MAX_TAR_STREAM_BYTES + 1) as u64);
     let mut archive = Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|e| EngineError::Invalid(format!("invalid tar.gz archive: {e}")))?;
 
     let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut total_entries: usize = 0;
     let mut total_bytes: usize = 0;
 
     for entry in entries {
+        total_entries += 1;
+        if total_entries > MAX_TAR_ENTRIES {
+            return Err(EngineError::Invalid(format!(
+                "archive exceeds the {MAX_TAR_ENTRIES} entry limit"
+            )));
+        }
         let mut entry =
             entry.map_err(|e| EngineError::Invalid(format!("corrupt tar entry: {e}")))?;
         let entry_type = entry.header().entry_type();
@@ -1618,6 +1641,16 @@ fn read_tar_gz_bytes(compressed: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             .path()
             .map_err(|e| EngineError::Invalid(format!("invalid tar path: {e}")))?;
         let clean = sanitize_archive_rel_path(&rel)?;
+        if clean.is_empty() {
+            return Err(EngineError::Invalid(
+                "archive file entry must have a non-empty path".into(),
+            ));
+        }
+        if !seen_paths.insert(clean.clone()) {
+            return Err(EngineError::Invalid(format!(
+                "archive contains duplicate entry `{clean}`"
+            )));
+        }
 
         if raw_files.len() >= MAX_BUNDLE_FILES {
             return Err(EngineError::Invalid(format!(
@@ -1710,7 +1743,7 @@ fn read_bundle_dir(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
 
 fn sanitize_archive_rel_path(path: &Path) -> Result<String> {
     let raw = path.to_string_lossy();
-    if raw.contains('\\') || raw.contains('\0') {
+    if raw.contains('\\') || raw.contains('\0') || raw.contains(':') {
         return Err(EngineError::Invalid(format!("invalid bundle path `{raw}`")));
     }
     let mut parts = Vec::new();
@@ -1721,7 +1754,7 @@ fn sanitize_archive_rel_path(path: &Path) -> Result<String> {
                 let s = seg
                     .to_str()
                     .ok_or_else(|| EngineError::Invalid("non-UTF-8 path in bundle".into()))?;
-                if s.is_empty() || s.contains('\0') || s == ".." {
+                if s.is_empty() || s.contains('\0') || s.contains(':') || s == ".." {
                     return Err(EngineError::Invalid(format!("invalid bundle path `{raw}`")));
                 }
                 parts.push(s.to_owned());
@@ -2438,6 +2471,13 @@ fn resolve_agent_mappings(
             target_model.as_deref(),
             target_adapter == recommended_adapter,
         );
+        agent_config::check_strings(&raw_config).map_err(|err| {
+            EngineError::Invalid(format!(
+                "agent `{}` adapter config invalid for {}: {err}",
+                agent.slug,
+                enum_str(&target_adapter)
+            ))
+        })?;
         let prepared_config =
             agent_config::prepare(target_adapter, None, &raw_config).map_err(|err| {
                 EngineError::Invalid(format!(
@@ -3036,6 +3076,7 @@ mod tests {
             &company.id,
             &ExportOptions {
                 dry_run: true,
+                strict: true,
                 ..ExportOptions::default()
             },
         )
@@ -3058,42 +3099,233 @@ mod tests {
         assert!(!err.contains(secret));
     }
 
+    fn craft_raw_tar_gz(entries: &[(&str, EntryType, Option<&str>, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = GzBuilder::new().write(Vec::new(), Compression::fast());
+        for (name, entry_type, link_name, payload) in entries {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(*entry_type);
+            header.set_mode(0o644);
+            header.set_size(payload.len() as u64);
+            if let Some(target) = link_name {
+                header.set_link_name(target).unwrap();
+            }
+            let raw = header.as_mut_bytes();
+            let name_bytes = name.as_bytes();
+            assert!(name_bytes.len() <= 100);
+            raw[..100].fill(0);
+            raw[..name_bytes.len()].copy_from_slice(name_bytes);
+            header.set_cksum();
+            gz.write_all(header.as_bytes()).unwrap();
+            gz.write_all(payload).unwrap();
+            let rem = payload.len() % 512;
+            if rem != 0 {
+                gz.write_all(&vec![0u8; 512 - rem]).unwrap();
+            }
+        }
+        gz.write_all(&[0u8; 1024]).unwrap();
+        gz.finish().unwrap()
+    }
+
     #[test]
     fn importer_rejects_traversal_and_symlinks_and_oversized_archives() {
-        // Path traversal tar
-        let mut buf = Vec::new();
-        {
-            let gz = GzBuilder::new().write(&mut buf, Compression::default());
-            let mut builder = Builder::new(gz);
-            let mut header = Header::new_gnu();
-            let payload = b"schema_version = 1\n[company]\nname = \"Evil\"\n";
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            // Write raw header with `../` manually via path bytes
-            builder
-                .append_data(&mut header, "../evil.toml", &payload[..])
-                .unwrap_err();
-        }
+        let payload = b"schema_version = 1\n[company]\nname = \"Evil\"\n";
 
-        // Symlink tar
-        let mut sym_buf = Vec::new();
-        {
-            let gz = GzBuilder::new().write(&mut sym_buf, Compression::default());
-            let mut builder = Builder::new(gz);
-            let mut header = Header::new_gnu();
-            header.set_entry_type(EntryType::Symlink);
-            header.set_size(0);
-            header.set_mode(0o777);
-            header.set_link_name("/etc/passwd").unwrap();
-            header.set_cksum();
-            builder
-                .append_data(&mut header, "company.toml", &[][..])
-                .unwrap();
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        let err = read_tar_gz_bytes(&sym_buf).unwrap_err().to_string();
-        assert!(err.contains("unsupported entry type") || err.contains("symlink"));
+        // ../ traversal
+        let traversal = craft_raw_tar_gz(&[("../evil.toml", EntryType::Regular, None, payload)]);
+        let err = read_tar_gz_bytes(&traversal).unwrap_err().to_string();
+        assert!(err.contains("forbidden") || err.contains("invalid"));
+
+        // /abs path
+        let abs = craft_raw_tar_gz(&[("/abs/evil.toml", EntryType::Regular, None, payload)]);
+        let err = read_tar_gz_bytes(&abs).unwrap_err().to_string();
+        assert!(err.contains("forbidden") || err.contains("invalid"));
+
+        // C:/ drive prefix
+        let drive = craft_raw_tar_gz(&[("C:/evil.toml", EntryType::Regular, None, payload)]);
+        let err = read_tar_gz_bytes(&drive).unwrap_err().to_string();
+        assert!(err.contains("invalid"));
+
+        // Empty normalized path (.)
+        let dot = craft_raw_tar_gz(&[("./", EntryType::Regular, None, payload)]);
+        let err = read_tar_gz_bytes(&dot).unwrap_err().to_string();
+        assert!(err.contains("non-empty path"));
+
+        // Duplicate normalized paths
+        let dup = craft_raw_tar_gz(&[
+            ("company.toml", EntryType::Regular, None, payload),
+            ("./company.toml", EntryType::Regular, None, payload),
+        ]);
+        let err = read_tar_gz_bytes(&dup).unwrap_err().to_string();
+        assert!(err.contains("duplicate entry"));
+
+        // Symlink
+        let sym =
+            craft_raw_tar_gz(&[("company.toml", EntryType::Symlink, Some("/etc/passwd"), &[])]);
+        let err = read_tar_gz_bytes(&sym).unwrap_err().to_string();
+        assert!(err.contains("unsupported entry type"));
+
+        // Hardlink
+        let hard = craft_raw_tar_gz(&[("company.toml", EntryType::Link, Some("/etc/passwd"), &[])]);
+        let err = read_tar_gz_bytes(&hard).unwrap_err().to_string();
+        assert!(err.contains("unsupported entry type"));
+
+        // > 500 files
+        let many_names: Vec<String> = (0..=MAX_BUNDLE_FILES)
+            .map(|i| format!("memory/knowledge/f{i:04}.md"))
+            .collect();
+        let many_entries: Vec<(&str, EntryType, Option<&str>, &[u8])> = many_names
+            .iter()
+            .map(|n| (n.as_str(), EntryType::Regular, None, &b"hi"[..]))
+            .collect();
+        let too_many = craft_raw_tar_gz(&many_entries);
+        let err = read_tar_gz_bytes(&too_many).unwrap_err().to_string();
+        assert!(err.contains("file limit"));
+
+        // > 256 KiB single file
+        let big_file = vec![b'a'; MAX_BUNDLE_PAGE_BYTES + 1];
+        let oversized_file = craft_raw_tar_gz(&[(
+            "memory/knowledge/big.md",
+            EntryType::Regular,
+            None,
+            &big_file,
+        )]);
+        let err = read_tar_gz_bytes(&oversized_file).unwrap_err().to_string();
+        assert!(err.contains("256 KiB"));
+
+        // > 16 MiB total uncompressed payload (gzip bomb: 65 * 256 KiB = 16.25 MiB)
+        let chunk = vec![b'z'; MAX_BUNDLE_PAGE_BYTES];
+        let bomb_names: Vec<String> = (0..65)
+            .map(|i| format!("memory/knowledge/chunk{i:02}.md"))
+            .collect();
+        let bomb_entries: Vec<(&str, EntryType, Option<&str>, &[u8])> = bomb_names
+            .iter()
+            .map(|n| (n.as_str(), EntryType::Regular, None, chunk.as_slice()))
+            .collect();
+        let bomb = craft_raw_tar_gz(&bomb_entries);
+        let err = read_tar_gz_bytes(&bomb).unwrap_err().to_string();
+        assert!(err.contains("16 MiB"));
+    }
+
+    #[test]
+    fn team_assigned_task_templates_preserve_team_id_with_zero_wakeups() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let src = engine.store().create_company("SrcCo").unwrap();
+        let src_db = engine.store().company(&src.id).unwrap();
+        let lead = src_db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Lead".into(),
+                reports_to: None,
+                independent: false,
+                adapter: AdapterKind::ClaudeCode,
+                adapter_config: serde_json::json!({}),
+                instructions: "Lead".into(),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                paused: true,
+            })
+            .unwrap();
+        let team = src_db
+            .create_team(
+                "Engineering",
+                &TeamPlace {
+                    agent_id: Some(lead.id.clone()),
+                    team_id: None,
+                },
+            )
+            .unwrap();
+        src_db
+            .create_task(NewTask {
+                title: "Team task".into(),
+                description: "Assigned to Engineering".into(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: None,
+                assignee_team_id: Some(team.id.clone()),
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+            })
+            .unwrap();
+
+        let exported = export_company(
+            engine.store(),
+            &src.id,
+            &ExportOptions {
+                include_task_templates: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        let archive_b64 = exported.archive_base64.unwrap();
+
+        let imported = import_company(
+            &engine,
+            &CompaniesImportParams {
+                source: BundleSource::ArchiveBase64 { data: archive_b64 },
+                name: Some("DstCo".into()),
+                mapping: None,
+                introduce_on_resume: false,
+            },
+        )
+        .unwrap();
+        let dst_db = engine.store().company(&imported.company.id).unwrap();
+        let dst_teams = dst_db.list_teams().unwrap();
+        assert_eq!(dst_teams.len(), 1);
+        let dst_tasks = dst_db
+            .list_tasks(&zerohead_store::TaskFilter::default())
+            .unwrap();
+        assert_eq!(dst_tasks.len(), 1);
+        assert_eq!(
+            dst_tasks[0].assignee_team_id.as_ref(),
+            Some(&dst_teams[0].id)
+        );
+        assert_eq!(dst_tasks[0].assignee_agent_id, None);
+        assert_eq!(dst_db.pending_wakeups().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn importer_rejects_control_chars_in_agent_config_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .set_harness_connection(&HarnessConnection {
+                harness: AdapterKind::ClaudeCode,
+                path: "/usr/bin/claude".into(),
+                version: "1.0".into(),
+                connected_at: 1,
+                settings_file: None,
+            })
+            .unwrap();
+
+        let bad_toml = r#"
+schema_version = 1
+[company]
+name = "BadCfg"
+
+[[agents]]
+slug = "ada"
+name = "Ada"
+title = "Lead"
+instructions = "Hi"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet\nevil"
+"#;
+        let mut files = BTreeMap::new();
+        files.insert("company.toml".to_owned(), bad_toml.as_bytes().to_vec());
+        let gz = write_tar_gz_bytes(&files).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&gz);
+
+        let err = preview_import(&store, &BundleSource::ArchiveBase64 { data: b64 }, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("adapter config invalid"));
     }
 
     #[test]
