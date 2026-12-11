@@ -394,19 +394,25 @@ function AddTrigger({
     [fields, customValues],
   );
 
-  const filteredTypes = useMemo(() => {
+  const matchingTypes = useMemo(() => {
     const q = typeFilter.trim().toLowerCase();
     if (!q) return types;
     return types.filter(
       (t) =>
-        t.slug === slug ||
         t.name.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q),
     );
-  }, [types, typeFilter, slug]);
+  }, [types, typeFilter]);
+  const filteredTypes = useMemo(() => {
+    if (!typeFilter.trim() || !type || matchingTypes.some((t) => t.slug === type.slug)) {
+      return matchingTypes;
+    }
+    return [type, ...matchingTypes];
+  }, [matchingTypes, typeFilter, type]);
 
-  // Default to starting an agent task when at least one active agent exists; otherwise record.
-  const rule: TriggerRule = ruleChoice ?? (agents.length > 0 ? "create_task" : "record");
+  // Default to starting an agent task when at least one active agent exists; clamp to record if none.
+  const rule: TriggerRule =
+    agents.length === 0 ? "record" : (ruleChoice ?? "create_task");
   const effectiveAgentId = (() => {
     if (agentChoice !== null) {
       return agents.some((a) => a.id === agentChoice) ? agentChoice : "";
@@ -419,13 +425,14 @@ function AddTrigger({
     () =>
       describeTriggerDefaults({
         rule,
+        template,
         perHour,
         perDay,
         resume,
         optionalFields: optional,
         values,
       }),
-    [rule, perHour, perDay, resume, optional, values],
+    [rule, template, perHour, perDay, resume, optional, values],
   );
 
   function pick(next: string) {
@@ -448,6 +455,15 @@ function AddTrigger({
       setError(`Fill in: ${missing.join(", ")}.`);
       return;
     }
+
+    let extra: {
+      agent_id?: string;
+      template?: string;
+      per_hour?: number;
+      per_day?: number;
+      resume?: TriggerResume;
+    } = {};
+
     if (rule === "create_task") {
       if (!effectiveAgentId) {
         setError("Choose the agent its tasks go to.");
@@ -460,28 +476,13 @@ function AddTrigger({
         setError(`Enter whole numbers from 0 to ${TRIGGER_MAX_PER_DAY} for the task caps.`);
         return;
       }
-      lock.current = true;
-      setError(null);
-      try {
-        await create.mutateAsync({
-          company_id: companyId,
-          connector_id: connector.id,
-          slug: type.slug,
-          config,
-          rule,
-          agent_id: effectiveAgentId,
-          ...(template.trim() ? { template: template.trim() } : {}),
-          per_hour: hour,
-          per_day: day,
-          resume,
-        });
-        onDone();
-      } catch (err) {
-        setError(formatErrorMessage(err, "Could not add the trigger."));
-      } finally {
-        lock.current = false;
-      }
-      return;
+      extra = {
+        agent_id: effectiveAgentId,
+        ...(template.trim() ? { template: template.trim() } : {}),
+        per_hour: hour,
+        per_day: day,
+        resume,
+      };
     }
 
     lock.current = true;
@@ -493,6 +494,7 @@ function AddTrigger({
         slug: type.slug,
         config,
         rule,
+        ...extra,
       });
       onDone();
     } catch (err) {
@@ -513,16 +515,24 @@ function AddTrigger({
         <InlineAlert>{formatErrorMessage(typesQuery.error, "Could not load the trigger types.")}</InlineAlert>
       ) : null}
       {types.length > 8 ? (
-        <Input
-          aria-label="Filter triggers"
-          placeholder="Filter triggers…"
-          value={typeFilter}
-          onChange={(e) => setTypeFilter(e.target.value)}
-        />
+        <div className="space-y-1">
+          <Input
+            aria-label="Filter triggers"
+            placeholder="Filter triggers…"
+            value={typeFilter}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.preventDefault();
+            }}
+            onChange={(e) => setTypeFilter(e.target.value)}
+          />
+          {typeFilter.trim() && matchingTypes.length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">No matching triggers.</p>
+          ) : null}
+        </div>
       ) : null}
       <Field label="Trigger" htmlFor="trigger-type">
         <Select id="trigger-type" value={slug} onChange={(e) => pick(e.target.value)}>
-          <option value="">Choose…</option>
+          {types.length !== 1 ? <option value="">Choose…</option> : null}
           {filteredTypes.map((t) => (
             <option key={t.slug} value={t.slug}>
               {t.name}
@@ -577,7 +587,7 @@ function AddTrigger({
       {hasMoreOptions ? (
         <div className="space-y-3 border-t border-[var(--border)] pt-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {defaultsSummary ? (
+            {!showMore && defaultsSummary ? (
               <p className="text-xs text-[var(--text-muted)]" data-testid="trigger-defaults-summary">
                 {defaultsSummary}
               </p>
@@ -587,7 +597,7 @@ function AddTrigger({
             <button
               type="button"
               aria-expanded={showMore}
-              className="inline-flex min-h-9 items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:underline sm:min-h-0"
+              className="inline-flex min-h-11 items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:underline sm:min-h-0"
               onClick={() => setShowMore((v) => !v)}
             >
               {showMore ? (

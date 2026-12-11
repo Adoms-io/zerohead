@@ -157,9 +157,10 @@ test("Composio triggers: turn on, add, events become one task, the cap holds, Ho
     const triggers = page.getByTestId("triggers-card");
     await triggers.getByRole("button", { name: "Add trigger" }).click();
     await triggers.getByLabel("Trigger", { exact: true }).selectOption({ label: "New Gmail message" });
-    await expect(triggers.getByLabel("Label", { exact: true })).toHaveValue("INBOX");
     await triggers.getByLabel("When an event comes", { exact: true }).selectOption("create_task");
     await triggers.getByLabel("Agent", { exact: true }).selectOption({ label: "Ada" });
+    await triggers.getByRole("button", { name: "More options" }).click();
+    await expect(triggers.getByLabel("Label", { exact: true })).toHaveValue("INBOX");
     await triggers.getByLabel("Task title (optional)", { exact: true }).fill("New email from {from}: {subject}");
     await triggers.getByLabel("Tasks a day, at most", { exact: true }).fill("1");
     await triggers.getByRole("button", { name: "Add trigger" }).click();

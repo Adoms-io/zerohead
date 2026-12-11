@@ -607,7 +607,12 @@ function ComposioToolsCard({
             <p className="text-xs text-[var(--text-muted)]">No matching tools.</p>
           )}
           {!filter.trim() && filtered.length > TOOLS_PREVIEW_LIMIT ? (
-            <Button size="sm" variant="ghost" onClick={() => setShowAll((v) => !v)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-expanded={showAll}
+              onClick={() => setShowAll((v) => !v)}
+            >
               {showAll ? "Show fewer tools" : `Show all ${filtered.length} tools`}
             </Button>
           ) : null}
@@ -1007,8 +1012,10 @@ function AccessCard({
 
   const grants = grantsQuery.data ?? [];
   const supportsAllConnectors = hasAllConnectors(connection.server);
+  const settingsPending = supportsAllConnectors && settingsQuery.isLoading;
   const allConnectorsOn =
     supportsAllConnectors && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const collapseGrantByDefault = allConnectorsOn || settingsPending;
   const explicitIds = new Set(grants.map((g) => g.agent_id));
   const excluded = allConnectorsOn
     ? agents.filter((a) => a.use_all_connectors === false && !explicitIds.has(a.id))
@@ -1074,35 +1081,33 @@ function AccessCard({
           ))}
         </ul>
       )}
-      {allConnectorsOn && !showGrantForm ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-expanded={false}
-          onClick={() => setShowGrantForm(true)}
-        >
-          Customize per agent
-        </Button>
-      ) : (
+      {collapseGrantByDefault ? (
+        <div className="border-t border-[var(--border)] pt-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={showGrantForm}
+            onClick={() => {
+              setShowGrantForm((v) => {
+                if (v) setError(null);
+                return !v;
+              });
+            }}
+          >
+            {showGrantForm ? "Hide" : "Customize per agent"}
+          </Button>
+        </div>
+      ) : null}
+      {!collapseGrantByDefault || showGrantForm ? (
         <form
           onSubmit={(event) => void submit(event)}
-          className="space-y-3 border-t border-[var(--border)] pt-3"
+          className={
+            collapseGrantByDefault ? "space-y-3" : "space-y-3 border-t border-[var(--border)] pt-3"
+          }
         >
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
-              Give an agent access
-            </h3>
-            {allConnectorsOn ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-expanded={true}
-                onClick={() => setShowGrantForm(false)}
-              >
-                Hide
-              </Button>
-            ) : null}
-          </div>
+          <h3 className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+            Give an agent access
+          </h3>
           <Field label="Agent" htmlFor="grant-agent">
             <Select
               id="grant-agent"
@@ -1208,7 +1213,7 @@ function AccessCard({
             {grant.isPending ? "Saving…" : "Grant access"}
           </Button>
         </form>
-      )}
+      ) : null}
     </Card>
   );
 }

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Inbox: strip redundant internal UUIDs and resolve known agent, team, task, connector, and routine UUIDs to human names; collapse verbose multi-section updates and code/diff blocks to a concise lead preview with **Show more** / **Show less** (`e` in TUI); and instruct agents to keep owner-facing summaries short and UUID-free.
-- Connectors & triggers: simplify the Composio connector page (placing Triggers first, collapsing large tool lists behind **Show all** with instant search, and tucking per-agent overrides behind **Customize per agent** when company-wide access is on) and streamline **Add trigger** with smart defaults (**Create a task**, auto-selected single trigger/agent, and optional/prefilled settings plus task caps tucked under **More options**).
+- Connectors & triggers: simplify the connector detail page (placing Triggers first on Composio apps, moving **Who may use it** above **Tools**, collapsing large Composio tool lists behind **Show all** with instant search, and tucking per-agent overrides behind **Customize per agent** when company-wide access is on) and streamline **Add trigger** with smart defaults (**Create a task**, auto-selected single trigger/agent, and optional/prefilled settings plus task caps tucked under **More options**).
 
 ## [0.15.1] - 2026-12-11
 

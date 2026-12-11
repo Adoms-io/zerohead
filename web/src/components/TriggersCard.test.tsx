@@ -282,4 +282,99 @@ describe("a Composio app's Triggers", () => {
       resume: "auto",
     });
   });
+
+  it("defaults to record when there are zero agents, guards Enter in trigger filter, and auto-expands More options on hidden validation errors", async () => {
+    const user = userEvent.setup();
+    const manyTypes = Array.from({ length: 9 }, (_, i) => ({
+      slug: `TRIG_${i + 1}`,
+      name: `Trigger ${i + 1}`,
+      description: `Description ${i + 1}`,
+      config:
+        i === 0
+          ? {
+              type: "object",
+              required: ["labelIds"],
+              properties: {
+                labelIds: { type: "string", title: "Label", default: "INBOX" },
+              },
+            }
+          : {},
+    }));
+
+    // 1. Zero active agents -> rule clamps to record and create_task option is disabled.
+    const { calls: zeroCalls } = await render({
+      "agents.list": () => ({ agents: [] }),
+      "triggers.list": () => ({ triggers: [] }),
+      "triggers.types": () => ({ types: manyTypes }),
+      "triggers.create": () => ({ trigger: { ...trigger, rule: "record", held: undefined } }),
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Add trigger" }));
+    const form = await screen.findByRole("form", { name: "Add a trigger" });
+    expect(within(form).getByLabelText("When an event comes")).toHaveValue("record");
+    expect(within(form).getByRole("option", { name: "Create a task" })).toBeDisabled();
+
+    // Filter input appears for >8 trigger types; Enter does not submit; zero matches show notice.
+    await user.selectOptions(within(form).getByLabelText("Trigger"), "TRIG_1");
+    const filter = within(form).getByLabelText("Filter triggers");
+    await user.type(filter, "does-not-exist{Enter}");
+    expect(zeroCalls.filter((c) => c.method === "triggers.create")).toHaveLength(0);
+    expect(within(form).getByText("No matching triggers.")).toBeInTheDocument();
+
+    // Clearing a required-with-default field under More options, collapsing, and submitting auto-expands More options.
+    await user.click(within(form).getByRole("button", { name: "More options" }));
+    const labelInput = within(form).getByLabelText("Label");
+    await user.clear(labelInput);
+    await user.click(within(form).getByRole("button", { name: "Hide options" }));
+    expect(within(form).queryByLabelText("Label")).toBeNull();
+
+    await user.click(within(form).getByRole("button", { name: "Add trigger" }));
+    expect(await within(form).findByRole("alert")).toHaveTextContent("Fill in: Label.");
+    expect(within(form).getByLabelText("Label")).toBeInTheDocument();
+  });
+
+  it("auto-expands More options for invalid caps while collapsed and prevents double-submit", async () => {
+    const user = userEvent.setup();
+    const pending: Array<() => void> = [];
+    const { calls } = await render({
+      "triggers.list": () => ({ triggers: [] }),
+      "triggers.types": () => ({
+        types: [
+          {
+            slug: "GMAIL_NEW",
+            name: "New email",
+            description: "Fires on new email.",
+            config: {},
+          },
+        ],
+      }),
+      "triggers.create": () =>
+        new Promise((resolve) => {
+          pending.push(() => resolve({ trigger: { ...trigger, held: undefined } }));
+        }),
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Add trigger" }));
+    const form = await screen.findByRole("form", { name: "Add a trigger" });
+    await waitFor(() => expect(within(form).getByLabelText("Trigger")).toHaveValue("GMAIL_NEW"));
+
+    // Clear per-hour cap, collapse More options -> summary warns "check task caps" and submit auto-expands.
+    await user.click(within(form).getByRole("button", { name: "More options" }));
+    const perHourInput = within(form).getByLabelText("Tasks an hour, at most");
+    await user.clear(perHourInput);
+    await user.click(within(form).getByRole("button", { name: "Hide options" }));
+    expect(within(form).getByTestId("trigger-defaults-summary")).toHaveTextContent(
+      /Options: check task caps/,
+    );
+    await user.click(within(form).getByRole("button", { name: "Add trigger" }));
+    expect(await within(form).findByRole("alert")).toHaveTextContent(/whole numbers from 0 to 60/i);
+    expect(within(form).getByLabelText("Tasks an hour, at most")).toBeInTheDocument();
+
+    // Fix cap and double-click submit -> only one triggers.create call fires.
+    await user.type(within(form).getByLabelText("Tasks an hour, at most"), "6");
+    await user.dblClick(within(form).getByRole("button", { name: "Add trigger" }));
+    expect(calls.filter((c) => c.method === "triggers.create")).toHaveLength(1);
+    pending.pop()?.();
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Add a trigger" })).toBeNull());
+  });
 });

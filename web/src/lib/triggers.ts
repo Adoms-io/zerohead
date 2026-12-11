@@ -237,9 +237,10 @@ export function parseTriggerCap(raw: string): number | null {
   return n;
 }
 
-/** One-line summary of active defaults shown while "More options" is collapsed. */
+/** One-line summary of active options shown while "More options" is collapsed. */
 export function describeTriggerDefaults(opts: {
   rule: TriggerRule;
+  template: string;
   perHour: string;
   perDay: string;
   resume: TriggerResume;
@@ -247,22 +248,59 @@ export function describeTriggerDefaults(opts: {
   values: Record<string, string>;
 }): string {
   const parts: string[] = [];
+  let customized = false;
+
   if (opts.rule === "create_task") {
-    const hour = parseTriggerCap(opts.perHour) ?? TRIGGER_DEFAULT_PER_HOUR;
-    const day = parseTriggerCap(opts.perDay) ?? TRIGGER_DEFAULT_PER_DAY;
-    parts.push(`up to ${hour}/hr, ${day}/day`);
-    parts.push(opts.resume === "auto" ? "auto-resumes at cap" : "pauses for you at cap");
+    const hour = parseTriggerCap(opts.perHour);
+    const day = parseTriggerCap(opts.perDay);
+    if (hour === null || day === null) {
+      parts.push("check task caps");
+      customized = true;
+    } else {
+      parts.push(`up to ${hour}/hr, ${day}/day`);
+      if (hour !== TRIGGER_DEFAULT_PER_HOUR || day !== TRIGGER_DEFAULT_PER_DAY) {
+        customized = true;
+      }
+    }
+    if (opts.resume === "auto") {
+      parts.push("auto-resumes at cap");
+      customized = true;
+    } else {
+      parts.push("pauses for you at cap");
+    }
+    if (opts.template.trim()) {
+      parts.push("custom title");
+      customized = true;
+    }
   }
+
   if (opts.optionalFields.length > 0) {
-    const presetCount = opts.optionalFields.filter((f) => Boolean((opts.values[f.name] ?? "").trim())).length;
-    if (presetCount === opts.optionalFields.length) {
+    let customizedFields = 0;
+    let prefilledDefaults = 0;
+    for (const f of opts.optionalFields) {
+      const initial = f.initial.trim();
+      const current = (opts.values[f.name] ?? "").trim();
+      if (initial) prefilledDefaults += 1;
+      if (current !== initial) customizedFields += 1;
+    }
+    if (customizedFields > 0) {
+      customized = true;
+      parts.push(
+        `${customizedFields} custom trigger ${customizedFields === 1 ? "setting" : "settings"}`,
+      );
+    } else if (prefilledDefaults > 0 && prefilledDefaults === opts.optionalFields.length) {
       parts.push("using default trigger settings");
+    } else if (prefilledDefaults > 0) {
+      parts.push(
+        `${opts.optionalFields.length} trigger ${opts.optionalFields.length === 1 ? "setting" : "settings"} (${prefilledDefaults} preset)`,
+      );
     } else {
       parts.push(
         `${opts.optionalFields.length} optional trigger ${opts.optionalFields.length === 1 ? "setting" : "settings"}`,
       );
     }
   }
+
   if (parts.length === 0) return "";
-  return `Defaults: ${parts.join(" · ")}.`;
+  return `${customized ? "Options" : "Defaults"}: ${parts.join(" · ")}.`;
 }

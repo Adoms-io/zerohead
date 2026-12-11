@@ -221,6 +221,7 @@ for (const vp of VIEWPORTS) {
       await noSecretInPage(page);
 
       // 5. Grant Ada one tool.
+      await page.getByRole("button", { name: "Customize per agent" }).click();
       await page.getByLabel("Agent", { exact: true }).selectOption({ label: "Ada" });
       await page.getByLabel("What it may use").selectOption("tools");
       await page.getByLabel("Tool names").fill("echo");

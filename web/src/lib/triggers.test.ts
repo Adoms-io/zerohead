@@ -188,6 +188,7 @@ describe("trigger config form", () => {
     expect(
       describeTriggerDefaults({
         rule: "create_task",
+        template: "",
         perHour: "6",
         perDay: "30",
         resume: "owner",
@@ -197,7 +198,19 @@ describe("trigger config form", () => {
     ).toBe("Defaults: up to 6/hr, 30/day · pauses for you at cap · using default trigger settings.");
     expect(
       describeTriggerDefaults({
+        rule: "create_task",
+        template: "Email: {subject}",
+        perHour: "",
+        perDay: "30",
+        resume: "auto",
+        optionalFields: optional,
+        values: { ...values, labelIds: "SENT" },
+      }),
+    ).toBe("Options: check task caps · auto-resumes at cap · custom title · 1 custom trigger setting.");
+    expect(
+      describeTriggerDefaults({
         rule: "record",
+        template: "",
         perHour: "6",
         perDay: "30",
         resume: "owner",
@@ -205,10 +218,39 @@ describe("trigger config form", () => {
         values: {},
       }),
     ).toBe("");
+    expect(parseTriggerCap("0")).toBe(0);
     expect(parseTriggerCap("6")).toBe(6);
     expect(parseTriggerCap("60")).toBe(60);
+    expect(parseTriggerCap("-1")).toBeNull();
     expect(parseTriggerCap("61")).toBeNull();
     expect(parseTriggerCap("1.5")).toBeNull();
     expect(parseTriggerCap("")).toBeNull();
+  });
+
+  it("handles falsy defaults (false, 0, empty/populated lists) cleanly through partition and build", () => {
+    const fields = configFields({
+      type: "object",
+      required: ["include_spam", "min_age", "empty_tags", "preset_tags"],
+      properties: {
+        include_spam: { type: "boolean", title: "Spam", default: false },
+        min_age: { type: "integer", title: "Min age", default: 0 },
+        empty_tags: { type: "array", title: "Empty tags", default: [] },
+        preset_tags: { type: "array", title: "Preset tags", default: ["a", "b"] },
+      },
+    });
+    const { essential, optional } = partitionConfigFields(fields);
+    expect(essential.map((f) => f.name)).toEqual(["empty_tags"]);
+    expect(optional.map((f) => f.name)).toEqual(["include_spam", "min_age", "preset_tags"]);
+
+    const values = { ...defaultConfigValues(fields), empty_tags: "urgent" };
+    expect(buildTriggerConfig(fields, values)).toEqual({
+      missing: [],
+      config: {
+        include_spam: false,
+        min_age: 0,
+        empty_tags: ["urgent"],
+        preset_tags: ["a", "b"],
+      },
+    });
   });
 });
