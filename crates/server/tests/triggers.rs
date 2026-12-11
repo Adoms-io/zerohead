@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Client, HoldingAdapter, PATIENCE, next_run};
-use composio_standin::ComposioStandin;
+use composio_standin::{ComposioStandin, FakeAccount};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zerohead_connectors::Limits;
@@ -453,6 +453,155 @@ async fn a_computer_not_linked_to_connect_says_it_cannot_use_triggers() {
         .unwrap_err()
         .message;
     assert!(refused.contains("Turn on triggers"), "{refused}");
+    tokio::time::timeout(PATIENCE, server.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn imported_account_events_and_expiry_route_without_zh_user_id() {
+    let api_key = made_up_key();
+    let standin = ComposioStandin::start(&api_key).await;
+    standin.add_account(FakeAccount {
+        id: "ca_imported_1".into(),
+        user_id: "pg-test-external-user".into(),
+        toolkit_slug: "gmail".into(),
+        auth_config_id: "ac_gmail_1".into(),
+        auth_scheme: "OAUTH2".into(),
+        status: "ACTIVE".into(),
+        api_key: None,
+        label: Some("imported@example.com".into()),
+    });
+
+    let service = FakeService::start().await;
+    let stored = link_at(&service).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    connect_link::save(&dir.path().join("data"), &stored).unwrap();
+
+    let (server, mut client, mut specs) = start(dir.path(), &standin).await;
+    until_online(&mut client).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("composio.set_key", json!({"api_key": api_key}))
+        .await;
+    client
+        .ok("composio.set_triggers", json!({"on": true}))
+        .await;
+
+    // Import the external account into two companies (external user_id is NOT `zh-<company_id>`).
+    let company_b = client.ok("companies.create", json!({"name": "Beta"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let imported = client
+        .ok("composio.import", json!({"company_id": company}))
+        .await;
+    assert_eq!(imported["imported"].as_array().unwrap().len(), 1);
+    let imported_b = client
+        .ok("composio.import", json!({"company_id": company_b}))
+        .await;
+    assert_eq!(imported_b["imported"].as_array().unwrap().len(), 1);
+    let connectors = client
+        .ok("connectors.list", json!({"company_id": company}))
+        .await["connectors"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let connector = connectors[0]["id"].as_str().unwrap().to_owned();
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({"company_id": company, "name": "Sol", "title": "Inbox",
+                   "adapter": "claude_code", "instructions": "Read mail."}),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Validation errors from Composio surface their redacted reason instead of "could not be reached".
+    standin.refuse_next_trigger_create("labelIds is invalid");
+    let refused = client
+        .call(
+            "triggers.create",
+            json!({"company_id": company, "connector_id": connector,
+                   "slug": "GMAIL_NEW_GMAIL_MESSAGE", "config": {},
+                   "rule": "create_task", "agent_id": agent}),
+        )
+        .await
+        .unwrap_err()
+        .message;
+    assert!(
+        refused.contains("labelIds is invalid"),
+        "expected Composio validation detail, got: {refused}"
+    );
+
+    // Creating the trigger passes the imported account's external user_id.
+    client
+        .ok(
+            "triggers.create",
+            json!({"company_id": company, "connector_id": connector,
+                   "slug": "GMAIL_NEW_GMAIL_MESSAGE", "config": {"labelIds": "INBOX"},
+                   "rule": "create_task", "agent_id": agent,
+                   "template": "Imported mail: {subject}"}),
+        )
+        .await;
+    let instance = standin.trigger_instances()[0].clone();
+    assert_eq!(
+        instance.user_id.as_deref(),
+        Some("pg-test-external-user"),
+        "upsert must send the imported connector's user_id"
+    );
+
+    // Event for the imported account (non-`zh-` user_id) routes by trigger_id and creates a task.
+    let (headers, body) = standin.signed_trigger_event(
+        &instance.id,
+        "msg_imported_1",
+        now_s(),
+        json!({"subject": "Works now"}),
+    );
+    assert_eq!(standin.deliver(&headers, &body).await, 200);
+    let list = until_events(&mut client, &company, 1).await;
+    assert_eq!(list[0]["outcome"], "created_task");
+    let tasks = client
+        .ok("tasks.list", json!({"company_id": company}))
+        .await["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["title"], "Imported mail: Works now");
+    let run = next_run(&mut specs).await;
+    assert_eq!(run.agent_id.as_str(), agent);
+    // Company B shares the imported account but does not own the trigger, so it receives no event.
+    assert!(events(&mut client, &company_b).await.is_empty());
+
+    // Expiry event for the imported account routes by connected_account_id to BOTH companies.
+    let (headers, body) = standin.signed_expired_event("ca_imported_1", "msg_imp_exp", now_s());
+    assert_eq!(standin.deliver(&headers, &body).await, 200);
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let list_a = client
+                .ok("composio.accounts", json!({"company_id": company}))
+                .await;
+            let list_b = client
+                .ok("composio.accounts", json!({"company_id": company_b}))
+                .await;
+            if list_a["accounts"][0]["status"] == "expired"
+                && list_b["accounts"][0]["status"] == "expired"
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("imported account was never marked expired in both companies");
+
     tokio::time::timeout(PATIENCE, server.shutdown())
         .await
         .unwrap();

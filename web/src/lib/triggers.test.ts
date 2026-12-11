@@ -126,6 +126,29 @@ describe("trigger config form", () => {
     expect(fields[1]?.initial).toBe("1");
   });
 
+  it("reads flat Composio config maps when properties is omitted", () => {
+    const flat = {
+      channel_id: { type: "string", title: "Channel ID", required: true },
+      interval: { type: "integer", default: 5 },
+    };
+    const fields = configFields(flat);
+    expect(fields.map((f) => [f.name, f.kind, f.required, f.initial])).toEqual([
+      ["channel_id", "text", true, ""],
+      ["interval", "number", false, "5"],
+    ]);
+
+    const namedProps = {
+      properties: { type: "array", title: "Properties" },
+      database_id: { type: "string", required: true },
+    };
+    expect(configFields(namedProps).map((f) => [f.name, f.kind, f.required])).toEqual([
+      ["database_id", "text", true],
+      ["properties", "list", false],
+    ]);
+
+    expect(configFields({ additionalProperties: { type: "string" } })).toEqual([]);
+  });
+
   it("reads nothing from a schema that is not an object", () => {
     expect(configFields({})).toEqual([]);
     expect(configFields({ properties: "no" })).toEqual([]);

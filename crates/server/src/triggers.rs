@@ -145,7 +145,7 @@ async fn set_triggers(
                 if test_hooks(state).is_none() {
                     let _ = state.connect.delete_hook().await;
                 }
-                return Err(RpcError::conflict(composio_words(&failure)).into());
+                return Err(RpcError::conflict(set_triggers_words(&failure)).into());
             }
         };
         let state_clone = state.clone();
@@ -234,7 +234,13 @@ async fn types(
     p: TriggersTypesParams,
     cancel: &CancellationToken,
 ) -> Outcome<TriggersTypesResult> {
-    let (_, composio) = composio_connector(state, &p.company_id, &p.connector_id).await?;
+    let (connector, composio) = composio_connector(state, &p.company_id, &p.connector_id).await?;
+    if crate::composio_cli::is_cli_connector(&connector) {
+        return Err(RpcError::conflict(
+            "Triggers need a Composio project key account, not one signed in through Composio's CLI.",
+        )
+        .into());
+    }
     let api_key = require_key(state).await?;
     let client = state.connectors.gateway.composio_client();
     let types = client
@@ -265,6 +271,12 @@ async fn create(
         return Err(RpcError::conflict(TRIGGERS_OFF).into());
     }
     let (connector, composio) = composio_connector(state, &p.company_id, &p.connector_id).await?;
+    if crate::composio_cli::is_cli_connector(&connector) {
+        return Err(RpcError::conflict(
+            "Triggers need a Composio project key account, not one signed in through Composio's CLI.",
+        )
+        .into());
+    }
     let account = match (&composio.account_id, composio.account_status) {
         (Some(account), ComposioAccountStatus::Active) => account.clone(),
         _ => {
@@ -292,8 +304,30 @@ async fn create(
         .ok_or_else(|| {
             RpcError::invalid(format!("{} has no trigger `{}`", connector.name, p.slug))
         })?;
+    let user_id = match composio
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        Some(uid) => uid.to_owned(),
+        None if composio.imported => {
+            return Err(RpcError::conflict(
+                "imported Composio connector is missing its account user_id",
+            )
+            .into());
+        }
+        None => crate::composio::user_id_for_company(&p.company_id),
+    };
     let composio_trigger_id = client
-        .create_trigger_instance(&api_key, &p.slug, &account, &settings, cancel)
+        .create_trigger_instance(
+            &api_key,
+            &p.slug,
+            &account,
+            Some(user_id.as_str()),
+            &settings,
+            cancel,
+        )
         .await
         .map_err(|failure| RpcError::conflict(composio_words(&failure)))?;
     let new = NewTrigger {
@@ -399,11 +433,41 @@ async fn delete(
     Ok(zerohead_core::rpc::Empty {})
 }
 
-fn composio_words(failure: &zc::Failure) -> String {
+/// Error words for `composio.set_triggers`: never echoes upstream error bodies (which could
+/// quote an already-existing webhook subscription's live URL).
+fn set_triggers_words(failure: &zc::Failure) -> String {
+    tracing::warn!(
+        kind = ?failure.kind,
+        stage = ?failure.stage,
+        "Composio webhook subscription setup failed"
+    );
     if failure.kind == zc::FailureKind::Unauthorized {
         "Composio refused the stored API key. Replace it in Settings.".to_owned()
     } else {
         "Composio could not be reached. Try again later.".to_owned()
+    }
+}
+
+fn composio_words(failure: &zc::Failure) -> String {
+    tracing::warn!(
+        kind = ?failure.kind,
+        stage = ?failure.stage,
+        detail = %failure.detail,
+        "Composio trigger request failed"
+    );
+    match failure.kind {
+        zc::FailureKind::Unauthorized => {
+            "Composio refused the stored API key. Replace it in Settings.".to_owned()
+        }
+        zc::FailureKind::Protocol | zc::FailureKind::NotFound => {
+            let detail = failure.detail.trim();
+            if detail.is_empty() {
+                "Composio could not be reached. Try again later.".to_owned()
+            } else {
+                detail.to_owned()
+            }
+        }
+        _ => "Composio could not be reached. Try again later.".to_owned(),
     }
 }
 
@@ -462,26 +526,26 @@ fn handle_hook_blocking(state: &AppState, input: &HookInput) -> HookDone {
         tracing::warn!("an event zerohead cannot read was dropped");
         return HookDone::Ack;
     };
-    let Some(company_id) = event
-        .user_id
-        .as_deref()
-        .and_then(|user| user.strip_prefix("zh-"))
-        .map(|id| zerohead_core::CompanyId::from(id.to_owned()))
-    else {
-        tracing::warn!("an event for no company here was dropped");
-        return HookDone::Ack;
-    };
-    let db = match state.store.company(&company_id) {
-        Ok(db) => db,
-        Err(zerohead_store::StoreError::NotFound(_)) => {
-            tracing::warn!("an event for no company here was dropped");
-            return HookDone::Ack;
-        }
+    let (company_ids, mut should_retry) = match resolve_event_companies(state, &event) {
+        Ok(resolved) => resolved,
         Err(error) => {
-            tracing::error!(%error, "could not open a company for an event");
+            tracing::error!(%error, "could not list companies for an event");
             return HookDone::Retry;
         }
     };
+    if company_ids.is_empty() {
+        if should_retry {
+            return HookDone::Retry;
+        }
+        tracing::warn!(
+            event_type = %event.event_type,
+            trigger_id = ?event.trigger_id,
+            user_id = ?event.user_id,
+            connected_account_id = ?event.connected_account_id,
+            "an event for no company here was dropped"
+        );
+        return HookDone::Ack;
+    }
     let expired_account = (event.event_type == zc::COMPOSIO_ACCOUNT_EXPIRED_EVENT)
         .then(|| event.connected_account_id.clone())
         .flatten();
@@ -497,25 +561,132 @@ fn handle_hook_blocking(state: &AppState, input: &HookInput) -> HookDone {
         data: event.data,
         payload: event.payload,
     };
-    match state
-        .engine
-        .handle_trigger_event(&company_id, &delivery, now)
-    {
-        Ok(handled) => {
-            // Only a `webhook-id` seen for the first time marks the account: a repeat changes
-            // nothing, even after the owner signed in again.
-            if handled.is_some()
-                && let Some(account) = &expired_account
-            {
-                mark_expired(state, &company_id, &db, account);
+    for company_id in company_ids {
+        let db = match state.store.company(&company_id) {
+            Ok(db) => db,
+            Err(zerohead_store::StoreError::NotFound(_)) => continue,
+            Err(error) => {
+                tracing::error!(%error, company_id = %company_id, "could not open a company for an event");
+                should_retry = true;
+                continue;
             }
-            HookDone::Ack
-        }
-        Err(error) => {
-            tracing::error!(%error, "an event could not be recorded; it stays queued");
-            HookDone::Retry
+        };
+        match state
+            .engine
+            .handle_trigger_event(&company_id, &delivery, now)
+        {
+            Ok(handled) => {
+                // Only a `webhook-id` seen for the first time marks the account: a repeat changes
+                // nothing, even after the owner signed in again.
+                if handled.is_some()
+                    && let Some(account) = &expired_account
+                {
+                    mark_expired(state, &company_id, &db, account);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, company_id = %company_id, "an event could not be recorded; it stays queued");
+                should_retry = true;
+            }
         }
     }
+    if should_retry {
+        HookDone::Retry
+    } else {
+        HookDone::Ack
+    }
+}
+
+/// Resolves which company (or companies) own an incoming Composio event, plus whether any
+/// unrelated company DB failed to open/query (so healthy companies still receive the event while
+/// the caller can request a retry for the unhealthy company).
+///
+/// Accounts connected directly by zerohead carry `user_id = "zh-<company_id>"`, while accounts
+/// imported via `composio.import` (`plan/26`) keep their existing external `user_id`. Matching by
+/// `triggers.composio_trigger_id` and `connectors.composio_account_id` ensures events for imported
+/// accounts route reliably alongside `zh-` accounts.
+fn resolve_event_companies(
+    state: &AppState,
+    event: &zc::ComposioEvent,
+) -> Result<(Vec<zerohead_core::CompanyId>, bool), zerohead_store::StoreError> {
+    fn push_unique(matched: &mut Vec<zerohead_core::CompanyId>, id: zerohead_core::CompanyId) {
+        if !matched.contains(&id) {
+            matched.push(id);
+        }
+    }
+
+    let mut matched = Vec::new();
+    let mut had_lookup_error = false;
+    let zh_company = event
+        .user_id
+        .as_deref()
+        .and_then(|user| user.strip_prefix("zh-"))
+        .filter(|id| !id.is_empty())
+        .map(|id| zerohead_core::CompanyId::from(id.to_owned()));
+
+    let companies = state.store.list_companies()?;
+
+    // 1. For trigger messages, first match the exact company owning `composio_trigger_id`.
+    if event.event_type == zc::COMPOSIO_TRIGGER_EVENT
+        && let Some(trigger_id) = event.trigger_id.as_deref()
+    {
+        for company in &companies {
+            let db = match state.store.company(&company.id) {
+                Ok(db) => db,
+                Err(zerohead_store::StoreError::NotFound(_)) => continue,
+                Err(error) => {
+                    tracing::error!(%error, company_id = %company.id, "could not open company while matching trigger_id");
+                    had_lookup_error = true;
+                    continue;
+                }
+            };
+            match db.trigger_by_composio_id(trigger_id) {
+                Ok(Some(_)) => push_unique(&mut matched, company.id.clone()),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(%error, company_id = %company.id, "could not query triggers while matching trigger_id");
+                    had_lookup_error = true;
+                }
+            }
+        }
+        if !matched.is_empty() {
+            return Ok((matched, had_lookup_error));
+        }
+    }
+
+    // 2. Match by `connected_account_id` across companies (handles imported accounts on expiry
+    //    events, and unmatched trigger events on imported connectors).
+    if let Some(account_id) = event.connected_account_id.as_deref() {
+        for company in &companies {
+            let db = match state.store.company(&company.id) {
+                Ok(db) => db,
+                Err(zerohead_store::StoreError::NotFound(_)) => continue,
+                Err(error) => {
+                    tracing::error!(%error, company_id = %company.id, "could not open company while matching connected_account_id");
+                    had_lookup_error = true;
+                    continue;
+                }
+            };
+            match db.has_composio_account(account_id) {
+                Ok(true) => push_unique(&mut matched, company.id.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, company_id = %company.id, "could not query connectors while matching connected_account_id");
+                    had_lookup_error = true;
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to `zh-<company_id>` when present and known (e.g. deleted trigger on a
+    //    zerohead-created account).
+    if let Some(cid) = zh_company
+        && companies.iter().any(|c| c.id == cid)
+    {
+        push_unique(&mut matched, cid);
+    }
+
+    Ok((matched, had_lookup_error))
 }
 
 /// `composio.connected_account.expired`: the connector needs the owner to sign in again, when it

@@ -981,6 +981,11 @@ fn status_failure(status: u16, stage: Stage) -> Failure {
         429 | 500..=599 => {
             Failure::new_pub(FailureKind::Unreachable, stage, COMPOSIO_UNREACHABLE_MSG)
         }
+        400..=499 => Failure::new_pub(
+            FailureKind::Protocol,
+            stage,
+            format!("Composio answered HTTP {status}"),
+        ),
         _ => Failure::new_pub(
             FailureKind::Unreachable,
             stage,

@@ -86,12 +86,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * top level is drawn: text, numbers, yes/no and lists of text (typed with commas); anything else
  * is typed as text. Required fields come first.
  */
-export function configFields(schema: Record<string, unknown>): ConfigField[] {
-  const properties = schema.properties;
-  if (!isRecord(properties)) return [];
-  const required = new Set(
-    Array.isArray(schema.required) ? schema.required.filter((r) => typeof r === "string") : [],
+const JSON_SCHEMA_META_KEYS = new Set([
+  "additionalProperties",
+  "items",
+  "patternProperties",
+  "$defs",
+  "definitions",
+]);
+
+function isFieldDef(raw: unknown): raw is Record<string, unknown> {
+  return (
+    isRecord(raw) &&
+    (typeof raw.type === "string" ||
+      typeof raw.description === "string" ||
+      typeof raw.title === "string" ||
+      "default" in raw ||
+      typeof raw.required === "boolean" ||
+      Array.isArray(raw.enum) ||
+      Array.isArray(raw.options))
   );
+}
+
+export function configFields(schema: Record<string, unknown>): ConfigField[] {
+  let properties: Record<string, unknown> | null = null;
+  const required = new Set<string>();
+  if (
+    isRecord(schema.properties) &&
+    (schema.type === "object" || !isFieldDef(schema.properties))
+  ) {
+    properties = schema.properties;
+    if (Array.isArray(schema.required)) {
+      for (const r of schema.required) {
+        if (typeof r === "string") required.add(r);
+      }
+    }
+  } else {
+    const entries = Object.entries(schema);
+    const allMeta = entries.every(([name]) => JSON_SCHEMA_META_KEYS.has(name));
+    const looksLikeFlat =
+      entries.length > 0 &&
+      typeof schema.type !== "string" &&
+      !allMeta &&
+      entries.every(([, raw]) => isFieldDef(raw));
+    if (looksLikeFlat) {
+      properties = schema;
+      for (const [name, raw] of entries) {
+        if (isRecord(raw) && raw.required === true) required.add(name);
+      }
+    }
+  }
+  if (!properties) return [];
   const fields: ConfigField[] = Object.entries(properties).map(([name, raw]) => {
     const prop = isRecord(raw) ? raw : {};
     const type = prop.type;

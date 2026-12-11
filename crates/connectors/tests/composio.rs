@@ -694,11 +694,24 @@ async fn composio_client_manages_triggers_and_the_webhook_subscription() {
         .unwrap();
     standin.set_account_status(&link.connected_account_id, "ACTIVE");
 
+    let slack_types = client
+        .list_trigger_types(&secret, "SLACK", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(slack_types.len(), 1);
+    assert_eq!(slack_types[0].config["type"], "object");
+    assert_eq!(slack_types[0].config["required"], json!(["channel_id"]));
+    assert_eq!(
+        slack_types[0].config["properties"]["channel_id"]["type"],
+        "string"
+    );
+
     let trigger_id = client
         .create_trigger_instance(
             &secret,
             "GMAIL_NEW_GMAIL_MESSAGE",
             &link.connected_account_id,
+            Some("zh-cmp_1"),
             &json!({"labelIds": "INBOX"}),
             &cancel,
         )
@@ -707,18 +720,52 @@ async fn composio_client_manages_triggers_and_the_webhook_subscription() {
     let instances = standin.trigger_instances();
     assert_eq!(instances.len(), 1);
     assert_eq!(instances[0].config, json!({"labelIds": "INBOX"}));
+    assert_eq!(instances[0].user_id.as_deref(), Some("zh-cmp_1"));
     client
         .set_trigger_instance_enabled(&secret, &trigger_id, false, &cancel)
         .await
         .unwrap();
     assert!(!standin.trigger_instances()[0].enabled);
 
-    let subscription = client
+    let first_subscription = client
         .create_webhook_subscription(&secret, "http://127.0.0.1:9/hooks/a/b", &cancel)
         .await
         .unwrap();
     let stored = standin.subscription().unwrap();
     assert_eq!(stored.events.len(), 2);
+    assert_eq!(stored.version.as_deref(), Some("V3"));
+    assert_eq!(stored.id, first_subscription.id);
+
+    // An unrelated HTTP 400 validation error must NOT delete the existing working subscription,
+    // and must redact the trailing hook token even if quoted without the full URL.
+    let hook_token = ["hook", "secret", "token", "9876543210abcdef"].join("-");
+    standin.refuse_subscription_bad_request(format!("Invalid webhook path /hooks/a/{hook_token}"));
+    let err = client
+        .create_webhook_subscription(
+            &secret,
+            &format!("http://127.0.0.1:9/hooks/a/{hook_token}"),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.detail.contains(&hook_token), "{}", err.detail);
+    assert_eq!(
+        standin.subscription().unwrap().id,
+        first_subscription.id,
+        "unrelated 400 must preserve existing subscription"
+    );
+
+    // Replacing an existing project subscription succeeds when Composio reports a duplicate.
+    standin.set_reject_duplicate_subscription(true);
+    let subscription = client
+        .create_webhook_subscription(&secret, "http://127.0.0.1:9/hooks/a/c", &cancel)
+        .await
+        .unwrap();
+    assert_ne!(subscription.id, stored.id);
+    assert_eq!(
+        standin.subscription().unwrap().url,
+        "http://127.0.0.1:9/hooks/a/c"
+    );
     // An event the stand-in signs verifies with the secret the client was given.
     let (headers, body) = standin.signed_trigger_event(
         &trigger_id,
