@@ -193,6 +193,48 @@ describe("Inbox screen and routine Tell me", () => {
     expect(list.textContent).not.toContain("Full patch line");
   });
 
+  it("cleans UUIDs from displayed decision option buttons while submitting the raw choice", async () => {
+    const user = userEvent.setup();
+    const uuid = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
+    const rawOption = `Assign ${ADA.name} (${uuid})`;
+    const adaWithUuid = { ...ADA, id: uuid };
+    const answered: Array<Record<string, unknown>> = [];
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: INBOX_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [adaWithUuid] }),
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "dec-uuid",
+              kind: "decision",
+              title: "Who should take this?",
+              body: "Pick an owner.",
+              options: [rawOption, "Skip"],
+            }),
+          ],
+          unread_count: 1,
+          needs_count: 1,
+        }),
+        "inbox.answer": (params) => {
+          answered.push(params);
+          return { item: inboxItem({ id: "dec-uuid", done_at: Date.now() }) };
+        },
+      },
+    });
+
+    const needsList = await screen.findByTestId("inbox-needs-list");
+    expect(needsList.textContent).not.toContain(uuid);
+    await user.click(within(needsList).getByRole("button", { name: `Assign ${ADA.name}` }));
+    await waitFor(() => {
+      expect(answered).toHaveLength(1);
+      expect(answered[0]).toMatchObject({ item_id: "dec-uuid", choice: rawOption });
+    });
+  });
+
   it("saves the routine Tell me setting in place", async () => {
     const user = userEvent.setup();
     let routine = { ...ROUTINE };

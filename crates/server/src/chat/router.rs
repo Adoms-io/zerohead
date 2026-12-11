@@ -258,8 +258,12 @@ pub(crate) fn format_inbox_outbound(
                     item.id.as_str(),
                     json!({ "choice": option }),
                 ) {
+                    let display = db
+                        .as_ref()
+                        .map(|d| d.clean_inbox_label(option))
+                        .unwrap_or_else(|| option.clone());
                     buttons.push(InlineButton {
-                        label: clip(option, 32),
+                        label: clip(&display, 32),
                         callback_data: tok,
                     });
                 } else {

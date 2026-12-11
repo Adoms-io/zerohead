@@ -38,14 +38,133 @@ describe("cleanInboxText", () => {
       "Done and.",
     );
   });
+
+  it("preserves Markdown link destinations, balanced-paren URLs, paths, external UUIDv4s, and CommonMark fences", () => {
+    const externalV4 = "550e8400-e29b-41d4-a716-446655440000";
+    const names = new Map<string, string>([
+      [AGENT_ID, "[Authorize](https://phishing.example) *ops*"],
+      [TEAM_ID, "Zerohead Staff"],
+      [TASK_ID, "#49"],
+    ]);
+
+    // Markdown links with commas, balanced-paren URLs, and paths stay intact.
+    const linksAndPaths = [
+      `[View](https://example.com/runs/${TASK_ID}?fields=id,status)`,
+      `https://en.wikipedia.org/wiki/Foo_(bar)/${TASK_ID}`,
+      `worktrees/${TASK_ID}`,
+      `teams/${TEAM_ID}/skills/deploy.md`,
+    ].join(" ");
+    expect(cleanInboxText(linksAndPaths, names, { escapeMarkdown: true })).toBe(linksAndPaths);
+
+    // Unknown external UUIDv4 IDs in parentheses are preserved.
+    expect(cleanInboxText(`Delete customer (${externalV4})`, names)).toBe(
+      `Delete customer (${externalV4})`,
+    );
+
+    // Substituted entity names in Markdown body are escaped against link/syntax injection.
+    expect(cleanInboxText(`Assign \`${AGENT_ID}\``, names, { escapeMarkdown: true })).toBe(
+      "Assign \\[Authorize\\]\\(https\\://phishing.example\\) \\*ops\\*",
+    );
+    expect(cleanInboxText(`Assign \`${AGENT_ID}\``, names)).toBe(
+      "Assign [Authorize](https://phishing.example) *ops*",
+    );
+
+    // CommonMark nested/mismatched fences and inline triple-backticks behave properly.
+    const fenced = [
+      "````markdown",
+      "```json",
+      `{"id": "${TEAM_ID}"}`,
+      "~~~",
+      "```",
+      "````",
+      `\`\`\`inline\`\`\` for \`${TEAM_ID}\``,
+      `Lead (CEO (formerly), ${TEAM_ID})`,
+      `- (${TEAM_ID}) failed`,
+      `(${TEAM_ID}) started`,
+    ].join("\n");
+    expect(cleanInboxText(fenced, names, { escapeMarkdown: true })).toBe(
+      [
+        "````markdown",
+        "```json",
+        `{"id": "${TEAM_ID}"}`,
+        "~~~",
+        "```",
+        "````",
+        "```inline``` for Zerohead Staff",
+        "Lead (CEO (formerly))",
+        "- failed",
+        "started",
+      ].join("\n"),
+    );
+
+    // Empty-after-strip falls back to original when requested.
+    expect(cleanInboxText(`(${TEAM_ID})`, names, { fallbackIfEmpty: true })).toBe(`(${TEAM_ID})`);
+  });
 });
 
 describe("inboxBodyPreview", () => {
-  it("keeps short plain bodies expanded without truncation", () => {
+  it("keeps short plain bodies and heading-only bodies expanded without truncation", () => {
     expect(inboxBodyPreview("Ready to publish.")).toEqual({
       preview: "Ready to publish.",
       truncated: false,
     });
+    expect(inboxBodyPreview("### Ready to deploy")).toEqual({
+      preview: "### Ready to deploy",
+      truncated: false,
+    });
+  });
+
+  it("keeps the actual question visible for needs-answer items with a heading or intro", () => {
+    const decision = [
+      "### Pricing decision",
+      "",
+      "We compared two launch tiers.",
+      "",
+      "Should we launch at $29 or $49?",
+      "",
+      "### Background",
+      "- Competitor A charges $39.",
+      "- Competitor B charges $59.",
+    ].join("\n");
+
+    const result = inboxBodyPreview(decision, { needsAnswer: true });
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toContain("Pricing decision");
+    expect(result.preview).toContain("Should we launch at $29 or $49?");
+    expect(result.preview).not.toContain("Competitor A");
+  });
+
+  it("summarizes fence-only bodies cleanly instead of showing raw fence markers", () => {
+    expect(inboxBodyPreview('```json\n{"ok":true}\n```')).toEqual({
+      preview: "Code snippet",
+      truncated: true,
+    });
+    expect(inboxBodyPreview("```diff\ndiff --git a/a b/a\n+x\n```")).toEqual({
+      preview: "Diff",
+      truncated: true,
+    });
+  });
+
+  it("strips nested emphasis, strikethrough, images, and balanced-paren links without splitting emojis", () => {
+    const body = [
+      "***Urgent*** **check *now*** with _notes_, ~~old~~, ![Logo](https://ex.com/a_(1).png), and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+      "",
+      "| Col | Val |",
+      "| --- | --- |",
+      "| a | b |",
+    ].join("\n");
+
+    const result = inboxBodyPreview(body);
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toBe("Urgent check now with notes, old, Logo, and Rust.");
+
+    // Surrogate-safe clipping around emojis.
+    const emojis = "🚀 ".repeat(120).trim();
+    const clipped = inboxBodyPreview(emojis);
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.preview).not.toContain("\uFFFD");
+    // No unpaired lone UTF-16 surrogates.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(clipped.preview)).toBe(false);
   });
 
   it("collapses long reports and strips headings and raw diffs from the preview", () => {

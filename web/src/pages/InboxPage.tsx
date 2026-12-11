@@ -175,8 +175,8 @@ export function InboxPage() {
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =
       isNeeds && (item.kind === "question" || item.kind === "decision");
-    const displayTitle = cleanInboxText(item.title, entityNames);
-    const displayBody = cleanInboxText(item.body, entityNames);
+    const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
+    const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
     const { preview, truncated } = inboxBodyPreview(displayBody, { needsAnswer: isNeeds });
     const isExpanded = Boolean(expanded[item.id]);
 
@@ -219,7 +219,9 @@ export function InboxPage() {
 
         {displayBody ? (
           truncated && !isExpanded ? (
-            <p className="inbox-item-preview">{preview}</p>
+            <p className="inbox-item-preview" data-needs={isNeeds ? "true" : undefined}>
+              {preview}
+            </p>
           ) : (
             <div className="inbox-item-body">
               <SafeMarkdown content={displayBody} className="needs-md" />
@@ -237,7 +239,7 @@ export function InboxPage() {
                 disabled={answer.isPending}
                 onClick={() => void onAnswer(item, option)}
               >
-                {option}
+                {cleanInboxText(option, entityNames, { fallbackIfEmpty: true })}
               </button>
             ))}
           </div>

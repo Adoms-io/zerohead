@@ -768,8 +768,8 @@ review, or note; optional wait: true on a question or decision blocks your task 
 Use it only when the owner's eyes change what happens next: a question only the owner can answer, \
 a choice that costs money or cannot be undone, work about to leave the company, or a company-wide \
 risk they would be upset to learn late. Do not use it for progress, for work done as asked, or for \
-what your result already says. Keep it concise (lead with a 1–2 sentence takeaway or question) and \
-never paste internal UUIDs.
+what your result already says. Keep its title and body concise (lead with a 1–2 sentence takeaway \
+or question) and never paste internal UUIDs into them.
 - report_up: send a question, decision, review or note to your manager (same fields as \
 flag_for_owner). Prefer report_up over flag_for_owner whenever your manager can decide (a call your \
 manager owns, a choice inside the team, work your manager asked for that needs a check). When you \

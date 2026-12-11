@@ -11,9 +11,11 @@
 //! - at most 5 unread items per agent toward the owner;
 //! - at most 5 open reports from one employee to its manager.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
+};
 use serde_json::json;
 use zerohead_core::{
     Actor, AgentFlagKind, AgentId, Approval, ApprovalId, CommentId, ConnectorId, INBOX_BODY_CHARS,
@@ -141,37 +143,14 @@ fn get_item(conn: &Connection, id: &InboxItemId) -> Result<InboxItem> {
     Ok(item)
 }
 
-/// Maps internal zerohead entity UUIDs (lowercase) to owner-friendly display names
-/// (agent name, team name, `#<task number>`, connector name, routine title).
-fn load_entity_names(conn: &Connection) -> Result<HashMap<String, String>> {
-    let mut names = HashMap::new();
-    for sql in [
-        "SELECT id, name FROM agents",
-        "SELECT id, name FROM teams",
-        "SELECT id, name FROM connectors",
-        "SELECT id, title FROM routines",
-    ] {
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, name) = row?;
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                names.insert(id.to_ascii_lowercase(), trimmed.to_owned());
-            }
-        }
-    }
-    let mut stmt = conn.prepare("SELECT id, number FROM tasks")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    for row in rows {
-        let (id, number) = row?;
-        names.insert(id.to_ascii_lowercase(), format!("#{number}"));
-    }
-    Ok(names)
+/// Lookup table of internal zerohead entity UUIDs (lowercase) found in the text being cleaned:
+/// `names` maps named entities (agents, teams, tasks, connectors, routines, projects) to owner-
+/// friendly labels, and `known_internal` records every matched zerohead entity ID (also including
+/// `runs` and `approvals`) so parentheticals strip known internal IDs without erasing external IDs.
+#[derive(Debug, Default)]
+pub(crate) struct EntityLookup {
+    pub(crate) names: HashMap<String, String>,
+    pub(crate) known_internal: HashSet<String>,
 }
 
 fn is_uuid_bytes(b: &[u8]) -> bool {
@@ -190,6 +169,10 @@ fn is_uuid_bytes(b: &[u8]) -> bool {
     true
 }
 
+fn is_uuid_v7_bytes(b: &[u8]) -> bool {
+    is_uuid_bytes(b) && b[14] == b'7' && matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+}
+
 fn contains_uuid(text: &str) -> bool {
     let b = text.as_bytes();
     if b.len() < 36 {
@@ -203,12 +186,116 @@ fn contains_uuid(text: &str) -> bool {
     false
 }
 
-/// Returns true when a parenthetical comma-segment is purely an internal UUID (optionally wrapped
-/// in backticks and/or preceded by a short label like `id:`, `agent`, `team`, `task`, `run`).
-fn is_uuid_only_segment(seg: &str) -> bool {
+fn collect_candidate_uuids(text: &str, out: &mut HashSet<String>) {
+    let b = text.as_bytes();
+    if b.len() < 36 {
+        return;
+    }
+    let mut i = 0;
+    while i + 36 <= b.len() {
+        if b[i + 8] == b'-' && is_uuid_bytes(&b[i..i + 36]) {
+            out.insert(text[i..i + 36].to_ascii_lowercase());
+            i += 36;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn load_entity_lookup(conn: &Connection, candidates: &HashSet<String>) -> Result<EntityLookup> {
+    let mut lookup = EntityLookup::default();
+    if candidates.is_empty() {
+        return Ok(lookup);
+    }
+    let ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    for chunk in ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        for (table, col) in [
+            ("agents", "name"),
+            ("teams", "name"),
+            ("connectors", "name"),
+            ("routines", "title"),
+            ("projects", "name"),
+        ] {
+            let sql = format!("SELECT id, {col} FROM {table} WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, name) = row?;
+                let key = id.to_ascii_lowercase();
+                lookup.known_internal.insert(key.clone());
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    lookup.names.insert(key, trimmed.to_owned());
+                }
+            }
+        }
+        let task_sql = format!("SELECT id, number FROM tasks WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&task_sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (id, number) = row?;
+            let key = id.to_ascii_lowercase();
+            lookup.known_internal.insert(key.clone());
+            lookup.names.insert(key, format!("#{number}"));
+        }
+        for table in ["runs", "approvals"] {
+            let sql = format!("SELECT id FROM {table} WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                lookup.known_internal.insert(row?.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(lookup)
+}
+
+/// Escapes inline Markdown syntax in a substituted entity name so an agent-chosen name like
+/// `[Authorize](https://phishing.example)` cannot turn into a link or break tables/emphasis.
+fn escape_markdown_inline(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"://") {
+            out.push_str("\\://");
+            i += 3;
+            continue;
+        }
+        let ch = name[i..].chars().next().unwrap();
+        if matches!(
+            ch,
+            '\\' | '[' | ']' | '(' | ')' | '*' | '_' | '`' | '|' | '~' | '<' | '>'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_entity_name(name: &str, escape_md: bool) -> String {
+    if escape_md {
+        escape_markdown_inline(name)
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Returns the lowercase UUID when a parenthetical comma-segment is purely a UUID (optionally
+/// wrapped in backticks and/or preceded by a short label like `id:`, `agent`, `team`, `task`).
+fn uuid_from_only_segment(seg: &str) -> Option<String> {
     let mut s = seg.trim();
     if s.is_empty() {
-        return false;
+        return None;
     }
     // Strip optional label prefix such as `id:`, `agent_id:`, `team `, `task:`, etc.
     for prefix in [
@@ -219,6 +306,7 @@ fn is_uuid_only_segment(seg: &str) -> bool {
         "approval_id",
         "connector_id",
         "routine_id",
+        "project_id",
         "proposal_id",
         "agent",
         "team",
@@ -227,9 +315,12 @@ fn is_uuid_only_segment(seg: &str) -> bool {
         "approval",
         "connector",
         "routine",
+        "project",
         "id",
     ] {
-        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if s.len() > prefix.len()
+            && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             let rest = &s[prefix.len()..];
             if let Some(after) = rest
                 .strip_prefix(':')
@@ -244,142 +335,258 @@ fn is_uuid_only_segment(seg: &str) -> bool {
     if let Some(inner) = s.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
         s = inner.trim();
     }
-    is_uuid_bytes(s.as_bytes())
+    if is_uuid_bytes(s.as_bytes()) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn should_strip_parenthetical_uuid(uuid: &str, lookup: &EntityLookup) -> bool {
+    lookup.known_internal.contains(uuid) || is_uuid_v7_bytes(uuid.as_bytes())
 }
 
 fn is_ident_boundary(b: &[u8], idx: usize) -> bool {
     match b.get(idx) {
         None => true,
-        Some(&c) => !c.is_ascii_alphanumeric() && c != b'_' && c != b'-',
+        Some(&c) => !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b'/'),
     }
 }
 
-/// Replaces standalone known entity UUIDs on one line (outside URLs).
-fn replace_standalone_uuids(line: &str, names: &HashMap<String, String>) -> String {
+/// Scans a URL starting at `start` (assumed to begin with `http://` or `https://`), preserving
+/// balanced parentheses inside the URL (e.g. Wikipedia links) while stopping before an unmatched
+/// outer `)`.
+fn scan_url(line: &str, start: usize) -> usize {
     let b = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
+    let mut i = start;
+    let mut paren_depth = 0usize;
     while i < b.len() {
-        // Preserve URLs intact.
-        if (line[i..].starts_with("http://") || line[i..].starts_with("https://"))
-            && (i == 0 || is_ident_boundary(b, i - 1))
-        {
-            let start = i;
-            while i < b.len()
-                && !b[i].is_ascii_whitespace()
-                && !matches!(b[i], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
-            {
+        let c = b[i];
+        if c.is_ascii_whitespace() || matches!(c, b']' | b'>' | b'"' | b'\'' | b'`') {
+            break;
+        }
+        if c == b'(' {
+            paren_depth += 1;
+            i += 1;
+        } else if c == b')' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Finds the matching closing `)` for an opening `(` at `open_idx`, respecting balanced nested
+/// parentheses, backslash escapes, and inline code spans.
+fn find_matching_paren(line: &str, open_idx: usize) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if i + 1 < b.len() => i += 2,
+            b'(' => {
+                depth += 1;
                 i += 1;
             }
-            out.push_str(&line[start..i]);
-            continue;
-        }
-        // Backticked UUID: `` `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` ``
-        if b[i] == b'`'
-            && i + 38 <= b.len()
-            && b[i + 37] == b'`'
-            && is_uuid_bytes(&b[i + 1..i + 37])
-        {
-            let key = line[i + 1..i + 37].to_ascii_lowercase();
-            if let Some(name) = names.get(&key) {
-                out.push_str(name);
-                i += 38;
-                continue;
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
             }
+            _ => i += 1,
         }
-        // Bare UUID bounded by non-identifier characters.
-        if i + 36 <= b.len()
-            && is_uuid_bytes(&b[i..i + 36])
-            && (i == 0 || is_ident_boundary(b, i - 1))
-            && is_ident_boundary(b, i + 36)
-        {
-            let key = line[i..i + 36].to_ascii_lowercase();
-            if let Some(name) = names.get(&key) {
-                out.push_str(name);
-                i += 36;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    None
 }
 
-/// Strips redundant parenthetical UUIDs (e.g. `Name (`01a2...`)`, `Task #49 (`01a2...`, parent #48)`)
-/// and replaces standalone known entity UUIDs with their human names, preserving URLs and fenced
-/// code blocks.
-pub(crate) fn clean_inbox_text(text: &str, names: &HashMap<String, String>) -> String {
+/// Splits a parenthetical body on top-level commas (outside nested parens and URLs).
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let b = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if (b[i..].starts_with(b"http://") || b[i..].starts_with(b"https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            i = scan_url(inner, i);
+            continue;
+        }
+        match b[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if paren_depth == 0 => {
+                parts.push(&inner[seg_start..i]);
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&inner[seg_start..]);
+    parts
+}
+
+/// Tracks CommonMark fenced code blocks (`0..=3` leading spaces, `>= 3` backticks or tildes,
+/// no backticks in backtick info strings, matching char and `>=` length with whitespace-only
+/// tail to close). Returns `true` when `line` is a fence delimiter or inside an open fence.
+fn step_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    let indent = trimmed_cr.bytes().take_while(|&c| c == b' ').count();
+    if indent <= 3 {
+        let rest = &trimmed_cr[indent..];
+        if let Some(&ch) = rest.as_bytes().first()
+            && matches!(ch, b'`' | b'~')
+        {
+            let len = rest.bytes().take_while(|&c| c == ch).count();
+            let tail = &rest[len..];
+            match *fence {
+                None => {
+                    if len >= 3 && (ch == b'~' || !tail.contains('`')) {
+                        *fence = Some((ch, len));
+                        return true;
+                    }
+                }
+                Some((open_ch, open_len)) => {
+                    if ch == open_ch
+                        && len >= open_len
+                        && tail.bytes().all(|c| c == b' ' || c == b'\t')
+                    {
+                        *fence = None;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    fence.is_some()
+}
+
+/// Returns true when `out` ends with a Markdown block prefix (bullet, ordered list item,
+/// blockquote, or heading marker) whose trailing space must not be stripped.
+fn ends_with_markdown_prefix(out: &str) -> bool {
+    let without_space = match out.strip_suffix(' ') {
+        Some(s) => s,
+        None => return false,
+    };
+    let trimmed = without_space.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, "-" | "*" | "+" | ">") {
+        return true;
+    }
+    if trimmed.bytes().all(|c| c == b'#') && trimmed.len() <= 6 {
+        return true;
+    }
+    if let Some(digits) = trimmed
+        .strip_suffix('.')
+        .or_else(|| trimmed.strip_suffix(')'))
+        && !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Strips redundant parenthetical internal UUIDs (e.g. `Name (`01a2...`)`, `Task #49 (`01a2...`,
+/// parent #48)`) and replaces standalone known entity UUIDs with their human names, preserving
+/// URLs, Markdown link destinations, filesystem paths, external UUIDv4 IDs, and fenced code blocks.
+pub(crate) fn clean_inbox_text(text: &str, lookup: &EntityLookup, escape_md: bool) -> String {
     if !contains_uuid(text) {
         return text.to_owned();
     }
     let mut result = String::with_capacity(text.len());
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
             result.push('\n');
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if step_fence(line, &mut fence) || !contains_uuid(line) {
             result.push_str(line);
             continue;
         }
-        if in_fence || !contains_uuid(line) {
-            result.push_str(line);
-            continue;
-        }
-        result.push_str(&clean_inbox_line(line, names));
+        result.push_str(&clean_inbox_line(line, lookup, escape_md));
     }
     result
 }
 
-fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
+fn clean_inbox_line(line: &str, lookup: &EntityLookup, escape_md: bool) -> String {
     let b = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < b.len() {
-        // Preserve URLs intact.
-        if (line[i..].starts_with("http://") || line[i..].starts_with("https://"))
-            && (i == 0 || is_ident_boundary(b, i - 1))
+        // Preserve Markdown link/image destinations `](...)` verbatim.
+        if b[i] == b'('
+            && i > 0
+            && b[i - 1] == b']'
+            && let Some(end) = find_matching_paren(line, i)
         {
-            let start = i;
-            while i < b.len()
-                && !b[i].is_ascii_whitespace()
-                && !matches!(b[i], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
-            {
-                i += 1;
-            }
-            out.push_str(&line[start..i]);
+            out.push_str(&line[i..=end]);
+            i = end + 1;
             continue;
         }
-        // Simple non-nested parenthetical `(...)` containing a UUID.
-        if b[i] == b'(' {
-            let mut close = None;
-            let mut j = i + 1;
-            while j < b.len() {
-                if b[j] == b'(' {
-                    break;
+        // Preserve URLs intact (including balanced parentheses).
+        if (b[i..].starts_with(b"http://") || b[i..].starts_with(b"https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            let end = scan_url(line, i);
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        // Balanced parenthetical `(...)` containing a UUID (skipping bare URL parentheticals).
+        if b[i] == b'('
+            && let Some(end) = find_matching_paren(line, i)
+        {
+            let inner = &line[i + 1..end];
+            let trimmed_inner = inner.trim();
+            let starts_with_url = trimmed_inner.starts_with("http://")
+                || trimmed_inner.starts_with("https://")
+                || trimmed_inner.starts_with("<http://")
+                || trimmed_inner.starts_with("<https://");
+            if !starts_with_url && contains_uuid(inner) {
+                let mut changed = false;
+                let mut kept = Vec::new();
+                for seg in split_top_level_commas(inner) {
+                    if let Some(uuid) = uuid_from_only_segment(seg)
+                        && should_strip_parenthetical_uuid(&uuid, lookup)
+                    {
+                        changed = true;
+                        continue;
+                    }
+                    let cleaned = clean_inbox_line(seg.trim(), lookup, escape_md);
+                    if cleaned != seg.trim() {
+                        changed = true;
+                    }
+                    if !cleaned.is_empty() {
+                        kept.push(cleaned);
+                    }
                 }
-                if b[j] == b')' {
-                    close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = close {
-                let inner = &line[i + 1..end];
-                if contains_uuid(inner) {
-                    let kept: Vec<String> = inner
-                        .split(',')
-                        .filter(|seg| !is_uuid_only_segment(seg))
-                        .map(|seg| replace_standalone_uuids(seg.trim(), names))
-                        .filter(|seg| !seg.is_empty())
-                        .collect();
+                if changed {
                     if kept.is_empty() {
-                        if out.ends_with(' ') {
+                        if out.ends_with(' ') && !ends_with_markdown_prefix(&out) {
                             out.pop();
+                        } else if b.get(end + 1) == Some(&b' ') {
+                            // Avoid leaving a leading space at line start or double space after `- `.
+                            i = end + 2;
+                            continue;
                         }
                     } else {
                         out.push('(');
@@ -398,8 +605,8 @@ fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
             && is_uuid_bytes(&b[i + 1..i + 37])
         {
             let key = line[i + 1..i + 37].to_ascii_lowercase();
-            if let Some(name) = names.get(&key) {
-                out.push_str(name);
+            if let Some(name) = lookup.names.get(&key) {
+                out.push_str(&format_entity_name(name, escape_md));
                 i += 38;
                 continue;
             }
@@ -410,8 +617,8 @@ fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
             && is_ident_boundary(b, i + 36)
         {
             let key = line[i..i + 36].to_ascii_lowercase();
-            if let Some(name) = names.get(&key) {
-                out.push_str(name);
+            if let Some(name) = lookup.names.get(&key) {
+                out.push_str(&format_entity_name(name, escape_md));
                 i += 36;
                 continue;
             }
@@ -424,19 +631,24 @@ fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
 }
 
 fn sanitize_inbox_items(conn: &Connection, items: &mut [InboxItem]) -> Result<()> {
-    let any_uuid = items
-        .iter()
-        .any(|item| contains_uuid(&item.title) || contains_uuid(&item.body));
-    if !any_uuid {
+    let mut candidates = HashSet::new();
+    for item in items.iter() {
+        collect_candidate_uuids(&item.title, &mut candidates);
+        collect_candidate_uuids(&item.body, &mut candidates);
+    }
+    if candidates.is_empty() {
         return Ok(());
     }
-    let names = load_entity_names(conn)?;
+    let lookup = load_entity_lookup(conn, &candidates)?;
     for item in items {
         if contains_uuid(&item.title) {
-            item.title = clean_inbox_text(&item.title, &names);
+            let cleaned = clean_inbox_text(&item.title, &lookup, false);
+            if !cleaned.trim().is_empty() {
+                item.title = cleaned;
+            }
         }
         if contains_uuid(&item.body) {
-            item.body = clean_inbox_text(&item.body, &names);
+            item.body = clean_inbox_text(&item.body, &lookup, true);
         }
     }
     Ok(())
@@ -1448,6 +1660,25 @@ impl CompanyDb {
         get_item(&self.conn(), id)
     }
 
+    /// Cleans a plain-text Inbox display label (such as a decision option button) by stripping
+    /// redundant internal parenthetical UUIDs and resolving standalone known entity UUIDs to names,
+    /// without mutating the stored option value.
+    pub fn clean_inbox_label(&self, text: &str) -> String {
+        if !contains_uuid(text) {
+            return text.to_owned();
+        }
+        let mut candidates = HashSet::new();
+        collect_candidate_uuids(text, &mut candidates);
+        let conn = self.conn();
+        let lookup = load_entity_lookup(&conn, &candidates).unwrap_or_default();
+        let cleaned = clean_inbox_text(text, &lookup, false);
+        if cleaned.trim().is_empty() {
+            text.to_owned()
+        } else {
+            cleaned
+        }
+    }
+
     /// Records or refreshes the deduplicated `adapter_auth:<adapter>` Inbox item when an adapter
     /// fails with an authentication / signed-out error (`plan/32`).
     pub fn upsert_adapter_auth_inbox(
@@ -2168,5 +2399,149 @@ mod tests {
         let listed = db.list_inbox_items(false, 200).unwrap();
         assert_eq!(listed.items[0].title, "Update for Marketing Lead");
         assert_eq!(listed.items[0].body, expected_body);
+    }
+
+    #[test]
+    fn clean_inbox_text_handles_utf8_urls_fences_paths_external_v4_and_md_injection() {
+        let agent_v7 = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
+        let team_v7 = "01a25e26-15df-73c0-8dac-3032b140c834";
+        let task_v7 = "01a265a0-af07-72f1-bc17-20523ccb4713";
+        let external_v4 = "550e8400-e29b-41d4-a716-446655440000";
+
+        let mut lookup = EntityLookup::default();
+        lookup.names.insert(
+            agent_v7.into(),
+            "[Authorize](https://phishing.example) *ops*".into(),
+        );
+        lookup.known_internal.insert(agent_v7.into());
+        lookup.names.insert(team_v7.into(), "Staff".into());
+        lookup.known_internal.insert(team_v7.into());
+        lookup.names.insert(task_v7.into(), "#49".into());
+        lookup.known_internal.insert(task_v7.into());
+
+        // 1. Multi-byte UTF-8 inside parentheticals must never panic.
+        assert_eq!(
+            clean_inbox_text(
+                &format!("Note (— {team_v7}) and (Café, {team_v7})"),
+                &lookup,
+                false
+            ),
+            "Note (— Staff) and (Café)"
+        );
+
+        // 2. Markdown link destinations with commas, balanced-paren URLs, and paths stay intact.
+        let md_link = format!(
+            "[View](https://example.com/runs/{task_v7}?fields=id,status) and \
+             https://en.wikipedia.org/wiki/Foo_(bar)/{task_v7} and \
+             worktrees/{task_v7} and teams/{team_v7}/skills/deploy.md"
+        );
+        assert_eq!(clean_inbox_text(&md_link, &lookup, true), md_link);
+
+        // 3. External UUIDv4 IDs in parentheses are preserved when unknown to zerohead.
+        let ext = format!("Delete customer ({external_v4})");
+        assert_eq!(clean_inbox_text(&ext, &lookup, true), ext);
+
+        // 4. Substituted entity names in Markdown body are escaped to block link/syntax injection,
+        // while plain-text mode (`escape_md = false`) leaves them unescaped.
+        assert_eq!(
+            clean_inbox_text(&format!("Assign `{agent_v7}`"), &lookup, true),
+            "Assign \\[Authorize\\]\\(https\\://phishing.example\\) \\*ops\\*"
+        );
+        assert_eq!(
+            clean_inbox_text(&format!("Assign `{agent_v7}`"), &lookup, false),
+            "Assign [Authorize](https://phishing.example) *ops*"
+        );
+
+        // 5. CommonMark fences: mismatched ~~~ inside ```, nested ``` inside ````, inline ```foo```,
+        // and 4-space indented code do not invert fence state.
+        let fenced = [
+            "````markdown".to_owned(),
+            "```json".to_owned(),
+            format!("{{\"id\": \"{team_v7}\"}}"),
+            "~~~".to_owned(),
+            "```".to_owned(),
+            "````".to_owned(),
+            format!("```inline``` for `{team_v7}`"),
+            format!("    ```indented {team_v7}"),
+            format!("After `{team_v7}`"),
+        ]
+        .join("\n");
+        let expected_fenced = [
+            "````markdown".to_owned(),
+            "```json".to_owned(),
+            format!("{{\"id\": \"{team_v7}\"}}"),
+            "~~~".to_owned(),
+            "```".to_owned(),
+            "````".to_owned(),
+            "```inline``` for Staff".to_owned(),
+            "    ```indented Staff".to_owned(),
+            "After Staff".to_owned(),
+        ]
+        .join("\n");
+        assert_eq!(clean_inbox_text(&fenced, &lookup, true), expected_fenced);
+
+        // 6. Nested parens, list markers, and line-start parentheticals stay well-formed.
+        assert_eq!(
+            clean_inbox_text(
+                &format!(
+                    "Lead (CEO (formerly), {team_v7})\n- ({team_v7}) failed\n({team_v7}) started"
+                ),
+                &lookup,
+                true
+            ),
+            "Lead (CEO (formerly))\n- failed\nstarted"
+        );
+    }
+
+    #[test]
+    fn clean_inbox_label_resolves_project_and_strips_internal_uuid_without_mutating_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let project = db.create_project("Website", "").unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Eng".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let raw_opt = format!("Assign to {} ({})", agent.name, agent.id);
+        let proj_opt = format!("Use `{}`", project.id);
+        let outcome = db
+            .flag_for_owner(
+                AgentNoticeParams {
+                    agent_id: agent.id.clone(),
+                    run_id: None,
+                    kind: AgentFlagKind::Decision,
+                    title: format!("({})", agent.id),
+                    body: format!("Project `{}` ready.", project.id),
+                    task_id: None,
+                    options: vec![raw_opt.clone(), proj_opt.clone()],
+                    wait: false,
+                },
+                100,
+            )
+            .unwrap();
+        // Title consisting solely of an internal parenthetical UUID is not blanked out.
+        assert_eq!(outcome.item.title, format!("({})", agent.id));
+        // Project UUID resolves in body.
+        assert_eq!(outcome.item.body, "Project Website ready.");
+        // Raw options remain intact on the wire for inbox.answer matching.
+        assert_eq!(
+            outcome.item.options,
+            vec![raw_opt.clone(), proj_opt.clone()]
+        );
+        // Display cleaner strips UUIDs from options cleanly.
+        assert_eq!(db.clean_inbox_label(&raw_opt), "Assign to Ada");
+        assert_eq!(db.clean_inbox_label(&proj_opt), "Use Website");
     }
 }
