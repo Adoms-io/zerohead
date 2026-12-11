@@ -1,10 +1,11 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { CHAT_BRIDGE_API_LEVEL } from "../api/serverInfo";
+import type { ChatBridgeStatus, ChatChannelStatus } from "../api/types";
 import { ADA, COMPANY, renderInShell } from "../test/harness";
 import { ChatBridgeCard } from "./ChatBridgeCard";
 
-const UNCONFIGURED_STATUS = {
+const UNCONFIGURED_STATUS: ChatBridgeStatus = {
   channels: [
     {
       platform: "telegram",
@@ -26,30 +27,30 @@ const UNCONFIGURED_STATUS = {
   ],
 };
 
-const CONFIGURED_STATUS = {
-  channels: [
-    {
-      platform: "telegram",
-      state: "connected",
-      token_set: true,
-      bot_label: "@zerohead_bot",
-      paired: true,
-      paired_label: "@alice",
-      config: {
-        enabled: true,
-        default_company_id: COMPANY.id,
-        default_agent_id: ADA.id,
-        titles_only: false,
-        confirm_approvals: false,
-        confirm_delete_by_reply: false,
-        in_review_notify: false,
-        max_tasks_per_hour: 10,
-        voice_mode: "off",
-        voice_confirm_first: true,
-      },
-      voice_api_key_set: false,
-    },
-  ],
+const CONFIGURED_CHANNEL: ChatChannelStatus = {
+  platform: "telegram",
+  state: "connected",
+  token_set: true,
+  bot_label: "@zerohead_bot",
+  paired: true,
+  paired_label: "@alice",
+  config: {
+    enabled: true,
+    default_company_id: COMPANY.id,
+    default_agent_id: ADA.id,
+    titles_only: false,
+    confirm_approvals: false,
+    confirm_delete_by_reply: false,
+    in_review_notify: false,
+    max_tasks_per_hour: 10,
+    voice_mode: "off",
+    voice_confirm_first: true,
+  },
+  voice_api_key_set: false,
+};
+
+const CONFIGURED_STATUS: ChatBridgeStatus = {
+  channels: [CONFIGURED_CHANNEL],
 };
 
 describe("ChatBridgeCard", () => {
@@ -80,8 +81,8 @@ describe("ChatBridgeCard", () => {
           status = {
             channels: [
               {
-                ...CONFIGURED_STATUS.channels[0],
-                config: params.config as typeof CONFIGURED_STATUS.channels[0]["config"],
+                ...CONFIGURED_CHANNEL,
+                config: params.config as ChatChannelStatus["config"],
               },
             ],
           };

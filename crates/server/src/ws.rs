@@ -1081,11 +1081,7 @@ async fn handle(
             let cancel = state.shutdown.child_token();
             crate::openrouter::dispatch(&state, &method, raw, session.remote, &cancel).await
         }
-        "chat.status"
-        | "chat.remove"
-        | "chat.pair_start"
-        | "chat.pair_cancel"
-        | "chat.unpair"
+        "chat.status" | "chat.remove" | "chat.pair_start" | "chat.pair_cancel" | "chat.unpair"
         | "chat.set_options" => {
             let checked = state.clone();
             blocking(move || {

@@ -294,8 +294,8 @@ impl Store {
             .unwrap_or_default();
         merged_config.clamp();
         let enabled = i64::from(merged_config.enabled);
-        let config_json =
-            serde_json::to_string(&merged_config).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let config_json = serde_json::to_string(&merged_config)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
         let final_secrets = secrets_sealed
             .map(ToOwned::to_owned)
             .or_else(|| existing.as_ref().and_then(|r| r.secrets_sealed.clone()));
@@ -305,9 +305,11 @@ impl Store {
         let final_hook_url = hook_url
             .map(ToOwned::to_owned)
             .or_else(|| existing.as_ref().and_then(|r| r.hook_url.clone()));
-        let final_voice_key = voice_api_key_sealed
-            .map(ToOwned::to_owned)
-            .or_else(|| existing.as_ref().and_then(|r| r.voice_api_key_sealed.clone()));
+        let final_voice_key = voice_api_key_sealed.map(ToOwned::to_owned).or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|r| r.voice_api_key_sealed.clone())
+        });
 
         self.conn().execute(
             "INSERT INTO chat_bridges (
@@ -555,7 +557,11 @@ impl Store {
                  FROM chat_deliveries
                  WHERE platform = ?1 AND company_id = ?2 AND inbox_item_id = ?3
                  ORDER BY created_at DESC LIMIT 1",
-                params![platform.as_str(), company_id.as_str(), inbox_item_id.as_str()],
+                params![
+                    platform.as_str(),
+                    company_id.as_str(),
+                    inbox_item_id.as_str()
+                ],
                 delivery_from_row,
             )
             .optional()?;
@@ -821,7 +827,10 @@ mod tests {
                 .unwrap()
         );
 
-        let row = store.get_chat_bridge(ChatPlatform::Telegram).unwrap().unwrap();
+        let row = store
+            .get_chat_bridge(ChatPlatform::Telegram)
+            .unwrap()
+            .unwrap();
         assert_eq!(row.paired_chat_id.as_deref(), Some("11"));
         assert_eq!(row.paired_user_id.as_deref(), Some("22"));
         assert_eq!(row.paired_label.as_deref(), Some("@alice"));

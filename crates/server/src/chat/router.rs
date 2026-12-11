@@ -169,10 +169,7 @@ pub(crate) fn format_inbox_outbound(
         None => String::new(),
     };
     let title = clip(&item.title, TITLE_CLIP_CHARS);
-    let mut text = format!(
-        "{prefix}{}{header_who}: {title}",
-        kind_label(item.kind)
-    );
+    let mut text = format!("{prefix}{}{header_who}: {title}", kind_label(item.kind));
 
     if !bridge.config.titles_only && !item.body.trim().is_empty() {
         text.push_str("\n\n");
@@ -213,7 +210,7 @@ pub(crate) fn format_inbox_outbound(
                 if bridge.config.confirm_delete_by_reply {
                     let target_name = approval
                         .as_ref()
-                        .and_then(|a| approval_target_agent_name(a))
+                        .and_then(approval_target_agent_name)
                         .unwrap_or_else(|| "agent".into());
                     text.push_str(&format!(
                         "\n\nHigh-risk action: open zerohead to approve, or reply `DELETE {target_name}`."
@@ -490,7 +487,12 @@ pub(crate) fn handle_inbound_callback(
     let delivery = cb
         .message_id
         .as_deref()
-        .and_then(|mid| state.store.find_chat_delivery_by_message(platform, mid).ok())
+        .and_then(|mid| {
+            state
+                .store
+                .find_chat_delivery_by_message(platform, mid)
+                .ok()
+        })
         .flatten();
     let original_text = delivery
         .as_ref()
@@ -544,10 +546,7 @@ pub(crate) fn handle_inbound_callback(
         }
         "decision_option" => {
             let item_id = InboxItemId::from(stored.target_id.clone());
-            let choice = payload
-                .get("choice")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let choice = payload.get("choice").and_then(Value::as_str).unwrap_or("");
             match answer_inbox_and_publish(state, &stored.company_id, &item_id, Some(choice), None)
             {
                 Ok(_) => {
@@ -720,10 +719,9 @@ fn answer_inbox_and_publish(
         );
     }
     if let Some(task) = &answered.task {
-        state.engine.publish(
-            company_id,
-            Event::TaskUpdated { task: task.clone() },
-        );
+        state
+            .engine
+            .publish(company_id, Event::TaskUpdated { task: task.clone() });
     }
     Ok(answered)
 }
@@ -784,8 +782,9 @@ fn handle_reply_to_delivery(
         if is_delete {
             if !bridge.config.confirm_delete_by_reply {
                 return Ok(OutboundReply {
-                    text: "Agent deletion must be approved in zerohead on your computer or web app."
-                        .into(),
+                    text:
+                        "Agent deletion must be approved in zerohead on your computer or web app."
+                            .into(),
                     buttons: vec![],
                     reply_to_message_id: Some(reply_msg_id.to_owned()),
                     link_task: None,
@@ -796,7 +795,12 @@ fn handle_reply_to_delivery(
             if text.eq_ignore_ascii_case(&expected) {
                 state
                     .engine
-                    .decide_approval(&delivery.company_id, approval_id, ApprovalDecision::Approved, None)
+                    .decide_approval(
+                        &delivery.company_id,
+                        approval_id,
+                        ApprovalDecision::Approved,
+                        None,
+                    )
                     .map_err(|e| e.to_string())?;
                 let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
                 return Ok(OutboundReply {
@@ -817,7 +821,12 @@ fn handle_reply_to_delivery(
             if text.eq_ignore_ascii_case(&format!("APPROVE {code}")) {
                 state
                     .engine
-                    .decide_approval(&delivery.company_id, approval_id, ApprovalDecision::Approved, None)
+                    .decide_approval(
+                        &delivery.company_id,
+                        approval_id,
+                        ApprovalDecision::Approved,
+                        None,
+                    )
                     .map_err(|e| e.to_string())?;
                 let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
                 return Ok(OutboundReply {
@@ -829,7 +838,12 @@ fn handle_reply_to_delivery(
             } else if text.eq_ignore_ascii_case(&format!("REJECT {code}")) {
                 state
                     .engine
-                    .decide_approval(&delivery.company_id, approval_id, ApprovalDecision::Rejected, None)
+                    .decide_approval(
+                        &delivery.company_id,
+                        approval_id,
+                        ApprovalDecision::Rejected,
+                        None,
+                    )
                     .map_err(|e| e.to_string())?;
                 let _ = state.store.mark_chat_delivery_resolved(&delivery.id, now);
                 return Ok(OutboundReply {
@@ -872,7 +886,10 @@ fn handle_reply_to_delivery(
     })
 }
 
-fn active_company(state: &AppState, bridge: &StoredChatBridge) -> Result<zerohead_core::Company, String> {
+fn active_company(
+    state: &AppState,
+    bridge: &StoredChatBridge,
+) -> Result<zerohead_core::Company, String> {
     let companies = state.store.list_companies().map_err(|e| e.to_string())?;
     if companies.is_empty() {
         return Err("No company exists yet. Create one in zerohead first.".into());
@@ -894,7 +911,11 @@ fn handle_slash_command(
     let mut parts = text.splitn(2, char::is_whitespace);
     let raw_cmd = parts.next().unwrap_or("");
     // Strip optional `@botname` suffix from Telegram commands like `/status@my_bot`.
-    let cmd = raw_cmd.split('@').next().unwrap_or(raw_cmd).to_ascii_lowercase();
+    let cmd = raw_cmd
+        .split('@')
+        .next()
+        .unwrap_or(raw_cmd)
+        .to_ascii_lowercase();
     let arg = parts.next().map(str::trim).unwrap_or("");
 
     let reply_text = match cmd.as_str() {
@@ -964,7 +985,9 @@ fn handle_slash_command(
                         }
                         format!("Switched active company to {}.", c.name)
                     }
-                    None => format!("No company matching `{arg}`. Send /companies to see the list."),
+                    None => {
+                        format!("No company matching `{arg}`. Send /companies to see the list.")
+                    }
                 }
             }
         }
@@ -978,7 +1001,10 @@ fn handle_slash_command(
                 format!("Usage: {cmd} <agent name>")
             } else {
                 let company = active_company(state, bridge)?;
-                let db = state.store.company(&company.id).map_err(|e| e.to_string())?;
+                let db = state
+                    .store
+                    .company(&company.id)
+                    .map_err(|e| e.to_string())?;
                 let agents = db.list_agents().map_err(|e| e.to_string())?;
                 let lower = arg.to_ascii_lowercase();
                 let matches: Vec<_> = agents
@@ -1057,7 +1083,10 @@ fn build_status_summary(state: &AppState) -> Result<String, String> {
 
 fn build_inbox_summary(state: &AppState, bridge: &StoredChatBridge) -> Result<String, String> {
     let company = active_company(state, bridge)?;
-    let db = state.store.company(&company.id).map_err(|e| e.to_string())?;
+    let db = state
+        .store
+        .company(&company.id)
+        .map_err(|e| e.to_string())?;
     let list = db
         .list_inbox_items(false, now_ms())
         .map_err(|e| e.to_string())?;
@@ -1102,7 +1131,10 @@ fn handle_quick_task(
     now: i64,
 ) -> Result<OutboundReply, String> {
     let company = active_company(state, bridge)?;
-    let db = state.store.company(&company.id).map_err(|e| e.to_string())?;
+    let db = state
+        .store
+        .company(&company.id)
+        .map_err(|e| e.to_string())?;
     let agents = db.list_agents().map_err(|e| e.to_string())?;
     let teams = db.list_teams().map_err(|e| e.to_string())?;
 
@@ -1134,7 +1166,10 @@ fn handle_quick_task(
             (None, Some(matched_teams[0].clone()), remainder)
         } else if matched_agents.is_empty() && matched_teams.is_empty() {
             return Ok(OutboundReply {
-                text: format!("No agent or team matching `@{mention}` in {}.", company.name),
+                text: format!(
+                    "No agent or team matching `@{mention}` in {}.",
+                    company.name
+                ),
                 buttons: vec![],
                 reply_to_message_id: (!reply_msg_id.is_empty()).then(|| reply_msg_id.to_owned()),
                 link_task: None,

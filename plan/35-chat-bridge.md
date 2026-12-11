@@ -1,6 +1,6 @@
 # 35. Chat-app bridge (Telegram, Slack, WhatsApp)
 
-Status: proposed (not built). Builds on `plan/29` (the owner's Inbox and routine notifications), `plan/27` (live notifications and `crates/server/src/live.rs`), and `plan/11` / `connect/PROTOCOL.md` §12 (HPKE-sealed hook deliveries for WhatsApp only).
+Status: built 2026-12-11 (API level 39, instance migration `0018_chat_bridge.sql`, 158 RPCs). Telegram, Slack, WhatsApp, and optional voice-note transcription are verified against loopback stand-ins (`crates/server/tests/chat_bridge.rs` and unit tests); none have been run against live Telegram, Slack, or Meta Cloud API servers. Builds on `plan/29` (the owner's Inbox and routine notifications), `plan/27` (live notifications and `crates/server/src/live.rs`), and `plan/11` / `connect/PROTOCOL.md` §12 (HPKE-sealed hook deliveries for WhatsApp only).
 
 ## 1. Why
 

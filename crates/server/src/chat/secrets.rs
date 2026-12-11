@@ -88,7 +88,10 @@ pub(crate) fn open_voice_key(
 }
 
 /// Removes an optional string secret field from a raw JSON object before normal deserialization.
-pub(crate) fn take_secret_field(raw: &mut Value, field: &str) -> Outcome<Option<Zeroizing<String>>> {
+pub(crate) fn take_secret_field(
+    raw: &mut Value,
+    field: &str,
+) -> Outcome<Option<Zeroizing<String>>> {
     let Some(map) = raw.as_object_mut() else {
         return Ok(None);
     };

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the chat-app bridge (`plan/35`, API level 37) against
+//! End-to-end integration tests for the chat-app bridge (`plan/35`, API level 39) against
 //! loopback stand-in servers. Zero real network calls are made.
 
 mod common;
@@ -236,9 +236,7 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
     server.server.point_telegram_at(&standin.url, 1);
 
     let mut client = server.client().await;
-    let company = client
-        .ok("companies.create", json!({"name": "Acme"}))
-        .await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
     let company_id = CompanyId::from(company["company"]["id"].as_str().unwrap());
 
     // Create an agent Ada.
@@ -277,9 +275,7 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
     assert!(!configured.to_string().contains(token));
     let db_bytes = std::fs::read(server.dir.path().join("data/instance.sqlite")).unwrap();
     assert!(
-        !db_bytes
-            .windows(token.len())
-            .any(|w| w == token.as_bytes()),
+        !db_bytes.windows(token.len()).any(|w| w == token.as_bytes()),
         "bot token must never appear in plaintext in instance.sqlite"
     );
 
@@ -312,10 +308,12 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
     }));
 
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Paired with zerohead"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Paired with zerohead")
+        })
     })
     .await;
 
@@ -365,17 +363,24 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
         },
     );
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Send weekly email"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Send weekly email")
+        })
     })
     .await;
 
     let ap_msg = standin
         .sent()
         .into_iter()
-        .find(|m| m["text"].as_str().unwrap_or("").contains("Send weekly email"))
+        .find(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Send weekly email")
+        })
         .unwrap();
     let approve_token = ap_msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         .as_str()
@@ -541,7 +546,11 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
     .await;
 
     // 4. Quick task creation + rate limit (configured to 2/hour above).
-    for (uid, text) in [(7, "@Ada First task"), (8, "@Ada Second task"), (9, "@Ada Third blocked")] {
+    for (uid, text) in [
+        (7, "@Ada First task"),
+        (8, "@Ada Second task"),
+        (9, "@Ada Third blocked"),
+    ] {
         standin.push_update(json!({
             "update_id": uid,
             "message": {
@@ -679,12 +688,18 @@ async fn remote_connect_sessions_refuse_chat_mutations_and_allow_read_only_statu
 
     // Every mutating/config/pairing method is refused remotely.
     for (method, params) in [
-        ("chat.configure", json!({"platform": "telegram", "bot_token": "123:abc"})),
+        (
+            "chat.configure",
+            json!({"platform": "telegram", "bot_token": "123:abc"}),
+        ),
         ("chat.remove", json!({"platform": "telegram"})),
         ("chat.pair_start", json!({"platform": "telegram"})),
         ("chat.pair_cancel", json!({"platform": "telegram"})),
         ("chat.unpair", json!({"platform": "telegram"})),
-        ("chat.set_options", json!({"platform": "telegram", "config": {"enabled": true}})),
+        (
+            "chat.set_options",
+            json!({"platform": "telegram", "config": {"enabled": true}}),
+        ),
     ] {
         let err = remote.call(method, params).await.unwrap_err();
         assert_eq!(

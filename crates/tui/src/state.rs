@@ -2573,7 +2573,8 @@ impl AppState {
             InstallEvent::ConnectChanged { .. }
             | InstallEvent::UpdateChanged { .. }
             | InstallEvent::ComposioChanged { .. }
-            | InstallEvent::OpenRouterChanged { .. } => false,
+            | InstallEvent::OpenRouterChanged { .. }
+            | InstallEvent::ChatChanged { .. } => false,
         }
     }
 
@@ -4560,6 +4561,10 @@ impl AppState {
                 if status.key.set {
                     self.company_data.openrouter_waiting.clear();
                 }
+            }
+            // Settings → Chat bridge (plan/35, API level 39).
+            InstallEvent::ChatChanged { status } => {
+                self.settings.note_chat_status(status);
             }
         }
         Vec::new()

@@ -587,6 +587,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "composio.cli_logout"
                 | "fallback.cooldowns"
                 | "templates.list"
+                | "chat.status"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(

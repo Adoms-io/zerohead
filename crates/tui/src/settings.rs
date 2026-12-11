@@ -29,8 +29,10 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::update::{UpdateMode, UpdateStatus};
 use zerohead_core::{
-    AdapterKind, CompaniesExportParams, CompaniesExportResult, CompanyId, ComposioStatus, Device,
-    DeviceId, OpenRouterStatus, RemoteComputer, RemoteId,
+    AdapterKind, ChatBridgeStatus, ChatPairCode, ChatPairStartResult, ChatPlatform,
+    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, CompaniesExportParams,
+    CompaniesExportResult, CompanyId, ComposioStatus, Device, DeviceId, OpenRouterStatus,
+    RemoteComputer, RemoteId,
 };
 
 use crate::client::RpcClient;
@@ -52,6 +54,9 @@ pub const HARNESS_API_LEVEL: u32 = 4;
 /// From this level `connect.account` passes "Email me news about zerohead" on (`plan/18`). Below
 /// it the sign-up form has no such field and the request says nothing of it.
 pub const MARKETING_API_LEVEL: u32 = 15;
+/// From this level the computer supports the chat-app bridge (`chat.*` RPCs and `chat.changed`;
+/// `plan/35`). Below it Settings hides Chat bridge and makes no `chat.*` calls.
+pub const CHAT_BRIDGE_API_LEVEL: u32 = 39;
 
 /// What the server says for a remote session that asks to pair (`plan/08` §4.4).
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
@@ -379,6 +384,16 @@ pub enum SettingsCall {
     /// `set_triggers` (API level 12).
     Composio(ComposioCall),
     ExportCompany(CompaniesExportParams),
+    /// `chat.status` (API level 39).
+    LoadChat,
+    /// `chat.set_options` (API level 39).
+    ChatSetOptions(ChatSetOptionsParams),
+    /// `chat.pair_start` (API level 39).
+    ChatPairStart(ChatPlatform),
+    /// `chat.unpair` (API level 39).
+    ChatUnpair(ChatPlatform),
+    /// `chat.test` (API level 39).
+    ChatTest(ChatPlatform),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -439,6 +454,16 @@ pub enum SettingsResult {
         dry_run: bool,
         result: Result<Box<CompaniesExportResult>, String>,
     },
+    ChatStatus(Result<Box<ChatBridgeStatus>, String>),
+    ChatUpdated {
+        notice: &'static str,
+        result: Result<Box<ChatBridgeStatus>, String>,
+    },
+    ChatPairStarted {
+        platform: ChatPlatform,
+        result: Result<ChatPairCode, String>,
+    },
+    ChatTested(Result<String, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -605,6 +630,44 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .map(Box::new)
                 .map_err(words),
         },
+        SettingsCall::LoadChat => SettingsResult::ChatStatus(
+            client
+                .call::<_, ChatBridgeStatus>("chat.status", &Empty {})
+                .await
+                .map(Box::new)
+                .map_err(words),
+        ),
+        SettingsCall::ChatSetOptions(params) => SettingsResult::ChatUpdated {
+            notice: "Chat bridge option saved.",
+            result: client
+                .call::<_, ChatBridgeStatus>("chat.set_options", &params)
+                .await
+                .map(Box::new)
+                .map_err(words),
+        },
+        SettingsCall::ChatPairStart(platform) => SettingsResult::ChatPairStarted {
+            platform,
+            result: client
+                .call::<_, ChatPairStartResult>("chat.pair_start", &ChatPlatformParams { platform })
+                .await
+                .map(|r| r.pair)
+                .map_err(words),
+        },
+        SettingsCall::ChatUnpair(platform) => SettingsResult::ChatUpdated {
+            notice: "Chat account unpaired.",
+            result: client
+                .call::<_, ChatBridgeStatus>("chat.unpair", &ChatPlatformParams { platform })
+                .await
+                .map(Box::new)
+                .map_err(words),
+        },
+        SettingsCall::ChatTest(platform) => SettingsResult::ChatTested(
+            client
+                .call::<_, ChatTestResult>("chat.test", &ChatPlatformParams { platform })
+                .await
+                .map(|r| r.message)
+                .map_err(words),
+        ),
         SettingsCall::InstallTool { harness, command } => tool(
             harness,
             ToolAction::Install,
@@ -709,6 +772,7 @@ pub enum Section {
     OpenRouter,
     Composio,
     Export,
+    ChatBridge,
 }
 
 impl Section {
@@ -724,6 +788,7 @@ impl Section {
             Section::OpenRouter => "OpenRouter",
             Section::Composio => "Composio",
             Section::Export => "Company bundle",
+            Section::ChatBridge => "Chat bridge",
         }
     }
 }
@@ -811,6 +876,9 @@ pub enum ConfirmKind {
     RemoveOpenRouterKey,
     RemoveComposioKey,
     TriggersOff,
+    UnpairChat {
+        platform: ChatPlatform,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -891,6 +959,10 @@ pub struct Settings {
     pub export_strict: bool,
     pub export_busy: bool,
     pub export_last_path: Option<String>,
+    /// `chat.status` of the computer on show (API level 39), kept current by `chat.changed`.
+    pub chat: Load<ChatBridgeStatus>,
+    pub chat_busy: bool,
+    pub chat_pair_code: Option<(ChatPlatform, ChatPairCode)>,
 }
 
 impl Default for Settings {
@@ -922,6 +994,9 @@ impl Default for Settings {
             export_strict: false,
             export_busy: false,
             export_last_path: None,
+            chat: Load::default(),
+            chat_busy: false,
+            chat_pair_code: None,
         }
     }
 }
@@ -950,6 +1025,9 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
     if view.api_level >= crate::actions::TEMPLATES_API_LEVEL {
         rows.push((Section::Export, 'b'));
     }
+    if view.api_level >= CHAT_BRIDGE_API_LEVEL {
+        rows.push((Section::ChatBridge, 'g'));
+    }
     rows
 }
 
@@ -962,6 +1040,7 @@ impl Settings {
     /// typed in a form. Called when the owner leaves, and on a switch of computer.
     pub fn forget_secrets(&mut self) {
         self.shown = None;
+        self.chat_pair_code = None;
         if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
             form.wipe();
         }
@@ -1048,6 +1127,23 @@ impl Settings {
         self.set_connect(status.clone(), default);
     }
 
+    /// A `chat.changed` event or `chat.*` answer: keep the bridge status current.
+    pub fn note_chat_status(&mut self, status: &ChatBridgeStatus) {
+        if let Some((platform, _)) = &self.chat_pair_code
+            && status
+                .channels
+                .iter()
+                .find(|c| c.platform == *platform)
+                .is_some_and(|c| c.paired || !c.token_set)
+        {
+            self.chat_pair_code = None;
+        }
+        self.chat.loading = false;
+        self.chat.asked = true;
+        self.chat.error = None;
+        self.chat.data = Some(status.clone());
+    }
+
     /// What a section asks for when it opens, once.
     pub fn open_calls(&mut self, section: Section, view: &SettingsView<'_>) -> Vec<SettingsCall> {
         self.open_calls_for(
@@ -1058,6 +1154,7 @@ impl Settings {
             view.api_level >= COMPOSIO_API_LEVEL,
             view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL,
             view.api_level >= crate::actions::TEMPLATES_API_LEVEL,
+            view.api_level >= CHAT_BRIDGE_API_LEVEL,
         )
     }
 
@@ -1065,7 +1162,16 @@ impl Settings {
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false, false, false, false, false, false)
+        self.open_calls_for(
+            self.section,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1078,6 +1184,7 @@ impl Settings {
         composio_ok: bool,
         cli_ok: bool,
         export_ok: bool,
+        chat_ok: bool,
     ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
@@ -1131,6 +1238,11 @@ impl Settings {
                 out_path: None,
             }));
         }
+        let wants_chat = matches!(section, Section::Overview | Section::ChatBridge) && chat_ok;
+        if wants_chat && !self.chat.asked {
+            self.chat.begin();
+            calls.push(SettingsCall::LoadChat);
+        }
         calls
     }
 
@@ -1143,6 +1255,7 @@ impl Settings {
         self.openrouter.asked = false;
         self.composio.asked = false;
         self.composio_cli_asked = false;
+        self.chat.asked = false;
         self.export_preview.clear();
         self.open_calls(self.section, view)
     }
@@ -1150,6 +1263,9 @@ impl Settings {
     pub fn go(&mut self, section: Section, view: &SettingsView<'_>) -> Vec<SettingsCall> {
         if self.section == Section::Pair && section != Section::Pair {
             self.shown = None;
+        }
+        if self.section == Section::ChatBridge && section != Section::ChatBridge {
+            self.chat_pair_code = None;
         }
         self.section = section;
         self.index = 0;
@@ -1519,6 +1635,49 @@ impl Settings {
                     }
                 }
             }
+            SettingsResult::ChatStatus(result) => match result {
+                Ok(status) => self.note_chat_status(&status),
+                Err(message) => self.chat.done(Err(message), "the chat bridge status"),
+            },
+            SettingsResult::ChatUpdated { notice, result } => {
+                self.chat_busy = false;
+                match result {
+                    Ok(status) => {
+                        self.close_overlay();
+                        self.note_chat_status(&status);
+                        applied.notice = Some(notice.into());
+                    }
+                    Err(message) => {
+                        let msg = or_words(message, "Could not update the chat bridge.");
+                        if self.overlay.is_some() {
+                            self.fail_overlay(&msg);
+                        } else {
+                            applied.notice = Some(msg);
+                        }
+                    }
+                }
+            }
+            SettingsResult::ChatPairStarted { platform, result } => {
+                self.chat_busy = false;
+                match result {
+                    Ok(pair) => {
+                        self.chat_pair_code = Some((platform, pair));
+                        applied.notice = Some("Send /pair with this code in a private DM.".into());
+                    }
+                    Err(message) => {
+                        applied.notice = Some(or_words(message, "Could not start chat pairing."));
+                    }
+                }
+            }
+            SettingsResult::ChatTested(result) => {
+                self.chat_busy = false;
+                match result {
+                    Ok(message) => applied.notice = Some(message),
+                    Err(message) => {
+                        applied.notice = Some(or_words(message, "Could not send test message."));
+                    }
+                }
+            }
         }
         applied
     }
@@ -1658,6 +1817,7 @@ impl Settings {
             (Section::OpenRouter, _) => self.openrouter_key(key, view),
             (Section::Composio, _) => self.composio_key(key, view),
             (Section::Export, _) => self.export_key(key, view),
+            (Section::ChatBridge, _) => self.chat_key(key, view),
         }
     }
 
@@ -2153,6 +2313,117 @@ impl Settings {
         }
     }
 
+    fn chat_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let len = self.chat.data.as_ref().map_or(0, |s| s.channels.len());
+        if self.walk(key.code, len) {
+            return Some(SettingsEffect::Handled);
+        }
+        let KeyCode::Char(ch) = key.code else {
+            return None;
+        };
+        if self.chat_busy {
+            return Some(SettingsEffect::Handled);
+        }
+        let channel = self
+            .chat
+            .data
+            .as_ref()
+            .and_then(|s| s.channels.get(self.index))?
+            .clone();
+        match ch {
+            'e' => {
+                if !channel.token_set {
+                    return Some(SettingsEffect::Notice(
+                        "Configure credentials on the computer first (web Settings or `zerohead chat`)."
+                            .into(),
+                    ));
+                }
+                let next_enabled = !channel.config.enabled;
+                if view.remote && next_enabled {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                let mut config = channel.config;
+                config.enabled = next_enabled;
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatSetOptions(
+                    ChatSetOptionsParams {
+                        platform: channel.platform,
+                        config,
+                    },
+                )]))
+            }
+            't' => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                let mut config = channel.config;
+                config.titles_only = !config.titles_only;
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatSetOptions(
+                    ChatSetOptionsParams {
+                        platform: channel.platform,
+                        config,
+                    },
+                )]))
+            }
+            'p' => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                if !channel.token_set {
+                    return Some(SettingsEffect::Notice(
+                        "Save credentials for this channel first (web Settings or `zerohead chat`)."
+                            .into(),
+                    ));
+                }
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatPairStart(
+                    channel.platform,
+                )]))
+            }
+            'u' => {
+                if !channel.paired {
+                    return Some(SettingsEffect::Notice("This channel is not paired.".into()));
+                }
+                let label = channel
+                    .paired_label
+                    .as_deref()
+                    .unwrap_or("the paired account");
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::UnpairChat {
+                        platform: channel.platform,
+                    },
+                    format!("Unpair {}?", channel.platform.display_name()),
+                    format!(
+                        "Disconnect {} from {}. Credentials stay saved until you remove them.",
+                        label,
+                        channel.platform.display_name()
+                    ),
+                    "Unpair",
+                    "Unpairing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            'm' => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                if !channel.paired {
+                    return Some(SettingsEffect::Notice("Pair this channel first.".into()));
+                }
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatTest(
+                    channel.platform,
+                )]))
+            }
+            _ => None,
+        }
+    }
+
     fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
         let len = self.tools.data.as_ref().map_or(0, Vec::len);
         if self.walk(key.code, len) {
@@ -2328,6 +2599,10 @@ impl Settings {
                             SettingsEffect::Calls(vec![SettingsCall::Composio(
                                 ComposioCall::SetTriggers(false),
                             )])
+                        }
+                        ConfirmKind::UnpairChat { platform } => {
+                            self.chat_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::ChatUnpair(*platform)])
                         }
                     };
                     self.overlay = Some(Overlay::Confirm(confirm));
@@ -4168,5 +4443,82 @@ mod tests {
         let abs_input = cwd.join("already-abs.zerohead.tar.gz");
         let abs_str = abs_input.display().to_string();
         assert_eq!(resolve_export_path(&abs_str), abs_str);
+    }
+
+    #[test]
+    fn chat_bridge_is_gated_at_api_level_39_and_handles_toggle_and_unpair() {
+        use zerohead_core::{ChatBridgeConfig, ChatChannelStatus, ChatConnectionState};
+
+        assert!(
+            !overview_rows(&view_at(CHAT_BRIDGE_API_LEVEL - 1, false))
+                .iter()
+                .any(|(section, _)| *section == Section::ChatBridge)
+        );
+        assert!(
+            overview_rows(&view_at(CHAT_BRIDGE_API_LEVEL, false))
+                .iter()
+                .any(|(section, _)| *section == Section::ChatBridge)
+        );
+
+        let mut s = Settings::default();
+        let old = view_at(CHAT_BRIDGE_API_LEVEL - 1, false);
+        assert!(
+            !s.open_calls(Section::Overview, &old)
+                .contains(&SettingsCall::LoadChat)
+        );
+
+        let cur = view_at(CHAT_BRIDGE_API_LEVEL, false);
+        assert!(
+            s.open_calls(Section::ChatBridge, &cur)
+                .contains(&SettingsCall::LoadChat)
+        );
+        s.section = Section::ChatBridge;
+
+        let status = ChatBridgeStatus {
+            channels: vec![ChatChannelStatus {
+                platform: ChatPlatform::Telegram,
+                state: ChatConnectionState::Connected,
+                token_set: true,
+                bot_label: Some("@zerohead_bot".into()),
+                paired: true,
+                paired_label: Some("@alice".into()),
+                config: ChatBridgeConfig::default(),
+                last_connected_at: Some(1_000),
+                last_error: None,
+                pairing_expires_at: None,
+                hook_url: None,
+                voice_api_key_set: false,
+            }],
+        };
+        s.apply(SettingsResult::ChatStatus(Ok(Box::new(status))));
+
+        // Toggle Titles only (`t`) locally emits ChatSetOptions.
+        let calls = calls_of(s.on_key(press(KeyCode::Char('t')), &cur));
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            &calls[0],
+            SettingsCall::ChatSetOptions(p)
+                if p.platform == ChatPlatform::Telegram && p.config.titles_only
+        ));
+        s.chat_busy = false;
+        s.latch = None;
+
+        // Remote session cannot toggle Titles only.
+        let remote = view_at(CHAT_BRIDGE_API_LEVEL, true);
+        let eff = s.on_key(press(KeyCode::Char('t')), &remote);
+        assert_eq!(eff, Some(SettingsEffect::Notice(ON_THE_COMPUTER.into())));
+
+        // Unpair (`u`) opens confirmation (focused on Cancel by default), Left + Enter confirms.
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('u')), &remote),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(matches!(s.overlay, Some(Overlay::Confirm(_))));
+        s.on_key(press(KeyCode::Left), &remote);
+        let confirm_calls = calls_of(s.on_key(press(KeyCode::Enter), &remote));
+        assert_eq!(
+            confirm_calls,
+            vec![SettingsCall::ChatUnpair(ChatPlatform::Telegram)]
+        );
     }
 }

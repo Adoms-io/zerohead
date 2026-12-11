@@ -47,8 +47,9 @@ pub enum TelegramAction {
 }
 
 fn parse_platform(raw: &str) -> Result<ChatPlatform> {
-    ChatPlatform::from_str_name(&raw.trim().to_ascii_lowercase())
-        .ok_or_else(|| anyhow::anyhow!("unknown platform `{raw}` (use telegram, slack, or whatsapp)"))
+    ChatPlatform::from_str_name(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
+        anyhow::anyhow!("unknown platform `{raw}` (use telegram, slack, or whatsapp)")
+    })
 }
 
 pub fn run(home: &Path, action: ChatAction) -> Result<()> {
@@ -112,7 +113,10 @@ fn unpair(home: &Path, platform: ChatPlatform) -> Result<()> {
 fn remove(home: &Path, platform: ChatPlatform) -> Result<()> {
     let store = Store::open(home)?;
     store.remove_chat_bridge(platform)?;
-    println!("Removed {} credentials and stopped bridge.", platform.display_name());
+    println!(
+        "Removed {} credentials and stopped bridge.",
+        platform.display_name()
+    );
     Ok(())
 }
 

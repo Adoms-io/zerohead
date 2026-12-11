@@ -4661,6 +4661,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "zerohead-connectors",
  "zerohead-core",
  "zerohead-engine",
  "zerohead-fake-agent",

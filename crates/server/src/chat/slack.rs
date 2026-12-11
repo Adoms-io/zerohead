@@ -90,11 +90,10 @@ impl SlackClient {
             .map_err(|e| format!("Slack {method} unreadable response: {e}"))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("Slack {method} invalid JSON (HTTP {status}): {e}"))?;
-        let base: SlackBaseResp =
-            serde_json::from_value(value.clone()).unwrap_or(SlackBaseResp {
-                ok: false,
-                error: Some(format!("HTTP {status}")),
-            });
+        let base: SlackBaseResp = serde_json::from_value(value.clone()).unwrap_or(SlackBaseResp {
+            ok: false,
+            error: Some(format!("HTTP {status}")),
+        });
         if base.ok {
             Ok(value)
         } else {

@@ -53,7 +53,7 @@ function stateLabel(channel: ChatChannelStatus | undefined): string {
 }
 
 /**
- * Settings → Chat bridge (`plan/35`, API level 37): Telegram (primary), Slack, and WhatsApp.
+ * Settings → Chat bridge (`plan/35`, API level 39): Telegram (primary), Slack, and WhatsApp.
  * Hidden below CHAT_BRIDGE_API_LEVEL; read-only in remote Connect sessions.
  */
 export function ChatBridgeCard() {

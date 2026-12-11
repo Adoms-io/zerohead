@@ -1,4 +1,4 @@
-//! Chat-app bridge (`plan/35`, API level 37): Telegram, Slack, and WhatsApp.
+//! Chat-app bridge (`plan/35`, API level 39): Telegram, Slack, and WhatsApp.
 //!
 //! No type returned to clients ever carries a bot token, Slack token, WhatsApp secret, or
 //! transcription API key. Secrets are sent once in `chat.configure`, stripped before normal
