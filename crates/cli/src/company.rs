@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use zerohead_core::{
-    AdapterKind, AdapterPair, BundleSource, CompaniesImportParams, CompanyId, ExportOptions,
-    ImportMapping,
+    AdapterKind, AdapterPair, BundleSource, CompaniesImportParams, ExportOptions, ImportMapping,
 };
 use zerohead_engine::templates;
 use zerohead_engine::{Engine, EngineConfig};
@@ -23,7 +22,12 @@ pub fn list_templates() -> Result<()> {
     for tpl in items {
         println!(
             "{:<24} {} ({} agents, {} teams, {} routines, {} memory pages)",
-            tpl.id, tpl.name, tpl.agent_count, tpl.team_count, tpl.routine_count, tpl.memory_page_count
+            tpl.id,
+            tpl.name,
+            tpl.agent_count,
+            tpl.team_count,
+            tpl.routine_count,
+            tpl.memory_page_count
         );
         if !tpl.description.is_empty() {
             println!("  {}", tpl.description);
@@ -105,9 +109,7 @@ pub fn import(
     let source = resolve_source(source_arg)?;
     let mapping = build_mapping(adapter, maps);
 
-    let store = if dry_run && !home.join("instance.sqlite").is_file() {
-        Arc::new(Store::open_read_only(home)?)
-    } else if dry_run {
+    let store = if dry_run {
         Arc::new(Store::open_read_only(home)?)
     } else {
         Arc::new(Store::open(home)?)

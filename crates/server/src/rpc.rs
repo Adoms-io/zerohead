@@ -305,11 +305,15 @@ pub(crate) fn dispatch(
             call(raw, |p| crate::skills::skills_sources_sync(state, p))
         }
         "templates.list" => call(raw, |_: Empty| crate::templates::templates_list()),
-        "companies.export" => call(raw, |p| crate::templates::companies_export(state, p, remote)),
-        "companies.import_preview" => {
-            call(raw, |p| crate::templates::companies_import_preview(state, p, remote))
-        }
-        "companies.import" => call(raw, |p| crate::templates::companies_import(state, p, remote)),
+        "companies.export" => call(raw, |p| {
+            crate::templates::companies_export(state, p, remote)
+        }),
+        "companies.import_preview" => call(raw, |p| {
+            crate::templates::companies_import_preview(state, p, remote)
+        }),
+        "companies.import" => call(raw, |p| {
+            crate::templates::companies_import(state, p, remote)
+        }),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }

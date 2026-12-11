@@ -44,8 +44,7 @@ use zerohead_core::{
     CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, ImportResult,
     InstallEventFrame, MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus,
     OpenRouterWaitingParams, OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run,
-    RunId, RunLogEntry, TemplateSummary, TemplatesListResult,
-    RunStatus, Task, TaskComment,
+    RunId, RunLogEntry, RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
 };
 
 use crate::TuiError;

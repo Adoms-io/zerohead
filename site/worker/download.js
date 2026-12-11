@@ -76,6 +76,7 @@ function span(range, size) {
 function contentType(key) {
   if (key.endsWith('.tar.gz')) return 'application/gzip'
   if (key.endsWith('.zip')) return 'application/zip'
+  if (key.endsWith('.json')) return 'application/json; charset=utf-8'
   if (key.endsWith('.sha256') || key.endsWith('.signed') || key.startsWith('latest/')) return 'text/plain; charset=utf-8'
   return 'application/octet-stream'
 }

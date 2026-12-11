@@ -58,6 +58,18 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer verifies and serves signed release notes on `update.status`
+ * (`available_notes`, `installed_notes`, `whats_new_unseen`) and accepts `update.dismiss_notes`
+ * (`plan/37`).
+ */
+export const UPDATE_NOTES_API_LEVEL = 36;
+
+/** Whether the computer provides signed release notes on `update.status`. */
+export function hasUpdateNotes(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= UPDATE_NOTES_API_LEVEL;
+}
+
+/**
  * From this level the computer archives and deletes agents (`agents.archive`, `agents.restore`,
  * `agents.delete`, `agents.list {archived}` and the `agent.deleted` event). Below it the app shows
  * no Archive action and no archive (`plan/12`).
@@ -392,7 +404,7 @@ export function hasSkills(server: ServerInfo | null): boolean {
  * From this level the computer supports company starter templates and portable bundle export/import
  * (`templates.list`, `companies.export`, `companies.import_preview`, `companies.import`; `plan/36`).
  */
-export const TEMPLATES_API_LEVEL = 36;
+export const TEMPLATES_API_LEVEL = 37;
 
 export function hasTemplates(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TEMPLATES_API_LEVEL;

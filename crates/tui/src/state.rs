@@ -439,6 +439,8 @@ pub struct AppState {
     pub device_id: Option<zerohead_core::DeviceId>,
     /// This computer's device ID at the Connect service on a remembered computer.
     pub own_connect_device_id: Option<String>,
+    pub home_notes_popup: Option<crate::updates::NotesPopup>,
+    pub whats_new_dismissed_remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -661,6 +663,8 @@ impl Default for AppState {
             computers: crate::computers::Computers::default(),
             device_id: None,
             own_connect_device_id: None,
+            home_notes_popup: None,
+            whats_new_dismissed_remote: None,
         }
     }
 }
@@ -2641,6 +2645,16 @@ impl AppState {
         calls
     }
 
+    pub fn home_whats_new_visible(&self) -> bool {
+        self.settings.updates.data.as_ref().is_some_and(|status| {
+            crate::updates::should_show_home_whats_new(
+                status,
+                self.api_level,
+                self.whats_new_dismissed_remote.as_deref(),
+            )
+        })
+    }
+
     pub fn clamp_selected_need(&mut self) {
         let len = self
             .agents_state()
@@ -2751,7 +2765,10 @@ impl AppState {
                 self.computers.open_picker();
                 return KeyAction::None;
             }
-            return match self.first_company.handle_key_with_templates(key, self.api_level) {
+            return match self
+                .first_company
+                .handle_key_with_templates(key, self.api_level)
+            {
                 FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
                 FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
                 FirstCompanyOutcome::None => KeyAction::None,
@@ -2765,7 +2782,10 @@ impl AppState {
                 self.new_company = FirstCompanyForm::default();
                 return KeyAction::None;
             }
-            return match self.new_company.handle_key_with_templates(key, self.api_level) {
+            return match self
+                .new_company
+                .handle_key_with_templates(key, self.api_level)
+            {
                 FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
                 FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
                 FirstCompanyOutcome::None => KeyAction::None,
@@ -2801,6 +2821,14 @@ impl AppState {
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 _ => {}
+            }
+            return KeyAction::None;
+        }
+
+        if let Some(popup) = self.home_notes_popup.as_mut() {
+            match popup.key(key) {
+                crate::updates::NotesPopupKey::Close => self.home_notes_popup = None,
+                crate::updates::NotesPopupKey::Stay => {}
             }
             return KeyAction::None;
         }
@@ -2967,6 +2995,38 @@ impl AppState {
                     self.show_all_needs = !self.show_all_needs;
                     self.clamp_selected_need();
                     return KeyAction::None;
+                }
+                KeyCode::Char('w') => {
+                    if self.home_whats_new_visible()
+                        && let Some(status) = self.settings.updates.data.as_ref()
+                        && let Some(notes) = status.installed_notes.as_deref()
+                        && !notes.is_empty()
+                    {
+                        let clean_ver = crate::memory_ui::clean(&status.running);
+                        let title = if notes.len() > 1 {
+                            format!("What's new through {clean_ver}")
+                        } else {
+                            format!("What's new in {clean_ver}")
+                        };
+                        self.home_notes_popup =
+                            Some(crate::updates::NotesPopup::from_entries(title, notes));
+                        return KeyAction::None;
+                    }
+                }
+                KeyCode::Char('x') => {
+                    if self.home_whats_new_visible()
+                        && let Some(status) = self.settings.updates.data.as_ref()
+                    {
+                        if self.computers.is_remote() {
+                            self.whats_new_dismissed_remote = Some(status.running.clone());
+                            return KeyAction::None;
+                        }
+                        return KeyAction::Calls(vec![Call::Settings(
+                            crate::settings::SettingsCall::Update(
+                                crate::updates::UpdateCall::DismissNotes(status.running.clone()),
+                            ),
+                        )]);
+                    }
                 }
                 KeyCode::Char('J') => {
                     self.scroll = self.scroll.saturating_add(1);
@@ -6369,7 +6429,7 @@ mod tests {
                 Call::Settings(SettingsCall::Update(update)) => {
                     let status = app.settings.updates.data.clone().unwrap();
                     ActionResult::Settings(Box::new(SettingsResult::Update(
-                        *update,
+                        update.clone(),
                         Ok(Box::new(status)),
                     )))
                 }
@@ -8102,9 +8162,11 @@ mod tests {
 
     #[test]
     fn first_company_selects_template_and_imports() {
-        let mut app = AppState::default();
-        app.connection = ConnectionStatus::Connected;
-        app.api_level = crate::actions::TEMPLATES_API_LEVEL;
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::actions::TEMPLATES_API_LEVEL,
+            ..Default::default()
+        };
         app.first_company.templates = vec![TemplateSummary {
             id: "solo-saas-founder".into(),
             name: "Solo SaaS Founder".into(),
@@ -8195,7 +8257,10 @@ mod tests {
         // Open Settings -> syncs export_company and pressing 'b' enters Export section.
         let _ = app.go_screen(Screen::Settings);
         assert_eq!(
-            app.settings.export_company.as_ref().map(|(_, n)| n.as_str()),
+            app.settings
+                .export_company
+                .as_ref()
+                .map(|(_, n)| n.as_str()),
             app.companies.first().map(|c| c.name.as_str())
         );
         let action = press(&mut app, KeyCode::Char('b'));

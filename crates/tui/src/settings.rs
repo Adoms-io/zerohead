@@ -437,7 +437,7 @@ pub enum SettingsResult {
     Composio(ComposioAsked, Result<ComposioAnswer, String>),
     ExportCompany {
         dry_run: bool,
-        result: Result<CompaniesExportResult, String>,
+        result: Result<Box<CompaniesExportResult>, String>,
     },
 }
 
@@ -587,7 +587,7 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .await,
         ),
         SettingsCall::Update(call) => {
-            SettingsResult::Update(call, crate::updates::execute(client, call).await)
+            SettingsResult::Update(call.clone(), crate::updates::execute(client, call).await)
         }
         SettingsCall::OpenRouter(call) => {
             let asked = call.asked();
@@ -602,6 +602,7 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
             result: client
                 .call::<_, CompaniesExportResult>("companies.export", &params)
                 .await
+                .map(Box::new)
                 .map_err(words),
         },
         SettingsCall::InstallTool { harness, command } => tool(
@@ -816,6 +817,7 @@ pub enum ConfirmKind {
 pub enum Overlay {
     Confirm(Confirm<ConfirmKind>),
     Form(Box<Form<AddKind>>),
+    NotesPopup(crate::updates::NotesPopup),
 }
 
 /// What the screen needs from the rest of the app to decide keys.
@@ -1488,7 +1490,8 @@ impl Settings {
             }
             SettingsResult::ExportCompany { dry_run, result } => {
                 if dry_run {
-                    self.export_preview.done(result, "the bundle preview");
+                    self.export_preview
+                        .done(result.map(|boxed| *boxed), "the bundle preview");
                 } else {
                     self.export_busy = false;
                     match result {
@@ -1571,7 +1574,7 @@ impl Settings {
         match self.overlay.as_mut() {
             Some(Overlay::Confirm(confirm)) => confirm.fail(message),
             Some(Overlay::Form(form)) => form.fail(message, false),
-            None => {}
+            Some(Overlay::NotesPopup(_)) | None => {}
         }
     }
 
@@ -1894,13 +1897,25 @@ impl Settings {
     /// Space do nothing here, so a held key can never change anything. A remembered computer
     /// shows the state only (`plan/10` §6, remote devices).
     fn updates_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
-        let KeyCode::Char(ch @ ('c' | 'u' | 'o' | 'n' | 'a')) = key.code else {
+        let KeyCode::Char(ch @ ('c' | 'u' | 'o' | 'n' | 'a' | 'w')) = key.code else {
             return None;
         };
+        let status = self.updates.data.clone()?;
+        if ch == 'w' {
+            let Some((title, notes)) = crate::updates::settings_whats_new(&status, view.api_level)
+            else {
+                return Some(SettingsEffect::Notice(
+                    "No release notes are available.".into(),
+                ));
+            };
+            self.overlay = Some(Overlay::NotesPopup(
+                crate::updates::NotesPopup::from_entries(title, notes),
+            ));
+            return Some(SettingsEffect::Handled);
+        }
         if view.remote {
             return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
         }
-        let status = self.updates.data.clone()?;
         if self.update_busy || crate::updates::in_progress(&status) {
             if matches!(ch, 'o' | 'n' | 'a') && crate::updates::in_progress(&status) {
                 // Nothing is sent: the mode waits for the update to end.
@@ -1926,15 +1941,23 @@ impl Settings {
                             .unwrap_or_else(|| "This zerohead cannot update itself here.".into()),
                     ));
                 }
+                let mut body = format!(
+                    "zerohead downloads {version} and checks it, holds new runs until the runs going end (none is cut short), then restarts. If {version} does not start, zerohead goes back to {}.",
+                    crate::memory_ui::clean(&status.running)
+                );
+                if view.api_level >= crate::updates::UPDATE_NOTES_API_LEVEL
+                    && let Some(notes) = status.available_notes.as_deref()
+                    && let Some(preview) = crate::updates::confirm_notes_preview(notes, 6)
+                {
+                    body.push_str("\n\nWhat's new:\n");
+                    body.push_str(&preview);
+                }
                 self.overlay = Some(Overlay::Confirm(Confirm::new(
                     ConfirmKind::Update {
                         version: version.clone(),
                     },
                     format!("Update zerohead to {version}?"),
-                    format!(
-                        "zerohead downloads {version} and checks it, holds new runs until the runs going end (none is cut short), then restarts. If {version} does not start, zerohead goes back to {}.",
-                        crate::memory_ui::clean(&status.running)
-                    ),
+                    body,
                     "Update now",
                     "Updating…",
                 )));
@@ -2227,6 +2250,17 @@ impl Settings {
             return SettingsEffect::Handled;
         };
         match overlay {
+            Overlay::NotesPopup(mut popup) => {
+                match popup.key(key) {
+                    crate::updates::NotesPopupKey::Close => {
+                        self.latch = None;
+                    }
+                    crate::updates::NotesPopupKey::Stay => {
+                        self.overlay = Some(Overlay::NotesPopup(popup));
+                    }
+                }
+                SettingsEffect::Handled
+            }
             Overlay::Confirm(mut confirm) => match confirm.key(key) {
                 ConfirmKey::Stay => {
                     self.overlay = Some(Overlay::Confirm(confirm));
@@ -3659,6 +3693,50 @@ mod tests {
         };
         s.note_update_status(&going);
         assert_eq!(s.updates.data.as_ref().unwrap().phase, going.phase);
+    }
+
+    #[test]
+    fn whats_new_popup_works_remotely_and_gates_at_level_35() {
+        use zerohead_core::update::ReleaseNoteEntry;
+        let mut status = crate::updates::sample::status();
+        status.available_notes = Some(vec![ReleaseNoteEntry {
+            version: "0.2.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: "- First\n- Second\n- Third\n- Fourth\n- Fifth\n- Sixth\n- Seventh".into(),
+        }]);
+
+        // Below UPDATE_NOTES_API_LEVEL it stays hidden.
+        let mut s = updates_open(status.clone());
+        let notice = s.on_key(
+            press(KeyCode::Char('w')),
+            &view_at(crate::updates::UPDATE_NOTES_API_LEVEL - 1, false),
+        );
+        assert!(matches!(notice, Some(SettingsEffect::Notice(_))));
+        assert!(s.overlay.is_none());
+
+        // Remote sessions at UPDATE_NOTES_API_LEVEL can still open and scroll What's new.
+        let v_remote = view_at(crate::updates::UPDATE_NOTES_API_LEVEL, true);
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('w')), &v_remote),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(matches!(s.overlay, Some(Overlay::NotesPopup(_))));
+        s.on_key(press(KeyCode::Char('j')), &v_remote);
+        let Some(Overlay::NotesPopup(popup)) = s.overlay.as_ref() else {
+            panic!("popup expected");
+        };
+        assert_eq!(popup.scroll, 1);
+        s.on_key(press(KeyCode::Esc), &v_remote);
+        assert!(s.overlay.is_none());
+
+        // Update confirmation includes the preview at UPDATE_NOTES_API_LEVEL.
+        let v_local = view_at(crate::updates::UPDATE_NOTES_API_LEVEL, false);
+        s.on_key(press(KeyCode::Char('u')), &v_local);
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("confirm expected");
+        };
+        assert!(confirm.body.contains("What's new:"));
+        assert!(confirm.body.contains("0.2.0 (2026-12-11)"));
     }
 
     // ---- OpenRouter (plan/15, milestone 5) ---------------------------------------------

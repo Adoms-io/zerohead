@@ -62,9 +62,7 @@ const EMBEDDED_TEMPLATES: &[EmbeddedTemplate] = &[
             ),
             (
                 "memory/knowledge/start-here.md",
-                include_str!(
-                    "../../../templates/solo-saas-founder/memory/knowledge/start-here.md"
-                ),
+                include_str!("../../../templates/solo-saas-founder/memory/knowledge/start-here.md"),
             ),
             (
                 "memory/knowledge/product.md",
@@ -72,9 +70,7 @@ const EMBEDDED_TEMPLATES: &[EmbeddedTemplate] = &[
             ),
             (
                 "memory/decisions/principles.md",
-                include_str!(
-                    "../../../templates/solo-saas-founder/memory/decisions/principles.md"
-                ),
+                include_str!("../../../templates/solo-saas-founder/memory/decisions/principles.md"),
             ),
             (
                 "memory/skills/shipping-checklist.md",
@@ -109,9 +105,7 @@ const EMBEDDED_TEMPLATES: &[EmbeddedTemplate] = &[
             ),
             (
                 "memory/knowledge/start-here.md",
-                include_str!(
-                    "../../../templates/software-eng-team/memory/knowledge/start-here.md"
-                ),
+                include_str!("../../../templates/software-eng-team/memory/knowledge/start-here.md"),
             ),
             (
                 "memory/decisions/architecture.md",
@@ -146,15 +140,11 @@ const EMBEDDED_TEMPLATES: &[EmbeddedTemplate] = &[
             ),
             (
                 "agents/bo/instructions.md",
-                include_str!(
-                    "../../../templates/growth-outreach-studio/agents/bo/instructions.md"
-                ),
+                include_str!("../../../templates/growth-outreach-studio/agents/bo/instructions.md"),
             ),
             (
                 "agents/cy/instructions.md",
-                include_str!(
-                    "../../../templates/growth-outreach-studio/agents/cy/instructions.md"
-                ),
+                include_str!("../../../templates/growth-outreach-studio/agents/cy/instructions.md"),
             ),
             (
                 "memory/knowledge/start-here.md",
@@ -578,10 +568,7 @@ pub fn preview_import(
 
 /// Imports a bundle atomically into a new company using a staging directory.
 /// Every imported agent and routine starts paused ($0 spend on import).
-pub fn import_company(
-    engine: &Engine,
-    params: &CompaniesImportParams,
-) -> Result<ImportResult> {
+pub fn import_company(engine: &Engine, params: &CompaniesImportParams) -> Result<ImportResult> {
     let parsed = load_bundle_source(&params.source)?;
     let connected = connected_harnesses_in_order(engine.store())?;
     let (resolved_agents, mapping_warnings) =
@@ -786,7 +773,9 @@ fn apply_import_in_staging(
     for routine in &parsed.manifest.routines {
         let agent_id = agent_ids
             .get(&routine.agent)
-            .ok_or_else(|| EngineError::Invalid(format!("unknown routine agent `{}`", routine.agent)))?
+            .ok_or_else(|| {
+                EngineError::Invalid(format!("unknown routine agent `{}`", routine.agent))
+            })?
             .clone();
         let time_zone = if routine.time_zone.eq_ignore_ascii_case("local") {
             local_zone.clone()
@@ -814,22 +803,20 @@ fn apply_import_in_staging(
     for budget in &parsed.manifest.budgets {
         let limit_e7 = budget_limit_e7(budget)?;
         let reservation_e7 = budget_reservation_e7(budget)?;
-        let agent_id = match (&budget.scope, &budget.agent) {
-            (BudgetScope::Agent, Some(slug)) => Some(
-                agent_ids
-                    .get(slug)
-                    .ok_or_else(|| EngineError::Invalid(format!("unknown budget agent `{slug}`")))?,
-            ),
-            _ => None,
-        };
-        let team_id = match (&budget.scope, &budget.team) {
-            (BudgetScope::Team, Some(slug)) => Some(
-                team_ids
-                    .get(slug)
-                    .ok_or_else(|| EngineError::Invalid(format!("unknown budget team `{slug}`")))?,
-            ),
-            _ => None,
-        };
+        let agent_id =
+            match (&budget.scope, &budget.agent) {
+                (BudgetScope::Agent, Some(slug)) => Some(agent_ids.get(slug).ok_or_else(|| {
+                    EngineError::Invalid(format!("unknown budget agent `{slug}`"))
+                })?),
+                _ => None,
+            };
+        let team_id =
+            match (&budget.scope, &budget.team) {
+                (BudgetScope::Team, Some(slug)) => Some(team_ids.get(slug).ok_or_else(|| {
+                    EngineError::Invalid(format!("unknown budget team `{slug}`"))
+                })?),
+                _ => None,
+            };
         db.upsert_budget(
             budget.scope,
             agent_id,
@@ -919,17 +906,19 @@ fn apply_import_in_staging(
 
 // ---- Export Builder & Secret Scanner -------------------------------------------
 
+type BuiltExportBundle = (
+    BTreeMap<String, Vec<u8>>,
+    BundlePreview,
+    ExportStrippedCounts,
+    Vec<SecretWarning>,
+);
+
 fn build_export_bundle(
     company: &Company,
     db: &CompanyDb,
     company_dir: &Path,
     options: &ExportOptions,
-) -> Result<(
-    BTreeMap<String, Vec<u8>>,
-    BundlePreview,
-    ExportStrippedCounts,
-    Vec<SecretWarning>,
-)> {
+) -> Result<BuiltExportBundle> {
     let settings = db.company_settings()?;
     let projects = db.list_projects()?;
     let teams = db.list_teams()?;
@@ -953,7 +942,12 @@ fn build_export_bundle(
 
     // Deterministic slug allocation
     let mut sorted_projects = projects.clone();
-    sorted_projects.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    sorted_projects.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
     let mut project_slugs = SlugAllocator::default();
     let mut project_id_to_slug = HashMap::new();
     let mut manifest_projects = Vec::new();
@@ -965,7 +959,12 @@ fn build_export_bundle(
     manifest_projects.sort_by(|a, b| a.slug.cmp(&b.slug));
 
     let mut sorted_agents = live_agents.clone();
-    sorted_agents.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    sorted_agents.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
     let mut agent_slugs = SlugAllocator::default();
     let mut agent_id_to_slug = HashMap::new();
     for a in &sorted_agents {
@@ -974,7 +973,12 @@ fn build_export_bundle(
     }
 
     let mut sorted_teams = teams.clone();
-    sorted_teams.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    sorted_teams.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
     let mut team_slugs = SlugAllocator::default();
     let mut team_id_to_slug = HashMap::new();
     for t in &sorted_teams {
@@ -1051,11 +1055,8 @@ fn build_export_bundle(
         // Independent agent private memory
         if a.independent {
             let agent_dir = crate::memory::agent_memory_dir(company_dir, &a.id);
-            let mem_export = read_memory_folder_for_export(
-                &agent_dir,
-                options.include_handoffs,
-                &mut stripped,
-            )?;
+            let mem_export =
+                read_memory_folder_for_export(&agent_dir, options.include_handoffs, &mut stripped)?;
             for (rel_path, content) in mem_export {
                 files.insert(
                     format!("agents/{slug}/memory/{rel_path}"),
@@ -1068,8 +1069,12 @@ fn build_export_bundle(
 
     // Routines
     let mut sorted_routines = routines.clone();
-    sorted_routines
-        .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.id.cmp(&b.id)));
+    sorted_routines.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
     let mut routine_slugs = SlugAllocator::default();
     let mut manifest_routines = Vec::new();
     for r in sorted_routines {
@@ -1161,7 +1166,8 @@ fn build_export_bundle(
         let tasks = db.list_tasks(&zerohead_store::TaskFilter::default())?;
         let mut exported_tasks = Vec::new();
         for t in tasks {
-            if t.kind != TaskKind::Work || !matches!(t.status, TaskStatus::Backlog | TaskStatus::Todo)
+            if t.kind != TaskKind::Work
+                || !matches!(t.status, TaskStatus::Backlog | TaskStatus::Todo)
             {
                 continue;
             }
@@ -1194,7 +1200,10 @@ fn build_export_bundle(
                 tasks: exported_tasks,
             })
             .map_err(|e| EngineError::Internal(format!("serialize tasks.toml: {e}")))?;
-            files.insert("tasks.toml".to_owned(), normalize_lf(&tasks_toml).into_bytes());
+            files.insert(
+                "tasks.toml".to_owned(),
+                normalize_lf(&tasks_toml).into_bytes(),
+            );
         }
     }
 
@@ -1335,8 +1344,7 @@ fn read_memory_folder_for_export(
                 }
                 if meta.is_dir() {
                     stack.push(path);
-                } else if meta.is_file()
-                    && path.extension().and_then(|s| s.to_str()) == Some("md")
+                } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md")
                 {
                     let rel = path
                         .strip_prefix(&mem_root)
@@ -1416,7 +1424,9 @@ fn detect_secret_in_line(line: &str) -> Option<&'static str> {
         if has_prefix_token(rest, "AIza", 20, is_key_char) {
             return Some("Google API key (AIza)");
         }
-        if has_prefix_token(rest, "AKIA", 16, |b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        if has_prefix_token(rest, "AKIA", 16, |b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }) {
             return Some("AWS access key (AKIA)");
         }
         if has_prefix_token(rest, "zhc_", 12, is_key_char)
@@ -1431,12 +1441,7 @@ fn detect_secret_in_line(line: &str) -> Option<&'static str> {
     None
 }
 
-fn has_prefix_token(
-    rest: &str,
-    prefix: &str,
-    min_tail: usize,
-    pred: impl Fn(u8) -> bool,
-) -> bool {
+fn has_prefix_token(rest: &str, prefix: &str, min_tail: usize, pred: impl Fn(u8) -> bool) -> bool {
     let Some(after) = rest.strip_prefix(prefix) else {
         return false;
     };
@@ -1553,7 +1558,9 @@ fn load_bundle_source(source: &BundleSource) -> Result<ParsedBundle> {
             }
             let meta = fs::symlink_metadata(p)?;
             if meta.file_type().is_symlink() {
-                return Err(EngineError::Invalid("bundle path must not be a symlink".into()));
+                return Err(EngineError::Invalid(
+                    "bundle path must not be a symlink".into(),
+                ));
             }
             if meta.is_dir() {
                 let files = read_bundle_dir(p)?;
@@ -1756,7 +1763,10 @@ fn strip_optional_wrapper_dir(raw_files: Vec<(String, Vec<u8>)>) -> BTreeMap<Str
     raw_files.into_iter().collect()
 }
 
-fn parse_bundle_files(files: BTreeMap<String, Vec<u8>>, source_label: String) -> Result<ParsedBundle> {
+fn parse_bundle_files(
+    files: BTreeMap<String, Vec<u8>>,
+    source_label: String,
+) -> Result<ParsedBundle> {
     let manifest: BundleManifest = if let Some(toml_bytes) = files.get("company.toml") {
         let text = std::str::from_utf8(toml_bytes)
             .map_err(|_| EngineError::Invalid("company.toml must be valid UTF-8".into()))?;
@@ -1977,8 +1987,7 @@ fn parse_bundle_files(files: BTreeMap<String, Vec<u8>>, source_label: String) ->
                 r.slug, r.agent
             )));
         }
-        if r.title.trim().is_empty()
-            || r.title.chars().count() > zerohead_core::ROUTINE_TITLE_CHARS
+        if r.title.trim().is_empty() || r.title.chars().count() > zerohead_core::ROUTINE_TITLE_CHARS
         {
             return Err(EngineError::Invalid(format!(
                 "routine `{}` title must be 1 to {} characters",
@@ -2081,7 +2090,9 @@ fn parse_bundle_files(files: BTreeMap<String, Vec<u8>>, source_label: String) ->
                     let check_path = format!("teams/{team_slug}/{tail}");
                     validate_memory_path(&check_path)?;
                 } else {
-                    return Err(EngineError::Invalid(format!("invalid team memory path `{path}`")));
+                    return Err(EngineError::Invalid(format!(
+                        "invalid team memory path `{path}`"
+                    )));
                 }
             } else {
                 validate_memory_path(rel)?;
@@ -2414,7 +2425,9 @@ fn resolve_agent_mappings(
                 .map_or_else(|| enum_str(&recommended_adapter), |s| s.label.to_owned());
             let to_label = harness::spec(target_adapter)
                 .map_or_else(|| enum_str(&target_adapter), |s| s.label.to_owned());
-            Some(format!("{from_label} is not connected; mapped to {to_label}"))
+            Some(format!(
+                "{from_label} is not connected; mapped to {to_label}"
+            ))
         } else {
             None
         };
@@ -2533,12 +2546,8 @@ fn insert_opt_str(
 // ---- Helpers -------------------------------------------------------------------
 
 fn build_preview(parsed: &ParsedBundle) -> BundlePreview {
-    let mem_count = parsed.company_memory.len()
-        + parsed
-            .agent_memories
-            .values()
-            .map(Vec::len)
-            .sum::<usize>();
+    let mem_count =
+        parsed.company_memory.len() + parsed.agent_memories.values().map(Vec::len).sum::<usize>();
     preview_from_manifest(
         &parsed.manifest,
         mem_count as u32,
@@ -2694,8 +2703,11 @@ fn normalize_lf(s: &str) -> String {
 fn check_slug(slug: &str, label: &str) -> Result<()> {
     let valid = !slug.is_empty()
         && slug.len() <= 48
-        && slug.as_bytes()[0].is_ascii_lowercase().then_some(()).is_some()
-            || (!slug.is_empty() && slug.as_bytes()[0].is_ascii_digit());
+        && slug.as_bytes()[0]
+            .is_ascii_lowercase()
+            .then_some(())
+            .is_some()
+        || (!slug.is_empty() && slug.as_bytes()[0].is_ascii_digit());
     let chars_ok = !slug.is_empty()
         && slug.len() <= 48
         && (slug.as_bytes()[0].is_ascii_lowercase() || slug.as_bytes()[0].is_ascii_digit())
@@ -2839,19 +2851,25 @@ mod tests {
             )
             .unwrap();
             assert_eq!(export_a.archive_base64, export_b.archive_base64);
-            assert!(export_a.warnings.is_empty(), "starter templates must have no secret warnings");
+            assert!(
+                export_a.warnings.is_empty(),
+                "starter templates must have no secret warnings"
+            );
         }
     }
 
     #[test]
-    fn export_strips_secrets_connectors_runtime_archived_and_rewrites_team_and_independent_memory() {
+    fn export_strips_secrets_connectors_runtime_archived_and_rewrites_team_and_independent_memory()
+    {
         let dir = tempfile::tempdir().unwrap();
         let engine = test_engine(dir.path());
         let store = engine.store();
         let company = store.create_company("Acme Studio").unwrap();
         let db = store.company(&company.id).unwrap();
 
-        let project = db.create_project("Main Repo", "/home/alice/secret-client").unwrap();
+        let project = db
+            .create_project("Main Repo", "/home/alice/secret-client")
+            .unwrap();
         let team = db
             .create_team("Engineering", &TeamPlace::default())
             .unwrap();
@@ -2947,7 +2965,10 @@ mod tests {
             .unwrap();
 
         let solo_repo = engine
-            .memory_in(&company.id, &crate::memory::MemoryScope::Agent(solo.id.clone()))
+            .memory_in(
+                &company.id,
+                &crate::memory::MemoryScope::Agent(solo.id.clone()),
+            )
             .unwrap();
         solo_repo
             .write("knowledge/notes.md", "# Solo Notes", &author, "Solo note")
@@ -2980,8 +3001,16 @@ mod tests {
         assert!(!toml_text.contains("Secret runtime task"));
         assert!(!toml_text.contains(team.id.as_str()));
         assert!(!out_dir.join("memory/handoffs/run-1.md").exists());
-        assert!(out_dir.join("memory/teams/engineering/conventions.md").is_file());
-        assert!(out_dir.join("agents/solo/memory/knowledge/notes.md").is_file());
+        assert!(
+            out_dir
+                .join("memory/teams/engineering/conventions.md")
+                .is_file()
+        );
+        assert!(
+            out_dir
+                .join("agents/solo/memory/knowledge/notes.md")
+                .is_file()
+        );
     }
 
     #[test]
@@ -3042,7 +3071,9 @@ mod tests {
             header.set_mode(0o644);
             header.set_cksum();
             // Write raw header with `../` manually via path bytes
-            builder.append_data(&mut header, "../evil.toml", &payload[..]).unwrap_err();
+            builder
+                .append_data(&mut header, "../evil.toml", &payload[..])
+                .unwrap_err();
         }
 
         // Symlink tar
@@ -3056,7 +3087,9 @@ mod tests {
             header.set_mode(0o777);
             header.set_link_name("/etc/passwd").unwrap();
             header.set_cksum();
-            builder.append_data(&mut header, "company.toml", &[][..]).unwrap();
+            builder
+                .append_data(&mut header, "company.toml", &[][..])
+                .unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
         let err = read_tar_gz_bytes(&sym_buf).unwrap_err().to_string();

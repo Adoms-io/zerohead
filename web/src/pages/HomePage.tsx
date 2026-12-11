@@ -1,12 +1,13 @@
 import { heldTriggerSentence } from "../lib/triggers";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { AlertTriangle, CornerDownLeft } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, CornerDownLeft, X } from "lucide-react";
 import {
   useAcknowledgeSpendFault,
   useAssistantThreads,
   useCostsSummary,
   useCreateTask,
+  useDismissUpdateNotes,
   useKnownAgents,
   useProjects,
   useRunLog,
@@ -29,6 +30,7 @@ import {
 } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { ApproveSheet, taskLabel } from "../components/ApproveSheet";
+import { ReleaseNotesView } from "../components/ReleaseNotesView";
 import { Sheet } from "../components/Sheet";
 import { BudgetForm } from "../components/spending/BudgetForm";
 import { TaskCreateForm } from "../components/TaskCreateForm";
@@ -51,7 +53,13 @@ import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
 import { deleteSummary, hireSummary } from "../lib/hiring";
-import { holdSentence } from "../lib/updates";
+import {
+  canChangeUpdates,
+  dismissLocalWhatsNew,
+  holdSentence,
+  localDismissedWhatsNew,
+  shouldShowPostUpdateBanner,
+} from "../lib/updates";
 import { errorWords, latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
 import { teamPeople } from "../lib/teams";
@@ -72,7 +80,7 @@ type Dialog =
  * cards, then "Show all N"), what is running now, what finished today, and the box to write a task.
  */
 export function HomePage() {
-  const { activeCompanyId: companyId, connection } = useApi();
+  const { activeCompanyId: companyId, connection, hosted, isRemote } = useApi();
   const state = useAgentsState(companyId);
   const { result } = state;
   const tasksQuery = useTasks(companyId);
@@ -82,9 +90,13 @@ export function HomePage() {
   const monthRange = useThisMonth();
   const costsQuery = useCostsSummary(companyId, monthRange, "agent");
   const createTask = useCreateTask();
+  const dismissNotes = useDismissUpdateNotes();
   const now = useNow(true, 30_000);
   // New runs are held while zerohead updates itself: said in a line; the agents' state is unchanged.
-  const hold = holdSentence(useUpdateStatus().data);
+  const updateStatus = useUpdateStatus().data;
+  const hold = holdSentence(updateStatus);
+  const [localDismissedNotes, setLocalDismissedNotes] = useState(localDismissedWhatsNew);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [draft, setDraft] = useState("");
@@ -401,6 +413,31 @@ export function HomePage() {
     }
   }
 
+  const showWhatsNew = shouldShowPostUpdateBanner(
+    updateStatus,
+    connection.server,
+    localDismissedNotes,
+  );
+
+  async function dismissWhatsNew() {
+    if (!updateStatus) return;
+    const version = updateStatus.running;
+    if (!canChangeUpdates({ hosted, isRemote })) {
+      dismissLocalWhatsNew(version);
+      setLocalDismissedNotes(version);
+      setWhatsNewOpen(false);
+      return;
+    }
+    try {
+      await dismissNotes.mutateAsync(version);
+      setWhatsNewOpen(false);
+    } catch {
+      dismissLocalWhatsNew(version);
+      setLocalDismissedNotes(version);
+      setWhatsNewOpen(false);
+    }
+  }
+
   return (
     <div className="home">
       <div className="home-body">
@@ -437,6 +474,43 @@ export function HomePage() {
               </p>
             ) : null}
           </header>
+
+          {showWhatsNew && updateStatus?.installed_notes ? (
+            <section className="whats-new" aria-label="What's new" data-testid="home-whats-new">
+              <div className="whats-new-row">
+                <p className="whats-new-title">
+                  Updated to {updateStatus.running} —{" "}
+                  <button
+                    type="button"
+                    className="whats-new-toggle"
+                    aria-expanded={whatsNewOpen}
+                    onClick={() => setWhatsNewOpen((v) => !v)}
+                  >
+                    {whatsNewOpen ? (
+                      <ChevronDown className="whats-new-chevron" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="whats-new-chevron" aria-hidden="true" />
+                    )}
+                    What&apos;s new
+                  </button>
+                </p>
+                <button
+                  type="button"
+                  className="whats-new-dismiss"
+                  aria-label={`Dismiss what's new for ${updateStatus.running}`}
+                  disabled={dismissNotes.isPending}
+                  onClick={() => void dismissWhatsNew()}
+                >
+                  <X className="icon" aria-hidden="true" />
+                </button>
+              </div>
+              {whatsNewOpen ? (
+                <div className="whats-new-body" data-testid="home-whats-new-body">
+                  <ReleaseNotesView entries={updateStatus.installed_notes} />
+                </div>
+              ) : null}
+            </section>
+          ) : null}
 
           {result && result.needs.length > 0 ? (
             <section aria-label="What needs you">

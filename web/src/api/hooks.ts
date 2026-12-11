@@ -1786,6 +1786,12 @@ export function useSetUpdateMode() {
   return useUpdateCall<UpdateMode>((mode) => client.rpc("update.set_mode", { mode }));
 }
 
+/** Marks the post-update "What's new" banner as seen for `version` (`update.dismiss_notes`). */
+export function useDismissUpdateNotes() {
+  const { client } = useApi();
+  return useUpdateCall<string>((version) => client.rpc("update.dismiss_notes", { version }));
+}
+
 // Connectors
 
 export function useConnectorPresets() {

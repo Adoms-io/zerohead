@@ -23,7 +23,10 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use zerohead_core::{RpcError, UpdateMode, UpdatePhase, UpdateSetModeParams, UpdateStatus, now_ms};
+use zerohead_core::{
+    ReleaseNoteEntry, RpcError, UpdateDismissNotesParams, UpdateMode, UpdatePhase,
+    UpdateSetModeParams, UpdateStatus, now_ms,
+};
 use zerohead_engine::Engine;
 use zerohead_store::{Store, StoreError, UpdateCheck};
 use zerohead_update::{Failure, Outcome, Release, Updater};
@@ -241,6 +244,22 @@ pub fn is_unfinished(skip: &Option<String>) -> bool {
         .is_some_and(|skip| skip.build.as_str() == "unfinished")
 }
 
+fn to_core_notes(notes: &[zerohead_update::ReleaseNoteEntry]) -> Option<Vec<ReleaseNoteEntry>> {
+    if notes.is_empty() {
+        return None;
+    }
+    Some(
+        notes
+            .iter()
+            .map(|entry| ReleaseNoteEntry {
+                version: entry.version.clone(),
+                date: entry.date.clone(),
+                notes: entry.notes.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// Writes what a check found on the update state, as `zerohead update` and the server both do.
 /// Returns whether the release it found is one to leave alone (its last download could not be
 /// used).
@@ -253,10 +272,11 @@ pub fn record_outcome(store: &Store, outcome: &Outcome) -> Result<bool, StoreErr
     // An unfinished version is left alone by automatic mode (`skipped` is true) but still offered
     // to the owner, whose Update tries it again.
     let hidden = skipped && !is_unfinished(&state.skip);
-    let (result, error, available) = match outcome {
-        Outcome::UpToDate => ("Up to date.".to_owned(), None, None),
+    let (result, error, available, available_notes) = match outcome {
+        Outcome::UpToDate => ("Up to date.".to_owned(), None, None, None),
         Outcome::Available(release) if hidden => (
             format!("{} is available but skipped.", release.version()),
+            None,
             None,
             None,
         ),
@@ -264,11 +284,12 @@ pub fn record_outcome(store: &Store, outcome: &Outcome) -> Result<bool, StoreErr
             outcome.to_string(),
             None,
             Some(release.version().to_string()),
+            to_core_notes(release.notes()),
         ),
         // The site answered; the release is the problem, not the connection.
-        Outcome::NotSigned { .. } => (outcome.to_string(), None, None),
+        Outcome::NotSigned { .. } => (outcome.to_string(), None, None, None),
         Outcome::CouldNotRead | Outcome::CouldNotReach { .. } => {
-            (outcome.to_string(), Some(outcome.to_string()), None)
+            (outcome.to_string(), Some(outcome.to_string()), None, None)
         }
     };
     if let Some(version) = outcome.skip_version() {
@@ -279,6 +300,7 @@ pub fn record_outcome(store: &Store, outcome: &Outcome) -> Result<bool, StoreErr
         result,
         error,
         available,
+        available_notes,
     })?;
     Ok(skipped)
 }
@@ -294,11 +316,17 @@ pub fn record_failure(
     if let Some(skip) = &skip {
         store.set_update_skip(Some(skip))?;
     }
+    let available_notes = if skip.is_none() {
+        store.update_state()?.available_notes
+    } else {
+        None
+    };
     store.record_update_check(&UpdateCheck {
         at: now_ms(),
         result: failure.to_string(),
         error: skip.is_none().then(|| failure.to_string()),
         available: skip.is_none().then(|| version.to_string()),
+        available_notes,
     })
 }
 
@@ -484,6 +512,9 @@ impl Updates {
                 self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()),
             ));
         };
+        if self.engine.on_trial() {
+            return Err(RpcError::conflict(ON_TRIAL));
+        }
         if self.applying.load(Ordering::Acquire) {
             return Err(RpcError::conflict(
                 "An update is going; wait for it to end.",
@@ -841,6 +872,17 @@ impl StatusReader {
                     && (is_unfinished(&state.skip) || !is_skipped(&state.skip, &found))
             })
         });
+        let mode = state.effective_mode();
+        let available_notes = available
+            .as_ref()
+            .and(state.available_notes)
+            .filter(|notes| !notes.is_empty());
+        let installed_notes = state
+            .installed_notes
+            .filter(|entries| entries.first().is_some_and(|e| e.version == running));
+        let whats_new_unseen = installed_notes
+            .as_ref()
+            .map(|_| state.seen_notes_version.as_deref() != Some(running.as_str()));
         let last_error = state
             .error
             .clone()
@@ -857,9 +899,12 @@ impl StatusReader {
             _ => 0,
         };
         Ok(UpdateStatus {
-            mode: state.effective_mode(),
+            mode,
             running,
             available,
+            available_notes,
+            installed_notes,
+            whats_new_unseen,
             phase: state.phase,
             runs_going,
             checked_at: state.checked_at,
@@ -913,6 +958,21 @@ pub(crate) async fn dispatch(
             let UpdateSetModeParams { mode } = params(raw)?;
             let store = updates.store.clone();
             blocking(move || store.set_update_mode(mode))
+                .await
+                .map_err(internal)?;
+            updates.announce().await;
+            result(read(updates).await?)
+        }
+        "update.dismiss_notes" => {
+            let UpdateDismissNotesParams { version } = params(raw)?;
+            let version = version.trim().to_owned();
+            if version.is_empty() || version.len() > 64 {
+                return Err(Refused(RpcError::invalid(
+                    "version must be 1 to 64 characters",
+                )));
+            }
+            let store = updates.store.clone();
+            blocking(move || store.dismiss_update_notes(&version))
                 .await
                 .map_err(internal)?;
             updates.announce().await;

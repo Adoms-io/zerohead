@@ -346,9 +346,11 @@ async fn adds_a_computer_by_code_switches_to_it_and_back_then_renames_and_remove
         UpdateCall::Check,
         UpdateCall::Apply,
         UpdateCall::SetMode(UpdateMode::Off),
+        UpdateCall::DismissNotes("0.2.0".into()),
     ] {
         let SettingsResult::Update(_, Err(words)) =
-            zerohead_tui::settings::execute(&remote.client, SettingsCall::Update(call)).await
+            zerohead_tui::settings::execute(&remote.client, SettingsCall::Update(call.clone()))
+                .await
         else {
             panic!("{call:?} was not refused");
         };

@@ -16,7 +16,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
-use crate::update::{UpdateSetModeParams, UpdateStatus};
+use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 
 /// `{"id":"7","method":"tasks.create","params":{…}}`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 149] = [
+pub const METHODS: [&str; 150] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -277,6 +277,7 @@ pub const METHODS: [&str; 149] = [
     "skills.sources.add",
     "skills.sources.remove",
     "skills.sources.sync",
+    "update.dismiss_notes",
     "templates.list",
     "companies.export",
     "companies.import_preview",
@@ -1470,6 +1471,8 @@ pub struct Methods {
     pub update_apply: MethodDef<Empty, UpdateStatus>,
     #[ts(rename = "update.set_mode")]
     pub update_set_mode: MethodDef<UpdateSetModeParams, UpdateStatus>,
+    #[ts(rename = "update.dismiss_notes")]
+    pub update_dismiss_notes: MethodDef<UpdateDismissNotesParams, UpdateStatus>,
     #[ts(rename = "composio.status")]
     pub composio_status: MethodDef<Empty, ComposioStatus>,
     #[ts(rename = "composio.set_key")]

@@ -303,7 +303,9 @@ async fn importer_rejects_traversal_and_remaps_harnesses() {
         header.set_mode(0o777);
         header.set_link_name("/etc/passwd").unwrap();
         header.set_cksum();
-        builder.append_data(&mut header, "company.toml", &[][..]).unwrap();
+        builder
+            .append_data(&mut header, "company.toml", &[][..])
+            .unwrap();
         builder.into_inner().unwrap().finish().unwrap();
     }
     let bad_b64 = base64::engine::general_purpose::STANDARD.encode(sym_buf);
@@ -382,8 +384,9 @@ async fn remote_connect_session_refuses_filesystem_paths_but_allows_templates_an
         loop {
             let piece = channel.recv(PATIENCE).await.expect("channel open");
             assert_eq!(piece[0], 0x00);
-            let mut batch: VecDeque<Value> =
-                zerohead_link::testing::envelopes(&piece[1..]).unwrap().into();
+            let mut batch: VecDeque<Value> = zerohead_link::testing::envelopes(&piece[1..])
+                .unwrap()
+                .into();
             while let Some(frame) = batch.pop_front() {
                 if frame.get("event").is_some() {
                     events.push_back(frame);
@@ -410,7 +413,9 @@ async fn remote_connect_session_refuses_filesystem_paths_but_allows_templates_an
         "companies.import_preview",
         json!({ "source": { "kind": "path", "path": "/tmp/bundle" } }),
     );
-    let r2 = recv_reply(&mut channel, &mut events, &id2).await.unwrap_err();
+    let r2 = recv_reply(&mut channel, &mut events, &id2)
+        .await
+        .unwrap_err();
     assert_eq!(r2.code, ErrorCode::Conflict);
 
     // Remote out_path export is refused
@@ -427,7 +432,9 @@ async fn remote_connect_session_refuses_filesystem_paths_but_allows_templates_an
         "companies.export",
         json!({ "company_id": company_id, "out_path": "/tmp/out.zerohead.tar.gz" }),
     );
-    let r3 = recv_reply(&mut channel, &mut events, &id3).await.unwrap_err();
+    let r3 = recv_reply(&mut channel, &mut events, &id3)
+        .await
+        .unwrap_err();
     assert_eq!(r3.code, ErrorCode::Conflict);
 
     drop(channel);
