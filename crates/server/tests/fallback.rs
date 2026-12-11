@@ -228,3 +228,49 @@ async fn fallback_cooldowns_list_clear_and_broadcast_event() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn api_level_is_at_least_34_and_fallback_changed_broadcasts_once() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let info = client.ok("connect.status", json!({})).await;
+    let level = info["server"]["api_level"].as_u64().unwrap();
+    assert!(level >= 34, "expected api_level >= 34, got {level}");
+
+    // Create two companies so we can verify fallback.changed is broadcast once (install-level).
+    let c1 = client.ok("companies.create", json!({"name": "One"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2 = client.ok("companies.create", json!({"name": "Two"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": c1}))
+        .await;
+    client
+        .ok("events.subscribe", json!({"company_id": c2}))
+        .await;
+
+    let now = now_ms();
+    server
+        .server
+        .store()
+        .upsert_adapter_cooldown(
+            AdapterKind::ClaudeCode,
+            "",
+            FallbackReason::AuthExpired,
+            "not logged in",
+            now + 3_600_000,
+            now,
+        )
+        .unwrap();
+    client
+        .ok("fallback.clear_cooldown", json!({"adapter": "claude_code"}))
+        .await;
+    let ev = client.event_named("fallback.changed").await;
+    assert_eq!(ev["company_id"], "");
+
+    server.stop().await;
+}

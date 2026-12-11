@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { formatFallbackRunSentence, summarizeAgentFallback } from "../lib/fallback";
+import { describeRun, runStory } from "../lib/whatHappened";
 import { renderInShell, COMPANY } from "../test/harness";
 import { AgentDetailPage } from "./AgentDetailPage";
 import { SettingsPage } from "./SettingsPage";
@@ -121,11 +122,11 @@ describe("Plan 32: fallback models", () => {
     ).toBe("Codex (o3 · high)");
   });
 
-  it("hides fallback controls and makes zero fallback.* calls below API level 33", async () => {
+  it("hides fallback controls and makes zero fallback.* calls below API level 34", async () => {
     const { calls } = await renderInShell({
       entry: "/settings",
       routes: [{ path: "/settings", element: <SettingsPage /> }],
-      serverApiLevel: 32,
+      serverApiLevel: 33,
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "devices.list": () => ({ devices: [] }),
@@ -163,7 +164,7 @@ describe("Plan 32: fallback models", () => {
     const { calls } = await renderInShell({
       entry: "/usage",
       routes: [{ path: "/usage", element: <UsagePage /> }],
-      serverApiLevel: 33,
+      serverApiLevel: 34,
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "agents.list": () => ({ agents: [AGENT] }),
@@ -197,7 +198,7 @@ describe("Plan 32: fallback models", () => {
     await renderInShell({
       entry: "/agents/agent-1",
       routes: [{ path: "/agents/:agentId", element: <AgentDetailPage /> }],
-      serverApiLevel: 33,
+      serverApiLevel: 34,
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "agents.list": () => ({ agents: [AGENT] }),
@@ -256,5 +257,42 @@ describe("Plan 32: fallback models", () => {
       screen.getByText(/charges your OpenRouter balance/i),
     ).toBeInTheDocument();
     expect(screen.getByText(/No hard-stop monthly budget is set yet/i)).toBeInTheDocument();
+  });
+
+  it("includes plain-language fallback sentence in runStory with primaryAdapter attribution", () => {
+    const run = {
+      id: "run-1",
+      agent_id: "agent-1",
+      task_id: "task-1",
+      status: "succeeded" as const,
+      effective_adapter: "codex" as const,
+      effective_model: "o3",
+      fallback_reason: "usage_window" as const,
+      fallback_index: 1,
+      exit_code: 0,
+      error: null,
+      session_id: null,
+      result_text: "All done",
+      input_tokens: null,
+      output_tokens: null,
+      cost_e7: null,
+      estimated_cost_e7: null,
+      started_at: NOW - 5_000,
+      finished_at: NOW - 1_000,
+      created_at: NOW - 5_000,
+      updated_at: NOW - 1_000,
+    };
+    const steps = describeRun([], { adapter: "codex" }, { live: false });
+    const story = runStory(
+      { run, agentName: "Ada", adapter: "codex", primaryAdapter: "claude_code", entries: [] },
+      steps,
+    );
+    const fallbackPassage = story.find((p) => p.key === "run-1:fallback");
+    expect(fallbackPassage).toBeDefined();
+    expect(
+      fallbackPassage?.parts.map((p) => ("text" in p ? p.text : p.title)).join(""),
+    ).toBe(
+      "Ran on Codex (o3) instead of Claude Code because Claude Code's usage window was full.",
+    );
   });
 });

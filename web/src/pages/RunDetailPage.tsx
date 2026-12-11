@@ -111,13 +111,20 @@ export function RunDetailPage() {
   const told = useMemo(() => {
     if (!run) return null;
     const titles = new Map((pages ?? []).map((p) => [p.path, p.title]));
+    const primaryAdapter = agent?.adapter ?? null;
     const context = {
-      adapter: agent?.adapter ?? null,
+      adapter: run.effective_adapter ?? primaryAdapter,
       connectors: (connectors ?? []).map((c) => ({ slug: c.slug, name: c.name })),
       pageTitle: (path: string) => titles.get(path),
       projectPath,
     };
-    const input: RunInput = { run, agentName, adapter: context.adapter, entries: logQuery.data };
+    const input: RunInput = {
+      run,
+      agentName,
+      adapter: context.adapter,
+      primaryAdapter,
+      entries: logQuery.data,
+    };
     const steps = describeRun(logQuery.data, context, {
       live,
       keyPrefix: `${run.id}:`,

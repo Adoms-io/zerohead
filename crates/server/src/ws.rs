@@ -643,8 +643,16 @@ async fn run_harness(
             result = work => result?,
             () = cancel.cancelled() => return Err(RpcError::internal("the connection closed").into()),
         };
-        if method == "harness.connect" {
-            state.engine.clear_auth_cooldown_for_adapter(p.harness);
+        if method == "harness.connect"
+            && harness.state == zerohead_core::HarnessState::Connected
+        {
+            let engine = state.engine.clone();
+            let kind = p.harness;
+            let _ = blocking(move || {
+                engine.clear_auth_cooldown_for_adapter(kind);
+                Ok(())
+            })
+            .await;
         }
         let should_refresh = method == "harness.connect"
             || (harness.state == zerohead_core::HarnessState::Connected

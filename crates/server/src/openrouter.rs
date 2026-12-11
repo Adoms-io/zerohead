@@ -152,13 +152,13 @@ async fn set_key(
     })
     .await?;
     state.openrouter.notify(status.clone());
-    // Clear any auth_expired cooldown on OpenRouter-capable adapters once a new key is verified.
-    state
-        .engine
-        .clear_auth_cooldown_for_adapter(zerohead_core::AdapterKind::Pi);
-    state
-        .engine
-        .clear_auth_cooldown_for_adapter(zerohead_core::AdapterKind::Opencode);
+    // Clear OpenRouter-specific cooldowns on Pi/OpenCode once a new key is verified.
+    let engine = state.engine.clone();
+    let _ = blocking(move || {
+        engine.clear_openrouter_cooldowns();
+        Ok(())
+    })
+    .await;
     // Kick off an async OpenRouter model catalog refresh without blocking key save.
     let bg = state.clone();
     tokio::spawn(async move {
@@ -377,12 +377,12 @@ async fn test_key(
     let status = blocking(move || Ok(store.set_openrouter_key_check(verified_at, error)?)).await?;
     state.openrouter.notify(status.clone());
     if error.is_none() {
-        state
-            .engine
-            .clear_auth_cooldown_for_adapter(zerohead_core::AdapterKind::Pi);
-        state
-            .engine
-            .clear_auth_cooldown_for_adapter(zerohead_core::AdapterKind::Opencode);
+        let engine = state.engine.clone();
+        let _ = blocking(move || {
+            engine.clear_openrouter_cooldowns();
+            Ok(())
+        })
+        .await;
     }
     Ok(OpenRouterTestKeyResult {
         ok: error.is_none(),

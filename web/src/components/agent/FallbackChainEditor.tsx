@@ -38,6 +38,8 @@ export interface FallbackChainEditorProps {
   budgets?: readonly Budget[];
   /** Agent ID when editing an agent (to check agent-scoped hard-stop budget). */
   agentId?: string;
+  /** Team ID when editing an agent in a team (to check team-scoped hard-stop budget). */
+  teamId?: string | null;
   saving?: boolean;
 }
 
@@ -50,6 +52,7 @@ export function FallbackChainEditor({
   primaryAdapter,
   budgets,
   agentId,
+  teamId,
   saving = false,
 }: FallbackChainEditorProps) {
   const [draftMode, setDraftMode] = useState<FallbackMode>(mode ?? "inherit");
@@ -96,9 +99,11 @@ export function FallbackChainEditor({
     return budgets.some(
       (b) =>
         b.hard_stop &&
-        (b.scope === "company" || (agentId && b.scope === "agent" && b.agent_id === agentId)),
+        (b.scope === "company" ||
+          (agentId && b.scope === "agent" && b.agent_id === agentId) ||
+          (teamId && b.scope === "team" && b.team_id === teamId)),
     );
-  }, [budgets, agentId]);
+  }, [budgets, agentId, teamId]);
 
   const canUseOpenRouterForAdapter = newAdapter === "pi" || newAdapter === "opencode";
 
@@ -349,7 +354,7 @@ export function FallbackChainEditor({
               {pendingPaidTarget ? (
                 <div
                   role="alert"
-                  className="space-y-2 rounded-md border border-[var(--warn)] bg-[var(--warn-soft)] p-2.5 text-xs text-[var(--text)]"
+                  className="space-y-2 rounded-md border border-[var(--warning)] bg-[var(--warning-soft)] p-2.5 text-xs text-[var(--text)]"
                 >
                   <p>
                     If {primaryAdapter ? ADAPTER_LABELS[primaryAdapter] : "the primary tool"} hits

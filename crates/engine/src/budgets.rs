@@ -461,6 +461,33 @@ impl Engine {
                 label,
                 resets_at,
             });
+        } else if crate::fallback::is_harness_adapter(agent.adapter) {
+            let cooldowns = self.inner.store.list_adapter_cooldowns(now)?;
+            let primary_model_key = crate::fallback::model_key_from_config(&agent.adapter_config);
+            let primary_is_openrouter =
+                crate::openrouter::uses_openrouter(agent.adapter, &agent.adapter_config);
+            if let Some(cd) = crate::fallback::cooldown_covering(
+                &cooldowns,
+                agent.adapter,
+                &primary_model_key,
+                primary_is_openrouter,
+                now,
+            ) {
+                let why = match cd.reason {
+                    zerohead_core::FallbackReason::AuthExpired => "is signed out",
+                    zerohead_core::FallbackReason::QuotaOverloaded => "is rate-limited",
+                    zerohead_core::FallbackReason::UsageWindow => "usage window is full",
+                };
+                usage_limited_until = Some(cd.until_at);
+                fallback_exhausted = true;
+                holds.push(AgentHold::FallbackExhausted {
+                    earliest_retry_at: cd.until_at,
+                    reasons: vec![format!(
+                        "{} {why}",
+                        crate::fallback::adapter_display_name(agent.adapter)
+                    )],
+                });
+            }
         }
         let budget_reserved = !budget_blocked
             && holds

@@ -8,6 +8,6 @@ import type { WakeupStatus } from "./WakeupStatus";
 
 export type Wakeup = { id: WakeupId, agent_id: AgentId, task_id: TaskId | null, reason: WakeReason, status: WakeupStatus, run_id: RunId | null, 
 /**
- * Target indices already tried on this wakeup (`0` = primary, `1..=N` = fallbacks).
+ * Target identity strings already tried on this wakeup (e.g. `"claude_code:claude-opus-4-6"`).
  */
-attempted_fallbacks?: Array<number>, created_at: number, updated_at: number, };
+attempted_fallbacks?: Array<string>, created_at: number, updated_at: number, };

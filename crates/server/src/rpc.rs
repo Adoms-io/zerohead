@@ -1701,4 +1701,41 @@ mod tests {
         assert_eq!(error.message, "memory is unavailable right now");
         assert!(logged.unwrap().contains("memory root is a symlink"));
     }
+
+    #[tokio::test]
+    async fn fallback_clear_cooldown_is_refused_for_remote_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::Server::start(crate::Config {
+            home: dir.path().to_path_buf(),
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: None,
+            allowed_hosts: Vec::new(),
+            engine: zerohead_engine::EngineConfig::default(),
+            push: None,
+            connect_url: None,
+            harness: crate::harness::HarnessOptions::default(),
+            update: crate::update::UpdateOptions::default(),
+            composio_cli: crate::ComposioCliOptions::default(),
+        })
+        .await
+        .unwrap();
+        let err = dispatch(
+            &server.state,
+            &DeviceId::from("remote-device"),
+            "fallback.clear_cooldown",
+            json!({"adapter": "claude_code"}),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
+        assert!(
+            err.0
+                .message
+                .contains("only be done on the computer itself"),
+            "unexpected error: {}",
+            err.0.message
+        );
+        server.shutdown().await;
+    }
 }

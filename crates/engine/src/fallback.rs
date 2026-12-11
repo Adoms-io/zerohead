@@ -59,7 +59,10 @@ pub fn model_key_from_config(config: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Builds an isolated `adapter_config` JSON object for a fallback target, never copying
+/// Maximum stored length (in characters) of a cooldown `detail` string.
+const MAX_COOLDOWN_DETAIL_CHARS: usize = 240;
+
+/// Builds a clean `adapter_config` JSON object for a cross-tool fallback target, never copying
 /// primary-adapter-specific keys (`permission_mode`, `disallowed_tools`, `sandbox`, etc.).
 pub fn target_to_config(target: &FallbackTarget) -> Value {
     let mut map = Map::new();
@@ -90,6 +93,68 @@ pub fn target_to_config(target: &FallbackTarget) -> Value {
     Value::Object(map)
 }
 
+/// Builds the execution `adapter_config` for a fallback target on `agent`.
+///
+/// When falling back within the SAME tool (`target.adapter == agent.adapter`), inherits the
+/// primary's `adapter_config` (preserving safety/tool settings such as `disallowed_tools`,
+/// `allowed_tools`, `permission_mode`, and `sandbox`) and overrides ONLY `{model, provider,
+/// effort}` (clearing legacy `thinking` so Pi's effort takes effect cleanly).
+///
+/// When switching to a DIFFERENT tool (`target.adapter != agent.adapter`), builds a clean config
+/// from `{model, provider, effort}` so incompatible adapter keys never leak across tools.
+pub fn target_config_for_agent(agent: &Agent, target: &FallbackTarget) -> Value {
+    if target.adapter != agent.adapter {
+        return target_to_config(target);
+    }
+    let mut map = agent
+        .adapter_config
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    match target
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(model) => {
+            map.insert("model".to_owned(), Value::String(model.to_owned()));
+        }
+        None => {
+            map.remove("model");
+        }
+    }
+    match target
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(provider) => {
+            map.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        }
+        None => {
+            map.remove("provider");
+        }
+    }
+    match target
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(effort) => {
+            map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+            map.remove("thinking");
+        }
+        None => {
+            map.remove("effort");
+            map.remove("thinking");
+        }
+    }
+    Value::Object(map)
+}
+
 /// Canonical identity tuple `(adapter, provider, model)` for duplicate / self-fallback checks.
 fn target_identity(adapter: AdapterKind, config: &Value) -> (AdapterKind, String, String) {
     let provider = config
@@ -105,6 +170,62 @@ fn target_identity(adapter: AdapterKind, config: &Value) -> (AdapterKind, String
         .unwrap_or("")
         .to_ascii_lowercase();
     (adapter, provider, model)
+}
+
+/// Stable string identity for a target stored in `wakeups.attempted_fallbacks`
+/// (e.g. `"claude_code:claude-opus-4-6"` or `"pi:openrouter/anthropic/claude-sonnet-4-5"`).
+pub fn target_attempt_key(adapter: AdapterKind, config: &Value) -> String {
+    let (adapter, provider, model) = target_identity(adapter, config);
+    if provider.is_empty() {
+        format!("{}:{}", enum_str(&adapter), model)
+    } else {
+        format!("{}:{}/{}", enum_str(&adapter), provider, model)
+    }
+}
+
+/// Scrubs common secret tokens and caps length before storing a cooldown `detail` string.
+pub fn sanitize_cooldown_detail(raw: &str) -> String {
+    let collapsed: String = raw
+        .split_whitespace()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            let stripped =
+                tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            let is_secret = (stripped.starts_with("sk-") && stripped.len() >= 10)
+                || stripped.starts_with("xoxb-")
+                || stripped.starts_with("xoxp-")
+                || stripped.starts_with("xoxa-")
+                || stripped.starts_with("ghp_")
+                || stripped.starts_with("gho_")
+                || stripped.starts_with("ghs_")
+                || stripped.starts_with("github_pat_")
+                || lower.starts_with("api_key=")
+                || lower.starts_with("api-key=")
+                || lower.starts_with("apikey=")
+                || lower.starts_with("token=")
+                || lower.starts_with("authorization:");
+            if is_secret { "[redacted]" } else { tok }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Also redact "Bearer <token>" pairs.
+    let mut words: Vec<&str> = collapsed.split(' ').collect();
+    for i in 0..words.len() {
+        if words[i].eq_ignore_ascii_case("bearer") && i + 1 < words.len() {
+            words[i + 1] = "[redacted]";
+        }
+    }
+    let cleaned = words.join(" ");
+    if cleaned.chars().count() <= MAX_COOLDOWN_DETAIL_CHARS {
+        cleaned
+    } else {
+        let mut out: String = cleaned
+            .chars()
+            .take(MAX_COOLDOWN_DETAIL_CHARS.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Effective fallback chain for `agent` given `settings`.
@@ -132,10 +253,13 @@ pub fn effective_chain(agent: &Agent, settings: &CompanySettings) -> Vec<Fallbac
 /// Explicitly returns `None` for tool/coding errors, bad config, cancellations, timeouts,
 /// budget stops, and disconnected harnesses.
 pub fn classify_failure(
-    _adapter: AdapterKind,
+    adapter: AdapterKind,
     error: Option<&str>,
     observed_usage_full: bool,
 ) -> Option<FallbackReason> {
+    if !is_harness_adapter(adapter) {
+        return None;
+    }
     if observed_usage_full {
         return Some(FallbackReason::UsageWindow);
     }
@@ -182,13 +306,14 @@ pub fn classify_failure(
         return Some(FallbackReason::UsageWindow);
     }
 
-    // 2. Authentication / signed-out failure
+    // 2. Authentication / signed-out failure (real HTTP/CLI status markers)
     const AUTH_PATTERNS: &[&str] = &[
         "not logged in",
         "not authenticated",
         "authentication required",
         "authentication failed",
-        "unauthenticated",
+        "authentication_error",
+        "unauthenticated request",
         "login required",
         "please run /login",
         "run /login",
@@ -207,18 +332,24 @@ pub fn classify_failure(
         return Some(FallbackReason::AuthExpired);
     }
 
-    // 3. Transient provider quota / overloaded / rate limit
+    // 3. Transient provider quota / overloaded / rate limit (real HTTP/CLI error markers only,
+    // never loose prose substrings like "overloaded" or "at capacity" inside normal output).
     const QUOTA_PATTERNS: &[&str] = &[
         "too many requests",
-        "rate limit",
-        "rate_limit",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "rate limit exceeded",
+        "rate limit reached",
+        "hit rate limit",
         "ratelimit",
-        "overloaded",
+        "overloaded_error",
         "provider overloaded",
+        "model is overloaded",
+        "api is overloaded",
+        "server is overloaded",
         "quota exceeded",
+        "quota_exceeded",
         "insufficient_quota",
-        "at capacity",
-        "over capacity",
         "capacity exceeded",
         "http 429",
         "status 429",
@@ -238,7 +369,8 @@ pub fn classify_failure(
     None
 }
 
-/// Attempts to parse a `Retry-After` duration in milliseconds from an error message, clamped to
+/// Attempts to parse a `Retry-After` duration in milliseconds from an error message, supporting
+/// `ms`, `s`/`sec`/`seconds`, `m`/`min`/`minutes`, and `h`/`hr`/`hours`, clamped to
 /// `[MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS]`.
 pub fn parse_retry_after_ms(error: &str) -> Option<i64> {
     let lower = error.to_ascii_lowercase();
@@ -246,10 +378,20 @@ pub fn parse_retry_after_ms(error: &str) -> Option<i64> {
         if let Some(pos) = lower.find(needle) {
             let rest = lower[pos + needle.len()..].trim_start();
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(secs) = digits.parse::<i64>()
-                && secs > 0
+            if let Ok(value) = digits.parse::<i64>()
+                && value > 0
             {
-                let ms = secs.saturating_mul(1000);
+                let after = rest[digits.len()..].trim_start();
+                let unit: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                let ms = match unit.as_str() {
+                    "ms" | "millisecond" | "milliseconds" => value,
+                    "m" | "min" | "mins" | "minute" | "minutes" => value.saturating_mul(60_000),
+                    "h" | "hr" | "hrs" | "hour" | "hours" => value.saturating_mul(3_600_000),
+                    _ => value.saturating_mul(1_000),
+                };
                 return Some(ms.clamp(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS));
             }
         }
@@ -260,8 +402,8 @@ pub fn parse_retry_after_ms(error: &str) -> Option<i64> {
 /// A resolved execution target for a wakeup.
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
-    /// Index in `[primary, fallback_1, ..., fallback_N]` (`0` = primary).
-    pub target_index: u32,
+    /// Canonical identity key stored in `wakeups.attempted_fallbacks`.
+    pub target_key: String,
     pub adapter: AdapterKind,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -287,10 +429,11 @@ pub enum Resolution {
     Exhausted,
 }
 
-fn cooldown_covering(
+pub(crate) fn cooldown_covering(
     cooldowns: &[AdapterCooldown],
     adapter: AdapterKind,
     model_key: &str,
+    is_openrouter: bool,
     now: i64,
 ) -> Option<AdapterCooldown> {
     cooldowns
@@ -298,7 +441,9 @@ fn cooldown_covering(
         .filter(|cd| {
             cd.adapter == adapter
                 && cd.until_at > now
-                && (cd.model_key.is_empty() || cd.model_key == model_key)
+                && (cd.model_key.is_empty()
+                    || cd.model_key == model_key
+                    || (is_openrouter && cd.model_key == "openrouter"))
         })
         .max_by_key(|cd| cd.until_at)
         .cloned()
@@ -380,7 +525,7 @@ impl Engine {
         &self,
         db: &CompanyDb,
         agent: &Agent,
-        attempted: &[u32],
+        attempted: &[String],
         now: i64,
     ) -> Result<Resolution> {
         // Deliberately disconnected primary harness or missing primary OpenRouter key:
@@ -390,7 +535,10 @@ impl Engine {
         }
 
         let cooldowns = self.inner.store.list_adapter_cooldowns(now)?;
+        let primary_key = target_attempt_key(agent.adapter, &agent.adapter_config);
         let primary_model_key = model_key_from_config(&agent.adapter_config);
+        let primary_is_openrouter =
+            openrouter::uses_openrouter(agent.adapter, &agent.adapter_config);
         let primary_model = agent
             .adapter_config
             .get("model")
@@ -411,8 +559,19 @@ impl Engine {
         let mut reasons: Vec<String> = Vec::new();
         let mut primary_skip_reason: Option<FallbackReason> = None;
 
-        // Index 0: primary
-        if !attempted.contains(&0) {
+        // Primary target
+        if !attempted.contains(&primary_key) {
+            if !is_harness_adapter(agent.adapter) {
+                return Ok(Resolution::Use(ResolvedTarget {
+                    target_key: primary_key,
+                    adapter: agent.adapter,
+                    model: primary_model,
+                    effort: primary_effort,
+                    config: agent.adapter_config.clone(),
+                    fallback_reason: None,
+                    fallback_index: None,
+                }));
+            }
             if let Some((label, resets_at)) = self.usage_hold(agent.adapter, now)? {
                 primary_skip_reason = Some(FallbackReason::UsageWindow);
                 earliest_retry_at = Some(earliest_retry_at.map_or(resets_at, |e| e.min(resets_at)));
@@ -420,9 +579,13 @@ impl Engine {
                     "{} ({label}) usage window is full",
                     adapter_display_name(agent.adapter)
                 ));
-            } else if let Some(cd) =
-                cooldown_covering(&cooldowns, agent.adapter, &primary_model_key, now)
-            {
+            } else if let Some(cd) = cooldown_covering(
+                &cooldowns,
+                agent.adapter,
+                &primary_model_key,
+                primary_is_openrouter,
+                now,
+            ) {
                 primary_skip_reason = Some(cd.reason);
                 earliest_retry_at =
                     Some(earliest_retry_at.map_or(cd.until_at, |e| e.min(cd.until_at)));
@@ -434,7 +597,7 @@ impl Engine {
                 reasons.push(format!("{} {why}", adapter_display_name(agent.adapter)));
             } else {
                 return Ok(Resolution::Use(ResolvedTarget {
-                    target_index: 0,
+                    target_key: primary_key,
                     adapter: agent.adapter,
                     model: primary_model,
                     effort: primary_effort,
@@ -447,22 +610,20 @@ impl Engine {
             // Primary was already tried on this wakeup and failed; infer reason from active cooldown/usage.
             if self.usage_hold(agent.adapter, now)?.is_some() {
                 primary_skip_reason = Some(FallbackReason::UsageWindow);
-            } else if let Some(cd) =
-                cooldown_covering(&cooldowns, agent.adapter, &primary_model_key, now)
-            {
+            } else if let Some(cd) = cooldown_covering(
+                &cooldowns,
+                agent.adapter,
+                &primary_model_key,
+                primary_is_openrouter,
+                now,
+            ) {
                 primary_skip_reason = Some(cd.reason);
             }
         }
 
         // Only harness adapters can fall back.
         if !is_harness_adapter(agent.adapter) {
-            return Ok(match earliest_retry_at {
-                Some(at) if attempted.is_empty() => Resolution::HoldUntil {
-                    earliest_retry_at: at,
-                    reasons,
-                },
-                _ => Resolution::Exhausted,
-            });
+            return Ok(Resolution::Exhausted);
         }
 
         let settings = db.company_settings()?;
@@ -471,16 +632,16 @@ impl Engine {
         let reason_for_fallback = primary_skip_reason.unwrap_or(FallbackReason::QuotaOverloaded);
 
         for (i, target) in chain.iter().enumerate() {
-            let target_index = (i + 1) as u32;
-            if attempted.contains(&target_index) {
-                continue;
-            }
             if !is_harness_adapter(target.adapter) {
                 continue;
             }
-            let cfg = target_to_config(target);
+            let cfg = target_config_for_agent(agent, target);
             // Skip inherited company default entry that matches this agent's primary.
             if target_identity(target.adapter, &cfg) == primary_id {
+                continue;
+            }
+            let target_key = target_attempt_key(target.adapter, &cfg);
+            if attempted.contains(&target_key) {
                 continue;
             }
             // Skip disconnected fallback harness or missing OpenRouter key silently.
@@ -508,7 +669,10 @@ impl Engine {
                 continue;
             }
             let mk = model_key_from_config(&cfg);
-            if let Some(cd) = cooldown_covering(&cooldowns, target.adapter, &mk, now) {
+            let target_is_openrouter = openrouter::uses_openrouter(target.adapter, &cfg);
+            if let Some(cd) =
+                cooldown_covering(&cooldowns, target.adapter, &mk, target_is_openrouter, now)
+            {
                 earliest_retry_at =
                     Some(earliest_retry_at.map_or(cd.until_at, |e| e.min(cd.until_at)));
                 let why = match cd.reason {
@@ -520,19 +684,17 @@ impl Engine {
                 continue;
             }
             return Ok(Resolution::Use(ResolvedTarget {
-                target_index,
+                target_key,
                 adapter: target.adapter,
                 model: target.model.clone(),
                 effort: target.effort.clone(),
                 config: cfg,
                 fallback_reason: Some(reason_for_fallback),
-                fallback_index: Some(i64::from(target_index)),
+                fallback_index: Some((i + 1) as i64),
             }));
         }
 
-        if attempted.is_empty()
-            && let Some(at) = earliest_retry_at
-        {
+        if let Some(at) = earliest_retry_at {
             return Ok(Resolution::HoldUntil {
                 earliest_retry_at: at,
                 reasons,
@@ -605,6 +767,40 @@ impl Engine {
         }
     }
 
+    /// Clears OpenRouter-specific cooldowns on Pi and OpenCode without affecting direct-provider
+    /// cooldowns on those adapters.
+    pub fn clear_openrouter_cooldowns(&self) {
+        let now = now_ms();
+        match self.inner.store.clear_openrouter_cooldowns() {
+            Ok(cleared) if cleared > 0 => {
+                if let Ok(cooldowns) = self.inner.store.list_adapter_cooldowns(now) {
+                    self.broadcast_fallback_changed(&cooldowns);
+                }
+                for adapter in [AdapterKind::Pi, AdapterKind::Opencode] {
+                    if !self
+                        .inner
+                        .store
+                        .has_active_auth_cooldown(adapter, now)
+                        .unwrap_or(false)
+                    {
+                        self.close_adapter_auth_inbox_all(adapter, now);
+                    }
+                }
+                if let Ok(companies) = self.inner.store.list_companies() {
+                    for company in companies {
+                        if let Ok(db) = self.inner.store.company(&company.id) {
+                            let _ = self.refresh_holds(&company.id, &db, now);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not clear OpenRouter cooldowns");
+            }
+        }
+    }
+
     /// Records a cooldown after a classified provider failure, logs activity, broadcasts
     /// `fallback.changed`, and raises a deduplicated `adapter_auth:<adapter>` Inbox item on
     /// `FallbackReason::AuthExpired`.
@@ -612,24 +808,35 @@ impl Engine {
         &self,
         adapter: AdapterKind,
         model_key: &str,
+        is_openrouter: bool,
         reason: FallbackReason,
         detail: &str,
         now: i64,
     ) {
+        if !is_harness_adapter(adapter) {
+            return;
+        }
         let (stored_key, duration_ms) = match reason {
-            FallbackReason::AuthExpired => ("", AUTH_COOLDOWN_MS),
+            FallbackReason::AuthExpired => {
+                let key = if is_openrouter { "openrouter" } else { "" };
+                (key, AUTH_COOLDOWN_MS)
+            }
             FallbackReason::QuotaOverloaded => (
                 model_key,
                 parse_retry_after_ms(detail).unwrap_or(QUOTA_COOLDOWN_MS),
             ),
             FallbackReason::UsageWindow => return,
         };
+        let sanitized_detail = sanitize_cooldown_detail(detail);
         let until_at = now.saturating_add(duration_ms);
-        if let Err(error) = self
-            .inner
-            .store
-            .upsert_adapter_cooldown(adapter, stored_key, reason, detail, until_at, now)
-        {
+        if let Err(error) = self.inner.store.upsert_adapter_cooldown(
+            adapter,
+            stored_key,
+            reason,
+            &sanitized_detail,
+            until_at,
+            now,
+        ) {
             tracing::error!(%error, ?adapter, "could not record adapter cooldown");
             return;
         }
@@ -673,16 +880,12 @@ impl Engine {
     }
 
     fn broadcast_fallback_changed(&self, cooldowns: &[AdapterCooldown]) {
-        if let Ok(companies) = self.inner.store.list_companies() {
-            for company in companies {
-                self.publish(
-                    &company.id,
-                    Event::FallbackChanged {
-                        cooldowns: cooldowns.to_vec(),
-                    },
-                );
-            }
-        }
+        self.publish(
+            &zerohead_core::CompanyId::from(""),
+            Event::FallbackChanged {
+                cooldowns: cooldowns.to_vec(),
+            },
+        );
     }
 
     fn close_adapter_auth_inbox_all(&self, adapter: AdapterKind, now: i64) {
@@ -755,11 +958,14 @@ mod tests {
     }
 
     #[test]
-    fn never_triggers_on_coding_config_budget_timeout_or_disconnect_errors() {
+    fn never_triggers_on_coding_config_budget_timeout_prose_or_non_harness_adapters() {
         for msg in [
             "",
             "cargo test failed with exit code 101 at line 429",
             "compiler error: expected `;` on line 529",
+            "the benchmark worker looked overloaded under load",
+            "rate limit middleware unit test failed",
+            "queue is at capacity during stress test",
             "invalid config: unknown field foo",
             "Claude Code is not connected",
             "the project folder /tmp/missing does not exist",
@@ -775,13 +981,40 @@ mod tests {
                 "must NOT trigger fallback for {msg:?}"
             );
         }
+
+        // HTTP and Process adapters are NEVER classified even on explicit 429/401.
+        assert_eq!(
+            classify_failure(AdapterKind::Http, Some("HTTP 429 Too Many Requests"), false),
+            None
+        );
+        assert_eq!(
+            classify_failure(AdapterKind::Process, Some("HTTP 401 Unauthorized"), false),
+            None
+        );
+        assert_eq!(classify_failure(AdapterKind::Http, None, true), None);
     }
 
     #[test]
-    fn parses_retry_after_clamped_to_bounds() {
+    fn parses_retry_after_units_and_clamps_to_bounds() {
         assert_eq!(
             parse_retry_after_ms("429 Too Many Requests; Retry-After: 120"),
             Some(120_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Rate limited, retry after 5 minutes"),
+            Some(300_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Rate limited, retry in 2m"),
+            Some(120_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Rate limited, retry after 1 hour"),
+            Some(3_600_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Rate limited, retry-after: 15000ms"),
+            Some(15_000)
         );
         assert_eq!(
             parse_retry_after_ms("Rate limited, retry after 2 seconds"),
@@ -792,5 +1025,19 @@ mod tests {
             Some(MAX_RETRY_AFTER_MS)
         );
         assert_eq!(parse_retry_after_ms("429 overloaded"), None);
+    }
+
+    #[test]
+    fn sanitizes_cooldown_detail_secrets_and_length() {
+        let secret = "HTTP 401 invalid key sk-ant-secret1234567890 Bearer eyJhbGciOiJIUzI1NiJ9";
+        let cleaned = sanitize_cooldown_detail(secret);
+        assert!(!cleaned.contains("sk-ant-secret"));
+        assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(cleaned.contains("[redacted]"));
+
+        let long = "x".repeat(400);
+        let truncated = sanitize_cooldown_detail(&long);
+        assert_eq!(truncated.chars().count(), MAX_COOLDOWN_DETAIL_CHARS);
+        assert!(truncated.ends_with('…'));
     }
 }

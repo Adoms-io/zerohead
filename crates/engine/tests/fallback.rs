@@ -116,6 +116,8 @@ struct Rig {
     claude: Arc<Scripted>,
     codex: Arc<Scripted>,
     pi: Arc<Scripted>,
+    http: Arc<Scripted>,
+    process: Arc<Scripted>,
 }
 
 impl Rig {
@@ -125,13 +127,23 @@ impl Rig {
         let claude = Scripted::new(AdapterKind::ClaudeCode);
         let codex = Scripted::new(AdapterKind::Codex);
         let pi = Scripted::new(AdapterKind::Pi);
-        let (c, x, p) = (claude.clone(), codex.clone(), pi.clone());
+        let http = Scripted::new(AdapterKind::Http);
+        let process = Scripted::new(AdapterKind::Process);
+        let (c, x, p, h, pr) = (
+            claude.clone(),
+            codex.clone(),
+            pi.clone(),
+            http.clone(),
+            process.clone(),
+        );
         let config = EngineConfig {
             require_connected_harness,
             adapters: Arc::new(move |kind| match kind {
                 AdapterKind::ClaudeCode => Ok(c.clone()),
                 AdapterKind::Codex => Ok(x.clone()),
                 AdapterKind::Pi => Ok(p.clone()),
+                AdapterKind::Http => Ok(h.clone()),
+                AdapterKind::Process => Ok(pr.clone()),
                 other => Err(RunnerError::InvalidConfig(format!("unexpected {other:?}"))),
             }),
             openrouter_key: Arc::new(|| Ok(Some(zeroize::Zeroizing::new("or-test-key".into())))),
@@ -145,6 +157,8 @@ impl Rig {
             claude,
             codex,
             pi,
+            http,
+            process,
         }
     }
 }
@@ -506,4 +520,314 @@ async fn deliberately_disconnected_primary_never_falls_back() {
     assert_eq!(rig.claude.specs().len(), 0);
     assert_eq!(rig.codex.specs().len(), 0);
     assert_eq!(db.pending_wakeups().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn same_tool_fallback_preserves_primary_safety_settings() {
+    let rig = Rig::new(false);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+
+    // 1. Claude Opus (with disallowed_tools) -> Claude Sonnet keeps disallowed_tools!
+    let mut claude_agent = db.create_agent(new_claude_agent("Ada")).unwrap();
+    claude_agent.fallback_chain = vec![FallbackTarget {
+        adapter: AdapterKind::ClaudeCode,
+        model: Some("claude-sonnet-4-6".into()),
+        provider: None,
+        effort: Some("medium".into()),
+    }];
+    claude_agent.fallback_mode = Some(FallbackMode::Custom);
+    let claude_agent = db.save_agent(&claude_agent).unwrap();
+
+    let now = now_ms();
+    rig.store
+        .upsert_adapter_cooldown(
+            AdapterKind::ClaudeCode,
+            "claude-opus-4-6",
+            FallbackReason::QuotaOverloaded,
+            "HTTP 429",
+            now + 600_000,
+            now,
+        )
+        .unwrap();
+
+    let mut events = rig.engine.subscribe();
+    rig.claude.push(ok_events(vec![]));
+    db.add_wakeup(&claude_agent.id, None, WakeReason::Manual)
+        .unwrap();
+    rig.engine.tick_at(now).await.unwrap();
+    let run = next_finished(&mut events).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(run.effective_adapter, Some(AdapterKind::ClaudeCode));
+    assert_eq!(run.effective_model.as_deref(), Some("claude-sonnet-4-6"));
+    let claude_spec = &rig.claude.specs()[0];
+    assert_eq!(
+        claude_spec
+            .config
+            .get("disallowed_tools")
+            .and_then(|v| v.as_str()),
+        Some("Bash"),
+        "same-tool Claude fallback MUST preserve disallowed_tools"
+    );
+    assert_eq!(
+        claude_spec.config.get("model").and_then(|v| v.as_str()),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(
+        claude_spec.config.get("effort").and_then(|v| v.as_str()),
+        Some("medium")
+    );
+
+    // 2. Codex (with sandbox: read-only) -> Codex fallback keeps read-only!
+    let mut codex_agent = db
+        .create_agent(NewAgent {
+            name: "Ben".to_owned(),
+            title: "Reviewer".to_owned(),
+            reports_to: None,
+            adapter: AdapterKind::Codex,
+            adapter_config: json!({"model": "gpt-5.4", "sandbox": "read-only"}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: false,
+        })
+        .unwrap();
+    codex_agent.fallback_chain = vec![FallbackTarget {
+        adapter: AdapterKind::Codex,
+        model: Some("o3".into()),
+        provider: None,
+        effort: Some("high".into()),
+    }];
+    codex_agent.fallback_mode = Some(FallbackMode::Custom);
+    let codex_agent = db.save_agent(&codex_agent).unwrap();
+
+    rig.store
+        .upsert_adapter_cooldown(
+            AdapterKind::Codex,
+            "gpt-5.4",
+            FallbackReason::QuotaOverloaded,
+            "HTTP 429",
+            now + 600_000,
+            now,
+        )
+        .unwrap();
+    rig.codex.push(ok_events(vec![]));
+    db.add_wakeup(&codex_agent.id, None, WakeReason::Manual)
+        .unwrap();
+    rig.engine.tick_at(now).await.unwrap();
+    let run2 = next_finished(&mut events).await;
+    assert_eq!(run2.status, RunStatus::Succeeded);
+    let codex_spec = &rig.codex.specs()[0];
+    assert_eq!(
+        codex_spec.config.get("sandbox").and_then(|v| v.as_str()),
+        Some("read-only"),
+        "same-tool Codex fallback MUST preserve sandbox"
+    );
+    assert_eq!(
+        codex_spec.config.get("model").and_then(|v| v.as_str()),
+        Some("o3")
+    );
+}
+
+#[tokio::test]
+async fn http_and_process_adapters_never_create_cooldowns_or_auth_inbox_items() {
+    let rig = Rig::new(false);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+
+    let http_agent = db
+        .create_agent(NewAgent {
+            name: "Hook".to_owned(),
+            title: "Webhook".to_owned(),
+            reports_to: None,
+            adapter: AdapterKind::Http,
+            adapter_config: json!({"url": "http://127.0.0.1:9/hook"}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: false,
+        })
+        .unwrap();
+    let proc_agent = db
+        .create_agent(NewAgent {
+            name: "Script".to_owned(),
+            title: "Worker".to_owned(),
+            reports_to: None,
+            adapter: AdapterKind::Process,
+            adapter_config: json!({"command": "/bin/true"}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: false,
+        })
+        .unwrap();
+
+    let mut events = rig.engine.subscribe();
+    rig.http
+        .push(fail_events(vec![], "HTTP 429 Too Many Requests"));
+    rig.process
+        .push(fail_events(vec![], "HTTP 401 Unauthorized: token expired"));
+
+    let now = now_ms();
+    db.add_wakeup(&http_agent.id, None, WakeReason::Manual)
+        .unwrap();
+    db.add_wakeup(&proc_agent.id, None, WakeReason::Manual)
+        .unwrap();
+    rig.engine.tick_at(now).await.unwrap();
+    let _ = next_finished(&mut events).await;
+    let _ = next_finished(&mut events).await;
+
+    assert!(
+        rig.store.list_adapter_cooldowns(now).unwrap().is_empty(),
+        "HTTP/Process errors must never create adapter cooldowns"
+    );
+    let inbox = db.list_inbox_items(false, now).unwrap();
+    assert!(
+        !inbox.items.iter().any(|i| i.title.contains("signed out")),
+        "HTTP/Process 401 must never create adapter_auth Inbox items"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_handed_off_wakeup_releases_team_ask_and_records_inbox_and_comment() {
+    let rig = Rig::new(true);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+
+    for harness in [AdapterKind::ClaudeCode, AdapterKind::Codex] {
+        rig.store
+            .set_harness_connection(&zerohead_core::HarnessConnection {
+                harness,
+                path: "/usr/bin/fake".into(),
+                version: "1.0.0".into(),
+                settings_file: None,
+                connected_at: now_ms(),
+            })
+            .unwrap();
+    }
+
+    let mut lead = db.create_agent(new_claude_agent("Lead")).unwrap();
+    lead.fallback_chain = vec![FallbackTarget {
+        adapter: AdapterKind::Codex,
+        model: Some("o3".into()),
+        provider: None,
+        effort: None,
+    }];
+    lead.fallback_mode = Some(FallbackMode::Custom);
+    let lead = db.save_agent(&lead).unwrap();
+
+    let team = db
+        .create_team(
+            "Design",
+            &zerohead_core::TeamPlace {
+                agent_id: Some(lead.id.clone()),
+                team_id: None,
+            },
+        )
+        .unwrap();
+    let task = rig
+        .engine
+        .create_task(
+            &company.id,
+            zerohead_store::NewTask {
+                title: "Pick a designer".into(),
+                description: String::new(),
+                project_id: None,
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                assignee_agent_id: None,
+                assignee_team_id: Some(team.id.clone()),
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+                kind: zerohead_core::TaskKind::Work,
+            },
+        )
+        .unwrap();
+    // Mark Lead as asked for this team task and wake Lead.
+    let task = db.get_task(&task.id).unwrap();
+    assert_eq!(task.asked_agent_id.as_ref(), Some(&lead.id));
+
+    let mut events = rig.engine.subscribe();
+    rig.claude
+        .push(fail_events(vec![], "HTTP 429 Too Many Requests"));
+
+    let now = now_ms();
+    rig.engine.tick_at(now).await.unwrap();
+    let first = next_finished(&mut events).await;
+    assert_eq!(first.status, RunStatus::Failed);
+    // Wakeup was re-queued for fallback (Codex); ask is still held during handoff.
+    assert_eq!(db.pending_wakeups().unwrap().len(), 1);
+    assert_eq!(
+        db.get_task(&task.id).unwrap().asked_agent_id.as_ref(),
+        Some(&lead.id)
+    );
+
+    // Before the next tick, disconnect Codex so the handed-off wakeup becomes Exhausted!
+    rig.store
+        .delete_harness_connection(AdapterKind::Codex)
+        .unwrap();
+    rig.engine.tick_at(now + 100).await.unwrap();
+
+    // Wakeup must be finalized (not orphaned): team ask released, Inbox item created, comment posted!
+    assert!(db.pending_wakeups().unwrap().is_empty());
+    assert_eq!(
+        db.get_task(&task.id).unwrap().asked_agent_id,
+        None,
+        "team task asked_agent_id must be released when handed-off wakeup is exhausted"
+    );
+    let comments = db.list_comments(&task.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.body.contains("Run failed:")),
+        "expected failure comment on task, got {:?}",
+        comments
+    );
+    let inbox = db.list_inbox_items(false, now + 200).unwrap();
+    assert!(
+        inbox
+            .items
+            .iter()
+            .any(|i| i.kind == zerohead_core::InboxItemKind::FailedRun),
+        "expected FailedRun Inbox item, got {:?}",
+        inbox.items
+    );
+}
+
+#[tokio::test]
+async fn agent_without_fallback_chain_surfaces_visible_hold_when_on_cooldown() {
+    let rig = Rig::new(false);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+    let agent = db.create_agent(new_claude_agent("Solo")).unwrap();
+    // No fallback chain configured on agent or company!
+    let now = now_ms();
+    rig.store
+        .upsert_adapter_cooldown(
+            AdapterKind::ClaudeCode,
+            "claude-opus-4-6",
+            FallbackReason::QuotaOverloaded,
+            "HTTP 429 Too Many Requests",
+            now + 900_000,
+            now,
+        )
+        .unwrap();
+
+    db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+    rig.engine.tick_at(now).await.unwrap();
+
+    // Agent must not be silently skipped: it must have a visible hold on its record.
+    let updated = db.get_agent(&agent.id).unwrap();
+    assert!(
+        updated
+            .holds
+            .iter()
+            .any(|h| matches!(h, AgentHold::FallbackExhausted { .. })),
+        "expected visible hold on agent without fallback chain, got {:?}",
+        updated.holds
+    );
+    assert!(updated.usage_limited_until.is_some());
+    assert!(updated.hold_reason.is_some());
 }

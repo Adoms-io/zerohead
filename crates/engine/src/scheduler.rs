@@ -387,7 +387,36 @@ impl Engine {
                 Ok(Resolution::Use(target)) => target,
                 Ok(Resolution::PrimaryBlocked) | Ok(Resolution::HoldUntil { .. }) => continue,
                 Ok(Resolution::Exhausted) => {
-                    db.drop_wakeup(&wakeup.id)?;
+                    if !wakeup.attempted_fallbacks.is_empty() {
+                        let last_run = db.finalize_exhausted_wakeup(
+                            &wakeup.id,
+                            &agent.id,
+                            wakeup.task_id.as_ref(),
+                        )?;
+                        if let Some(task_id) = &wakeup.task_id {
+                            if let Err(error) = db.release_ask(task_id, &agent.id) {
+                                tracing::error!(
+                                    agent = %agent.id,
+                                    task = %task_id,
+                                    %error,
+                                    "could not release team ask after exhausted fallback"
+                                );
+                            }
+                            let error_text = last_run
+                                .as_ref()
+                                .and_then(|r| r.error.as_deref())
+                                .unwrap_or("all fallback models failed or were unavailable");
+                            let body = format!(
+                                "Run failed: {error_text}. It will not be retried automatically."
+                            );
+                            let _ = self.add_comment(company_id, &Actor::System, task_id, &body);
+                            if let Ok(task) = db.get_task(task_id) {
+                                self.publish(company_id, Event::TaskUpdated { task });
+                            }
+                        }
+                    } else {
+                        db.drop_wakeup(&wakeup.id)?;
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -400,7 +429,7 @@ impl Engine {
                 }
             };
             let target_info = RunTargetInfo {
-                target_index: target.target_index,
+                target_key: target.target_key.clone(),
                 effective_adapter: target.fallback_index.map(|_| target.adapter),
                 effective_model: target.fallback_index.and_then(|_| target.model.clone()),
                 effective_effort: target.fallback_index.and_then(|_| target.effort.clone()),
@@ -991,48 +1020,54 @@ impl Engine {
 
         // Classify provider availability failures before finishing the run so cooldowns are in
         // place and we can decide whether to hand off the wakeup to the next fallback target.
+        // HTTP and Process adapters are never classified, cooled down, or usage-windowed.
         let mut requeue_wakeup = false;
-        if finish.status == RunStatus::Succeeded {
-            self.clear_auth_cooldown_for_adapter(target.adapter);
-        } else if finish.status == RunStatus::Failed
-            && let Some(reason) = crate::fallback::classify_failure(
-                target.adapter,
-                finish.error.as_deref(),
-                observed_usage_full,
-            )
-        {
-            match reason {
-                zerohead_core::FallbackReason::UsageWindow => {
-                    if !observed_usage_full {
-                        self.record_usage_window(target.adapter, "window", 100.0, None);
-                    }
-                    if let Ok(transitions) = self.sync_usage_limits(clock) {
-                        let _ = self.publish_usage_transitions(&transitions);
-                    }
-                }
-                zerohead_core::FallbackReason::AuthExpired
-                | zerohead_core::FallbackReason::QuotaOverloaded => {
-                    let mk = crate::fallback::model_key_from_config(&target.config);
-                    self.record_adapter_cooldown(
-                        target.adapter,
-                        &mk,
-                        reason,
-                        finish.error.as_deref().unwrap_or(""),
-                        clock,
-                    );
-                }
-            }
-            // Same-wakeup handoff ONLY when 0 tool calls succeeded and another untried target is
-            // available right now (`plan/32` §2).
-            if !had_successful_tool
-                && let Ok(agent) = db.get_agent(&context.agent_id)
-                && let Ok(attempted) = db.wakeup_attempted_for_run(&context.run_id)
-                && matches!(
-                    self.resolve_target(db, &agent, &attempted, clock),
-                    Ok(Resolution::Use(_))
+        if crate::fallback::is_harness_adapter(target.adapter) {
+            if finish.status == RunStatus::Succeeded {
+                self.clear_auth_cooldown_for_adapter(target.adapter);
+            } else if finish.status == RunStatus::Failed
+                && let Some(reason) = crate::fallback::classify_failure(
+                    target.adapter,
+                    finish.error.as_deref(),
+                    observed_usage_full,
                 )
             {
-                requeue_wakeup = true;
+                match reason {
+                    zerohead_core::FallbackReason::UsageWindow => {
+                        if !observed_usage_full {
+                            self.record_usage_window(target.adapter, "window", 100.0, None);
+                        }
+                        if let Ok(transitions) = self.sync_usage_limits(clock) {
+                            let _ = self.publish_usage_transitions(&transitions);
+                        }
+                    }
+                    zerohead_core::FallbackReason::AuthExpired
+                    | zerohead_core::FallbackReason::QuotaOverloaded => {
+                        let mk = crate::fallback::model_key_from_config(&target.config);
+                        let is_or =
+                            crate::openrouter::uses_openrouter(target.adapter, &target.config);
+                        self.record_adapter_cooldown(
+                            target.adapter,
+                            &mk,
+                            is_or,
+                            reason,
+                            finish.error.as_deref().unwrap_or(""),
+                            clock,
+                        );
+                    }
+                }
+                // Same-wakeup handoff ONLY when 0 tool calls succeeded and another untried target is
+                // available right now (`plan/32` §2).
+                if !had_successful_tool
+                    && let Ok(agent) = db.get_agent(&context.agent_id)
+                    && let Ok(attempted) = db.wakeup_attempted_for_run(&context.run_id)
+                    && matches!(
+                        self.resolve_target(db, &agent, &attempted, clock),
+                        Ok(Resolution::Use(_))
+                    )
+                {
+                    requeue_wakeup = true;
+                }
             }
         }
 
@@ -1633,7 +1668,7 @@ mod tests {
         // The launch never reaches an adapter: it is the "never started" path, which charges
         // no estimate and is not retried.
         let target = ResolvedTarget {
-            target_index: 0,
+            target_key: crate::fallback::target_attempt_key(routed.adapter, &routed.adapter_config),
             adapter: routed.adapter,
             model: None,
             effort: None,

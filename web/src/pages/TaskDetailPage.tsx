@@ -220,12 +220,16 @@ export function TaskDetailPage() {
       comments: commentsQuery.data ?? [],
       // Every run is told; only the newest `RUNS_READ` have a log (`logs` is as long as `readRuns`),
       // so an older one is its one line with nothing to open.
-      runs: runs.map((run, i) => ({
-        run,
-        agentName: names(run.agent_id),
-        adapter: agentsById.get(run.agent_id)?.adapter ?? null,
-        entries: logs[i]?.data,
-      })),
+      runs: runs.map((run, i) => {
+        const primary = agentsById.get(run.agent_id)?.adapter ?? null;
+        return {
+          run,
+          agentName: names(run.agent_id),
+          adapter: run.effective_adapter ?? primary,
+          primaryAdapter: primary,
+          entries: logs[i]?.data,
+        };
+      }),
       approvals: taskApprovals,
       nameOf: (actor) => (actor.startsWith("agent:") ? names(actor.slice("agent:".length)) : actor),
       context: {

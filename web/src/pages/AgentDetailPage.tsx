@@ -32,6 +32,7 @@ import {
   useRuns,
   useTasks,
   useUpdateAgent,
+  useUsageWindows,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
@@ -59,6 +60,7 @@ import { nextWords, scheduleWords } from "../lib/routines";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { clockTime } from "../lib/agentsState";
 import { ADAPTER_LABELS, formatCostE7 } from "../lib/format";
 import {
   activeCooldownFor,
@@ -68,7 +70,7 @@ import {
   summarizeAgentFallback,
 } from "../lib/fallback";
 import { OPENROUTER_SETTINGS_PATH, modelSlug, needsInstallKey, openRouterLine } from "../lib/openrouter";
-import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
+import { agentHolds, isWindowExhausted, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   agentBudget,
   agentDisplayName,
@@ -159,6 +161,7 @@ export function AgentDetailPage() {
   const fallbackSupported = hasFallbackModels(connection.server);
   const budgetsQuery = useBudgets(fallbackSupported ? activeCompanyId : null);
   const cooldownsQuery = useFallbackCooldowns();
+  const usageWindowsQuery = useUsageWindows();
   const clearCooldown = useClearFallbackCooldown();
   const [editingFallback, setEditingFallback] = useState(false);
   const refreshHarnessModels = useRefreshHarnessModels();
@@ -725,6 +728,7 @@ export function AgentDetailPage() {
                     primaryAdapter={agent.adapter}
                     budgets={budgetsQuery.data?.budgets}
                     agentId={agent.id}
+                    teamId={agent.team_id}
                     saving={updateAgent.isPending}
                     onSave={async (nextChain, nextMode) => {
                       await updateAgent.mutateAsync({
@@ -761,29 +765,36 @@ export function AgentDetailPage() {
                         primaryModel,
                         now,
                       );
-                      if (!cd || effChain.length === 0) return null;
+                      const fullWindow = (usageWindowsQuery.data ?? []).find(
+                        (w) => w.adapter === agent.adapter && isWindowExhausted(w, now),
+                      );
+                      if ((!cd && !fullWindow) || effChain.length === 0) return null;
                       return (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2 text-xs text-[var(--text-secondary)]">
                           <span>
                             Using fallback: {fallbackTargetLabel(effChain[0]!)}.{" "}
-                            {ADAPTER_LABELS[agent.adapter] ?? agent.adapter} is on cooldown until{" "}
-                            {new Date(cd.until_at).toLocaleTimeString([], {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
-                            .
+                            {cd
+                              ? `${ADAPTER_LABELS[agent.adapter] ?? agent.adapter} is on cooldown until ${clockTime(cd.until_at, now)}.`
+                              : `${ADAPTER_LABELS[agent.adapter] ?? agent.adapter}'s usage window is full${fullWindow?.resets_at ? ` until ${clockTime(fullWindow.resets_at, now)}` : ""}.`}
                           </span>
-                          {!isRemote ? (
+                          {cd && !isRemote ? (
                             <button
                               type="button"
                               disabled={clearCooldown.isPending}
                               className="font-medium text-[var(--accent-text)] hover:underline"
-                              onClick={() =>
-                                void clearCooldown.mutateAsync({
-                                  adapter: cd.adapter,
-                                  ...(cd.model_key ? { model_key: cd.model_key } : {}),
-                                })
-                              }
+                              onClick={() => {
+                                setActionError(null);
+                                void clearCooldown
+                                  .mutateAsync({
+                                    adapter: cd.adapter,
+                                    ...(cd.model_key ? { model_key: cd.model_key } : {}),
+                                  })
+                                  .catch((err) => {
+                                    setActionError(
+                                      formatErrorMessage(err, "Could not clear cooldown."),
+                                    );
+                                  });
+                              }}
                             >
                               Try primary now
                             </button>

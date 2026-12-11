@@ -14,8 +14,8 @@ use crate::{Result, StoreError};
 /// Target metadata recorded on a claimed run (`plan/32`).
 #[derive(Debug, Clone)]
 pub struct RunTargetInfo {
-    /// Index in `[primary, fallback_1, ..., fallback_N]` (`0` = primary).
-    pub target_index: u32,
+    /// Canonical identity key for this target (e.g. `"claude_code:claude-opus-4-6"`).
+    pub target_key: String,
     pub effective_adapter: Option<AdapterKind>,
     pub effective_model: Option<String>,
     pub effective_effort: Option<String>,
@@ -106,6 +106,60 @@ impl CompanyDb {
         Ok(())
     }
 
+    /// Marks an exhausted handed-off wakeup done and runs the deferred failed-run Inbox and
+    /// chat-timestamp recording for its latest run, returning that run so the engine can post
+    /// the failure comment and release any team-task ask.
+    pub fn finalize_exhausted_wakeup(
+        &self,
+        id: &WakeupId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) -> Result<Option<Run>> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            params![id.as_str(), now],
+        )?;
+        let last_run_id: Option<String> = match task_id {
+            Some(tid) => tx
+                .query_row(
+                    "SELECT id FROM runs WHERE agent_id = ?1 AND task_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![agent_id.as_str(), tid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => tx
+                .query_row(
+                    "SELECT id FROM runs WHERE agent_id = ?1 AND task_id IS NULL
+                     ORDER BY id DESC LIMIT 1",
+                    params![agent_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        let last_run = match last_run_id {
+            Some(rid) => {
+                let run = get_run(&tx, &RunId::from(rid))?;
+                if let Some(tid) = &run.task_id {
+                    tx.execute(
+                        "UPDATE tasks SET last_message_at = ?2, updated_at = ?2
+                         WHERE id = ?1 AND kind = 'chat'",
+                        params![tid.as_str(), now],
+                    )?;
+                }
+                super::inbox::record_failed_run_inbox(&tx, &run, now)?;
+                super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
+                Some(run)
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok(last_run)
+    }
+
     /// Turns a pending wakeup into a queued run, in one transaction: checks the wakeup's task out
     /// for the new run, creates the run and marks the wakeup claimed. Returns `None`, changing
     /// nothing, when another run has the task checked out or the wakeup is no longer pending.
@@ -157,9 +211,9 @@ impl CompanyDb {
         )?;
         let mut attempted = wakeup.attempted_fallbacks.clone();
         if let Some(info) = target
-            && !attempted.contains(&info.target_index)
+            && !attempted.contains(&info.target_key)
         {
-            attempted.push(info.target_index);
+            attempted.push(info.target_key.clone());
         }
         let attempted_json = serde_json::to_string(&attempted).unwrap_or_else(|_| "[]".to_owned());
         // A wakeup dropped since it was read (its agent archived, say) is not claimed.
@@ -413,41 +467,29 @@ impl CompanyDb {
             params![id.as_str(), now],
         )?;
         if requeue_wakeup {
-            let claimed: Option<(String, String, Option<String>, String)> = tx
+            let claimed: Option<(String, String, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, agent_id, task_id, attempted_fallbacks
+                    "SELECT id, agent_id, task_id
                      FROM wakeups WHERE run_id = ?1",
                     [id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some((wid, agent_id, task_id, attempted_raw)) = claimed {
-                // Check whether another pending wakeup already exists for the same (agent, task).
-                let existing_pending: Option<(String, String)> = tx
+            if let Some((wid, agent_id, task_id)) = claimed {
+                // Check whether another pending wakeup already exists for the same (agent, task)
+                // (e.g. a fresh owner wakeup that arrived while this run was executing). If so,
+                // keep the new wakeup's own `attempted_fallbacks` untouched instead of inheriting
+                // stale attempts from the old wakeup, and retire the old claimed wakeup.
+                let existing_pending: Option<String> = tx
                     .query_row(
-                        "SELECT id, attempted_fallbacks FROM wakeups
+                        "SELECT id FROM wakeups
                          WHERE status = 'pending' AND agent_id = ?1
                            AND COALESCE(task_id, '') = COALESCE(?2, '')",
                         params![agent_id, task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| row.get(0),
                     )
                     .optional()?;
-                if let Some((pending_id, pending_attempted_raw)) = existing_pending {
-                    let mut merged: Vec<u32> =
-                        serde_json::from_str(&pending_attempted_raw).unwrap_or_default();
-                    let from_claimed: Vec<u32> =
-                        serde_json::from_str(&attempted_raw).unwrap_or_default();
-                    for idx in from_claimed {
-                        if !merged.contains(&idx) {
-                            merged.push(idx);
-                        }
-                    }
-                    let merged_json =
-                        serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_owned());
-                    tx.execute(
-                        "UPDATE wakeups SET attempted_fallbacks = ?2, updated_at = ?3 WHERE id = ?1",
-                        params![pending_id, merged_json, now],
-                    )?;
+                if existing_pending.is_some() {
                     tx.execute(
                         "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
                         params![wid, now],
@@ -483,7 +525,7 @@ impl CompanyDb {
     }
 
     /// Reads the `attempted_fallbacks` list of the wakeup that owns `run_id`, if any.
-    pub fn wakeup_attempted_for_run(&self, run_id: &RunId) -> Result<Vec<u32>> {
+    pub fn wakeup_attempted_for_run(&self, run_id: &RunId) -> Result<Vec<String>> {
         let raw: Option<String> = self
             .conn()
             .query_row(

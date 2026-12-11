@@ -403,10 +403,10 @@ pub struct Wakeup {
     pub reason: WakeReason,
     pub status: WakeupStatus,
     pub run_id: Option<RunId>,
-    /// Target indices already tried on this wakeup (`0` = primary, `1..=N` = fallbacks).
+    /// Target identity strings already tried on this wakeup (e.g. `"claude_code:claude-opus-4-6"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional = nullable)]
-    pub attempted_fallbacks: Vec<u32>,
+    pub attempted_fallbacks: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }

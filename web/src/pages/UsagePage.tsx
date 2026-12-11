@@ -337,7 +337,7 @@ export function UsagePage() {
           <ul className="divide-y divide-[var(--border)]">
             {activeCooldowns.map((cd) => (
               <CooldownRow
-                key={`${cd.adapter}:${cd.model_key}`}
+                key={`${cd.adapter}:${cd.model_key}:${cd.reason}`}
                 cooldown={cd}
                 canClear={!isRemote}
               />

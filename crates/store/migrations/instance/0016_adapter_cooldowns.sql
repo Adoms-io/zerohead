@@ -5,5 +5,5 @@ CREATE TABLE adapter_cooldowns (
     detail     TEXT    NOT NULL DEFAULT '',
     until_at   INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (adapter, model_key)
+    PRIMARY KEY (adapter, model_key, reason)
 );

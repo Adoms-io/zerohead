@@ -8,6 +8,7 @@ import type {
   TaskComment,
 } from "../api/types";
 import { asSentence } from "./agentsState";
+import { formatFallbackRunSentence } from "./fallback";
 import { formatMoneyE7 } from "./money";
 
 /**
@@ -1093,7 +1094,10 @@ export function latestStep(
 export interface RunInput {
   run: Run;
   agentName: string;
+  /** Effective adapter that actually executed this run (for tool-call parsing). */
   adapter: AdapterKind | null;
+  /** Agent's configured primary adapter (used for fallback sentences when different). */
+  primaryAdapter?: AdapterKind | null;
   /** Undefined while the log is loading. */
   entries: readonly RunLogEntry[] | undefined;
 }
@@ -1308,6 +1312,7 @@ export function runStory(
   options: { answerIsLead?: boolean; asking?: boolean } = {},
 ): Passage[] {
   const { run: r } = input;
+  const fallbackSentence = formatFallbackRunSentence(r, input.primaryAdapter ?? input.adapter);
   const story: Passage[] = [
     {
       key: `${r.id}:start`,
@@ -1316,6 +1321,17 @@ export function runStory(
       parts: [strong(input.agentName), t(" started working.")],
       did: run.before,
     },
+    ...(fallbackSentence
+      ? [
+          {
+            key: `${r.id}:fallback`,
+            at: r.started_at ?? r.created_at,
+            tone: "soft" as const,
+            parts: [t(fallbackSentence)],
+            did: [],
+          },
+        ]
+      : []),
     ...run.passages,
   ];
   const live = r.status === "running" || r.status === "queued";
@@ -1408,7 +1424,7 @@ function describeAll(input: WhatHappenedInput): RoundRun[] {
       input: run,
       steps: describeRun(
         run.entries,
-        { ...input.context, adapter: run.adapter },
+        { ...input.context, adapter: run.run.effective_adapter ?? run.adapter },
         {
           live: run.run.status === "running" || run.run.status === "queued",
           keyPrefix: `${run.run.id}:`,

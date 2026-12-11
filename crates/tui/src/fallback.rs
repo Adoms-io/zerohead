@@ -1,6 +1,14 @@
 //! Automatic fallback models in the terminal UI (`plan/32`, API level 33).
 
-use zerohead_core::{AdapterKind, Agent, FallbackMode, FallbackReason, FallbackTarget, Run};
+use crossterm::event::{KeyCode, KeyEvent};
+use zerohead_core::harness::{HarnessInfo, HarnessState};
+use zerohead_core::rpc::AgentsUpdateParams;
+use zerohead_core::{
+    AdapterKind, Agent, AgentId, CompanyId, FallbackMode, FallbackReason, FallbackTarget,
+    MAX_FALLBACK_CHAIN, Run,
+};
+
+use crate::browse::Call;
 
 /// From this level the computer supports automatic fallback models and adapter cooldowns.
 pub const FALLBACK_MODELS_API_LEVEL: u32 = 34;
@@ -129,6 +137,171 @@ pub fn format_fallback_run_sentence(
     })
 }
 
+pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
+    matches!(
+        adapter,
+        AdapterKind::ClaudeCode
+            | AdapterKind::Codex
+            | AdapterKind::Opencode
+            | AdapterKind::Cursor
+            | AdapterKind::Pi
+    )
+}
+
+pub fn mode_label(mode: FallbackMode) -> &'static str {
+    match mode {
+        FallbackMode::Inherit => "Follow company default",
+        FallbackMode::Custom => "Custom list",
+        FallbackMode::Off => "Off (never fall back)",
+    }
+}
+
+/// Interactive fallback mode & chain editor dialog for an agent in the TUI (`plan/32` M6).
+#[derive(Debug, Clone)]
+pub struct FallbackDialog {
+    pub agent_id: AgentId,
+    pub agent_name: String,
+    pub primary_adapter: AdapterKind,
+    pub mode: FallbackMode,
+    pub chain: Vec<FallbackTarget>,
+    /// Connected harness adapters available to add as fallback targets.
+    pub available: Vec<AdapterKind>,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum FallbackKey {
+    Stay,
+    Close,
+    Send(Box<Call>),
+}
+
+impl FallbackDialog {
+    pub fn new(agent: &Agent, harnesses: &[HarnessInfo]) -> Self {
+        let mut available: Vec<AdapterKind> = harnesses
+            .iter()
+            .filter(|h| {
+                h.state == HarnessState::Connected
+                    && is_harness_adapter(h.harness)
+                    && h.harness != agent.adapter
+            })
+            .map(|h| h.harness)
+            .collect();
+        if available.is_empty() {
+            for kind in [
+                AdapterKind::ClaudeCode,
+                AdapterKind::Codex,
+                AdapterKind::Cursor,
+                AdapterKind::Opencode,
+                AdapterKind::Pi,
+            ] {
+                if kind != agent.adapter {
+                    available.push(kind);
+                }
+            }
+        }
+        Self {
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+            primary_adapter: agent.adapter,
+            mode: agent.fallback_mode.unwrap_or(FallbackMode::Inherit),
+            chain: agent.fallback_chain.clone(),
+            available,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn fail(&mut self, message: String) {
+        self.submitting = false;
+        self.error = Some(message);
+    }
+}
+
+pub fn fallback_key(d: &mut FallbackDialog, key: KeyEvent, company_id: &CompanyId) -> FallbackKey {
+    if d.submitting {
+        return FallbackKey::Stay;
+    }
+    match key.code {
+        KeyCode::Esc => FallbackKey::Close,
+        KeyCode::Left | KeyCode::BackTab => {
+            d.error = None;
+            d.mode = match d.mode {
+                FallbackMode::Inherit => FallbackMode::Off,
+                FallbackMode::Custom => FallbackMode::Inherit,
+                FallbackMode::Off => FallbackMode::Custom,
+            };
+            FallbackKey::Stay
+        }
+        KeyCode::Right | KeyCode::Tab | KeyCode::Char(' ') | KeyCode::Char('m') => {
+            d.error = None;
+            d.mode = match d.mode {
+                FallbackMode::Inherit => FallbackMode::Custom,
+                FallbackMode::Custom => FallbackMode::Off,
+                FallbackMode::Off => FallbackMode::Inherit,
+            };
+            FallbackKey::Stay
+        }
+        KeyCode::Char('a') => {
+            d.error = None;
+            if d.chain.len() >= MAX_FALLBACK_CHAIN {
+                d.error = Some(format!(
+                    "At most {MAX_FALLBACK_CHAIN} fallback models allowed."
+                ));
+                return FallbackKey::Stay;
+            }
+            if let Some(&next) = d
+                .available
+                .iter()
+                .find(|&&a| !d.chain.iter().any(|t| t.adapter == a && t.model.is_none()))
+            {
+                if d.mode == FallbackMode::Off {
+                    d.mode = FallbackMode::Custom;
+                }
+                d.chain.push(FallbackTarget {
+                    adapter: next,
+                    model: None,
+                    provider: None,
+                    effort: None,
+                });
+            } else {
+                d.error = Some("All connected backup tools are already in the list.".into());
+            }
+            FallbackKey::Stay
+        }
+        KeyCode::Char('d') | KeyCode::Backspace => {
+            d.error = None;
+            d.chain.pop();
+            FallbackKey::Stay
+        }
+        KeyCode::Enter => {
+            d.error = None;
+            d.submitting = true;
+            FallbackKey::Send(Box::new(Call::UpdateAgent(AgentsUpdateParams {
+                company_id: company_id.clone(),
+                agent_id: d.agent_id.clone(),
+                name: None,
+                title: None,
+                reports_to: None,
+                adapter: None,
+                adapter_config: None,
+                status: None,
+                trust: None,
+                heartbeat_interval_s: None,
+                instructions: None,
+                independent: None,
+                can_edit_own_instructions: None,
+                use_all_connectors: None,
+                team_id: None,
+                fallback_chain: Some(d.chain.clone()),
+                fallback_mode: Some(Some(d.mode)),
+            })))
+        }
+        _ => FallbackKey::Stay,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +425,66 @@ mod tests {
             summarize_agent_fallback(&agent, &default),
             "Codex (o3 · high)"
         );
+    }
+
+    #[test]
+    fn fallback_dialog_cycles_mode_adds_removes_targets_and_saves_update() {
+        use crossterm::event::KeyModifiers;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let agent = Agent {
+            id: AgentId::from("a1"),
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: serde_json::json!({}),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: vec![],
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            independent: false,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            archived_at: None,
+            deleted_at: None,
+            fallback_chain: vec![],
+            fallback_mode: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let company = CompanyId::from("c1");
+        let mut d = FallbackDialog::new(&agent, &[]);
+        assert_eq!(d.mode, FallbackMode::Inherit);
+
+        // Cycle mode: Inherit -> Custom -> Off -> Inherit
+        fallback_key(&mut d, press(KeyCode::Right), &company);
+        assert_eq!(d.mode, FallbackMode::Custom);
+        fallback_key(&mut d, press(KeyCode::Right), &company);
+        assert_eq!(d.mode, FallbackMode::Off);
+
+        // Adding a target while Off switches to Custom and adds first available backup (Codex).
+        fallback_key(&mut d, press(KeyCode::Char('a')), &company);
+        assert_eq!(d.mode, FallbackMode::Custom);
+        assert_eq!(d.chain.len(), 1);
+        assert_eq!(d.chain[0].adapter, AdapterKind::Codex);
+
+        // Save sends Call::UpdateAgent with fallback_mode and fallback_chain.
+        let sent = fallback_key(&mut d, press(KeyCode::Enter), &company);
+        let FallbackKey::Send(call) = sent else {
+            panic!("expected Send");
+        };
+        let Call::UpdateAgent(params) = *call else {
+            panic!("expected UpdateAgent");
+        };
+        assert_eq!(params.fallback_mode, Some(Some(FallbackMode::Custom)));
+        assert_eq!(params.fallback_chain.as_ref().map(Vec::len), Some(1));
     }
 }

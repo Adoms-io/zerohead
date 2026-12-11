@@ -3717,6 +3717,7 @@ impl AppState {
                 budgets: &self.company_data.budgets.budgets,
                 fault: self.company_data.budgets.fault.as_ref(),
                 now_ms: zerohead_core::now_ms(),
+                api_level: self.api_level,
             };
             crate::spending::on_key(&mut self.spending, key, &view)?
         };
@@ -3903,7 +3904,7 @@ impl AppState {
         let calls: Vec<Call> = match screen {
             Screen::Spending => self
                 .spending
-                .ensure_tab(&company_id, zerohead_core::now_ms())
+                .ensure_tab(&company_id, zerohead_core::now_ms(), self.api_level)
                 .into_iter()
                 .map(|call| Call::Spending {
                     company_id: company_id.clone(),
@@ -4325,6 +4326,10 @@ impl AppState {
                 EventSideEffect::RefreshHarnessModels(*harness)
             }
             Event::OpenRouterModelsUpdated {} => EventSideEffect::RefreshOpenRouterModels,
+            Event::FallbackChanged { cooldowns } => {
+                self.spending.cooldowns = cooldowns.clone();
+                EventSideEffect::None
+            }
             _ => EventSideEffect::None,
         }
     }
@@ -7544,7 +7549,10 @@ mod tests {
         let other = zerohead_core::CompanyId::from("other");
         app.apply_action_result(ActionResult::Spending {
             company_id: other,
-            result: crate::spending::SpendResult::Usage(Ok(vec![])),
+            result: crate::spending::SpendResult::Usage {
+                windows: Ok(vec![]),
+                cooldowns: None,
+            },
         });
         assert!(app.spending.windows.is_none());
         // Enter on the company row opens the form; nothing is sent by opening it.
@@ -7871,7 +7879,7 @@ mod tests {
         match call {
             Call::Spending { call, .. } => matches!(
                 call,
-                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage
+                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage { .. }
             ),
             Call::Connectors { call, .. } => matches!(
                 call,
