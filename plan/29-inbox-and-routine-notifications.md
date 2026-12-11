@@ -76,7 +76,7 @@ The other side, so nothing is missed: everything in §3 is made without the agen
 
 A routine gets one new line, **Tell me**, with three choices:
 
-- **Each time** — when its task is done, a push with the routine's title and the first line of the result ("Daily briefing · 3 new signups, 1 refund"), opening the task. The result is also an Inbox item.
+- **Each time** (the default) — when its task is done, a push with the routine's title and the first line of the result ("Daily briefing · 3 new signups, 1 refund"), opening the task. The result is also an Inbox item.
 - **Only when it needs me** — no push when it's done; a push only when its task is blocked with a question, fails, or the routine pauses itself.
 - **Never** — the Inbox item only.
 
@@ -99,7 +99,7 @@ The push is one per task, never repeated, and sending it never starts, wakes or 
 
 ## 8. Defaults chosen (the owner can change them)
 
-1. **Tell me** defaults to **Each time** for routines that run daily or on chosen weekdays, and to **Only when it needs me** for routines that run every few hours, where a push each time would be noise.
+1. **Tell me** defaults to **Each time** for every routine, whatever its schedule (the owner's choice, 2026-12-11). An hourly routine can be switched to **Only when it needs me** on its page.
 2. **At most 5 unread flags per agent**, and one open flag per task.
 3. **Notes never push.**
 4. **On the phone**, the bottom bar becomes Home, Inbox, Tasks, Team, More, with Memory moving under More. The other choice is to keep the bar as it is and put Inbox under More, which hides it.
