@@ -23,6 +23,7 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 | OpenCode | its command-line tool |
 | Cursor | its command-line tool, with your sign-in |
 | Pi | its command-line tool, with API keys |
+| Antigravity | its command-line tool, with your sign-in |
 | Any script or program | started as a process; the prompt arrives on its input |
 | Any HTTP service | called at an address you give |
 
