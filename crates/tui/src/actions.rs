@@ -1449,6 +1449,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }

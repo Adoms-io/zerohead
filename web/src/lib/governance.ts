@@ -336,6 +336,20 @@ function typedHoldToItem(
         toLabel: "Open usage",
       };
     }
+    case "fallback_exhausted": {
+      if (hold.earliest_retry_at <= nowMs) return null;
+      const detail =
+        hold.reasons.length > 0 ? ` (${hold.reasons.join("; ")})` : "";
+      return {
+        key: `typed:fallback_exhausted:${hold.earliest_retry_at}`,
+        rule: "usage",
+        tone: "info",
+        title: `Held: primary and fallback models are unavailable${detail}.`,
+        ends: `Runs resume automatically at ${formatUtc(hold.earliest_retry_at)}, or earlier if you clear a cooldown or usage limit.`,
+        to: "/usage",
+        toLabel: "Open usage",
+      };
+    }
     default: {
       const raw = hold as { type?: unknown };
       const label = typeof raw.type === "string" ? raw.type : "unknown hold";
@@ -498,7 +512,11 @@ export function agentHolds(
 /** True when the server itself refuses to start runs for the agent. */
 export function isHeld(agent: Agent, nowMs: number): boolean {
   const hasActiveTyped = (agent.holds ?? []).some((h) =>
-    h.type === "usage_exhausted" ? h.resets_at > nowMs : true,
+    h.type === "usage_exhausted"
+      ? h.resets_at > nowMs
+      : h.type === "fallback_exhausted"
+        ? h.earliest_retry_at > nowMs
+        : true,
   );
   return (
     hasActiveTyped ||

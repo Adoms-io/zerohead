@@ -1074,6 +1074,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -1210,6 +1212,11 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             created_at: 1,
             updated_at: 2,
         };

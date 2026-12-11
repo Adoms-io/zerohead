@@ -364,3 +364,15 @@ export const ASSISTANTS_API_LEVEL = 33;
 export function hasAssistants(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ASSISTANTS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports automatic fallback models on quota, sign-out, or
+ * transient overload (`fallback_chain`/`fallback_mode` on agents, `default_fallback_chain` on
+ * company settings, `fallback.cooldowns`, `fallback.clear_cooldown`, `fallback.changed`;
+ * `plan/32`).
+ */
+export const FALLBACK_MODELS_API_LEVEL = 34;
+
+export function hasFallbackModels(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= FALLBACK_MODELS_API_LEVEL;
+}

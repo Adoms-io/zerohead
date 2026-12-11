@@ -1,6 +1,6 @@
 # 32. Automatic fallback models on quota or sign-out
 
-Status: planned (drafted 2026-12-11; not built yet). Builds on `crates/engine/src/usage.rs`, `crates/engine/src/scheduler.rs`, `crates/engine/src/budgets.rs`, `crates/engine/src/openrouter.rs`, `plan/15` (OpenRouter), and `plan/29` (the Inbox). Requires the next API level (32+ when built; current `API_LEVEL` is 31 after `plan/29`), the next instance migration (`0015+`; current is `0014_composio_cli.sql`), and the next company migration (`0026+`; current is `0025_inbox_and_routine_notify.sql`).
+Status: built (2026-12-11, API level 33, instance migration `0016_adapter_cooldowns.sql`, company migration `0027_fallback_models.sql`). Builds on `crates/engine/src/usage.rs`, `crates/engine/src/scheduler.rs`, `crates/engine/src/budgets.rs`, `crates/engine/src/openrouter.rs`, `plan/15` (OpenRouter), `plan/29` (the Inbox), and `plan/30` (model catalogs & unified effort).
 
 ## 1. Why
 

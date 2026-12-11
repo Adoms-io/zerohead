@@ -140,6 +140,7 @@ pub(crate) fn dispatch(
     device: &DeviceId,
     method: &str,
     raw: Value,
+    remote: bool,
 ) -> Outcome<Value> {
     match method {
         "devices.list" => call(raw, |_: Empty| devices_list(state)),
@@ -258,6 +259,15 @@ pub(crate) fn dispatch(
         "assistants.send_message" => call(raw, |p| assistants_send_message(state, p)),
         "assistants.update_thread" => call(raw, |p| assistants_update_thread(state, p)),
         "assistants.promote_to_task" => call(raw, |p| assistants_promote_to_task(state, p)),
+        "fallback.cooldowns" => call(raw, |_: Empty| fallback_cooldowns(state)),
+        "fallback.clear_cooldown" => {
+            if remote {
+                return Err(
+                    RpcError::conflict("this can only be done on the computer itself").into(),
+                );
+            }
+            call(raw, |p| fallback_clear_cooldown(state, p))
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -359,16 +369,24 @@ fn companies_update_settings(
     p: CompanySettingsUpdateParams,
 ) -> Outcome<CompanySettingsResult> {
     let db = state.store.company(&p.company_id)?;
+    let validated_chain = match &p.default_fallback_chain {
+        Some(chain) => Some(state.engine.validate_fallback_chain(None, chain)?),
+        None => None,
+    };
     let settings = db.update_company_settings(
         p.agents_edit_own_instructions,
         p.agents_hire_without_approval,
         p.agents_use_all_connectors,
         p.outside_calls_need_approval,
         p.agents_delete_without_approval,
+        validated_chain.as_deref(),
     )?;
-    state
-        .engine
-        .publish(&p.company_id, Event::CompanySettingsUpdated { settings });
+    state.engine.publish(
+        &p.company_id,
+        Event::CompanySettingsUpdated {
+            settings: settings.clone(),
+        },
+    );
     Ok(CompanySettingsResult { settings })
 }
 
@@ -664,6 +682,8 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         && p.can_edit_own_instructions.is_none()
         && p.use_all_connectors.is_none()
         && p.team_id.is_none()
+        && p.fallback_chain.is_none()
+        && p.fallback_mode.is_none()
     {
         let agent = state
             .engine
@@ -728,6 +748,14 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(use_all) = p.use_all_connectors {
         agent.use_all_connectors = use_all;
+    }
+    if let Some(chain) = &p.fallback_chain {
+        agent.fallback_chain = state
+            .engine
+            .validate_fallback_chain(Some((agent.adapter, &agent.adapter_config)), chain)?;
+    }
+    if let Some(mode) = p.fallback_mode {
+        agent.fallback_mode = mode;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {
@@ -1544,6 +1572,23 @@ fn inbox_answer(state: &AppState, p: InboxAnswerParams) -> Outcome<InboxAnswerRe
     Ok(answered)
 }
 
+// Fallback cooldowns (`plan/32`, API level 33)
+
+fn fallback_cooldowns(state: &AppState) -> Outcome<zerohead_core::FallbackCooldownsResult> {
+    let cooldowns = state.engine.list_adapter_cooldowns()?;
+    Ok(zerohead_core::FallbackCooldownsResult { cooldowns })
+}
+
+fn fallback_clear_cooldown(
+    state: &AppState,
+    p: zerohead_core::FallbackClearCooldownParams,
+) -> Outcome<zerohead_core::FallbackCooldownsResult> {
+    let cooldowns = state
+        .engine
+        .clear_adapter_cooldown(p.adapter, p.model_key.as_deref())?;
+    Ok(zerohead_core::FallbackCooldownsResult { cooldowns })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,5 +1700,42 @@ mod tests {
         assert_eq!(error.code, zerohead_core::ErrorCode::Internal);
         assert_eq!(error.message, "memory is unavailable right now");
         assert!(logged.unwrap().contains("memory root is a symlink"));
+    }
+
+    #[tokio::test]
+    async fn fallback_clear_cooldown_is_refused_for_remote_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::Server::start(crate::Config {
+            home: dir.path().to_path_buf(),
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: None,
+            allowed_hosts: Vec::new(),
+            engine: zerohead_engine::EngineConfig::default(),
+            push: None,
+            connect_url: None,
+            harness: crate::harness::HarnessOptions::default(),
+            update: crate::update::UpdateOptions::default(),
+            composio_cli: crate::ComposioCliOptions::default(),
+        })
+        .await
+        .unwrap();
+        let err = dispatch(
+            &server.state,
+            &DeviceId::from("remote-device"),
+            "fallback.clear_cooldown",
+            json!({"adapter": "claude_code"}),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
+        assert!(
+            err.0
+                .message
+                .contains("only be done on the computer itself"),
+            "unexpected error: {}",
+            err.0.message
+        );
+        server.shutdown().await;
     }
 }

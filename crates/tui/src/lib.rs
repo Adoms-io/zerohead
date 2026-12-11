@@ -13,6 +13,7 @@ pub mod computers;
 pub mod confirm;
 pub mod connectors;
 pub mod connectors_ui;
+pub mod fallback;
 pub mod follow;
 pub mod follow_ui;
 pub mod inbox;

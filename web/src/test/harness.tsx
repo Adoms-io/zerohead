@@ -74,6 +74,8 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
+  "fallback.cooldowns": { cooldowns: [] },
+  "fallback.clear_cooldown": { cooldowns: [] },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

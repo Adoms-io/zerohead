@@ -7,6 +7,7 @@ mod company;
 mod composio;
 mod connect;
 mod db;
+mod fallback;
 mod harness;
 mod instance;
 mod models;
@@ -21,7 +22,7 @@ pub use company::{
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
     NewAgent, NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate,
     NewRoutine, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
-    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish,
+    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, RunTargetInfo,
     StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
 };
 pub use company::{

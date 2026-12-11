@@ -131,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 132] = [
+pub const METHODS: [&str; 134] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -264,6 +264,8 @@ pub const METHODS: [&str; 132] = [
     "assistants.send_message",
     "assistants.update_thread",
     "assistants.promote_to_task",
+    "fallback.cooldowns",
+    "fallback.clear_cooldown",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -564,6 +566,17 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<crate::ids::TeamId>")]
     pub team_id: Option<Option<crate::ids::TeamId>>,
+    /// Ordered fallback models for this agent (`plan/32`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
+    /// Fallback mode (`inherit`, `custom`, `off`), or `null` to reset to `inherit` (`plan/32`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<crate::fallback::FallbackMode>")]
+    pub fallback_mode: Option<Option<crate::fallback::FallbackMode>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -586,6 +599,9 @@ pub struct CompanySettingsUpdateParams {
     pub outside_calls_need_approval: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_delete_without_approval: Option<bool>,
+    /// Company-wide default ordered fallback chain (`plan/32`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1558,6 +1574,13 @@ pub struct Methods {
     #[ts(rename = "assistants.promote_to_task")]
     pub assistants_promote_to_task:
         MethodDef<crate::assistants::AssistantsPromoteToTaskParams, TaskResult>,
+    #[ts(rename = "fallback.cooldowns")]
+    pub fallback_cooldowns: MethodDef<Empty, crate::fallback::FallbackCooldownsResult>,
+    #[ts(rename = "fallback.clear_cooldown")]
+    pub fallback_clear_cooldown: MethodDef<
+        crate::fallback::FallbackClearCooldownParams,
+        crate::fallback::FallbackCooldownsResult,
+    >,
 }
 
 #[cfg(test)]

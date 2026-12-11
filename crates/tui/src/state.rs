@@ -311,6 +311,8 @@ pub struct CompanyData {
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
+    /// The company's default fallback chain (`companies.settings`, API level 33).
+    pub default_fallback_chain: Vec<zerohead_core::FallbackTarget>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -374,6 +376,7 @@ impl Default for CompanyData {
             own_instructions_company: None,
             use_all_connectors_company: None,
             outside_calls_need_approval_company: None,
+            default_fallback_chain: Vec::new(),
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -1156,6 +1159,18 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
             needs_you: false,
             ring: Some(FaceRing::Working),
         };
+    }
+
+    if let Some(until) = agent.holds.iter().find_map(|h| match h {
+        AgentHold::FallbackExhausted {
+            earliest_retry_at, ..
+        } if *earliest_retry_at > ctx.now_ms => Some(*earliest_retry_at),
+        _ => None,
+    }) {
+        return plain(format!(
+            "Paused until {}, all models unavailable",
+            clock_time(until, ctx.now_ms, ctx.zone)
+        ));
     }
 
     let usage_until = agent
@@ -3702,6 +3717,7 @@ impl AppState {
                 budgets: &self.company_data.budgets.budgets,
                 fault: self.company_data.budgets.fault.as_ref(),
                 now_ms: zerohead_core::now_ms(),
+                api_level: self.api_level,
             };
             crate::spending::on_key(&mut self.spending, key, &view)?
         };
@@ -3888,7 +3904,7 @@ impl AppState {
         let calls: Vec<Call> = match screen {
             Screen::Spending => self
                 .spending
-                .ensure_tab(&company_id, zerohead_core::now_ms())
+                .ensure_tab(&company_id, zerohead_core::now_ms(), self.api_level)
                 .into_iter()
                 .map(|call| Call::Spending {
                     company_id: company_id.clone(),
@@ -4133,6 +4149,10 @@ impl AppState {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
                 }
+                if self.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
+                    self.company_data.default_fallback_chain =
+                        settings.default_fallback_chain.clone();
+                }
                 EventSideEffect::None
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
@@ -4306,6 +4326,10 @@ impl AppState {
                 EventSideEffect::RefreshHarnessModels(*harness)
             }
             Event::OpenRouterModelsUpdated {} => EventSideEffect::RefreshOpenRouterModels,
+            Event::FallbackChanged { cooldowns } => {
+                self.spending.cooldowns = cooldowns.clone();
+                EventSideEffect::None
+            }
             _ => EventSideEffect::None,
         }
     }
@@ -4562,6 +4586,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -4585,6 +4611,11 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             created_at: 1_000,
             updated_at: 61_000,
         }
@@ -7518,7 +7549,10 @@ mod tests {
         let other = zerohead_core::CompanyId::from("other");
         app.apply_action_result(ActionResult::Spending {
             company_id: other,
-            result: crate::spending::SpendResult::Usage(Ok(vec![])),
+            result: crate::spending::SpendResult::Usage {
+                windows: Ok(vec![]),
+                cooldowns: None,
+            },
         });
         assert!(app.spending.windows.is_none());
         // Enter on the company row opens the form; nothing is sent by opening it.
@@ -7845,7 +7879,7 @@ mod tests {
         match call {
             Call::Spending { call, .. } => matches!(
                 call,
-                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage
+                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage { .. }
             ),
             Call::Connectors { call, .. } => matches!(
                 call,

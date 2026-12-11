@@ -379,3 +379,9 @@ export type { AssistantsSendMessageResult } from "./generated/AssistantsSendMess
 export type { AssistantsUpdateThreadParams } from "./generated/AssistantsUpdateThreadParams";
 export type { AssistantsUpdateThreadResult } from "./generated/AssistantsUpdateThreadResult";
 export type { AssistantsPromoteToTaskParams } from "./generated/AssistantsPromoteToTaskParams";
+export type { AdapterCooldown } from "./generated/AdapterCooldown";
+export type { FallbackClearCooldownParams } from "./generated/FallbackClearCooldownParams";
+export type { FallbackCooldownsResult } from "./generated/FallbackCooldownsResult";
+export type { FallbackMode } from "./generated/FallbackMode";
+export type { FallbackReason } from "./generated/FallbackReason";
+export type { FallbackTarget } from "./generated/FallbackTarget";

@@ -12,7 +12,10 @@ use zerohead_core::governance::{
     CostsSummaryResult, SpendFault, UsageClearParams, UsageWindow, UsageWindowsResult,
 };
 use zerohead_core::rpc::Empty;
-use zerohead_core::{AdapterKind, Agent, BudgetId, CompanyId, ErrorCode, IncidentId, Team, TeamId};
+use zerohead_core::{
+    AdapterCooldown, AdapterKind, Agent, BudgetId, CompanyId, ErrorCode,
+    FallbackClearCooldownParams, FallbackCooldownsResult, IncidentId, Team, TeamId,
+};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
@@ -393,8 +396,17 @@ pub enum SpendTab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpendConfirm {
-    DeleteBudget { budget_id: BudgetId },
-    ClearWindow { adapter: AdapterKind, label: String },
+    DeleteBudget {
+        budget_id: BudgetId,
+    },
+    ClearWindow {
+        adapter: AdapterKind,
+        label: String,
+    },
+    ClearCooldown {
+        adapter: AdapterKind,
+        model_key: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -422,6 +434,9 @@ pub struct Spending {
     /// A usage event arrived after the windows were read.
     pub windows_stale: bool,
     pub window_index: usize,
+    /// Active install-wide fallback cooldowns (`plan/32`, API level 34).
+    pub cooldowns: Vec<AdapterCooldown>,
+    pub cooldown_index: usize,
     pub overlay: Option<Confirm<SpendConfirm>>,
     /// A call was sent by an Enter or Space (here or from a form opened from this screen). Those
     /// keys do nothing until another key arrives, so a held key cannot open the next thing.
@@ -463,26 +478,38 @@ impl Spending {
         }]
     }
 
-    fn ensure_windows(&mut self) -> Vec<SpendCall> {
+    fn ensure_windows(&mut self, api_level: u32) -> Vec<SpendCall> {
         if (self.windows.is_some() && !self.windows_stale) || self.windows_loading {
             return Vec::new();
         }
         self.windows_loading = true;
         self.windows_error = None;
-        vec![SpendCall::Usage]
+        vec![SpendCall::Usage {
+            include_cooldowns: api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL,
+        }]
     }
 
     /// Calls the open tab needs.
-    pub fn ensure_tab(&mut self, company_id: &CompanyId, now_ms: i64) -> Vec<SpendCall> {
+    pub fn ensure_tab(
+        &mut self,
+        company_id: &CompanyId,
+        now_ms: i64,
+        api_level: u32,
+    ) -> Vec<SpendCall> {
         match self.tab {
             SpendTab::Budgets => self.ensure_incidents(company_id),
             SpendTab::Costs => self.ensure_costs(company_id, now_ms),
-            SpendTab::Usage => self.ensure_windows(),
+            SpendTab::Usage => self.ensure_windows(api_level),
         }
     }
 
     /// `r`: ask again for what the open tab shows.
-    pub fn reload_tab(&mut self, company_id: &CompanyId, now_ms: i64) -> Vec<SpendCall> {
+    pub fn reload_tab(
+        &mut self,
+        company_id: &CompanyId,
+        now_ms: i64,
+        api_level: u32,
+    ) -> Vec<SpendCall> {
         match self.tab {
             SpendTab::Budgets => {
                 self.incidents_loaded = false;
@@ -497,7 +524,7 @@ impl Spending {
                 self.windows_stale = true;
             }
         }
-        self.ensure_tab(company_id, now_ms)
+        self.ensure_tab(company_id, now_ms, api_level)
     }
 
     /// A `budget.incident` event: show it at the top of a loaded list.
@@ -539,8 +566,11 @@ pub enum SpendCall {
         by_agent: CostsSummaryParams,
         by_day: CostsSummaryParams,
     },
-    Usage,
+    Usage {
+        include_cooldowns: bool,
+    },
     ClearWindow(UsageClearParams),
+    ClearCooldown(FallbackClearCooldownParams),
 }
 
 type Coded = (Option<ErrorCode>, String);
@@ -559,8 +589,12 @@ pub enum SpendResult {
         period: Period,
         result: Result<(Vec<CostSummaryRow>, Vec<CostSummaryRow>), String>,
     },
-    Usage(Result<Vec<UsageWindow>, String>),
+    Usage {
+        windows: Result<Vec<UsageWindow>, String>,
+        cooldowns: Option<Vec<AdapterCooldown>>,
+    },
     WindowCleared(Result<Vec<UsageWindow>, Coded>),
+    CooldownCleared(Result<Vec<AdapterCooldown>, Coded>),
 }
 
 /// Runs one call against the server. Never retries.
@@ -599,18 +633,35 @@ pub async fn execute(client: &RpcClient, call: SpendCall) -> SpendResult {
                 },
             }
         }
-        SpendCall::Usage => SpendResult::Usage(
-            client
+        SpendCall::Usage { include_cooldowns } => {
+            let windows = client
                 .call::<_, UsageWindowsResult>("usage.windows", &Empty {})
                 .await
                 .map(|r| r.windows)
-                .map_err(format_tui_error),
-        ),
+                .map_err(format_tui_error);
+            let cooldowns = if include_cooldowns {
+                client
+                    .call::<_, FallbackCooldownsResult>("fallback.cooldowns", &Empty {})
+                    .await
+                    .ok()
+                    .map(|r| r.cooldowns)
+            } else {
+                None
+            };
+            SpendResult::Usage { windows, cooldowns }
+        }
         SpendCall::ClearWindow(params) => SpendResult::WindowCleared(
             client
                 .call::<_, UsageWindowsResult>("usage.clear", &params)
                 .await
                 .map(|r| r.windows)
+                .map_err(rpc_code_and_message),
+        ),
+        SpendCall::ClearCooldown(params) => SpendResult::CooldownCleared(
+            client
+                .call::<_, FallbackCooldownsResult>("fallback.clear_cooldown", &params)
+                .await
+                .map(|r| r.cooldowns)
                 .map_err(rpc_code_and_message),
         ),
     }
@@ -698,9 +749,13 @@ pub fn apply(spending: &mut Spending, result: SpendResult) -> Applied {
                 }
             }
         }
-        SpendResult::Usage(result) => {
+        SpendResult::Usage { windows, cooldowns } => {
             spending.windows_loading = false;
-            match result {
+            if let Some(cds) = cooldowns {
+                spending.cooldowns = cds;
+                clamp(&mut spending.cooldown_index, spending.cooldowns.len());
+            }
+            match windows {
                 Ok(windows) => {
                     spending.windows = Some(windows);
                     spending.windows_stale = false;
@@ -736,6 +791,21 @@ pub fn apply(spending: &mut Spending, result: SpendResult) -> Applied {
                 }
             }
         },
+        SpendResult::CooldownCleared(result) => match result {
+            Ok(cooldowns) => {
+                spending.overlay = None;
+                spending.cooldowns = cooldowns;
+                clamp(&mut spending.cooldown_index, spending.cooldowns.len());
+                applied.notice =
+                    Some("Fallback cooldown cleared. Primary model will be tried next.".into());
+                applied.agents_changed = true;
+            }
+            Err((_, message)) => {
+                if let Some(confirm) = spending.overlay.as_mut() {
+                    confirm.fail(&message_or(&message, "Could not clear this cooldown."));
+                }
+            }
+        },
     }
     applied
 }
@@ -762,6 +832,7 @@ pub struct SpendView<'a> {
     pub budgets: &'a [Budget],
     pub fault: Option<&'a SpendFault>,
     pub now_ms: i64,
+    pub api_level: u32,
 }
 
 /// Whom a budget row is about.
@@ -835,6 +906,12 @@ pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<
                             label: label.clone(),
                         })
                     }
+                    SpendConfirm::ClearCooldown { adapter, model_key } => {
+                        SpendCall::ClearCooldown(FallbackClearCooldownParams {
+                            adapter: *adapter,
+                            model_key: model_key.clone(),
+                        })
+                    }
                 };
                 sp.overlay = Some(confirm);
                 sp.held = true;
@@ -860,7 +937,7 @@ pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<
     };
     if let Some(tab) = target {
         sp.tab = tab;
-        let calls = sp.ensure_tab(view.company_id, view.now_ms);
+        let calls = sp.ensure_tab(view.company_id, view.now_ms, view.api_level);
         return Some(if calls.is_empty() {
             SpendEffect::Handled
         } else {
@@ -868,9 +945,11 @@ pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<
         });
     }
     if key.code == KeyCode::Char('r') {
-        return Some(SpendEffect::Reload(
-            sp.reload_tab(view.company_id, view.now_ms),
-        ));
+        return Some(SpendEffect::Reload(sp.reload_tab(
+            view.company_id,
+            view.now_ms,
+            view.api_level,
+        )));
     }
 
     match sp.tab {
@@ -973,13 +1052,74 @@ fn costs_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<S
 fn usage_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<SpendEffect> {
     let windows = sp.windows.as_deref().unwrap_or(&[]);
     let count = windows.len();
+    let active_cooldowns: Vec<&AdapterCooldown> = sp
+        .cooldowns
+        .iter()
+        .filter(|c| c.until_at > view.now_ms)
+        .collect();
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
-            sp.window_index = (sp.window_index + 1).min(count.saturating_sub(1));
+            if count > 0 {
+                sp.window_index = (sp.window_index + 1).min(count.saturating_sub(1));
+            } else if !active_cooldowns.is_empty() {
+                sp.cooldown_index =
+                    (sp.cooldown_index + 1).min(active_cooldowns.len().saturating_sub(1));
+            }
             Some(SpendEffect::Handled)
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            sp.window_index = sp.window_index.saturating_sub(1);
+            if count > 0 {
+                sp.window_index = sp.window_index.saturating_sub(1);
+            } else {
+                sp.cooldown_index = sp.cooldown_index.saturating_sub(1);
+            }
+            Some(SpendEffect::Handled)
+        }
+        KeyCode::Char('c') if view.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL => {
+            if active_cooldowns.is_empty() {
+                return Some(SpendEffect::Notice(
+                    "No active fallback cooldowns to clear.".into(),
+                ));
+            }
+            let flat = flat_windows(windows);
+            let chosen = flat
+                .get(sp.window_index)
+                .and_then(|w| active_cooldowns.iter().find(|c| c.adapter == w.adapter))
+                .copied()
+                .or_else(|| {
+                    active_cooldowns
+                        .get(
+                            sp.cooldown_index
+                                .min(active_cooldowns.len().saturating_sub(1)),
+                        )
+                        .copied()
+                });
+            let Some(cd) = chosen else {
+                return Some(SpendEffect::Handled);
+            };
+            let adapter_name = crate::team::adapter_label(cd.adapter);
+            let target_desc = if cd.model_key.is_empty() {
+                adapter_name.to_owned()
+            } else {
+                format!("{adapter_name} ({})", cd.model_key)
+            };
+            sp.overlay = Some(Confirm::new(
+                SpendConfirm::ClearCooldown {
+                    adapter: cd.adapter,
+                    model_key: if cd.model_key.is_empty() {
+                        None
+                    } else {
+                        Some(cd.model_key.clone())
+                    },
+                },
+                "Clear fallback cooldown?",
+                format!(
+                    "Clear the {} cooldown for {target_desc}? The primary model will be tried again on the next run.",
+                    crate::fallback::format_cooldown_reason(cd.reason).to_lowercase()
+                ),
+                "Clear cooldown",
+                "Clearing…",
+            ));
             Some(SpendEffect::Handled)
         }
         KeyCode::Char('x') => {
@@ -1048,6 +1188,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -1177,6 +1319,7 @@ mod tests {
             budgets,
             fault,
             now_ms: 1_796_558_400_000,
+            api_level: crate::fallback::FALLBACK_MODELS_API_LEVEL,
         }
     }
 
@@ -1550,5 +1693,56 @@ mod tests {
             on_key(&mut sp, press(KeyCode::Char('K')), &without),
             Some(SpendEffect::Notice(_))
         ));
+    }
+
+    #[test]
+    fn c_on_usage_tab_confirms_and_clears_active_fallback_cooldown() {
+        let company = CompanyId::from("c1");
+        let v = view(&company, &[], &[], None);
+        let mut sp = Spending {
+            tab: SpendTab::Usage,
+            windows: Some(vec![]),
+            cooldowns: vec![AdapterCooldown {
+                adapter: AdapterKind::ClaudeCode,
+                model_key: String::new(),
+                reason: zerohead_core::FallbackReason::AuthExpired,
+                detail: "signed out".into(),
+                until_at: v.now_ms + 3_600_000,
+                created_at: v.now_ms,
+            }],
+            ..Spending::default()
+        };
+
+        // Press 'c' -> opens confirmation overlay (focus on Go back).
+        assert_eq!(
+            on_key(&mut sp, press(KeyCode::Char('c')), &v),
+            Some(SpendEffect::Handled)
+        );
+        assert!(matches!(
+            sp.overlay.as_ref().map(|c| &c.kind),
+            Some(SpendConfirm::ClearCooldown {
+                adapter: AdapterKind::ClaudeCode,
+                model_key: None,
+            })
+        ));
+
+        // Tab to confirm button, then Enter -> sends SpendCall::ClearCooldown.
+        on_key(&mut sp, press(KeyCode::Tab), &v);
+        assert_eq!(
+            on_key(&mut sp, press(KeyCode::Enter), &v),
+            Some(SpendEffect::Calls(vec![SpendCall::ClearCooldown(
+                FallbackClearCooldownParams {
+                    adapter: AdapterKind::ClaudeCode,
+                    model_key: None,
+                }
+            )]))
+        );
+
+        // Applying CooldownCleared empties cooldowns and closes the overlay.
+        let applied = apply(&mut sp, SpendResult::CooldownCleared(Ok(vec![])));
+        assert!(sp.overlay.is_none());
+        assert!(sp.cooldowns.is_empty());
+        assert!(applied.agents_changed);
+        assert!(applied.notice.is_some());
     }
 }

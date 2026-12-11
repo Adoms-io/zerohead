@@ -925,6 +925,9 @@ impl RpcClient {
                 data.outside_calls_need_approval_company =
                     Some(res.settings.outside_calls_need_approval);
             }
+            if api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
+                data.default_fallback_chain = res.settings.default_fallback_chain;
+            }
         }
 
         // Load logs for currently running runs so Home can show each run's latest step.

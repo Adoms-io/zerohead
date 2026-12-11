@@ -98,6 +98,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "assistants.send_message",
   "assistants.update_thread",
   "assistants.promote_to_task",
+  "fallback.clear_cooldown",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -164,6 +165,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "inbox.list",
   "composio.cli_status",
   "assistants.list_threads",
+  "fallback.cooldowns",
 ]);
 
 export function isMutatingMethod(method: string): boolean {
