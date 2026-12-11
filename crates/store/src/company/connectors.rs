@@ -1388,7 +1388,7 @@ mod tests {
         );
 
         // Turn company setting off: Ada keeps only explicit `one`, Bob keeps `two`, Dan (explicitly true) keeps `one` and `two`.
-        db.update_company_settings(None, None, Some(false), None, None)
+        db.update_company_settings(None, None, Some(false), None, None, None)
             .unwrap();
         let all = db.effective_connector_grants(None).unwrap();
         assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only));

@@ -80,7 +80,12 @@ use crate::ids::{DeviceId, RemoteId};
 /// 32: model discovery and unified effort (`harness.models`, `openrouter.models`,
 /// `harness.models_updated`, `openrouter.models_updated`, and `effort` across all five harnesses;
 /// `plan/30`).
-pub const API_LEVEL: u32 = 32;
+/// 33: automatic fallback models on quota, sign-out, or transient overload (`fallback_chain` and
+/// `fallback_mode` on `Agent` and `agents.update`, `default_fallback_chain` on `CompanySettings`
+/// and `companies.update_settings`, `effective_adapter`/`effective_model`/`effective_effort`/
+/// `fallback_reason`/`fallback_index` on `Run`, `fallback.cooldowns`, `fallback.clear_cooldown`,
+/// and `fallback.changed`; `plan/32`).
+pub const API_LEVEL: u32 = 33;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

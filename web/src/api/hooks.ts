@@ -15,6 +15,7 @@ import {
   hasArchive,
   hasComposio,
   hasComposioCli,
+  hasFallbackModels,
   hasHarnesses,
   hasInbox,
   hasModelCatalog,
@@ -49,6 +50,8 @@ import type {
   TriggersDeleteParams,
   TriggersUpdateParams,
   OpenRouterModelsResult,
+  AdapterCooldown,
+  FallbackClearCooldownParams,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
   OpenRouterStatus,
@@ -1558,6 +1561,37 @@ export function useClearUsageWindow() {
     },
     onError: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+    },
+  });
+}
+
+/** Active install-wide adapter cooldowns (`plan/32`, API level 33). */
+export function useFallbackCooldowns() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const supported = hasFallbackModels(connection.server);
+  return useQuery<AdapterCooldown[]>({
+    queryKey: queryKeys.fallbackCooldowns(),
+    queryFn: async () => (await client.rpc("fallback.cooldowns")).cooldowns,
+    enabled: connected && supported,
+  });
+}
+
+/** Clears an adapter cooldown ("Try primary now", local only; `plan/32`). */
+export function useClearFallbackCooldown() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: FallbackClearCooldownParams) =>
+      (await client.rpc("fallback.clear_cooldown", params)).cooldowns,
+    onSuccess: (cooldowns) => {
+      queryClient.setQueryData<AdapterCooldown[]>(queryKeys.fallbackCooldowns(), cooldowns);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.fallbackCooldowns() });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent"] });
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.fallbackCooldowns() });
     },
   });
 }

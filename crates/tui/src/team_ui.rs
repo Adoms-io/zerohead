@@ -567,6 +567,22 @@ fn render_agent_detail(
         .collect();
 
     lines.push(meta_pair("Adapter", &adapter_text, palette));
+    if app.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL
+        && matches!(
+            agent.adapter,
+            AdapterKind::ClaudeCode
+                | AdapterKind::Codex
+                | AdapterKind::Opencode
+                | AdapterKind::Cursor
+                | AdapterKind::Pi
+        )
+    {
+        let fb_summary = crate::fallback::summarize_agent_fallback(
+            agent,
+            &app.company_data.default_fallback_chain,
+        );
+        lines.push(meta_pair("Fallback", &fb_summary, palette));
+    }
     lines.push(meta_pair("Memory trust", trust_word, palette));
     lines.push(meta_pair(
         "Heartbeat",

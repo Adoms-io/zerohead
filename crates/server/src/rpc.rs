@@ -137,6 +137,7 @@ pub(crate) fn dispatch(
     device: &DeviceId,
     method: &str,
     raw: Value,
+    remote: bool,
 ) -> Outcome<Value> {
     match method {
         "devices.list" => call(raw, |_: Empty| devices_list(state)),
@@ -250,6 +251,15 @@ pub(crate) fn dispatch(
         "inbox.mark_read" => call(raw, |p| inbox_mark_read(state, p)),
         "inbox.mark_all_read" => call(raw, |p| inbox_mark_all_read(state, p)),
         "inbox.answer" => call(raw, |p| inbox_answer(state, p)),
+        "fallback.cooldowns" => call(raw, |_: Empty| fallback_cooldowns(state)),
+        "fallback.clear_cooldown" => {
+            if remote {
+                return Err(
+                    RpcError::conflict("this can only be done on the computer itself").into(),
+                );
+            }
+            call(raw, |p| fallback_clear_cooldown(state, p))
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -351,16 +361,24 @@ fn companies_update_settings(
     p: CompanySettingsUpdateParams,
 ) -> Outcome<CompanySettingsResult> {
     let db = state.store.company(&p.company_id)?;
+    let validated_chain = match &p.default_fallback_chain {
+        Some(chain) => Some(state.engine.validate_fallback_chain(None, chain)?),
+        None => None,
+    };
     let settings = db.update_company_settings(
         p.agents_edit_own_instructions,
         p.agents_hire_without_approval,
         p.agents_use_all_connectors,
         p.outside_calls_need_approval,
         p.agents_delete_without_approval,
+        validated_chain.as_deref(),
     )?;
-    state
-        .engine
-        .publish(&p.company_id, Event::CompanySettingsUpdated { settings });
+    state.engine.publish(
+        &p.company_id,
+        Event::CompanySettingsUpdated {
+            settings: settings.clone(),
+        },
+    );
     Ok(CompanySettingsResult { settings })
 }
 
@@ -661,6 +679,8 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         && p.can_edit_own_instructions.is_none()
         && p.use_all_connectors.is_none()
         && p.team_id.is_none()
+        && p.fallback_chain.is_none()
+        && p.fallback_mode.is_none()
     {
         let agent = state
             .engine
@@ -725,6 +745,14 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(use_all) = p.use_all_connectors {
         agent.use_all_connectors = use_all;
+    }
+    if let Some(chain) = &p.fallback_chain {
+        agent.fallback_chain = state
+            .engine
+            .validate_fallback_chain(Some((agent.adapter, &agent.adapter_config)), chain)?;
+    }
+    if let Some(mode) = p.fallback_mode {
+        agent.fallback_mode = mode;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {
@@ -1420,6 +1448,23 @@ fn inbox_answer(state: &AppState, p: InboxAnswerParams) -> Outcome<InboxAnswerRe
             .publish(&p.company_id, Event::TaskUpdated { task: task.clone() });
     }
     Ok(answered)
+}
+
+// Fallback cooldowns (`plan/32`, API level 33)
+
+fn fallback_cooldowns(state: &AppState) -> Outcome<zerohead_core::FallbackCooldownsResult> {
+    let cooldowns = state.engine.list_adapter_cooldowns()?;
+    Ok(zerohead_core::FallbackCooldownsResult { cooldowns })
+}
+
+fn fallback_clear_cooldown(
+    state: &AppState,
+    p: zerohead_core::FallbackClearCooldownParams,
+) -> Outcome<zerohead_core::FallbackCooldownsResult> {
+    let cooldowns = state
+        .engine
+        .clear_adapter_cooldown(p.adapter, p.model_key.as_deref())?;
+    Ok(zerohead_core::FallbackCooldownsResult { cooldowns })
 }
 
 #[cfg(test)]

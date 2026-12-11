@@ -150,6 +150,11 @@ pub enum Event {
     /// The cached OpenRouter model catalog was refreshed (`plan/30`, API level 32).
     #[serde(rename = "openrouter.models_updated")]
     OpenRouterModelsUpdated {},
+    /// An install-wide adapter cooldown was set or cleared (`plan/32`, API level 33).
+    #[serde(rename = "fallback.changed")]
+    FallbackChanged {
+        cooldowns: Vec<crate::fallback::AdapterCooldown>,
+    },
 }
 
 impl Event {
@@ -162,6 +167,7 @@ impl Event {
                 | Self::CompanyUpdated { .. }
                 | Self::HarnessModelsUpdated { .. }
                 | Self::OpenRouterModelsUpdated {}
+                | Self::FallbackChanged { .. }
         )
     }
 }

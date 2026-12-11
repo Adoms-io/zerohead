@@ -1099,6 +1099,51 @@ impl CompanyDb {
         get_item(&self.conn(), id)
     }
 
+    /// Records or refreshes the deduplicated `adapter_auth:<adapter>` Inbox item when an adapter
+    /// fails with an authentication / signed-out error (`plan/32`).
+    pub fn upsert_adapter_auth_inbox(
+        &self,
+        adapter: zerohead_core::AdapterKind,
+        title: &str,
+        body: &str,
+        now: i64,
+    ) -> Result<InboxItem> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item = upsert_system_item(
+            &tx,
+            SystemInboxDraft {
+                cause_key: format!("adapter_auth:{}", enum_str(&adapter)),
+                kind: InboxItemKind::Note,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                agent_id: None,
+                task_id: None,
+                run_id: None,
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            now,
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Closes the deduplicated `adapter_auth:<adapter>` Inbox item once the adapter reconnects or a
+    /// run on it succeeds (`plan/32`).
+    pub fn close_adapter_auth_inbox(
+        &self,
+        adapter: zerohead_core::AdapterKind,
+        now: i64,
+    ) -> Result<Option<InboxItem>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed = close_by_cause(&tx, &format!("adapter_auth:{}", enum_str(&adapter)), now)?;
+        tx.commit()?;
+        Ok(closed)
+    }
+
     /// Marks one item (or all unread items for a `task_id` or `run_id`) read.
     /// Items that do not need an answer are also marked done. Any `failed_run` item also marks
     /// its run seen (`runs.seen_at`) in the same transaction.

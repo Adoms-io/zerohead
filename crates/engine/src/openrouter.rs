@@ -70,13 +70,14 @@ impl Engine {
         }
     }
 
-    /// The install's key for a run of this agent, when it needs it: given to the run only in
-    /// its environment.
-    pub(crate) fn openrouter_key_for(
+    /// The install's key for a specific `(adapter, config)` target (primary or fallback): given to
+    /// the run only in its environment.
+    pub(crate) fn openrouter_key_for_target(
         &self,
-        agent: &Agent,
+        adapter: AdapterKind,
+        config: &Value,
     ) -> std::result::Result<Option<zeroize::Zeroizing<String>>, String> {
-        if !needs_install_key(agent.adapter, &agent.adapter_config) {
+        if !needs_install_key(adapter, config) {
             return Ok(None);
         }
         match (self.inner.config.openrouter_key)() {

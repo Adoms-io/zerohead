@@ -6,4 +6,8 @@ import type { WakeReason } from "./WakeReason";
 import type { WakeupId } from "./WakeupId";
 import type { WakeupStatus } from "./WakeupStatus";
 
-export type Wakeup = { id: WakeupId, agent_id: AgentId, task_id: TaskId | null, reason: WakeReason, status: WakeupStatus, run_id: RunId | null, created_at: number, updated_at: number, };
+export type Wakeup = { id: WakeupId, agent_id: AgentId, task_id: TaskId | null, reason: WakeReason, status: WakeupStatus, run_id: RunId | null, 
+/**
+ * Target indices already tried on this wakeup (`0` = primary, `1..=N` = fallbacks).
+ */
+attempted_fallbacks?: Array<number>, created_at: number, updated_at: number, };

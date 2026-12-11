@@ -307,6 +307,8 @@ pub struct CompanyData {
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
+    /// The company's default fallback chain (`companies.settings`, API level 33).
+    pub default_fallback_chain: Vec<zerohead_core::FallbackTarget>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -370,6 +372,7 @@ impl Default for CompanyData {
             own_instructions_company: None,
             use_all_connectors_company: None,
             outside_calls_need_approval_company: None,
+            default_fallback_chain: Vec::new(),
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -1146,6 +1149,18 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
             needs_you: false,
             ring: Some(FaceRing::Working),
         };
+    }
+
+    if let Some(until) = agent.holds.iter().find_map(|h| match h {
+        AgentHold::FallbackExhausted {
+            earliest_retry_at, ..
+        } if *earliest_retry_at > ctx.now_ms => Some(*earliest_retry_at),
+        _ => None,
+    }) {
+        return plain(format!(
+            "Paused until {}, all models unavailable",
+            clock_time(until, ctx.now_ms, ctx.zone)
+        ));
     }
 
     let usage_until = agent
@@ -4071,6 +4086,10 @@ impl AppState {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
                 }
+                if self.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
+                    self.company_data.default_fallback_chain =
+                        settings.default_fallback_chain.clone();
+                }
                 EventSideEffect::None
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
@@ -4494,6 +4513,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -4517,6 +4538,11 @@ mod tests {
             cost_e7: None,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             created_at: 1_000,
             updated_at: 61_000,
         }

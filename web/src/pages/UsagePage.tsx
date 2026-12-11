@@ -1,9 +1,16 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { AlertOctagon, CheckCircle2, Gauge } from "lucide-react";
-import { useAgents, useClearUsageWindow, useUsageWindows } from "../api/hooks";
+import {
+  useAgents,
+  useClearFallbackCooldown,
+  useClearUsageWindow,
+  useFallbackCooldowns,
+  useUsageWindows,
+} from "../api/hooks";
 import { useApi } from "../api/provider";
-import { isApiError, type UsageWindow } from "../api/types";
+import { hasFallbackModels } from "../api/serverInfo";
+import { isApiError, type AdapterCooldown, type UsageWindow } from "../api/types";
 import {
   Button,
   EmptyState,
@@ -14,6 +21,7 @@ import {
   PageHeader,
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { formatCooldownReason } from "../lib/fallback";
 import { ADAPTER_LABELS, formatRelativeTime, formatTimestamp } from "../lib/format";
 import {
   formatUtc,
@@ -164,11 +172,68 @@ function WindowRow({ window: w, now }: { window: UsageWindow; now: number }) {
   );
 }
 
+function CooldownRow({
+  cooldown,
+  canClear,
+}: {
+  cooldown: AdapterCooldown;
+  canClear: boolean;
+}) {
+  const clearCooldown = useClearFallbackCooldown();
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleClear() {
+    setError(null);
+    try {
+      await clearCooldown.mutateAsync({
+        adapter: cooldown.adapter,
+        ...(cooldown.model_key ? { model_key: cooldown.model_key } : {}),
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not clear this cooldown."));
+    }
+  }
+
+  return (
+    <li className="space-y-2 py-3 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-0.5">
+          <p className="text-sm font-medium text-[var(--text)]">
+            {ADAPTER_LABELS[cooldown.adapter] ?? cooldown.adapter}
+            {cooldown.model_key ? ` (${cooldown.model_key})` : ""}
+            {" · "}
+            <span className="font-normal text-[var(--text-secondary)]">
+              {formatCooldownReason(cooldown.reason)}
+            </span>
+          </p>
+          <p className="text-xs text-[var(--text-muted)] tabular-nums">
+            On cooldown until {formatTimestamp(cooldown.until_at)} ({formatUtc(cooldown.until_at)})
+          </p>
+        </div>
+        {canClear ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={clearCooldown.isPending}
+            onClick={() => void handleClear()}
+          >
+            {clearCooldown.isPending ? "Clearing…" : "Clear"}
+          </Button>
+        ) : null}
+      </div>
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+    </li>
+  );
+}
+
 export function UsagePage() {
-  const { activeCompanyId, connection, reconnectNow } = useApi();
+  const { activeCompanyId, connection, isRemote, reconnectNow } = useApi();
   const windowsQuery = useUsageWindows();
+  const cooldownsQuery = useFallbackCooldowns();
   const agentsQuery = useAgents(activeCompanyId);
   const now = Date.now();
+  const showCooldowns = hasFallbackModels(connection.server);
+  const activeCooldowns = (cooldownsQuery.data ?? []).filter((c) => c.until_at > now);
 
   const groups = useMemo(
     () => groupWindowsByAdapter(windowsQuery.data ?? []),
@@ -257,6 +322,29 @@ export function UsagePage() {
           );
         })
       )}
+      {showCooldowns && activeCooldowns.length > 0 ? (
+        <section
+          aria-label="Fallback cooldowns"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+        >
+          <h2 className="mb-3 text-sm font-semibold text-[var(--text)]">
+            Active fallback cooldowns
+          </h2>
+          <p className="mb-3 text-xs text-[var(--text-secondary)]">
+            Tools on cooldown are skipped automatically while a fallback covers. Clear a cooldown
+            to try the primary tool again right away.
+          </p>
+          <ul className="divide-y divide-[var(--border)]">
+            {activeCooldowns.map((cd) => (
+              <CooldownRow
+                key={`${cd.adapter}:${cd.model_key}`}
+                cooldown={cd}
+                canClear={!isRemote}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </div>
   );
 }

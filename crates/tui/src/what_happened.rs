@@ -1731,6 +1731,15 @@ pub fn run_page_steps(
             full: None,
         });
     }
+    if let Some(sentence) = crate::fallback::format_fallback_run_sentence(run, adapter) {
+        steps.push(Step {
+            key: format!("{}:fallback", run.id),
+            at: Some(run.started_at.unwrap_or(run.created_at)),
+            tone: StepTone::Plain,
+            parts: vec![text(sentence)],
+            full: None,
+        });
+    }
     let ending = if live {
         None
     } else {
@@ -2205,6 +2214,11 @@ mod tests {
             cost_e7: cost,
             estimated_cost_e7: None,
             seen_at: None,
+            effective_adapter: None,
+            effective_model: None,
+            effective_effort: None,
+            fallback_reason: None,
+            fallback_index: None,
             created_at: BASE,
             updated_at: BASE + MIN,
         }

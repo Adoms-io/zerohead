@@ -634,6 +634,9 @@ async fn run_harness(
             result = work => result?,
             () = cancel.cancelled() => return Err(RpcError::internal("the connection closed").into()),
         };
+        if method == "harness.connect" {
+            state.engine.clear_auth_cooldown_for_adapter(p.harness);
+        }
         let should_refresh = method == "harness.connect"
             || (harness.state == zerohead_core::HarnessState::Connected
                 && harness
@@ -1044,12 +1047,13 @@ async fn handle(
             crate::composio::dispatch(&state, &method, raw, session.remote, &cancel).await
         }
         _ => {
+            let remote = session.remote;
             blocking(move || {
                 // A device revoked a moment ago may still have its socket open.
                 if !state.store.device_exists(&device)? {
                     return Err(RpcError::unauthenticated("this device was revoked").into());
                 }
-                rpc::dispatch(&state, &device, &method, raw)
+                rpc::dispatch(&state, &device, &method, raw, remote)
             })
             .await
         }

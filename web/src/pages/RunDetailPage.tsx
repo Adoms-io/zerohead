@@ -23,6 +23,8 @@ import { Parts, Story } from "../components/run/Story";
 import { ErrorState, LoadingState, OfflineState } from "../components/ui";
 import { clockTime } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
+import { formatFallbackRunSentence } from "../lib/fallback";
+import { ADAPTER_LABELS } from "../lib/format";
 import { agentMemoryBase } from "../lib/memoryScope";
 import { formatMoneyE7 } from "../lib/money";
 import { runFacts, tokenWords } from "../lib/runs";
@@ -182,6 +184,7 @@ export function RunDetailPage() {
           ? "No price reported"
           : null;
   const taskHref = run.task_id ? `/tasks/${run.task_id}` : null;
+  const fallbackSentence = formatFallbackRunSentence(run, agent?.adapter);
   const session = raw.tech.session ?? run.session_id;
   const process = [raw.tech.pid !== null ? `pid ${raw.tech.pid}` : null, run.exit_code !== null ? `exit ${run.exit_code}` : null]
     .filter(Boolean)
@@ -229,6 +232,9 @@ export function RunDetailPage() {
               </span>
               {tokens ? <span>{tokens}</span> : null}
               {cost ? <span>{cost}</span> : null}
+              {run.effective_adapter ? (
+                <span>{ADAPTER_LABELS[run.effective_adapter] ?? run.effective_adapter} (fallback)</span>
+              ) : null}
               {taskHref ? <Link to={taskHref}>Open the task</Link> : null}
               {/* The computer stops a run that is running, not one that has not started. */}
               {run.status === "running" ? (
@@ -238,6 +244,12 @@ export function RunDetailPage() {
               ) : null}
             </div>
           </header>
+
+          {fallbackSentence ? (
+            <p className="lead-note" data-testid="fallback-run-note">
+              {fallbackSentence}
+            </p>
+          ) : null}
 
           {lead ? (
             <section className="lead" aria-label="Now">

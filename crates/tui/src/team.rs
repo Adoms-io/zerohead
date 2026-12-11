@@ -3008,6 +3008,8 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             can_edit_own_instructions: None,
             use_all_connectors: None,
             team_id: None,
+            fallback_chain: None,
+            fallback_mode: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -3124,6 +3126,8 @@ fn pause_key(
                 can_edit_own_instructions: None,
                 use_all_connectors: None,
                 team_id: None,
+                fallback_chain: None,
+                fallback_mode: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -3379,6 +3383,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1,
             updated_at: 1,
         }

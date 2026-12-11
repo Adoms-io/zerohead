@@ -94,6 +94,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "composio.cli_login",
   "composio.cli_logout",
   "composio.cli_install",
+  "fallback.clear_cooldown",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -159,6 +160,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "teams.list",
   "inbox.list",
   "composio.cli_status",
+  "fallback.cooldowns",
 ]);
 
 export function isMutatingMethod(method: string): boolean {
