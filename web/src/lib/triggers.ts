@@ -87,11 +87,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * is typed as text. Required fields come first.
  */
 export function configFields(schema: Record<string, unknown>): ConfigField[] {
-  const properties = schema.properties;
-  if (!isRecord(properties)) return [];
-  const required = new Set(
-    Array.isArray(schema.required) ? schema.required.filter((r) => typeof r === "string") : [],
-  );
+  let properties: Record<string, unknown> | null = null;
+  const required = new Set<string>();
+  if (isRecord(schema.properties)) {
+    properties = schema.properties;
+    if (Array.isArray(schema.required)) {
+      for (const r of schema.required) {
+        if (typeof r === "string") required.add(r);
+      }
+    }
+  } else {
+    const entries = Object.entries(schema);
+    const looksLikeFlat =
+      entries.length > 0 &&
+      entries.every(
+        ([, raw]) =>
+          isRecord(raw) &&
+          ("type" in raw ||
+            "description" in raw ||
+            "title" in raw ||
+            "default" in raw ||
+            "required" in raw ||
+            "enum" in raw ||
+            "options" in raw),
+      );
+    if (looksLikeFlat) {
+      properties = schema;
+      for (const [name, raw] of entries) {
+        if (isRecord(raw) && raw.required === true) required.add(name);
+      }
+    }
+  }
+  if (!properties) return [];
   const fields: ConfigField[] = Object.entries(properties).map(([name, raw]) => {
     const prop = isRecord(raw) ? raw : {};
     const type = prop.type;

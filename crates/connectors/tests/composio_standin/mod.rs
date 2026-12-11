@@ -138,6 +138,7 @@ pub struct FakeTriggerInstance {
     pub id: String,
     pub slug: String,
     pub connected_account_id: String,
+    pub user_id: Option<String>,
     pub config: Value,
     pub enabled: bool,
 }
@@ -147,6 +148,7 @@ pub struct FakeSubscription {
     pub id: String,
     pub url: String,
     pub secret: String,
+    pub version: Option<String>,
     pub events: Vec<String>,
 }
 
@@ -168,6 +170,10 @@ struct Shared {
     toolkit_get_pause: Option<(String, Arc<Notify>, Arc<Notify>)>,
     /// Refuse the next webhook subscription with a 404 that quotes the address it was given.
     refuse_subscription: bool,
+    /// Refuse `POST /api/v3/webhook_subscriptions` with HTTP 400 when a subscription already exists.
+    reject_duplicate_subscription: bool,
+    /// Refuse the next `POST /api/v3/trigger_instances/{slug}/upsert` with HTTP 400 and this message.
+    refuse_next_trigger_create: Option<String>,
     account_get_count: usize,
     next_id: u64,
     base_url: String,
@@ -198,6 +204,8 @@ impl Shared {
             duplicate_accounts_across_pages: false,
             toolkit_get_pause: None,
             refuse_subscription: false,
+            reject_duplicate_subscription: false,
+            refuse_next_trigger_create: None,
             account_get_count: 0,
             next_id: 1,
             base_url: String::new(),
@@ -260,7 +268,10 @@ impl ComposioStandin {
                 "/api/v3/trigger_instances/manage/{id}",
                 patch(manage_trigger_instance).delete(delete_trigger_instance),
             )
-            .route("/api/v3/webhook_subscriptions", post(create_subscription))
+            .route(
+                "/api/v3/webhook_subscriptions",
+                get(list_subscriptions).post(create_subscription),
+            )
             .route(
                 "/api/v3/webhook_subscriptions/{id}",
                 delete(delete_subscription),
@@ -331,6 +342,16 @@ impl ComposioStandin {
     /// The next webhook subscription is refused with a 404 whose message quotes its address.
     pub fn refuse_subscription(&self) {
         self.shared.lock().unwrap().refuse_subscription = true;
+    }
+
+    /// Reject `POST /api/v3/webhook_subscriptions` with HTTP 400 when a subscription already exists.
+    pub fn set_reject_duplicate_subscription(&self, on: bool) {
+        self.shared.lock().unwrap().reject_duplicate_subscription = on;
+    }
+
+    /// Reject the next trigger instance creation with HTTP 400 and the given Composio error message.
+    pub fn refuse_next_trigger_create(&self, message: impl Into<String>) {
+        self.shared.lock().unwrap().refuse_next_trigger_create = Some(message.into());
     }
 
     pub fn account_get_count(&self) -> usize {
@@ -1485,6 +1506,14 @@ async fn list_trigger_types(
                 "required": ["owner", "repo"]
             }
         })],
+        "slack" => vec![json!({
+            "slug": "SLACK_CHANNEL_MESSAGE_RECEIVED",
+            "name": "New Slack message",
+            "description": "When a message is posted in a Slack channel.",
+            "config": {
+                "channel_id": {"type": "string", "title": "Channel ID", "required": true}
+            }
+        })],
         _ => Vec::new(),
     };
     (StatusCode::OK, Json(json!({"items": items}))).into_response()
@@ -1499,6 +1528,13 @@ async fn upsert_trigger_instance(
     let mut guard = shared.lock().unwrap();
     if let Err(e) = check_auth(&headers, &mut guard) {
         return e.into_response();
+    }
+    if let Some(msg) = guard.refuse_next_trigger_create.take() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": msg}})),
+        )
+            .into_response();
     }
     let Some(account) = body["connected_account_id"].as_str().map(str::to_owned) else {
         return (
@@ -1521,6 +1557,7 @@ async fn upsert_trigger_instance(
             id: id.clone(),
             slug,
             connected_account_id: account,
+            user_id: body["user_id"].as_str().map(str::to_owned),
             config: body["trigger_config"].clone(),
             enabled: true,
         },
@@ -1570,6 +1607,29 @@ async fn delete_trigger_instance(
     }
 }
 
+async fn list_subscriptions(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    let items: Vec<Value> = guard
+        .subscription
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "webhook_url": s.url,
+                "version": s.version,
+                "enabled_events": s.events,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({"items": items}))).into_response()
+}
+
 async fn create_subscription(
     State(shared): State<Arc<Mutex<Shared>>>,
     headers: HeaderMap,
@@ -1593,9 +1653,17 @@ async fn create_subscription(
         )
             .into_response();
     }
+    if guard.reject_duplicate_subscription && guard.subscription.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "Webhook subscription already exists for this project"}})),
+        )
+            .into_response();
+    }
     let id = guard.alloc_id("ws");
     // A made-up secret built at run time: base64 text, as Composio's `whsec_` secrets are.
     let secret = format!("whsec_{}", ["bWFk", "ZS11", "cC1z", "aWdu"].join(""));
+    let version = body["version"].as_str().map(str::to_owned);
     let events = body["enabled_events"]
         .as_array()
         .map(|list| {
@@ -1608,6 +1676,7 @@ async fn create_subscription(
         id: id.clone(),
         url,
         secret: secret.clone(),
+        version,
         events,
     });
     (StatusCode::OK, Json(json!({"id": id, "secret": secret}))).into_response()
