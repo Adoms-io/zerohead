@@ -261,4 +261,78 @@ describe("Hook deliveries (PROTOCOL.md §12)", () => {
     comp.ws.send(encodeRelayFrame(RelayFrameType.HOOK, 1, new Uint8Array([1])));
     expect(await comp.waitForClose()).toEqual(RELAY_CLOSE.PROTOCOL_ERROR);
   });
+
+  it("keeps WhatsApp hooks separate from Composio hooks, answers GET hub.challenge, and forwards x-hub-signature-256", async () => {
+    const { key, computer, credential } = await linkedComputer();
+
+    // Create a Composio hook first.
+    const composioPath = await makeHook(credential);
+
+    // Create a WhatsApp hook with a verify_token; Composio's hook must keep working.
+    const waRes = await apiFetch("/v1/computers/me/hooks/whatsapp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${credential}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ verify_token: "my-meta-verify-secret" }),
+    });
+    expect(waRes.status).toBe(201);
+    expect(waRes.headers.get("cache-control")).toBe("no-store");
+    const { hook: waHook } = (await waRes.json()) as { hook: { url: string; created_at: number } };
+    expect(waHook.url.startsWith(`${BASE_URL}/hooks/whatsapp/${computer.id}/`)).toBe(true);
+    const waPath = waHook.url.slice(BASE_URL.length);
+
+    // Composio hook is NOT clobbered.
+    expect((await post(composioPath, '{"type":"composio.trigger.message"}')).status).toBe(200);
+
+    // Meta GET verification: wrong verify_token is rejected, right verify_token echoes hub.challenge.
+    const badVerify = await apiFetch(
+      `${waPath}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=123456`,
+      { method: "GET" },
+    );
+    expect(badVerify.status).toBe(403);
+
+    const goodVerify = await apiFetch(
+      `${waPath}?hub.mode=subscribe&hub.verify_token=my-meta-verify-secret&hub.challenge=challenge_ok_99`,
+      { method: "GET" },
+    );
+    expect(goodVerify.status).toBe(200);
+    expect(await goodVerify.text()).toBe("challenge_ok_99");
+
+    // Meta POST forwards x-hub-signature-256 into the sealed hook envelope.
+    const waBody = '{"object":"whatsapp_business_account","entry":[]}';
+    const waPost = await apiFetch(waPath, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": "sha256=deadbeef",
+      },
+      body: waBody,
+    });
+    expect(waPost.status).toBe(200);
+    expect(await queued(computer.id)).toBe(2);
+
+    // Relay delivers both Composio and WhatsApp sealed envelopes with their respective signatures.
+    const comp = await computerSocket(credential, true);
+    const frame1 = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    const frame2 = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    const opened1 = await openHook(key, computer.id, frame1.payload);
+    const opened2 = await openHook(key, computer.id, frame2.payload);
+    expect(opened1.headers.webhook_signature).toBe("v1,c2lnbmF0dXJl");
+    expect(new TextDecoder().decode(opened2.body)).toBe(waBody);
+    expect(opened2.headers.webhook_signature).toBe("sha256=deadbeef");
+    expect(opened2.headers.webhook_id).toBeNull();
+    comp.close();
+
+    // Deleting the WhatsApp hook leaves the Composio hook alive.
+    const delWa = await apiFetch("/v1/computers/me/hooks/whatsapp", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    expect(delWa.status).toBe(200);
+    expect(await delWa.json()).toEqual({ removed: true });
+    expect((await apiFetch(`${waPath}?hub.mode=subscribe&hub.verify_token=my-meta-verify-secret&hub.challenge=1`, { method: "GET" })).status).toBe(404);
+    expect((await post(composioPath, '{"type":"still.alive"}')).status).toBe(200);
+  });
 });

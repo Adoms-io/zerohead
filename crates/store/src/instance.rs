@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/instance/0015_model_catalogs.sql"),
     include_str!("../migrations/instance/0016_adapter_cooldowns.sql"),
     include_str!("../migrations/instance/0017_update_changelog.sql"),
+    include_str!("../migrations/instance/0018_chat_bridge.sql"),
 ];
 
 /// All of zerohead's data under one data directory.
@@ -76,7 +77,7 @@ impl Store {
         })
     }
 
-    fn writable(&self) -> Result<()> {
+    pub(super) fn writable(&self) -> Result<()> {
         if self.read_only {
             return Err(StoreError::Conflict(
                 "this data folder was opened only to look at it".to_owned(),

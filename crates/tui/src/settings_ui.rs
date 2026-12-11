@@ -101,6 +101,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         Section::OpenRouter => openrouter(&mut lines, s, &view, width, now_ms, app, palette),
         Section::Composio => composio(&mut lines, s, &view, width, now_ms, palette),
         Section::Export => export_bundle(&mut lines, s, &view, width, palette),
+        Section::ChatBridge => chat_bridge(&mut lines, s, &view, width, palette),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
@@ -177,6 +178,13 @@ pub fn keybar(app: &AppState) -> String {
         }
         Section::Export if app.computers.is_remote() => "r Reload  Esc Back".into(),
         Section::Export => "e Export bundle  s Strict secret check  r Reload  Esc Back".into(),
+        Section::ChatBridge if app.computers.is_remote() => {
+            "j/k Pick  e Pause  u Unpair  r Reload  Esc Back".into()
+        }
+        Section::ChatBridge => {
+            "j/k Pick  e On/Off  t Titles only  p Pair code  u Unpair  m Test  r Reload  Esc Back"
+                .into()
+        }
     }
 }
 
@@ -288,6 +296,30 @@ fn overview(
                 .export_company
                 .as_ref()
                 .map(|(_, name)| clean(name))
+                .unwrap_or_default(),
+            Section::ChatBridge => s
+                .chat
+                .data
+                .as_ref()
+                .map(|status| {
+                    let connected = status
+                        .channels
+                        .iter()
+                        .filter(|c| c.state == zerohead_core::ChatConnectionState::Connected)
+                        .count();
+                    let awaiting = status
+                        .channels
+                        .iter()
+                        .filter(|c| c.state == zerohead_core::ChatConnectionState::AwaitingPair)
+                        .count();
+                    if connected > 0 {
+                        format!("{connected} connected")
+                    } else if awaiting > 0 {
+                        "awaiting pair".into()
+                    } else {
+                        "not set up".into()
+                    }
+                })
                 .unwrap_or_default(),
             Section::Overview => String::new(),
         };
@@ -1115,6 +1147,96 @@ fn export_bundle(
         lines.push(text_line("e  Export .zerohead.tar.gz or folder", palette));
     }
     0
+}
+
+fn chat_bridge(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    palette: &Palette,
+) -> usize {
+    for part in wrap_plain(
+        "Messages sent over Telegram, Slack, or WhatsApp are readable by those platforms (not end-to-end encrypted like Connect). Turn on Titles only to omit body snippets.",
+        width.max(1),
+    ) {
+        lines.push(muted_line(part, palette));
+    }
+    lines.push(Line::raw(""));
+    if let Some(error) = s.chat.error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            fit(&clean(error), width),
+            amber_style(palette),
+        )));
+        return 0;
+    }
+    let Some(status) = s.chat.data.as_ref() else {
+        lines.push(muted_line("Loading chat bridge status…", palette));
+        return 0;
+    };
+    let mut selected = lines.len();
+    for (i, ch) in status.channels.iter().enumerate() {
+        let state = match ch.state {
+            zerohead_core::ChatConnectionState::Connected => match ch.paired_label.as_deref() {
+                Some(peer) => format!("connected ({})", clean(peer)),
+                None => "connected".into(),
+            },
+            zerohead_core::ChatConnectionState::AwaitingPair => "awaiting pair".into(),
+            zerohead_core::ChatConnectionState::Error => "error".into(),
+            zerohead_core::ChatConnectionState::Disconnected => {
+                if ch.token_set {
+                    "paused".into()
+                } else {
+                    "not set up".into()
+                }
+            }
+        };
+        let privacy = if ch.config.titles_only {
+            "titles only"
+        } else {
+            "snippets"
+        };
+        let label = format!(
+            "{:<10} {:<24} {}",
+            ch.platform.display_name(),
+            state,
+            privacy
+        );
+        if i == s.index {
+            selected = lines.len();
+        }
+        lines.push(row(i == s.index, fit(&label, width), palette));
+        if let Some(err) = ch.last_error.as_deref() {
+            lines.push(Line::from(Span::styled(
+                fit(&format!("    {}", clean(err)), width),
+                amber_style(palette),
+            )));
+        }
+    }
+    if let Some((platform, pair)) = s.chat_pair_code.as_ref() {
+        lines.push(Line::raw(""));
+        lines.push(bold(
+            &format!("{} pairing code", platform.display_name()),
+            palette,
+        ));
+        lines.push(text_line(
+            fit(&format!("Send in a private DM: /pair {}", pair.code), width),
+            palette,
+        ));
+    }
+    if view.remote {
+        lines.push(Line::raw(""));
+        for part in wrap_plain(
+            "You can pause or unpair a channel remotely. Saving tokens, starting pairing, or changing options must be done on the computer itself.",
+            width.max(1),
+        ) {
+            lines.push(muted_line(part, palette));
+        }
+    } else if s.chat_busy {
+        lines.push(Line::raw(""));
+        lines.push(muted_line("Working…", palette));
+    }
+    selected
 }
 
 // ---- A form ------------------------------------------------------------------------

@@ -58,4 +58,4 @@ pub use openrouter::{
 pub use presets::{Preset, PresetServer, PresetStatus, presets};
 pub use secret::{MIN_SECRET_LEN, Secret};
 pub use upstream::{Failure, FailureKind, Stage};
-pub use vault::{SecretKey, VaultError, open, seal};
+pub use vault::{SecretKey, VaultError, open, open_zeroizing, seal};

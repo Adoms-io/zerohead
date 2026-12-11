@@ -3,6 +3,7 @@
 //!
 //! Every call is synchronous. Async callers run them on blocking threads.
 
+mod chat;
 mod company;
 mod composio;
 mod connect;
@@ -17,6 +18,12 @@ mod secret;
 mod update;
 mod usage;
 
+pub use chat::{
+    CHAT_CALLBACK_RETENTION_MS, CHAT_DELIVERY_RETENTION_MS, CHAT_PAIR_CODE_LIFETIME_MS,
+    CHAT_RATE_LIMIT_WINDOW_MS, ConsumeCallbackOutcome, NewChatCallback, NewChatDelivery,
+    StoredChatBridge, StoredChatCallback, StoredChatDelivery, generate_callback_token,
+    generate_chat_pair_code,
+};
 pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb,
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,

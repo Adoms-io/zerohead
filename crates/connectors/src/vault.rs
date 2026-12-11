@@ -177,6 +177,17 @@ pub fn seal(key: &SecretKey, context: &[&str], secret: &Secret) -> Result<String
 
 /// Opens what [`seal`] produced with the same key and the same `context`.
 pub fn open(key: &SecretKey, context: &[&str], sealed: &str) -> Result<Secret, VaultError> {
+    let text = open_zeroizing(key, context, sealed)?;
+    Ok(Secret::new(text.as_str()))
+}
+
+/// Opens what [`seal`] produced into a [`Zeroizing<String>`] for outbound callers outside this
+/// crate (such as the chat bridge).
+pub fn open_zeroizing(
+    key: &SecretKey,
+    context: &[&str],
+    sealed: &str,
+) -> Result<Zeroizing<String>, VaultError> {
     let bytes = sealed
         .strip_prefix(PREFIX)
         .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
@@ -196,7 +207,7 @@ pub fn open(key: &SecretKey, context: &[&str], sealed: &str) -> Result<Secret, V
             .map_err(|_| VaultError::CannotOpen)?,
     );
     let text = std::str::from_utf8(&plain).map_err(|_| VaultError::CannotOpen)?;
-    Ok(Secret::new(text))
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 #[cfg(test)]

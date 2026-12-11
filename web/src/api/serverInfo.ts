@@ -430,3 +430,13 @@ export const WORKTREES_API_LEVEL = 39;
 export function hasWorktrees(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= WORKTREES_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports the chat-app bridge (Telegram, Slack, WhatsApp:
+ * `chat.*` RPCs and `chat.changed` install event; `plan/35`).
+ */
+export const CHAT_BRIDGE_API_LEVEL = 40;
+
+export function hasChatBridge(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
+}

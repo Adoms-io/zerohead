@@ -36,6 +36,8 @@ Everything that passes between your devices and your computer through Connect is
 
 If you turn on Composio triggers, events from your apps reach your computer through Connect. Each event is sealed to your computer's key as soon as it arrives. Connect holds it until your computer takes it, for at most 72 hours.
 
+If you turn on the **Chat bridge** for Telegram, Slack, or WhatsApp, your computer connects to those services using your own bot or app credentials (sealed locally on your computer). Unlike Connect, messages carried by Telegram Bot API, Slack, or WhatsApp Cloud API are **not end-to-end encrypted** with zerohead and are readable by those platforms' servers under their own privacy policies. By default zerohead sends company names, agent names, Inbox titles, and short body snippets (plus any replies or commands you send back); turning on **Titles only** limits outbound messages to 120-character headlines without body snippets. For WhatsApp, Meta's webhook deliveries pass through Connect sealed to your computer's key (the same 72-hour queue as triggers) and are verified locally against your Meta App Secret. If you opt in to API-based voice-note transcription instead of a local whisper binary, voice audio is sent directly from your computer to your chosen transcription provider using your own key.
+
 ## Email from us
 
 We email you only if you asked. When you create a Connect account, the box **Email me news about zerohead** is unticked, and an account made before the box existed is not opted in. We send no other email: not to check your address, and not about your account.

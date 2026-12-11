@@ -310,6 +310,8 @@ struct ComputerState {
     /// The live hook token (PROTOCOL.md §12.1), and the sealed deliveries waiting, by queue id,
     /// with the socket generation each was handed to.
     hook_token: Option<String>,
+    whatsapp_hook_token: Option<String>,
+    whatsapp_verify_token: Option<String>,
     hooks: std::collections::BTreeMap<u32, (Vec<u8>, Option<u64>)>,
     next_hook: u32,
 }
@@ -486,6 +488,14 @@ impl FakeService {
             .route(
                 "/v1/computers/me/hook",
                 post(create_hook_route).delete(delete_hook_route),
+            )
+            .route(
+                "/v1/computers/me/hooks/whatsapp",
+                post(create_whatsapp_hook_route).delete(delete_whatsapp_hook_route),
+            )
+            .route(
+                "/hooks/whatsapp/{id}/{token}",
+                get(get_whatsapp_hook).post(post_whatsapp_hook),
             )
             .route("/hooks/{id}/{token}", post(post_hook))
             .layer(middleware::from_fn_with_state(inner.clone(), count))
@@ -1253,6 +1263,8 @@ async fn register(
             channels: HashMap::new(),
             pairing: None,
             hook_token: None,
+            whatsapp_hook_token: None,
+            whatsapp_verify_token: None,
             hooks: std::collections::BTreeMap::new(),
             next_hook: 1,
         },
@@ -1634,6 +1646,125 @@ async fn post_hook(
             webhook_id: header("webhook-id"),
             webhook_timestamp: header("webhook-timestamp"),
             webhook_signature: header("webhook-signature"),
+        },
+        &body,
+    ) {
+        Ok(sealed) => sealed,
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if !inner.queue_hook(&comp_id, sealed) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "queue_full");
+    }
+    Json(json!({"received": true})).into_response()
+}
+
+async fn create_whatsapp_hook_route(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let Some(verify_token) = body
+        .get("verify_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    if let Some(comp) = inner.computers.lock().unwrap().get_mut(&comp_id) {
+        comp.whatsapp_hook_token = Some(token.clone());
+        comp.whatsapp_verify_token = Some(verify_token.to_owned());
+    }
+    let base = inner.url.lock().unwrap().trim_end_matches('/').to_owned();
+    (
+        StatusCode::CREATED,
+        Json(json!({"hook": {"url": format!("{base}/hooks/whatsapp/{comp_id}/{token}"), "created_at": now_ms()}})),
+    )
+        .into_response()
+}
+
+async fn delete_whatsapp_hook_route(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let mut computers = inner.computers.lock().unwrap();
+    let removed = computers.get_mut(&comp_id).is_some_and(|comp| {
+        comp.whatsapp_verify_token = None;
+        comp.whatsapp_hook_token.take().is_some()
+    });
+    Json(json!({"removed": removed})).into_response()
+}
+
+async fn get_whatsapp_hook(
+    State(inner): State<Arc<Inner>>,
+    Path((comp_id, token)): Path<(String, String)>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let expected_verify = {
+        let computers = inner.computers.lock().unwrap();
+        match computers.get(&comp_id) {
+            Some(comp) if comp.whatsapp_hook_token.as_deref() == Some(token.as_str()) => {
+                comp.whatsapp_verify_token.clone()
+            }
+            _ => return error(StatusCode::NOT_FOUND, "hook_not_found"),
+        }
+    };
+    let mode = params.get("hub.mode").map(String::as_str);
+    let verify = params.get("hub.verify_token").map(String::as_str);
+    let challenge = params.get("hub.challenge").map(String::as_str);
+    if mode != Some("subscribe")
+        || verify != expected_verify.as_deref()
+        || challenge.is_none_or(str::is_empty)
+    {
+        return error(StatusCode::FORBIDDEN, "invalid_verify_token");
+    }
+    (StatusCode::OK, challenge.unwrap().to_owned()).into_response()
+}
+
+async fn post_whatsapp_hook(
+    State(inner): State<Arc<Inner>>,
+    Path((comp_id, token)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let sig = headers
+        .get("x-hub-signature-256")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let public_key = {
+        let computers = inner.computers.lock().unwrap();
+        match computers.get(&comp_id) {
+            Some(comp) if comp.whatsapp_hook_token.as_deref() == Some(token.as_str()) => {
+                comp.public_key.clone()
+            }
+            _ => return error(StatusCode::NOT_FOUND, "hook_not_found"),
+        }
+    };
+    if body.len() > 1_000_000 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    }
+    let received_at = headers
+        .get("x-test-received-at-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or_else(now_ms);
+    let sealed = match crate::crypto::seal_hook(
+        &public_key,
+        &comp_id,
+        &crate::crypto::HookHeader {
+            received_at,
+            webhook_id: None,
+            webhook_timestamp: None,
+            webhook_signature: sig,
         },
         &body,
     ) {

@@ -234,6 +234,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut update_events = state.updates.subscribe();
     let mut composio_events = state.composio.subscribe();
     let mut openrouter_events = state.openrouter.subscribe();
+    let mut chat_events = state.chat.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -307,6 +308,8 @@ pub(crate) async fn serve<T: Transport>(
                             | "composio.cli_install"
                             | "openrouter.set_key"
                             | "openrouter.test_key"
+                            | "chat.configure"
+                            | "chat.test"
                             | "triggers.list"
                             | "triggers.types"
                             | "triggers.create"
@@ -450,6 +453,26 @@ pub(crate) async fn serve<T: Transport>(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },
+            event = chat_events.recv() => match event {
+                Ok(status) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::ChatChanged {
+                            status: Box::new(status),
+                        },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
             event = composio_events.recv() => match event {
                 Ok(status) => {
                     let Some(device) = &session.device else { continue };
@@ -564,7 +587,8 @@ async fn run_slow(
         "update.check" => run_update_check(state, device, request, cancel).await,
         m if m.starts_with("composio.")
             || m.starts_with("triggers.")
-            || m.starts_with("openrouter.") =>
+            || m.starts_with("openrouter.")
+            || m.starts_with("chat.") =>
         {
             run_composio(state, device, request, remote, cancel).await
         }
@@ -596,6 +620,8 @@ async fn run_composio(
         .await?;
         if method.starts_with("openrouter.") {
             crate::openrouter::dispatch(state, &method, raw, remote, cancel).await
+        } else if method.starts_with("chat.") {
+            crate::chat::dispatch(state, &method, raw, remote, cancel).await
         } else {
             crate::composio::dispatch(state, &method, raw, remote, cancel).await
         }
@@ -1054,6 +1080,19 @@ async fn handle(
             .await?;
             let cancel = state.shutdown.child_token();
             crate::openrouter::dispatch(&state, &method, raw, session.remote, &cancel).await
+        }
+        "chat.status" | "chat.remove" | "chat.pair_start" | "chat.pair_cancel" | "chat.unpair"
+        | "chat.set_options" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            let cancel = state.shutdown.child_token();
+            crate::chat::dispatch(&state, &method, raw, session.remote, &cancel).await
         }
         "composio.status" | "composio.remove_key" => {
             let checked = state.clone();

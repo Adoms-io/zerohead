@@ -32,6 +32,7 @@ test-composio = ["zerohead-server/test-composio"]
 test-openrouter = ["zerohead-server/test-openrouter"]
 
 [dependencies]
+zerohead-connectors.workspace = true
 zerohead-core.workspace = true
 zerohead-engine.workspace = true
 zerohead-link.workspace = true

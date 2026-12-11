@@ -110,6 +110,13 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "tasks.worktree_merge",
   "tasks.worktree_open_pr",
   "tasks.worktree_discard",
+  "chat.configure",
+  "chat.remove",
+  "chat.pair_start",
+  "chat.pair_cancel",
+  "chat.unpair",
+  "chat.set_options",
+  "chat.test",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -189,6 +196,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "tasks.worktree_diff",
   "tasks.worktree_file_diff",
   "environments.check",
+  "chat.status",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

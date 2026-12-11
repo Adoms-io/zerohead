@@ -2,6 +2,7 @@
 //! `disconnect`, and `agent` inside an agent's run.
 
 mod agent;
+mod chat;
 mod company;
 mod connect;
 mod finish;
@@ -130,6 +131,11 @@ enum Command {
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
+    },
+    /// Configure and inspect the chat-app bridge (Telegram, Slack, WhatsApp).
+    Chat {
+        #[command(subcommand)]
+        action: chat::ChatAction,
     },
     /// List starter templates, export a company bundle, or import a company from a bundle or
     /// starter template.
@@ -438,6 +444,7 @@ fn main() -> Result<()> {
             HarnessAction::Connect { name, path } => harness::connect(&home, name, path.as_deref()),
             HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
         },
+        Command::Chat { action } => chat::run(&home, action),
         Command::Company { action } => match action {
             CompanyAction::Templates => company::list_templates(),
             CompanyAction::Export {

@@ -14,6 +14,7 @@ import { useApi } from "./provider";
 import {
   hasArchive,
   hasAssistants,
+  hasChatBridge,
   hasComposio,
   hasComposioCli,
   hasFallbackModels,
@@ -55,6 +56,12 @@ import type {
   TriggersUpdateParams,
   OpenRouterModelsResult,
   AdapterCooldown,
+  ChatBridgeStatus,
+  ChatConfigureParams,
+  ChatPairStartResult,
+  ChatPlatformParams,
+  ChatSetOptionsParams,
+  ChatTestResult,
   FallbackClearCooldownParams,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
@@ -2488,6 +2495,88 @@ export function useTestOpenRouterKey() {
   return useOpenRouterMutation<OpenRouterTestKeyResult, void>(
     async () => await client.rpc("openrouter.test_key"),
     (result) => result.status,
+  );
+}
+
+// Chat-app bridge (`plan/35`, API level 40)
+
+export function useChatBridgeStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ChatBridgeStatus>({
+    queryKey: queryKeys.chatBridgeStatus(),
+    queryFn: async () => await client.rpc("chat.status"),
+    enabled: connected && hasChatBridge(connection.server),
+  });
+}
+
+function useChatBridgeMutation<R, P>(
+  call: (params: P) => Promise<R>,
+  statusOf: (result: R) => ChatBridgeStatus | null,
+) {
+  const queryClient = useQueryClient();
+  return useMutation<R, unknown, P>({
+    mutationFn: call,
+    onSuccess: (result) => {
+      const next = statusOf(result);
+      if (next) queryClient.setQueryData<ChatBridgeStatus>(queryKeys.chatBridgeStatus(), next);
+    },
+  });
+}
+
+export function useConfigureChatBridge() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatBridgeStatus, ChatConfigureParams>(
+    async (params) => await client.rpc("chat.configure", params),
+    (status) => status,
+  );
+}
+
+export function useRemoveChatBridge() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatBridgeStatus, ChatPlatformParams>(
+    async (params) => await client.rpc("chat.remove", params),
+    (status) => status,
+  );
+}
+
+export function useStartChatPair() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatPairStartResult, ChatPlatformParams>(
+    async (params) => await client.rpc("chat.pair_start", params),
+    (result) => result.status,
+  );
+}
+
+export function useCancelChatPair() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatBridgeStatus, ChatPlatformParams>(
+    async (params) => await client.rpc("chat.pair_cancel", params),
+    (status) => status,
+  );
+}
+
+export function useUnpairChatBridge() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatBridgeStatus, ChatPlatformParams>(
+    async (params) => await client.rpc("chat.unpair", params),
+    (status) => status,
+  );
+}
+
+export function useSetChatOptions() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatBridgeStatus, ChatSetOptionsParams>(
+    async (params) => await client.rpc("chat.set_options", params),
+    (status) => status,
+  );
+}
+
+export function useTestChatBridge() {
+  const { client } = useApi();
+  return useChatBridgeMutation<ChatTestResult, ChatPlatformParams>(
+    async (params) => await client.rpc("chat.test", params),
+    () => null,
   );
 }
 

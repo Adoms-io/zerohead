@@ -698,6 +698,60 @@ pub async fn delete_hook(cfg: &ConnectConfig, link: &ComputerLink) -> Result<boo
     Ok(answer["removed"].as_bool().unwrap_or(false))
 }
 
+/// `POST /v1/computers/me/hooks/whatsapp`: creates a separate WhatsApp Cloud API hook address
+/// (`PROTOCOL.md` §12.6) without overwriting the computer's Composio hook.
+pub async fn create_whatsapp_hook(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+    verify_token: &str,
+) -> Result<crate::HookAddress, LinkError> {
+    let url = cfg.endpoint("v1/computers/me/hooks/whatsapp")?;
+    let res = cfg
+        .client
+        .post(url)
+        .bearer_auth(&link.credential)
+        .json(&serde_json::json!({ "verify_token": verify_token }))
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Err(LinkError::Unlinked);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(map_error(status.as_u16(), &bytes));
+    }
+    let created: HookResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    let parsed = url::Url::parse(created.hook.url()).map_err(|_| LinkError::InvalidResponse)?;
+    if parsed.origin() != cfg.base_url.origin() {
+        return Err(LinkError::InvalidResponse);
+    }
+    Ok(created.hook)
+}
+
+/// `DELETE /v1/computers/me/hooks/whatsapp`: removes the computer's WhatsApp hook without
+/// disturbing Composio's hook.
+pub async fn delete_whatsapp_hook(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+) -> Result<bool, LinkError> {
+    let bytes = computer_call(
+        cfg,
+        link,
+        reqwest::Method::DELETE,
+        "v1/computers/me/hooks/whatsapp",
+    )
+    .await?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    Ok(answer["removed"].as_bool().unwrap_or(false))
+}
+
 impl PairingOutcome {
     /// Whether the code can still be used.
     pub fn is_open(self) -> bool {

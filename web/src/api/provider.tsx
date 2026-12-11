@@ -419,6 +419,9 @@ export function ApiProvider({
         queryClient.setQueryData(queryKeys.openRouterStatus(), frame.data.status);
         void queryClient.invalidateQueries({ queryKey: ["openrouter-waiting"] });
       }
+      if (frame.event === "chat.changed") {
+        queryClient.setQueryData(queryKeys.chatBridgeStatus(), frame.data.status);
+      }
     });
 
     const offReconnect = client.onReconnect(() => {
