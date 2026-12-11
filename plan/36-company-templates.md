@@ -1,6 +1,6 @@
 # 36. Company templates and portable export/import
 
-Status: proposed (not built). Builds on `plan/22` (teams, team budgets, and team memory), `plan/20` (routines), `plan/14` (independent agents and per-agent memory), `plan/16` (paused-first agent creation), and `plan/05` (`crates/memory`, `crates/engine/src/agent_config.rs`).
+Status: built 2026-12-11 (API level 38, zero SQLite migrations, 150 RPC methods). Builds on `plan/22` (teams, team budgets, and team memory), `plan/20` (routines), `plan/14` (independent agents and per-agent memory), `plan/16` (paused-first agent creation), and `plan/05` (`crates/memory`, `crates/engine/src/agent_config.rs`).
 
 ## 1. Why
 

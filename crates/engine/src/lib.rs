@@ -19,6 +19,7 @@ mod run_log;
 mod scheduler;
 pub mod skills;
 mod tasks;
+pub mod templates;
 pub mod tree;
 mod triggers;
 mod update;

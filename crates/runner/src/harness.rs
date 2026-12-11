@@ -12,16 +12,18 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use zerohead_core::{AdapterKind, HarnessCheck, SignIn, now_ms};
 
+use crate::antigravity_config;
 use crate::cursor_config;
 use crate::platform;
 
 /// The harnesses, in the order the app lists them.
-pub const HARNESSES: [AdapterKind; 5] = [
+pub const HARNESSES: [AdapterKind; 6] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Cursor,
     AdapterKind::Opencode,
     AdapterKind::Pi,
+    AdapterKind::Antigravity,
 ];
 
 /// How long `--version` and a sign-in status command may take.
@@ -107,12 +109,22 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         install_env: &[],
         homes: &[".local/bin", ".pi/bin"],
     };
+    const ANTIGRAVITY: Spec = Spec {
+        label: "Antigravity",
+        program: "agy",
+        vendor_url: "https://antigravity.google/docs/cli/reference.md",
+        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        sign_in: &["login", "--status"],
+        install_env: &[],
+        homes: &[".local/bin", ".antigravity/bin", ".gemini/bin"],
+    };
     match kind {
         AdapterKind::ClaudeCode => Some(&CLAUDE),
         AdapterKind::Codex => Some(&CODEX),
         AdapterKind::Cursor => Some(&CURSOR),
         AdapterKind::Opencode => Some(&OPENCODE),
         AdapterKind::Pi => Some(&PI),
+        AdapterKind::Antigravity => Some(&ANTIGRAVITY),
         AdapterKind::Http | AdapterKind::Process => None,
     }
 }
@@ -470,12 +482,18 @@ pub fn keep_tail(lines: &mut Vec<String>, line: String) {
 
 /// Whether Connect adds an entry to this harness's own settings.
 pub fn has_settings_entry(kind: AdapterKind) -> bool {
-    kind == AdapterKind::Cursor
+    matches!(kind, AdapterKind::Cursor | AdapterKind::Antigravity)
 }
 
 /// The file Connect adds zerohead's entry to, for `kind` under `home`.
 pub fn settings_file(kind: AdapterKind, home: &Path) -> Option<PathBuf> {
-    has_settings_entry(kind).then(|| cursor_config::file_in(&home.join(".cursor")))
+    match kind {
+        AdapterKind::Cursor => Some(cursor_config::file_in(&home.join(".cursor"))),
+        AdapterKind::Antigravity => Some(antigravity_config::file_in(
+            &home.join(".gemini").join("config"),
+        )),
+        _ => None,
+    }
 }
 
 /// Adds zerohead's entry to the harness's settings. Returns the file when one was involved.
@@ -485,22 +503,43 @@ pub fn add_settings_entry(kind: AdapterKind, home: &Path) -> Result<Option<PathB
     let Some(file) = settings_file(kind, home) else {
         return Ok(None);
     };
-    let dir = home.join(".cursor");
-    cursor_config::guard(&dir)?;
-    cursor_config::ensure_entry(&dir).map_err(|error| cursor_config::for_connect(&error))?;
+    match kind {
+        AdapterKind::Cursor => {
+            let dir = home.join(".cursor");
+            cursor_config::guard(&dir)?;
+            cursor_config::ensure_entry(&dir)
+                .map_err(|error| cursor_config::for_connect(&error))?;
+        }
+        AdapterKind::Antigravity => {
+            let dir = home.join(".gemini").join("config");
+            antigravity_config::guard(&dir)?;
+            antigravity_config::ensure_entry(&dir)
+                .map_err(|error| antigravity_config::for_connect(&error))?;
+        }
+        _ => return Ok(None),
+    }
     Ok(Some(file))
 }
 
 /// Removes exactly the entry [`add_settings_entry`] adds.
 pub fn remove_settings_entry(kind: AdapterKind, home: &Path) -> Result<(), String> {
-    if !has_settings_entry(kind) {
-        return Ok(());
+    match kind {
+        AdapterKind::Cursor => {
+            let dir = home.join(".cursor");
+            cursor_config::guard(&dir)?;
+            cursor_config::remove_entry(&dir)
+                .map(drop)
+                .map_err(|error| cursor_config::for_connect(&error))
+        }
+        AdapterKind::Antigravity => {
+            let dir = home.join(".gemini").join("config");
+            antigravity_config::guard(&dir)?;
+            antigravity_config::remove_entry(&dir)
+                .map(drop)
+                .map_err(|error| antigravity_config::for_connect(&error))
+        }
+        _ => Ok(()),
     }
-    let dir = home.join(".cursor");
-    cursor_config::guard(&dir)?;
-    cursor_config::remove_entry(&dir)
-        .map(drop)
-        .map_err(|error| cursor_config::for_connect(&error))
 }
 
 #[cfg(test)]
@@ -631,5 +670,17 @@ mod tests {
         assert_eq!(lines.len(), OUTPUT_LINES);
         assert_eq!(lines.last().unwrap(), &(OUTPUT_LINES + 29).to_string());
         assert_eq!(lines[0], "30");
+    }
+
+    #[test]
+    fn antigravity_spec_and_sign_in_fixtures() {
+        let s = spec(AdapterKind::Antigravity).expect("antigravity spec");
+        assert_eq!(s.program, "agy");
+        assert_eq!(s.sign_in, &["login", "--status"]);
+        assert!(is_harness(AdapterKind::Antigravity));
+        let signed_in = include_str!("../tests/fixtures/antigravity/models/login-signed-in.txt");
+        let signed_out = include_str!("../tests/fixtures/antigravity/models/login-signed-out.txt");
+        assert_eq!(read_sign_in(signed_in, ""), SignIn::SignedIn);
+        assert_eq!(read_sign_in("", signed_out), SignIn::NotSignedIn);
     }
 }

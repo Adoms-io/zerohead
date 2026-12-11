@@ -22,6 +22,7 @@ pub mod rpc;
 pub mod run_event;
 pub mod skills;
 pub mod teams;
+pub mod templates;
 pub mod triggers;
 pub mod update;
 
@@ -43,6 +44,7 @@ pub use rpc::{ErrorCode, Request, Response, RpcError};
 pub use run_event::{RunEvent, RunLogEntry, RunOutcome};
 pub use skills::*;
 pub use teams::*;
+pub use templates::*;
 pub use triggers::*;
 pub use update::*;
 

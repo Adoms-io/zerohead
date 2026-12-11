@@ -22,6 +22,7 @@ import { ComposioCard } from "../components/ComposioCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { OtherComputersCard } from "../components/OtherComputersCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
+import { ExportCompanyCard } from "../components/ExportCompanyCard";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
 import { HiringCard } from "../components/HiringCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
@@ -280,6 +281,7 @@ export function SettingsPage() {
       <ConnectorsForAgentsCard />
       <OutsideToolsCard />
       <DefaultFallbackCard />
+      <ExportCompanyCard />
 
       <ComposioCard />
 
@@ -453,7 +455,7 @@ function AgentToolsSummary() {
       </div>
       <p className="text-xs text-[var(--text-secondary)]">
         {tools.data === undefined
-          ? "Claude Code, Codex, Cursor, OpenCode and Pi run your agents once you connect them."
+          ? "Claude Code, Codex, Cursor, OpenCode, Pi and Antigravity run your agents once you connect them."
           : connected === 0
             ? "No agent tool is connected, so no agent runs. Connect the ones you use."
             : `${connected} of ${list.length} agent tools are connected. Only a connected tool runs agents.`}

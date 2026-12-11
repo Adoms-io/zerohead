@@ -49,7 +49,7 @@ pub use triggers::{
     TriggerRecord, TriggerWords,
 };
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0001_init.sql"),
     include_str!("../../migrations/company/0002_pending_wakeups_index.sql"),
     include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
@@ -112,9 +112,13 @@ fn new_status(paused: bool) -> AgentStatus {
 impl CompanyDb {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
         let conn = db::open(&dir.join("company.sqlite"), MIGRATIONS)?;
-        Ok(Self {
+        Ok(Self::from_conn(conn))
+    }
+
+    pub(crate) fn from_conn(conn: Connection) -> Self {
+        Self {
             conn: Mutex::new(conn),
-        })
+        }
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -669,6 +673,20 @@ impl CompanyDb {
             ],
         )?;
         Ok(activity)
+    }
+
+    /// Total runtime/operational rows stripped on portable bundle export (`tasks`, `runs`,
+    /// `approvals`, `inbox_items`).
+    pub fn count_runtime_rows(&self) -> Result<u32> {
+        let count: i64 = self.conn().query_row(
+            "SELECT (SELECT COUNT(*) FROM tasks)
+                  + (SELECT COUNT(*) FROM runs)
+                  + (SELECT COUNT(*) FROM approvals)
+                  + (SELECT COUNT(*) FROM inbox_items)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     /// The newest `limit` entries, newest first.

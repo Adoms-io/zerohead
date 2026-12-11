@@ -3,6 +3,7 @@
 
 mod agent;
 mod chat;
+mod company;
 mod connect;
 mod finish;
 mod harness;
@@ -125,8 +126,8 @@ enum Command {
         #[command(subcommand)]
         action: agent::AgentAction,
     },
-    /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode
-    /// and Pi). Only a connected tool runs agents.
+    /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode,
+    /// Pi, Antigravity). Only a connected tool runs agents.
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
@@ -135,6 +136,12 @@ enum Command {
     Chat {
         #[command(subcommand)]
         action: chat::ChatAction,
+    },
+    /// List starter templates, export a company bundle, or import a company from a bundle or
+    /// starter template.
+    Company {
+        #[command(subcommand)]
+        action: CompanyAction,
     },
     /// Check for a newer release, install it, or choose how zerohead updates: `--check` only
     /// asks, `--mode off|notify|auto` sets the mode, and with neither it installs the latest
@@ -240,6 +247,52 @@ enum HarnessAction {
     Disconnect {
         #[arg(value_parser = harness::parse_name)]
         name: zerohead_core::AdapterKind,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompanyAction {
+    /// List built-in starter templates.
+    Templates,
+    /// Export a company to a directory or `.zerohead.tar.gz` bundle (strips all secrets and runtime data).
+    Export {
+        /// Company ID or exact name.
+        company: String,
+        /// Output directory or `.zerohead.tar.gz` archive path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Include `memory/handoffs/` pages (off by default).
+        #[arg(long)]
+        include_handoffs: bool,
+        /// Export open `backlog`/`todo` task templates to `tasks.toml` (off by default).
+        #[arg(long)]
+        include_task_templates: bool,
+        /// Abort if the secret-pattern scanner finds anything suspicious.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Import a company from a starter template ID, bundle directory, or `.zerohead.tar.gz` file.
+    Import {
+        /// Built-in template ID (e.g. `solo-saas-founder`), directory path, or `.zerohead.tar.gz` path.
+        source: String,
+        /// Override the imported company name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Override all agents to use this harness.
+        #[arg(long, value_parser = harness::parse_name)]
+        adapter: Option<zerohead_core::AdapterKind>,
+        /// Remap a recommended harness to another (`from=to`), repeatable.
+        #[arg(long, value_parser = company::parse_adapter_pair)]
+        map: Vec<(zerohead_core::AdapterKind, zerohead_core::AdapterKind)>,
+        /// Print the import preview and exit without creating anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Queue an introduction task to run when each agent is resumed.
+        #[arg(long)]
+        introduce: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -392,6 +445,41 @@ fn main() -> Result<()> {
             HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
         },
         Command::Chat { action } => chat::run(&home, action),
+        Command::Company { action } => match action {
+            CompanyAction::Templates => company::list_templates(),
+            CompanyAction::Export {
+                company: company_ref,
+                out,
+                include_handoffs,
+                include_task_templates,
+                strict,
+            } => company::export(
+                &home,
+                &company_ref,
+                &out,
+                include_handoffs,
+                include_task_templates,
+                strict,
+            ),
+            CompanyAction::Import {
+                source,
+                name,
+                adapter,
+                map,
+                dry_run,
+                introduce,
+                yes,
+            } => company::import(
+                &home,
+                &source,
+                name.as_deref(),
+                adapter,
+                &map,
+                dry_run,
+                introduce,
+                yes,
+            ),
+        },
         Command::Update {
             check,
             mode,

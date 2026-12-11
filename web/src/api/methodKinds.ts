@@ -106,6 +106,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "skills.sources.add",
   "skills.sources.remove",
   "skills.sources.sync",
+  "companies.import",
   "chat.configure",
   "chat.remove",
   "chat.pair_start",
@@ -185,6 +186,9 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "skills.run_context",
   "skills.scan",
   "skills.sources.list",
+  "templates.list",
+  "companies.export",
+  "companies.import_preview",
   "chat.status",
 ]);
 

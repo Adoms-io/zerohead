@@ -206,9 +206,12 @@ function NewAgentDialogBody({
   const firstRootId = managers[0]?.id ?? "";
 
   // The tools an agent can run on: the connected ones, or every one on a computer too old to
-  // connect them.
+  // connect them (below HARNESS_API_LEVEL, which is also below ANTIGRAVITY_API_LEVEL).
   const tools: { harness: AdapterKind; label: string }[] = everyTool
-    ? HARNESS_ADAPTERS.map((kind) => ({ harness: kind, label: ADAPTER_LABELS[kind] }))
+    ? HARNESS_ADAPTERS.filter((kind) => kind !== "antigravity").map((kind) => ({
+        harness: kind,
+        label: ADAPTER_LABELS[kind],
+      }))
     : connectedTools;
   // OpenRouter is a card of its own when Pi or OpenCode is connected; it runs through one of them.
   const routers = tools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));

@@ -19,9 +19,10 @@ use zerohead_core::rpc::{
     TasksCreateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ConnectorId, ErrorCode, Event,
-    EventFrame, MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project,
-    Run, RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
+    AdapterKind, Agent, AgentId, AgentStatus, CompaniesImportParams, Company, CompanyId,
+    ConnectorId, ErrorCode, Event, EventFrame, ImportResult, MemoryChange, MemoryPage,
+    MemoryPageInfo, MemoryProposal, MemorySearchHit, Project, Run, RunEvent, RunId, RunLogEntry,
+    RunStatus, Task, TaskComment, TaskId, TemplateSummary,
 };
 
 use crate::browse::{self, Call};
@@ -29,7 +30,7 @@ use crate::follow;
 
 use crate::actions::{
     AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
-    TaskCreateDialog,
+    FirstCompanyOutcome, TaskCreateDialog,
 };
 
 pub const NEEDS_SHOWN: usize = 3;
@@ -398,6 +399,9 @@ pub struct AppState {
     pub model_catalogs: crate::models::ModelCatalogs,
     pub screen: Screen,
     pub first_company: FirstCompanyForm,
+    pub templates: Vec<TemplateSummary>,
+    pub new_company_open: bool,
+    pub new_company: FirstCompanyForm,
     pub dialog: Option<Dialog>,
     pub selected_need: usize,
     pub status_notice: Option<String>,
@@ -446,6 +450,7 @@ pub enum KeyAction {
     Refresh,
     SwitchCompany(CompanyId),
     CreateCompany(CompaniesCreateParams),
+    ImportCompany(CompaniesImportParams),
     DecideApproval(ApprovalsDecideParams),
     AcknowledgeFault(BudgetsAcknowledgeFaultParams),
     SetBudget(BudgetsSetParams),
@@ -460,6 +465,7 @@ pub enum KeyAction {
 #[derive(Debug, Clone)]
 pub enum ActionResult {
     CreateCompany(Result<Company, String>),
+    ImportCompany(Result<ImportResult, String>),
     DecideApproval(Box<Result<Approval, (Option<ErrorCode>, String)>>),
     AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
     SetBudget(Result<Budget, String>),
@@ -624,6 +630,9 @@ impl Default for AppState {
             model_catalogs: crate::models::ModelCatalogs::default(),
             screen: Screen::Home,
             first_company: FirstCompanyForm::default(),
+            templates: Vec::new(),
+            new_company_open: false,
+            new_company: FirstCompanyForm::default(),
             dialog: None,
             selected_need: 0,
             status_notice: None,
@@ -686,6 +695,7 @@ pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
             | AdapterKind::Cursor
             | AdapterKind::Opencode
             | AdapterKind::Pi
+            | AdapterKind::Antigravity
     )
 }
 
@@ -1866,9 +1876,13 @@ impl AppState {
         match result {
             ActionResult::CreateCompany(Ok(company)) => {
                 let id = company.id.clone();
+                let name = company.name.clone();
                 self.first_company = FirstCompanyForm::default();
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
                 upsert_by_id(&mut self.companies, company, |c| &c.id, false);
                 self.active_company_id = Some(id.clone());
+                self.sync_export_company_with(&id, &name);
                 self.company_data = CompanyData::default();
                 self.browse = browse::Browse::default();
                 self.follow = follow::Follow::default();
@@ -1881,7 +1895,43 @@ impl AppState {
                 ActionPostEffect::SubscribeAndLoad(id)
             }
             ActionResult::CreateCompany(Err(msg)) => {
-                self.first_company.fail(msg);
+                if self.new_company_open {
+                    self.new_company.fail(msg);
+                } else {
+                    self.first_company.fail(msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::ImportCompany(Ok(imported)) => {
+                let id = imported.company.id.clone();
+                let name = imported.company.name.clone();
+                let paused_count = imported.agents_created;
+                self.first_company = FirstCompanyForm::default();
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
+                upsert_by_id(&mut self.companies, imported.company, |c| &c.id, false);
+                self.active_company_id = Some(id.clone());
+                self.sync_export_company_with(&id, &name);
+                self.company_data = CompanyData::default();
+                self.browse = browse::Browse::default();
+                self.follow = follow::Follow::default();
+                self.team = crate::team::Team::default();
+                self.memory = crate::memory::Memory::default();
+                self.screen = Screen::Home;
+                self.scroll = 0;
+                self.selected_need = 0;
+                self.status_notice = Some(format!(
+                    "Imported {} ({paused_count} agents paused, ready for review).",
+                    name
+                ));
+                ActionPostEffect::SubscribeAndLoad(id)
+            }
+            ActionResult::ImportCompany(Err(msg)) => {
+                if self.new_company_open {
+                    self.new_company.fail(msg);
+                } else {
+                    self.first_company.fail(msg);
+                }
                 ActionPostEffect::None
             }
             ActionResult::DecideApproval(res) => match *res {
@@ -2716,9 +2766,30 @@ impl AppState {
                 self.computers.open_picker();
                 return KeyAction::None;
             }
-            return match self.first_company.handle_key(key) {
-                Some(params) => KeyAction::CreateCompany(params),
-                None => KeyAction::None,
+            return match self
+                .first_company
+                .handle_key_with_templates(key, self.api_level)
+            {
+                FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
+                FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
+                FirstCompanyOutcome::None => KeyAction::None,
+            };
+        }
+
+        // New company overlay (from company picker `n`).
+        if self.new_company_open {
+            if key.code == KeyCode::Esc {
+                self.new_company_open = false;
+                self.new_company = FirstCompanyForm::default();
+                return KeyAction::None;
+            }
+            return match self
+                .new_company
+                .handle_key_with_templates(key, self.api_level)
+            {
+                FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
+                FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
+                FirstCompanyOutcome::None => KeyAction::None,
             };
         }
 
@@ -2789,6 +2860,14 @@ impl AppState {
                             return KeyAction::SwitchCompany(id);
                         }
                     }
+                }
+                KeyCode::Char('n') => {
+                    self.company_picker_open = false;
+                    self.new_company_open = true;
+                    self.new_company = FirstCompanyForm {
+                        templates: self.templates.clone(),
+                        ..Default::default()
+                    };
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 _ => {}
@@ -3020,7 +3099,7 @@ impl AppState {
                 KeyAction::None
             }
             KeyCode::Char('c') => {
-                if self.companies.len() > 1 {
+                if !self.companies.is_empty() {
                     self.company_picker_index = self
                         .active_company_id
                         .as_ref()
@@ -3949,9 +4028,36 @@ impl AppState {
         })
     }
 
+    fn sync_export_company_with(&mut self, company_id: &CompanyId, name: &str) {
+        let next = Some((company_id.clone(), name.to_owned()));
+        if self.settings.export_company != next {
+            self.settings.export_company = next;
+            self.settings.export_preview.clear();
+            self.settings.export_last_path = None;
+        }
+    }
+
+    pub(crate) fn sync_export_company(&mut self) {
+        let next = self.active_company_id.as_ref().map(|id| {
+            let name = self
+                .companies
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| id.as_str().to_owned());
+            (id.clone(), name)
+        });
+        if self.settings.export_company != next {
+            self.settings.export_company = next;
+            self.settings.export_preview.clear();
+            self.settings.export_last_path = None;
+        }
+    }
+
     /// What a screen asks for when the owner opens it, once.
     fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
         if screen == Screen::Settings {
+            self.sync_export_company();
             let view = crate::settings_ui::view_from(
                 self.api_level,
                 &self.computers,
@@ -4040,6 +4146,7 @@ impl AppState {
     }
 
     fn settings_go(&mut self, section: crate::settings::Section) -> Vec<Call> {
+        self.sync_export_company();
         let view = crate::settings_ui::view_from(
             self.api_level,
             &self.computers,
@@ -8037,7 +8144,8 @@ mod tests {
                             | KeyAction::AcknowledgeFault(_)
                             | KeyAction::SetBudget(_)
                             | KeyAction::CreateTask(_)
-                            | KeyAction::CreateCompany(_) => true,
+                            | KeyAction::CreateCompany(_)
+                            | KeyAction::ImportCompany(_) => true,
                             KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
                                 !calls.iter().all(m7_read_only)
                             }
@@ -8051,5 +8159,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_company_selects_template_and_imports() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::actions::TEMPLATES_API_LEVEL,
+            ..Default::default()
+        };
+        app.first_company.templates = vec![TemplateSummary {
+            id: "solo-saas-founder".into(),
+            name: "Solo SaaS Founder".into(),
+            description: "One generalist co-founder.".into(),
+            team_count: 0,
+            agent_count: 1,
+            routine_count: 0,
+            budget_count: 0,
+            memory_page_count: 1,
+            preview: zerohead_core::BundlePreview {
+                company_name: "Solo SaaS Founder".into(),
+                description: "One generalist co-founder.".into(),
+                schema_version: 1,
+                projects: Vec::new(),
+                teams: Vec::new(),
+                agents: Vec::new(),
+                routines: Vec::new(),
+                budgets: Vec::new(),
+                memory_page_count: 1,
+                task_template_count: 0,
+                warnings: Vec::new(),
+            },
+        }];
+
+        // Cycle to the first starter template with Tab.
+        let action = press(&mut app, KeyCode::Tab);
+        assert_eq!(action, KeyAction::None);
+        assert_eq!(app.first_company.selected_template, Some(0));
+
+        // Type company name and submit.
+        for ch in "Acme".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        let action = press(&mut app, KeyCode::Enter);
+        match action {
+            KeyAction::ImportCompany(params) => {
+                assert_eq!(params.name.as_deref(), Some("Acme"));
+                assert!(matches!(
+                    params.source,
+                    zerohead_core::BundleSource::Template { template_id }
+                    if template_id == "solo-saas-founder"
+                ));
+            }
+            other => panic!("expected ImportCompany, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn company_picker_opens_new_company_overlay_and_settings_export_syncs() {
+        let mut app = m7_app();
+        app.api_level = crate::actions::TEMPLATES_API_LEVEL;
+        app.templates = vec![TemplateSummary {
+            id: "software-eng-team".into(),
+            name: "Software Engineering Team".into(),
+            description: "Lead + workers.".into(),
+            team_count: 1,
+            agent_count: 3,
+            routine_count: 0,
+            budget_count: 0,
+            memory_page_count: 1,
+            preview: zerohead_core::BundlePreview {
+                company_name: "Software Engineering Team".into(),
+                description: "Lead + workers.".into(),
+                schema_version: 1,
+                projects: Vec::new(),
+                teams: Vec::new(),
+                agents: Vec::new(),
+                routines: Vec::new(),
+                budgets: Vec::new(),
+                memory_page_count: 1,
+                task_template_count: 0,
+                warnings: Vec::new(),
+            },
+        }];
+
+        // Press 'c' to open picker, then 'n' for New company overlay.
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.company_picker_open);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.company_picker_open);
+        assert!(app.new_company_open);
+        assert_eq!(app.new_company.templates.len(), 1);
+
+        // Esc closes overlay.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.new_company_open);
+
+        // Open Settings -> syncs export_company and pressing 'b' enters Export section.
+        let _ = app.go_screen(Screen::Settings);
+        assert_eq!(
+            app.settings
+                .export_company
+                .as_ref()
+                .map(|(_, n)| n.as_str()),
+            app.companies.first().map(|c| c.name.as_str())
+        );
+        let action = press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.settings.section, crate::settings::Section::Export);
+        assert!(matches!(action, KeyAction::Calls(_)));
+
+        // Toggle strict check with 's'.
+        assert!(!app.settings.export_strict);
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.settings.export_strict);
     }
 }

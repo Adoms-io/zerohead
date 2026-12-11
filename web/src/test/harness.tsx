@@ -80,6 +80,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "skills.list": { skills: [] },
   "skills.sources.list": { sources: [] },
   "skills.run_context": { feedback: null, used_skills: [] },
+  "templates.list": { templates: [] },
   "update.dismiss_notes": {
     mode: "notify",
     running: "0.1.4",

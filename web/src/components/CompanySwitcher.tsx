@@ -3,11 +3,13 @@ import type { FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
-import { useCreateCompany, useUpdateCompany } from "../api/hooks";
+import { useUpdateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasTemplates } from "../api/serverInfo";
 import type { Company, CompanyId } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { listRouteForDetailPath } from "../lib/routes";
+import { NewCompanyFlow } from "./NewCompanyFlow";
 import { Sheet } from "./Sheet";
 import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Field, Input } from "./ui";
@@ -20,9 +22,8 @@ export function companyInitials(name: string): string {
 }
 
 export function CompanySwitcher({ companies }: { companies: Company[] }) {
-  const { activeCompanyId, setActiveCompanyId } = useApi();
+  const { activeCompanyId, setActiveCompanyId, connection } = useApi();
   const { confirmLeave } = useUnsavedGuard();
-  const createCompany = useCreateCompany();
   const updateCompany = useUpdateCompany();
   const location = useLocation();
   const navigate = useNavigate();
@@ -32,8 +33,6 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [createError, setCreateError] = useState<string | null>(null);
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
@@ -51,26 +50,13 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
     });
   }
 
-  async function handleCreate(e: FormEvent) {
-    e.preventDefault();
-    const trimmed = newName.trim();
-    if (!trimmed) {
-      setCreateError("Company name is required.");
-      return;
+  function handleCreatedCompany(companyId: CompanyId) {
+    setActiveCompanyId(companyId);
+    const listRoute = listRouteForDetailPath(location.pathname);
+    if (listRoute) {
+      navigate(listRoute);
     }
-    setCreateError(null);
-    try {
-      const company = await createCompany.mutateAsync({ name: trimmed });
-      setActiveCompanyId(company.id);
-      const listRoute = listRouteForDetailPath(location.pathname);
-      if (listRoute) {
-        navigate(listRoute);
-      }
-      setNewName("");
-      setCreateOpen(false);
-    } catch (error) {
-      setCreateError(formatErrorMessage(error, "Could not create company."));
-    }
+    setCreateOpen(false);
   }
 
   async function handleRename(e: FormEvent) {
@@ -162,8 +148,6 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
               onSelect={() => {
                 setMenuOpen(false);
                 confirmLeave(() => {
-                  setNewName("");
-                  setCreateError(null);
                   setCreateOpen(true);
                 });
               }}
@@ -180,31 +164,16 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
         open={createOpen}
         onOpenChange={setCreateOpen}
         title="New company"
-        description="Each company has its own tasks, agents, projects and activity log."
+        description={
+          hasTemplates(connection.server)
+            ? "Start blank, pick a starter template, or import a portable bundle."
+            : undefined
+        }
       >
-        <form onSubmit={handleCreate} className="space-y-4">
-          <Field label="Company name" htmlFor="new-company-name" error={createError}>
-            <Input
-              id="new-company-name"
-              placeholder="Acme Labs"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              autoFocus
-            />
-          </Field>
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setCreateOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={createCompany.isPending}
-            >
-              {createCompany.isPending ? "Creating…" : "Create company"}
-            </Button>
-          </div>
-        </form>
+        <NewCompanyFlow
+          onCreated={handleCreatedCompany}
+          onCancel={() => setCreateOpen(false)}
+        />
       </Sheet>
 
       <Sheet

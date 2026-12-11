@@ -727,6 +727,8 @@ export interface AgentLinesProps {
   teams?: Team[] | undefined;
   /** The computer is at `MODEL_CATALOG_API_LEVEL` (API level 32): unified Effort & model catalogs. */
   canModelCatalog?: boolean | undefined;
+  /** The computer is at `ANTIGRAVITY_API_LEVEL` (API level 37): Antigravity (`agy`) harness. */
+  canAntigravity?: boolean | undefined;
   /** Discovered or fallback model catalog for this agent's harness (`plan/30`, API level 32). */
   modelCatalog?: HarnessModels | undefined;
   onRefreshModels?: (() => void) | undefined;
@@ -754,6 +756,7 @@ export function AgentLines({
   useAllConnectors,
   teams,
   canModelCatalog = true,
+  canAntigravity = true,
   modelCatalog,
   onRefreshModels,
   refreshingModels = false,
@@ -1470,7 +1473,9 @@ export function AgentLines({
                         {toolName} (not available yet)
                       </option>
                     )}
-                    {AVAILABLE_KINDS.map((kind) => (
+                    {AVAILABLE_KINDS.filter(
+                      (kind) => kind !== "antigravity" || canAntigravity || agent.adapter === "antigravity",
+                    ).map((kind) => (
                       <option key={kind} value={kind}>
                         {ADAPTER_LABELS[kind]}
                       </option>

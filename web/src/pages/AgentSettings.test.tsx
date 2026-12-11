@@ -554,7 +554,7 @@ describe("pickers for the tool's settings", () => {
       // The field starts from the id that is saved, to change a part of it.
       expect(screen.getByLabelText("Other model")).toHaveValue("claude-opus-5-5");
       await user.type(screen.getByLabelText("Other model"), "x{Escape}");
-      expect(await findLine("Model")).toHaveTextContent("claude-opus-5-5");
+      expect(await findLine("Model")).toHaveTextContent("Claude Opus 5.5");
       expect(sent).toHaveLength(1);
     });
 

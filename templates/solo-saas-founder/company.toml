@@ -1,0 +1,83 @@
+schema_version = 1
+
+[company]
+name = "Solo SaaS Founder"
+description = "Lean founder setup with a Chief of Staff, Full-Stack Engineer, and Growth & Support lead."
+
+[settings]
+agents_edit_own_instructions = false
+agents_hire_without_approval = false
+agents_use_all_connectors = true
+outside_calls_need_approval = true
+agents_delete_without_approval = false
+
+[[projects]]
+slug = "app"
+name = "Product repository"
+
+[[agents]]
+slug = "ada"
+name = "Ada"
+title = "Chief of Staff"
+trust = "trusted"
+heartbeat_interval_s = 3600
+instructions_file = "agents/ada/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[agents]]
+slug = "bo"
+name = "Bo"
+title = "Full-Stack Engineer"
+reports_to = "ada"
+trust = "trusted"
+instructions_file = "agents/bo/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "codex"
+  recommended_model = "gpt-5"
+
+[[agents]]
+slug = "cy"
+name = "Cy"
+title = "Growth & Support"
+reports_to = "ada"
+trust = "trusted"
+instructions_file = "agents/cy/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[routines]]
+slug = "morning-briefing"
+title = "Morning briefing"
+agent = "ada"
+schedule = { kind = "weekdays", days = ["mon", "tue", "wed", "thu", "fri"], at = "08:30" }
+time_zone = "local"
+notify = "each_time"
+paused = false
+instructions = """
+Review open tasks, recent runs, and unresolved blockers. Post a concise morning brief via `flag_for_owner` with today's top three priorities and any decisions needed from the founder.
+"""
+
+[[routines]]
+slug = "weekly-product-review"
+title = "Weekly product & metrics review"
+agent = "ada"
+schedule = { kind = "weekdays", days = ["fri"], at = "16:00" }
+time_zone = "local"
+notify = "each_time"
+paused = false
+instructions = """
+Summarize what shipped this week, support/growth signals from Cy, and proposed next-week priorities. Update `knowledge/product.md` if product status changed and escalate key calls with `flag_for_owner`.
+"""
+
+[[budgets]]
+scope = "company"
+limit_dollars = 50.00
+warn_percent = 80
+hard_stop = true
+reservation_dollars = 0.50

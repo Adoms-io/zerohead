@@ -1,0 +1,1 @@
+Signed in as user@example.com (Google OAuth).

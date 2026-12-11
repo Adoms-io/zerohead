@@ -1,0 +1,84 @@
+schema_version = 1
+
+[company]
+name = "Growth & Outreach Studio"
+description = "Growth Lead managing a Growth team for market research, outreach, and editorial content."
+
+[settings]
+agents_edit_own_instructions = false
+agents_hire_without_approval = false
+agents_use_all_connectors = true
+outside_calls_need_approval = true
+agents_delete_without_approval = false
+
+[[teams]]
+slug = "growth"
+name = "Growth"
+parent_agent = "ada"
+
+[[agents]]
+slug = "ada"
+name = "Ada"
+title = "Growth Lead"
+trust = "trusted"
+heartbeat_interval_s = 3600
+instructions_file = "agents/ada/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[agents]]
+slug = "bo"
+name = "Bo"
+title = "Content Writer"
+team = "growth"
+trust = "trusted"
+instructions_file = "agents/bo/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[agents]]
+slug = "cy"
+name = "Cy"
+title = "Research & Outreach"
+team = "growth"
+trust = "trusted"
+instructions_file = "agents/cy/instructions.md"
+
+  [agents.runtime]
+  recommended_adapter = "claude_code"
+  recommended_model = "sonnet"
+
+[[routines]]
+slug = "daily-signal-digest"
+title = "Daily market & community signal digest"
+agent = "cy"
+schedule = { kind = "daily", at = "08:00" }
+time_zone = "local"
+notify = "each_time"
+paused = false
+instructions = """
+Gather relevant market, competitor, and community discussions, summarize top insights, and report notable opportunities to Ada via `report_up`.
+"""
+
+[[routines]]
+slug = "content-draft-queue"
+title = "Mon/Thu content draft queue"
+agent = "bo"
+schedule = { kind = "weekdays", days = ["mon", "thu"], at = "09:00" }
+time_zone = "local"
+notify = "each_time"
+paused = false
+instructions = """
+Review the content queue in your team's memory folder (`channels.md`) and `knowledge/icp-and-positioning.md`, draft the next scheduled post following `skills/editorial-voice.md`, and send it to Ada via `report_up`.
+"""
+
+[[budgets]]
+scope = "company"
+limit_dollars = 40.00
+warn_percent = 80
+hard_stop = true
+reservation_dollars = 0.50

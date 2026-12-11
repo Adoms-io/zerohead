@@ -25,6 +25,7 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSkills,
+  hasTemplates,
   hasTeams, hasTeamTasks,
   hasSeenMark,
   hasTaskCosts,
@@ -98,6 +99,13 @@ import type {
   SkillsSaveParams,
   SkillsSaveResult,
   SkillsScanParams,
+  CompaniesExportParams,
+  CompaniesExportResult,
+  CompaniesImportParams,
+  CompaniesImportPreviewParams,
+  CompaniesImportPreviewResult,
+  ImportResult,
+  TemplateSummary,
 } from "./types";
 import type {
   Agent,
@@ -2946,6 +2954,46 @@ export function useSyncSkillSources() {
     onSuccess: (_res, params) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
+    },
+  });
+}
+
+export function useTemplates() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<TemplateSummary[]>({
+    queryKey: ["templates"],
+    queryFn: async () => (await client.rpc("templates.list")).templates,
+    enabled: connected && hasTemplates(connection.server),
+  });
+}
+
+export function useExportCompany() {
+  const { client } = useApi();
+  return useMutation<CompaniesExportResult, unknown, CompaniesExportParams>({
+    mutationFn: async (params) => await client.rpc("companies.export", params),
+  });
+}
+
+export function useImportPreview() {
+  const { client } = useApi();
+  return useMutation<CompaniesImportPreviewResult, unknown, CompaniesImportPreviewParams>({
+    mutationFn: async (params) => await client.rpc("companies.import_preview", params),
+  });
+}
+
+export function useImportCompany() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ImportResult, unknown, CompaniesImportParams>({
+    mutationFn: async (params) => await client.rpc("companies.import", params),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.company(res.company.id), res.company);
+      queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) => {
+        if (!prev) return prev;
+        return prev.some((c) => c.id === res.company.id) ? prev : [...prev, res.company];
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
     },
   });
 }

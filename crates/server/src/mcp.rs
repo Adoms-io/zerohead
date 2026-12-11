@@ -259,7 +259,7 @@ const TOOLS: [Tool; 26] = [
                       env secrets), heartbeat_interval_s, trust (never higher than yours), \
                       can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
                       to stop: you are run again when the owner decides.",
-        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
     },
     Tool {
@@ -267,7 +267,7 @@ const TOOLS: [Tool; 26] = [
         description: "Change the settings, name, role, instructions or tool of an agent below you \
                       (at any depth, never yourself, never status, and never to higher memory trust \
                       than yours). Wakes nobody.",
-        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
+        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
         required: &["agent_id"],
     },
     Tool {
@@ -753,7 +753,7 @@ impl Caller<'_> {
     fn hire_agent(&self, args: HireAgentArgs) -> ToolOutcome {
         let adapter = parse_enum(&args.adapter).ok_or_else(|| {
             format!(
-                "unknown tool `{}`: use claude_code, codex, opencode, cursor or pi",
+                "unknown tool `{}`: use claude_code, codex, opencode, cursor, pi or antigravity",
                 args.adapter
             )
         })?;
@@ -823,7 +823,7 @@ impl Caller<'_> {
             .map(|value| {
                 parse_enum(value).ok_or_else(|| {
                     format!(
-                        "unknown tool `{value}`: use claude_code, codex, opencode, cursor or pi"
+                        "unknown tool `{value}`: use claude_code, codex, opencode, cursor, pi or antigravity"
                     )
                 })
             })

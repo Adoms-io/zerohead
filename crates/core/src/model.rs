@@ -66,6 +66,7 @@ pub enum AdapterKind {
     Opencode,
     Cursor,
     Pi,
+    Antigravity,
     Http,
     Process,
 }
@@ -586,6 +587,7 @@ mod tests {
             (enum_str(&RunStatus::TimedOut), "timed_out"),
             (enum_str(&AdapterKind::ClaudeCode), "claude_code"),
             (enum_str(&AdapterKind::Opencode), "opencode"),
+            (enum_str(&AdapterKind::Antigravity), "antigravity"),
             (enum_str(&AgentStatus::Paused), "paused"),
             (enum_str(&AgentTrust::Trusted), "trusted"),
             (enum_str(&AgentTrust::Low), "low"),

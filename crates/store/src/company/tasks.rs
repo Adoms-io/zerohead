@@ -93,12 +93,21 @@ impl CompanyDb {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        if new.assignee_agent_id.is_some() && new.assignee_team_id.is_some() {
+            return Err(StoreError::Invalid(
+                "A task goes to an agent or to a team, not both.".into(),
+            ));
+        }
+        let asked = match &new.assignee_team_id {
+            Some(team) => super::teams::agent_to_ask(&tx, team)?,
+            None => None,
+        };
         tx.execute(
             "INSERT INTO tasks (id, number, title, description, status, kind, priority,
                  project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-                 last_message_at)
+                 assignee_team_id, asked_agent_id, last_message_at)
              VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11, ?11)",
+                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11)",
             params![
                 id.as_str(),
                 new.title,
@@ -111,6 +120,8 @@ impl CompanyDb {
                 new.parent_task_id.as_ref().map(TaskId::as_str),
                 new.created_by.to_string(),
                 now,
+                new.assignee_team_id.as_ref().map(TeamId::as_str),
+                asked.as_ref().map(AgentId::as_str),
             ],
         )?;
         set_blockers(&tx, &id, &new.blocked_by, now)?;

@@ -39,6 +39,7 @@ pub async fn discover(kind: AdapterKind, program: &Path) -> Result<DiscoveredMod
         AdapterKind::Cursor => discover_cursor(program).await,
         AdapterKind::Opencode => discover_opencode(program).await,
         AdapterKind::Pi => discover_pi(program).await,
+        AdapterKind::Antigravity => discover_antigravity(program).await,
         AdapterKind::Http | AdapterKind::Process => {
             Err("this adapter has no model catalog".to_owned())
         }
@@ -1261,6 +1262,164 @@ pub fn parse_pi_models(stdout: &str) -> Result<DiscoveredModels, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// 6. Antigravity (`agy models`)
+// ---------------------------------------------------------------------------
+
+async fn discover_antigravity(program: &Path) -> Result<DiscoveredModels, String> {
+    let cap = run_capture(program, &["models"], &[], &[], DISCOVERY_TIMEOUT).await?;
+    if !cap.status.success() && cap.stdout.trim().is_empty() {
+        return Err(append_stderr("agy models failed".to_owned(), &cap.stderr));
+    }
+    parse_antigravity_models(&cap.stdout).map_err(|why| append_stderr(why, &cap.stderr))
+}
+
+/// Parses `agy models` output (`<id>\t<label>` or `<id>  <label>`), folding effort-suffixed
+/// variants (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-none`) into base model options.
+pub fn parse_antigravity_models(stdout: &str) -> Result<DiscoveredModels, String> {
+    struct Entry {
+        id: String,
+        label: String,
+        resolved_id: Option<String>,
+        effort_levels: BTreeSet<EffortLevel>,
+        effort_model_ids: BTreeMap<EffortLevel, String>,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+
+    for raw_line in stdout.lines() {
+        // Strip any carriage-return spinner prefix if stdout was merged with stderr.
+        let line_after_cr = raw_line.rsplit('\r').next().unwrap_or(raw_line);
+        let cleaned = strip_ansi_and_zwsp(line_after_cr);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Fetching ") {
+            continue;
+        }
+        let (raw_id, raw_label) = if let Some((id, label)) = trimmed.split_once('\t') {
+            (id.trim(), label.trim())
+        } else if let Some((id, label)) = trimmed.split_once("  ") {
+            (id.trim(), label.trim())
+        } else {
+            continue;
+        };
+        if raw_id.is_empty() || raw_id.contains(char::is_whitespace) {
+            continue;
+        }
+
+        let (base_id, effort) = split_antigravity_effort(raw_id);
+        let base_label = if effort.is_some() {
+            strip_parenthesized_effort(raw_label)
+        } else {
+            raw_label.to_owned()
+        };
+
+        if let Some(&idx) = index.get(&base_id) {
+            let entry = &mut entries[idx];
+            if let Some(level) = effort {
+                entry.effort_levels.insert(level);
+                entry.effort_model_ids.insert(level, raw_id.to_owned());
+                if level == EffortLevel::Medium {
+                    entry.resolved_id = Some(raw_id.to_owned());
+                }
+            }
+        } else {
+            let mut effort_levels = BTreeSet::new();
+            let mut effort_model_ids = BTreeMap::new();
+            let resolved_id = if let Some(level) = effort {
+                effort_levels.insert(level);
+                effort_model_ids.insert(level, raw_id.to_owned());
+                Some(raw_id.to_owned())
+            } else {
+                None
+            };
+            index.insert(base_id.clone(), entries.len());
+            entries.push(Entry {
+                id: base_id,
+                label: if base_label.is_empty() {
+                    raw_id.to_owned()
+                } else {
+                    base_label
+                },
+                resolved_id,
+                effort_levels,
+                effort_model_ids,
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("Antigravity returned no models".to_owned());
+    }
+
+    let models = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let default_effort = if e.effort_levels.contains(&EffortLevel::Medium) {
+                Some(EffortLevel::Medium)
+            } else {
+                e.effort_levels.iter().next().copied()
+            };
+            ModelOption {
+                id: e.id,
+                label: e.label,
+                resolved_id: e.resolved_id,
+                description: None,
+                context_window: None,
+                effort_levels: e.effort_levels.into_iter().collect(),
+                default_effort,
+                effort_model_ids: e.effort_model_ids,
+                is_default: i == 0,
+                secondary: false,
+                subscription_note: None,
+                source: ModelSource::Discovered,
+            }
+        })
+        .collect();
+
+    Ok(DiscoveredModels {
+        account_note: None,
+        cli_version: None,
+        models,
+    })
+}
+
+fn split_antigravity_effort(id: &str) -> (String, Option<EffortLevel>) {
+    const SUFFIXES: &[(&str, EffortLevel)] = &[
+        ("-xhigh", EffortLevel::Xhigh),
+        ("-medium", EffortLevel::Medium),
+        ("-high", EffortLevel::High),
+        ("-low", EffortLevel::Low),
+        ("-max", EffortLevel::Max),
+        ("-none", EffortLevel::Off),
+    ];
+    for (suffix, level) in SUFFIXES {
+        if let Some(stem) = id.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return (stem.to_owned(), Some(*level));
+        }
+    }
+    (id.to_owned(), None)
+}
+
+fn strip_parenthesized_effort(label: &str) -> String {
+    for suffix in [
+        " (XHigh)",
+        " (Medium)",
+        " (High)",
+        " (Low)",
+        " (Max)",
+        " (None)",
+    ] {
+        if let Some(stripped) = label.strip_suffix(suffix) {
+            return stripped.trim().to_owned();
+        }
+    }
+    label.trim().to_owned()
+}
+
 fn parse_human_context(s: &str) -> Option<u32> {
     let lower = s.trim().to_ascii_lowercase();
     if let Some(num) = lower.strip_suffix('k') {
@@ -1446,6 +1605,66 @@ pub fn fallback_catalog(harness: AdapterKind) -> HarnessModels {
                 false,
             ),
         ],
+        AdapterKind::Antigravity => vec![
+            fallback_model(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                &[
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Xhigh,
+                ],
+                Some(EffortLevel::Medium),
+                true,
+                false,
+            ),
+            fallback_model(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                Some(EffortLevel::Medium),
+                false,
+                false,
+            ),
+            fallback_model(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                &[
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Xhigh,
+                ],
+                Some(EffortLevel::Medium),
+                false,
+                false,
+            ),
+            fallback_model(
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon)",
+                &[],
+                None,
+                false,
+                false,
+            ),
+            fallback_model(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                Some(EffortLevel::Medium),
+                false,
+                false,
+            ),
+            fallback_model(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                Some(EffortLevel::Medium),
+                false,
+                false,
+            ),
+        ],
         AdapterKind::Http | AdapterKind::Process => Vec::new(),
     };
     HarnessModels {
@@ -1538,6 +1757,14 @@ pub fn legacy_model_label(harness: AdapterKind, id: &str) -> Option<&'static str
         (AdapterKind::Cursor, "auto") => Some("Auto"),
         (AdapterKind::Cursor, "gpt-5") => Some("GPT-5"),
         (AdapterKind::Cursor, "sonnet-4-thinking") => Some("Claude Sonnet 4 Thinking"),
+        (AdapterKind::Antigravity, "gemini-4-neon") => Some("Gemini 4 Neon"),
+        (AdapterKind::Antigravity, "gemini-4-carbon") => Some("Gemini 4 Carbon"),
+        (AdapterKind::Antigravity, "gemini-4-hydrogen") => Some("Gemini 4 Hydrogen"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator-neon") => Some("Orchestrator (Neon)"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator") => Some("Orchestrator (Carbon)"),
+        (AdapterKind::Antigravity, "gemini-pro-orchestrator-argon") => Some("Orchestrator (Argon)"),
+        (AdapterKind::Antigravity, "claude-opus-5-5") => Some("Claude Opus 5.5"),
+        (AdapterKind::Antigravity, "claude-sonnet-5-5") => Some("Claude Sonnet 5.5"),
         _ => None,
     }
 }
@@ -1753,6 +1980,55 @@ openai      gpt-4o-mini            128K     16K      no        yes
         assert!(parse_cursor_models("Available models\n", None).is_err());
         assert!(parse_opencode_models("").is_err());
         assert!(parse_pi_models("provider model\n").is_err());
+        assert!(parse_antigravity_models("").is_err());
+    }
+
+    #[test]
+    fn parses_antigravity_models_fixture() {
+        let raw = include_str!("../tests/fixtures/antigravity/models/models.txt");
+        let parsed = parse_antigravity_models(raw).unwrap();
+        let neon = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-neon")
+            .expect("gemini-4-neon");
+        assert_eq!(neon.label, "Gemini 4 Neon");
+        assert!(neon.is_default);
+        assert_eq!(
+            neon.effort_levels,
+            vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Xhigh,
+            ]
+        );
+        assert_eq!(neon.default_effort, Some(EffortLevel::Medium));
+        assert_eq!(
+            neon.effort_model_ids
+                .get(&EffortLevel::Xhigh)
+                .map(String::as_str),
+            Some("gemini-4-neon-xhigh")
+        );
+
+        let orch = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-pro-orchestrator-neon")
+            .expect("orchestrator");
+        assert_eq!(orch.label, "Orchestrator (Neon)");
+        assert!(orch.effort_levels.is_empty());
+
+        let opus = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .expect("claude-opus-5-5");
+        assert_eq!(opus.label, "Claude Opus 5.5");
+        assert_eq!(
+            opus.effort_levels,
+            vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+        );
     }
 
     #[test]

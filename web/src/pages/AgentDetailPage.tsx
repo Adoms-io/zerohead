@@ -37,6 +37,7 @@ import {
 import { useApi } from "../api/provider";
 import {
   hasAllConnectors,
+  hasAntigravity,
   hasArchive,
   hasBlockTools,
   hasFallbackModels,
@@ -655,6 +656,7 @@ export function AgentDetailPage() {
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
               canModelCatalog={hasModelCatalog(connection.server)}
+              canAntigravity={hasAntigravity(connection.server)}
               modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
               onRefreshModels={
                 hasModelCatalog(connection.server)
