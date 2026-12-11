@@ -19,8 +19,9 @@ mod usage;
 pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb,
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
-    NewAgent, NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate,
-    NewRoutine, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
+    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewComposioConnector,
+    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewRunFeedback,
+    NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
     ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish,
     StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
 };

@@ -31,4 +31,9 @@ outside_calls_need_approval: boolean,
  * approval. Off by default (API level 28; an older computer leaves it out, which reads as
  * off).
  */
-agents_delete_without_approval: boolean, };
+agents_delete_without_approval: boolean, 
+/**
+ * Trusted agents' writes to company-wide `skills/` route through `MemoryProposal` + Inbox
+ * for owner approval instead of committing directly. Off by default (API level 34, `plan/33`).
+ */
+company_skills_need_approval: boolean, };

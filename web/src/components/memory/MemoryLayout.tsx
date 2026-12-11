@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
-import { BookOpen, History, Inbox, Search } from "lucide-react";
+import { BookOpen, History, Inbox, Search, Sparkles } from "lucide-react";
 import { useMemoryProposals } from "../../api/hooks";
 import { useApi } from "../../api/provider";
+import { hasSkills } from "../../api/serverInfo";
 import { memoryScreenPath, readOnlyNote, useMemoryScope } from "../../lib/memoryScope";
 
 const TABS = [
   { to: "", label: "Pages", icon: BookOpen, match: "pages" as const },
+  { to: "/skills", label: "Skills", icon: Sparkles, match: "skills" as const },
   { to: "/search", label: "Search", icon: Search, match: "search" as const },
   { to: "/changes", label: "Changes", icon: History, match: "changes" as const },
   {
@@ -22,12 +24,15 @@ const TABS = [
  * below are read as if under "/memory".
  */
 export function MemoryLayout({ children }: { children?: ReactNode }) {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection } = useApi();
   const location = useLocation();
   const scope = useMemoryScope();
   const proposalsQuery = useMemoryProposals(activeCompanyId, scope.agentId);
   const pendingCount = proposalsQuery.data?.length ?? 0;
   const pathname = memoryScreenPath(location.pathname) ?? location.pathname;
+  const visibleTabs = hasSkills(connection.server)
+    ? TABS
+    : TABS.filter((tab) => tab.match !== "skills");
 
   function isTabActive(match: (typeof TABS)[number]["match"]): boolean {
     if (match === "pages") {
@@ -59,7 +64,7 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
         aria-label="Memory sections"
         className="flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
       >
-        {TABS.map(({ to, label, icon: Icon, match }) => {
+        {visibleTabs.map(({ to, label, icon: Icon, match }) => {
           const active = isTabActive(match);
           const showBadge = match === "proposals" && pendingCount > 0;
           return (

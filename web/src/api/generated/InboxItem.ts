@@ -15,6 +15,10 @@ export type InboxItem = { id: InboxItemId, kind: InboxItemKind, source: InboxIte
  */
 options: Array<string>, agent_id?: AgentId, task_id?: TaskId, run_id?: RunId, routine_id?: RoutineId, approval_id?: ApprovalId, connector_id?: ConnectorId, 
 /**
+ * Memory proposal ID for `kind = "skill_proposal"` (`plan/33`).
+ */
+proposal_id?: string, 
+/**
  * When the owner opened the item (or its task/run).
  */
 read_at?: number, 

@@ -2,16 +2,19 @@ import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import {
   useAnswerInbox,
+  useApproveMemoryProposal,
   useAssistantThreads,
   useInbox,
   useKnownAgents,
   useMarkAllInboxRead,
   useMarkInboxRead,
+  useRejectMemoryProposal,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasInbox } from "../api/serverInfo";
 import type { InboxItem } from "../api/types";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
@@ -44,6 +47,8 @@ export function InboxPage() {
   const markRead = useMarkInboxRead();
   const markAllRead = useMarkAllInboxRead();
   const answer = useAnswerInbox();
+  const approveProposal = useApproveMemoryProposal();
+  const rejectProposal = useRejectMemoryProposal();
   const navigate = useNavigate();
 
   const [error, setError] = useState<string | null>(null);
@@ -236,6 +241,60 @@ export function InboxPage() {
               Send
             </button>
           </form>
+        ) : null}
+
+        {isNeeds && item.kind === "skill_proposal" && item.proposal_id ? (
+          <div className="inbox-options" role="group" aria-label={`Review ${item.title}`}>
+            <button
+              type="button"
+              className="btn btn-main"
+              disabled={approveProposal.isPending || rejectProposal.isPending}
+              onClick={async () => {
+                if (!activeCompanyId || !item.proposal_id) return;
+                setError(null);
+                try {
+                  await approveProposal.mutateAsync({
+                    company_id: activeCompanyId,
+                    proposal_id: item.proposal_id,
+                  });
+                } catch (err) {
+                  setError(formatErrorMessage(err, "Could not approve skill proposal."));
+                }
+              }}
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={approveProposal.isPending || rejectProposal.isPending}
+              onClick={async () => {
+                if (!activeCompanyId || !item.proposal_id) return;
+                setError(null);
+                try {
+                  await rejectProposal.mutateAsync({
+                    company_id: activeCompanyId,
+                    proposal_id: item.proposal_id,
+                  });
+                } catch (err) {
+                  setError(formatErrorMessage(err, "Could not reject skill proposal."));
+                }
+              }}
+            >
+              Reject
+            </button>
+          </div>
+        ) : null}
+
+        {item.run_id && item.kind !== "skill_proposal" ? (
+          <RunFeedbackBar
+            runId={item.run_id}
+            agentId={item.agent_id}
+            agentName={who}
+            taskTitle={item.title}
+            resultExcerpt={item.body}
+            inboxItemId={item.id}
+          />
         ) : null}
 
         {target ? (

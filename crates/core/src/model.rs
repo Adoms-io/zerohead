@@ -207,6 +207,10 @@ pub struct CompanySettings {
     /// off).
     #[serde(default)]
     pub agents_delete_without_approval: bool,
+    /// Trusted agents' writes to company-wide `skills/` route through `MemoryProposal` + Inbox
+    /// for owner approval instead of committing directly. Off by default (API level 34, `plan/33`).
+    #[serde(default)]
+    pub company_skills_need_approval: bool,
 }
 
 impl Default for CompanySettings {
@@ -217,6 +221,7 @@ impl Default for CompanySettings {
             agents_use_all_connectors: false,
             outside_calls_need_approval: true,
             agents_delete_without_approval: false,
+            company_skills_need_approval: false,
         }
     }
 }

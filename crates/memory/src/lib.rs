@@ -16,6 +16,15 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod skills;
+pub use skills::{
+    MAX_SKILL_CONNECTOR_CHARS, MAX_SKILL_CONNECTORS, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_NAME_CHARS, MAX_SKILL_TRIGGER_CHARS, MAX_SKILL_TRIGGERS, MAX_SKILL_WHEN_TO_USE_CHARS,
+    ParsedSkill, SkillAppliesTo, SkillFrontmatter, SkillMeta, is_skill_path, parse_skill_document,
+    render_skill_document, skill_slug, skill_team_id, split_frontmatter, validate_frontmatter,
+    validate_skill_document,
+};
+
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -25,7 +34,7 @@ const MAX_SNIPPET_PIECE_CHARS: usize = 2_000;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
-const INDEX_VERSION: &str = "3";
+const INDEX_VERSION: &str = "4";
 /// The top folders of a memory. `teams/<team id>/` holds each team's pages (`plan/22` §6).
 pub const TOP_FOLDERS: [&str; 5] = ["decisions", "skills", "knowledge", "handoffs", "teams"];
 /// Base revision value meaning "this page must not exist yet".
@@ -343,6 +352,100 @@ impl MemoryRepo {
         Ok(WriteResult { change, revision })
     }
 
+    /// Writes multiple memory pages in a single git commit (used by `skills.import`).
+    pub fn write_many(
+        &self,
+        files: &[(String, String)],
+        author: &Author,
+        message: &str,
+    ) -> Result<Change, MemoryError> {
+        validate_author(author)?;
+        validate_message(message)?;
+        if files.is_empty() {
+            let _guard = self.lock()?;
+            return self.no_change(author, message, "");
+        }
+        let mut validated = Vec::with_capacity(files.len());
+        for (raw_path, content) in files {
+            let path = validate_path(raw_path)?;
+            check_size(content)?;
+            validated.push((path, content.as_str()));
+        }
+        let _guard = self.lock()?;
+        self.sync_external_locked()?;
+        let mut paths = Vec::with_capacity(validated.len());
+        for (path, content) in validated {
+            let full = self.repo.join(&path);
+            ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
+            atomic_write_page(&self.repo, &path, content.as_bytes())?;
+            paths.push(path);
+        }
+        self.commit_paths(author, message, &paths)
+    }
+
+    /// Reads all indexed skill metadata rows directly from `memory-index.sqlite`.
+    pub fn list_skills_meta(&self) -> Result<Vec<SkillMeta>, MemoryError> {
+        let _guard = self.lock()?;
+        let conn = Connection::open(&self.index)?;
+        let mut stmt = conn.prepare(
+            "SELECT path, slug, name, description, when_to_use, triggers_json, \
+             applies_to_json, required_connectors_json, body_bytes, frontmatter_error \
+             FROM skills_meta ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let triggers_raw: String = r.get(5)?;
+            let applies_raw: String = r.get(6)?;
+            let connectors_raw: String = r.get(7)?;
+            Ok(SkillMeta {
+                path: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                description: r.get(3)?,
+                when_to_use: r.get(4)?,
+                triggers: serde_json::from_str(&triggers_raw).unwrap_or_default(),
+                applies_to: SkillAppliesTo::from_json_str(&applies_raw),
+                required_connectors: serde_json::from_str(&connectors_raw).unwrap_or_default(),
+                body_bytes: r.get(8)?,
+                frontmatter_error: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// FTS5 BM25 search restricted to skill paths (`skills/...` and `teams/*/skills/...`).
+    /// Returns `(path, bm25_score)` ordered by best match first (most negative BM25).
+    pub fn search_skills(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>, MemoryError> {
+        let _guard = self.lock()?;
+        let tokens = tokenize_fts_query(query, " OR ");
+        if tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = Connection::open(&self.index)?;
+        let mut stmt = conn.prepare(
+            "SELECT path, bm25(pages) FROM pages \
+             WHERE pages MATCH ?1 \
+               AND (substr(path, 1, 7) = 'skills/' \
+                    OR (substr(path, 1, 6) = 'teams/' AND instr(substr(path, 7), '/skills/') > 0)) \
+             ORDER BY bm25(pages), path LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tokens, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn delete(
         &self,
         path: &str,
@@ -522,28 +625,7 @@ impl MemoryRepo {
         marker_nonce: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut words = Vec::new();
-        let mut current = String::new();
-        for ch in query.chars() {
-            if ch.is_alphanumeric() || ch == '_' {
-                current.push(ch);
-            } else if !current.is_empty() {
-                let word = std::mem::take(&mut current);
-                if seen.insert(word.to_lowercase()) {
-                    words.push(word);
-                }
-            }
-        }
-        if !current.is_empty() && seen.insert(current.to_lowercase()) {
-            words.push(current);
-        }
-        words.truncate(64);
-        let tokens = words
-            .into_iter()
-            .map(|word| format!("\"{word}\""))
-            .collect::<Vec<_>>()
-            .join(joiner);
+        let tokens = tokenize_fts_query(query, joiner);
         if tokens.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -580,7 +662,8 @@ impl MemoryRepo {
         // page; OR with bm25 ranks pages matching more of the terms first.
         // Handoff pages are progress notes an older zerohead wrote after each run; they stay in
         // memory and in search, but a run's summary is for lasting facts, so they are left out
-        // before the 40 best are taken.
+        // before the 40 best are taken. Skill pages are also left out because they are listed in
+        // `## Available skills` (`plan/33` §3).
         let hits = self.search_with_join(text, 40, " OR ", "handoffs/")?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -593,7 +676,7 @@ impl MemoryRepo {
             })
             .chain(recent)
         {
-            if !shown(&page.0) || !seen.insert(page.0.clone()) {
+            if is_skill_path(&page.0) || !shown(&page.0) || !seen.insert(page.0.clone()) {
                 continue;
             }
             let entry = format!("{} ({})\n{}\n\n", page.1, page.0, page.2);
@@ -874,12 +957,16 @@ impl MemoryRepo {
         let transaction = conn.transaction()?;
         transaction.execute("DELETE FROM pages", [])?;
         transaction.execute("DELETE FROM page_meta", [])?;
+        transaction.execute("DELETE FROM skills_meta", [])?;
         for p in pages {
             let content = fs::read_to_string(self.repo.join(&p.path))?;
             transaction.execute(
                 "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                 params![p.path, p.title, content],
             )?;
+            if is_skill_path(&p.path) {
+                upsert_skill_meta(&transaction, &p.path, &content)?;
+            }
             if let Some((changed_at, author_name, author_id)) = last_changes.get(&p.path) {
                 transaction.execute(
                     "INSERT INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
@@ -965,6 +1052,7 @@ impl MemoryRepo {
         let transaction = conn.transaction()?;
         for touched in &change.paths {
             transaction.execute("DELETE FROM pages WHERE path = ?1", [&touched.path])?;
+            transaction.execute("DELETE FROM skills_meta WHERE path = ?1", [&touched.path])?;
             if touched.action == PathAction::Deleted || validate_path(&touched.path).is_err() {
                 transaction.execute("DELETE FROM page_meta WHERE path = ?1", [&touched.path])?;
                 continue;
@@ -980,6 +1068,9 @@ impl MemoryRepo {
                     "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                     params![touched.path, title, content],
                 )?;
+                if is_skill_path(&touched.path) {
+                    upsert_skill_meta(&transaction, &touched.path, &content)?;
+                }
                 transaction.execute(
                     "INSERT OR REPLACE INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
                     params![
@@ -1499,6 +1590,9 @@ fn check_size(content: &str) -> Result<(), MemoryError> {
     }
 }
 fn title_for(path: &str, content: &str) -> String {
+    if is_skill_path(path) {
+        return parse_skill_document(path, content).meta.name;
+    }
     content
         .lines()
         .find_map(|l| {
@@ -1519,9 +1613,77 @@ fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(path,title,body, tokenize='unicode61'); \
          CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); \
-         CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL); \
+         CREATE TABLE IF NOT EXISTS skills_meta(\
+             path TEXT PRIMARY KEY, \
+             slug TEXT NOT NULL, \
+             name TEXT NOT NULL, \
+             description TEXT NOT NULL, \
+             when_to_use TEXT NOT NULL, \
+             triggers_json TEXT NOT NULL, \
+             applies_to_json TEXT NOT NULL, \
+             required_connectors_json TEXT NOT NULL, \
+             body_bytes INTEGER NOT NULL, \
+             frontmatter_error TEXT\
+         );",
     )?;
     Ok(())
+}
+
+fn upsert_skill_meta(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    content: &str,
+) -> Result<(), MemoryError> {
+    let parsed = parse_skill_document(path, content);
+    let m = parsed.meta;
+    let triggers_json = serde_json::to_string(&m.triggers)?;
+    let applies_to_json = m.applies_to.to_json_string();
+    let required_connectors_json = serde_json::to_string(&m.required_connectors)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO skills_meta(\
+            path, slug, name, description, when_to_use, triggers_json, \
+            applies_to_json, required_connectors_json, body_bytes, frontmatter_error\
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            m.path,
+            m.slug,
+            m.name,
+            m.description,
+            m.when_to_use,
+            triggers_json,
+            applies_to_json,
+            required_connectors_json,
+            m.body_bytes,
+            m.frontmatter_error,
+        ],
+    )?;
+    Ok(())
+}
+
+fn tokenize_fts_query(query: &str, joiner: &str) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in query.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            let word = std::mem::take(&mut current);
+            if seen.insert(word.to_lowercase()) {
+                words.push(word);
+            }
+        }
+    }
+    if !current.is_empty() && seen.insert(current.to_lowercase()) {
+        words.push(current);
+    }
+    words.truncate(64);
+    words
+        .into_iter()
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(joiner)
 }
 
 /// 192 bits from the process's randomly keyed hasher: a page cannot know the markers in advance.

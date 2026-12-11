@@ -82,7 +82,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// `plan/30`).
 /// 33: Personal Assistants (`assistants.*`, `Task.last_message_at`, `Task.promoted_from_task_id`,
 /// `kind` and `include_chat` on `tasks.list`; `plan/31`).
-pub const API_LEVEL: u32 = 33;
+/// 34: Company Skills and the learning loop (`skills.*`, `skills.sources.*`,
+/// `CompanySettings.company_skills_need_approval`, `skill.feedback_updated`,
+/// `skill.sources_updated`, `InboxItemKind::SkillProposal`; `plan/33`).
+pub const API_LEVEL: u32 = 34;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

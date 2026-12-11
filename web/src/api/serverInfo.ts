@@ -364,3 +364,14 @@ export const ASSISTANTS_API_LEVEL = 33;
 export function hasAssistants(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ASSISTANTS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports Company Skills, run feedback, and external skill folders
+ * (`skills.*`, `skills.sources.*`, `company_skills_need_approval`, `skill.feedback_updated`,
+ * `skill.sources_updated`; `plan/33`).
+ */
+export const SKILLS_API_LEVEL = 34;
+
+export function hasSkills(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
+}

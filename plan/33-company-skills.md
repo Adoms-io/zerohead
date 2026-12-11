@@ -1,6 +1,6 @@
 # 33. Company Skills and the learning loop
 
-Status: proposed 2026-12-11. Builds on living company memory (`plan/04`), independent agent memory (`plan/14`), team memory (`plan/22` milestone 4), and the owner's Inbox (`plan/29`).
+Status: built 2026-12-11 (API level 34, company migration `0028_skills_and_feedback.sql`, `INDEX_VERSION = "4"`). Builds on living company memory (`plan/04`), independent agent memory (`plan/14`), team memory (`plan/22` milestone 4), and the owner's Inbox (`plan/29`).
 
 ## 1. Why
 

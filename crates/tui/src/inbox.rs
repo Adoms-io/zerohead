@@ -11,7 +11,8 @@ use ratatui::text::{Line, Span};
 use zerohead_core::{
     CompanyId, InboxAnswerParams, InboxAnswerResult, InboxItem, InboxItemId, InboxItemKind,
     InboxListParams, InboxListResult, InboxMarkAllReadParams, InboxMarkAllReadResult,
-    InboxMarkReadParams, InboxMarkReadResult,
+    InboxMarkReadParams, InboxMarkReadResult, RunFeedbackRating, RunId, SkillsFeedbackParams,
+    SkillsFeedbackResult,
 };
 
 use crate::client::RpcClient;
@@ -24,6 +25,7 @@ use crate::state::{AppState, ConnectionStatus, ago_words};
 use crate::theme::Palette;
 
 pub const INBOX_API_LEVEL: u32 = 31;
+pub const SKILLS_API_LEVEL: u32 = 34;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerMode {
@@ -37,6 +39,13 @@ pub enum AnswerMode {
         title: String,
         options: Vec<String>,
         chosen: usize,
+    },
+    Feedback {
+        item_id: InboxItemId,
+        run_id: RunId,
+        rating: RunFeedbackRating,
+        title: String,
+        draft: String,
     },
 }
 
@@ -73,6 +82,13 @@ pub enum InboxCall {
         choice: Option<String>,
         body: Option<String>,
     },
+    Feedback {
+        company_id: CompanyId,
+        run_id: RunId,
+        item_id: InboxItemId,
+        rating: RunFeedbackRating,
+        note: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +97,7 @@ pub enum InboxResult {
     MarkedRead(Result<InboxMarkReadResult, String>),
     MarkedAllRead(Result<InboxMarkAllReadResult, String>),
     Answered(Box<Result<InboxAnswerResult, String>>),
+    FeedbackSaved(Box<Result<SkillsFeedbackResult, String>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +165,32 @@ pub async fn execute(client: &RpcClient, call: InboxCall) -> InboxResult {
                 .await
                 .map_err(crate::format_tui_error),
         )),
+        InboxCall::Feedback {
+            company_id,
+            run_id,
+            item_id,
+            rating,
+            note,
+        } => InboxResult::FeedbackSaved(Box::new(
+            client
+                .call::<_, SkillsFeedbackResult>(
+                    "skills.feedback",
+                    &SkillsFeedbackParams {
+                        company_id,
+                        run_id,
+                        rating,
+                        note: if note.trim().is_empty() {
+                            None
+                        } else {
+                            Some(note)
+                        },
+                        skill_path: None,
+                        inbox_item_id: Some(item_id),
+                    },
+                )
+                .await
+                .map_err(crate::format_tui_error),
+        )),
     }
 }
 
@@ -183,6 +226,7 @@ pub fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::RoutineResult => "Routine",
         InboxItemKind::RoutinePaused => "Routine paused",
         InboxItemKind::ExpiredAccount => "Account expired",
+        InboxItemKind::SkillProposal => "Skill proposal",
     }
 }
 
@@ -265,6 +309,24 @@ impl InboxState {
                         self.notice = Some("Answer sent.".into());
                         self.error = None;
                         company_id.map(|c| self.request_list(c)).unwrap_or_default()
+                    }
+                    Err(msg) => {
+                        self.error = Some(msg);
+                        Vec::new()
+                    }
+                }
+            }
+            InboxResult::FeedbackSaved(res) => {
+                self.busy = false;
+                match *res {
+                    Ok(saved) => {
+                        self.answering = None;
+                        self.notice = Some(match saved.feedback.rating {
+                            RunFeedbackRating::Up => "Recorded 👍 feedback.".into(),
+                            RunFeedbackRating::Down => "Recorded 👎 feedback.".into(),
+                        });
+                        self.error = None;
+                        Vec::new()
                     }
                     Err(msg) => {
                         self.error = Some(msg);
@@ -359,6 +421,45 @@ impl InboxState {
                     }
                     _ => return Some(InboxEffect::Handled),
                 },
+                AnswerMode::Feedback {
+                    item_id,
+                    run_id,
+                    rating,
+                    draft,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc => {
+                        self.answering = None;
+                        return Some(InboxEffect::Handled);
+                    }
+                    KeyCode::Backspace => {
+                        draft.pop();
+                        return Some(InboxEffect::Handled);
+                    }
+                    KeyCode::Enter => {
+                        if self.busy {
+                            return Some(InboxEffect::Handled);
+                        }
+                        let id = item_id.clone();
+                        let rid = run_id.clone();
+                        let r = *rating;
+                        let note = draft.trim().to_owned();
+                        self.busy = true;
+                        self.error = None;
+                        return Some(InboxEffect::Calls(vec![InboxCall::Feedback {
+                            company_id: company_id.clone(),
+                            run_id: rid,
+                            item_id: id,
+                            rating: r,
+                            note,
+                        }]));
+                    }
+                    KeyCode::Char(c) => {
+                        draft.push(c);
+                        return Some(InboxEffect::Handled);
+                    }
+                    _ => return Some(InboxEffect::Handled),
+                },
             }
         }
 
@@ -446,6 +547,30 @@ impl InboxState {
                     _ => Some(InboxEffect::Handled),
                 }
             }
+            KeyCode::Char('+') | KeyCode::Char('-') => {
+                if api_level < SKILLS_API_LEVEL || self.busy {
+                    return Some(InboxEffect::Handled);
+                }
+                let Some(item) = ordered.get(self.index) else {
+                    return Some(InboxEffect::Handled);
+                };
+                let Some(run_id) = item.run_id.clone() else {
+                    return Some(InboxEffect::Handled);
+                };
+                let rating = if key.code == KeyCode::Char('+') {
+                    RunFeedbackRating::Up
+                } else {
+                    RunFeedbackRating::Down
+                };
+                self.answering = Some(AnswerMode::Feedback {
+                    item_id: item.id.clone(),
+                    run_id,
+                    rating,
+                    title: item.title.clone(),
+                    draft: String::new(),
+                });
+                Some(InboxEffect::Handled)
+            }
             KeyCode::Char('f') => {
                 if self.loading {
                     return Some(InboxEffect::Handled);
@@ -463,9 +588,16 @@ pub fn keybar(app: &AppState) -> String {
         return match mode {
             AnswerMode::Question { .. } => "Enter Send  Esc Cancel  Type your answer".into(),
             AnswerMode::Decision { .. } => "←/→ Pick option  Enter Choose  Esc Cancel".into(),
+            AnswerMode::Feedback { .. } => {
+                "Enter Save feedback  Esc Cancel  Optional one-line note".into()
+            }
         };
     }
-    "j/k Move  r Mark read  R Mark all read  a Answer  f Refresh".into()
+    if app.api_level >= SKILLS_API_LEVEL {
+        "j/k Move  r Mark read  R Mark all  a Answer  +/- Rate run  f Refresh".into()
+    } else {
+        "j/k Move  r Mark read  R Mark all read  a Answer  f Refresh".into()
+    }
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
@@ -639,6 +771,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
                 }
                 right.push(Line::from(spans));
             }
+            AnswerMode::Feedback {
+                rating,
+                title,
+                draft,
+                ..
+            } => {
+                let label = match rating {
+                    RunFeedbackRating::Up => {
+                        format!("👍 Good run ({}): optional note", clean(title))
+                    }
+                    RunFeedbackRating::Down => {
+                        format!("👎 Needs work ({}): optional note", clean(title))
+                    }
+                };
+                right.push(bold(&label, palette));
+                right.push(text_line(format!("> {}_", clean(draft)), palette));
+            }
         }
     }
 
@@ -679,6 +828,7 @@ mod tests {
             routine_id: None,
             approval_id: None,
             connector_id: None,
+            proposal_id: None,
             read_at,
             done_at,
             created_at: 1,
@@ -731,6 +881,51 @@ mod tests {
             Some(InboxEffect::Calls(vec![InboxCall::MarkRead {
                 company_id: c,
                 item_id: InboxItemId::from("note-1"),
+            }]))
+        );
+    }
+
+    #[test]
+    fn skill_proposal_label_and_plus_minus_run_feedback_are_gated_at_skills_api_level() {
+        assert_eq!(kind_label(InboxItemKind::SkillProposal), "Skill proposal");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        let mut it = item("run-item", InboxItemKind::RoutineResult, None, None);
+        it.run_id = Some(RunId::from("r1"));
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![it],
+                unread_count: 1,
+                needs_count: 0,
+            })),
+            Some(&c),
+        );
+
+        // Below SKILLS_API_LEVEL, `+` does not enter feedback mode.
+        st.on_key(key(KeyCode::Char('+')), &c, SKILLS_API_LEVEL - 1);
+        assert!(st.answering.is_none());
+
+        // At SKILLS_API_LEVEL, `+` opens feedback mode and Enter sends skills.feedback.
+        st.on_key(key(KeyCode::Char('+')), &c, SKILLS_API_LEVEL);
+        assert!(matches!(
+            st.answering,
+            Some(AnswerMode::Feedback {
+                rating: RunFeedbackRating::Up,
+                ..
+            })
+        ));
+        st.on_key(key(KeyCode::Char('o')), &c, SKILLS_API_LEVEL);
+        st.on_key(key(KeyCode::Char('k')), &c, SKILLS_API_LEVEL);
+        let eff = st.on_key(key(KeyCode::Enter), &c, SKILLS_API_LEVEL);
+        assert_eq!(
+            eff,
+            Some(InboxEffect::Calls(vec![InboxCall::Feedback {
+                company_id: c,
+                run_id: RunId::from("r1"),
+                item_id: InboxItemId::from("run-item"),
+                rating: RunFeedbackRating::Up,
+                note: "ok".into(),
             }]))
         );
     }

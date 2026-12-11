@@ -11,6 +11,7 @@ mod faults;
 mod inbox;
 mod routines;
 mod runs;
+mod skills;
 mod tasks;
 mod teams;
 mod triggers;
@@ -38,6 +39,9 @@ pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
+pub use skills::{
+    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewRunFeedback, NewSkillSource,
+};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use teams::TeamsChanged;
 pub use triggers::{
@@ -72,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0024_delete_without_approval.sql"),
     include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
     include_str!("../../migrations/company/0026_personal_assistants.sql"),
+    include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
 ];
 
 pub struct CompanyDb {
@@ -336,6 +341,7 @@ impl CompanyDb {
         agents_use_all_connectors: Option<bool>,
         outside_calls_need_approval: Option<bool>,
         agents_delete_without_approval: Option<bool>,
+        company_skills_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -349,6 +355,7 @@ impl CompanyDb {
                  agents_use_all_connectors = COALESCE(?4, agents_use_all_connectors),
                  outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
                  agents_delete_without_approval = COALESCE(?6, agents_delete_without_approval),
+                 company_skills_need_approval = COALESCE(?7, company_skills_need_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -358,6 +365,7 @@ impl CompanyDb {
                 agents_use_all_connectors,
                 outside_calls_need_approval,
                 agents_delete_without_approval,
+                company_skills_need_approval,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -373,6 +381,7 @@ impl CompanyDb {
                 "agents_use_all_connectors": settings.agents_use_all_connectors,
                 "outside_calls_need_approval": settings.outside_calls_need_approval,
                 "agents_delete_without_approval": settings.agents_delete_without_approval,
+                "company_skills_need_approval": settings.company_skills_need_approval,
             }),
             now,
         )?;
@@ -787,29 +796,37 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors, outside_approval, delete): (i64, i64, i64, i64, i64) = conn
-        .query_row(
-            "SELECT agents_edit_own_instructions, agents_hire_without_approval,
-                    agents_use_all_connectors, outside_calls_need_approval,
-                    agents_delete_without_approval
-             FROM company_settings WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
+    let (edit, hire, all_connectors, outside_approval, delete, skills_approval): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn.query_row(
+        "SELECT agents_edit_own_instructions, agents_hire_without_approval,
+                agents_use_all_connectors, outside_calls_need_approval,
+                agents_delete_without_approval, company_skills_need_approval
+         FROM company_settings WHERE id = 1",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
         agents_use_all_connectors: all_connectors != 0,
         outside_calls_need_approval: outside_approval != 0,
         agents_delete_without_approval: delete != 0,
+        company_skills_need_approval: skills_approval != 0,
     })
 }
 

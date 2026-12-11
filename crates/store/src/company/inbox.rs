@@ -118,6 +118,7 @@ fn inbox_item_from_row(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
         routine_id: get_opt_id(row, "routine_id")?,
         approval_id: get_opt_id(row, "approval_id")?,
         connector_id: get_opt_id(row, "connector_id")?,
+        proposal_id: row.get("proposal_id")?,
         read_at: row.get("read_at")?,
         done_at: row.get("done_at")?,
         created_at: row.get("created_at")?,
@@ -295,6 +296,47 @@ pub(super) fn upsert_system_item(
             id
         }
     };
+    get_item(tx, &id)
+}
+
+/// Inserts a skill-proposal Inbox item (`plan/33` §4.3).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upsert_skill_proposal_item(
+    tx: &Transaction<'_>,
+    cause_key: &str,
+    proposal_id: &str,
+    kind: InboxItemKind,
+    source: zerohead_core::InboxItemSource,
+    title: &str,
+    body: &str,
+    agent_id: &AgentId,
+    task_id: Option<&TaskId>,
+    run_id: Option<&RunId>,
+    now: i64,
+) -> Result<InboxItem> {
+    let title = clip_chars(title.trim(), INBOX_TITLE_CHARS);
+    let body = clip_chars(body.trim(), INBOX_BODY_CHARS);
+    let id = InboxItemId::new();
+    tx.execute(
+        "INSERT INTO inbox_items (
+             id, cause_key, kind, source, title, body, options_json,
+             agent_id, task_id, run_id, proposal_id,
+             read_at, done_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11)",
+        params![
+            id.as_str(),
+            cause_key,
+            enum_str(&kind),
+            enum_str(&source),
+            title,
+            body,
+            agent_id.as_str(),
+            task_id.map(TaskId::as_str),
+            run_id.map(RunId::as_str),
+            proposal_id,
+            now,
+        ],
+    )?;
     get_item(tx, &id)
 }
 

@@ -74,6 +74,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
+  "skills.list": { skills: [] },
+  "skills.sources.list": { sources: [] },
+  "skills.run_context": { feedback: null, used_skills: [] },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

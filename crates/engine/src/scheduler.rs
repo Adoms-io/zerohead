@@ -513,8 +513,10 @@ impl Engine {
         };
         let memory = self.memory_brief(
             company_id,
+            db,
             agent,
             brief.as_ref().map(|b| &b.task),
+            brief.as_ref().map_or(&[], |b| b.comments.as_slice()),
             team_memory.as_ref(),
         );
         // A grant (explicit or from the company setting) is read once per run, for the standing

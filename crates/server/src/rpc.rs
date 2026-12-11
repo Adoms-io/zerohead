@@ -258,6 +258,17 @@ pub(crate) fn dispatch(
         "assistants.send_message" => call(raw, |p| assistants_send_message(state, p)),
         "assistants.update_thread" => call(raw, |p| assistants_update_thread(state, p)),
         "assistants.promote_to_task" => call(raw, |p| assistants_promote_to_task(state, p)),
+        "skills.list" => call(raw, |p| crate::skills::skills_list(state, p)),
+        "skills.get" => call(raw, |p| crate::skills::skills_get(state, p)),
+        "skills.save" => call(raw, |p| crate::skills::skills_save(state, p)),
+        "skills.feedback" => call(raw, |p| crate::skills::skills_feedback(state, p)),
+        "skills.run_context" => call(raw, |p| crate::skills::skills_run_context(state, p)),
+        "skills.scan" => call(raw, |p| crate::skills::skills_scan(state, p)),
+        "skills.import" => call(raw, |p| crate::skills::skills_import(state, p)),
+        "skills.sources.list" => call(raw, |p| crate::skills::skills_sources_list(state, p)),
+        "skills.sources.add" => call(raw, |p| crate::skills::skills_sources_add(state, p)),
+        "skills.sources.remove" => call(raw, |p| crate::skills::skills_sources_remove(state, p)),
+        "skills.sources.sync" => call(raw, |p| crate::skills::skills_sources_sync(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -365,6 +376,7 @@ fn companies_update_settings(
         p.agents_use_all_connectors,
         p.outside_calls_need_approval,
         p.agents_delete_without_approval,
+        p.company_skills_need_approval,
     )?;
     state
         .engine
@@ -1196,12 +1208,12 @@ fn memory_scope(
 
 /// Whether a `memory.*` call only reads or also changes the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
 
-fn open_memory(
+pub(crate) fn open_memory(
     state: &AppState,
     company_id: &CompanyId,
     agent_id: Option<&AgentId>,
@@ -1227,20 +1239,22 @@ fn open_memory(
 
 /// The activity details of an owner's memory change, naming the agent when it is in its own
 /// memory.
-fn memory_details(change_id: &str, scope: &MemoryScope) -> Value {
+pub(crate) fn memory_details(change_id: &str, scope: &MemoryScope) -> Value {
     match scope.agent_id() {
         Some(agent_id) => json!({"change_id": change_id, "agent_id": agent_id}),
         None => json!({"change_id": change_id}),
     }
 }
 
-fn memory_err(repo: &zerohead_memory::MemoryRepo) -> impl FnOnce(MemoryError) -> Failure + '_ {
+pub(crate) fn memory_err(
+    repo: &zerohead_memory::MemoryRepo,
+) -> impl FnOnce(MemoryError) -> Failure + '_ {
     move |error| Failure(map_memory_error(error, Some(repo.repo_path())))
 }
 
 /// Records an owner action in the activity log. The memory change has already happened by now,
 /// so a log failure is logged on the server and never turned into a failed answer.
-fn log_memory_activity(
+pub(crate) fn log_memory_activity(
     db: &zerohead_store::CompanyDb,
     actor: &Actor,
     action: &str,
@@ -1253,7 +1267,7 @@ fn log_memory_activity(
     }
 }
 
-fn memory_message(requested: Option<&str>, fallback: String) -> String {
+pub(crate) fn memory_message(requested: Option<&str>, fallback: String) -> String {
     match requested {
         Some(message) if !message.trim().is_empty() => message.trim().to_owned(),
         _ => fallback,
@@ -1278,6 +1292,9 @@ fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResul
 }
 
 fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteResult> {
+    if zerohead_memory::is_skill_path(&p.path) {
+        zerohead_memory::validate_skill_document(&p.content).map_err(RpcError::invalid)?;
+    }
     let db = state.store.company(&p.company_id)?;
     let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
@@ -1437,6 +1454,14 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
             .engine
             .publish(&p.company_id, scope.changed(change.clone()));
     }
+    if let Ok(Some(closed)) = db.close_skill_proposal_inbox_item(&p.proposal_id) {
+        state.engine.publish(
+            &p.company_id,
+            Event::InboxUpdated {
+                item: Box::new(closed),
+            },
+        );
+    }
     state.engine.publish(
         &p.company_id,
         scope.proposal_resolved(p.proposal_id, MemoryProposalResolution::Approved),
@@ -1450,6 +1475,14 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let reason = p.reason.as_deref().unwrap_or("");
     repo.reject(&p.proposal_id, &author_for_user(), reason)
         .map_err(memory_err(&repo))?;
+    if let Ok(Some(closed)) = db.close_skill_proposal_inbox_item(&p.proposal_id) {
+        state.engine.publish(
+            &p.company_id,
+            Event::InboxUpdated {
+                item: Box::new(closed),
+            },
+        );
+    }
     log_memory_activity(
         &db,
         &Actor::User,

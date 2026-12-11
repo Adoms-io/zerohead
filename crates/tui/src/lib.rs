@@ -1069,6 +1069,19 @@ fn spawn_browse_call(
                 });
             });
         }
+        Call::LoadSkills(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .call::<_, zerohead_core::SkillsListResult>("skills.list", &params)
+                    .await
+                    .map(|r| r.skills)
+                    .map_err(format_tui_error);
+                let _ = tx.send(ActionResult::SkillsLoaded { company_id, result });
+            });
+        }
         Call::LoadMemoryDiff(params) => {
             let company_id = params.company_id.clone();
             let change_id = params.change_id.clone();
