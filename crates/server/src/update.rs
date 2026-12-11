@@ -512,6 +512,9 @@ impl Updates {
                 self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()),
             ));
         };
+        if self.engine.on_trial() {
+            return Err(RpcError::conflict(ON_TRIAL));
+        }
         if self.applying.load(Ordering::Acquire) {
             return Err(RpcError::conflict(
                 "An update is going; wait for it to end.",

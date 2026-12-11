@@ -154,9 +154,7 @@ if [ "$has_notes" -eq 1 ]; then
   if there "$notes_key"; then
     echo "$notes_key was uploaded before; it is kept."
   else
-    if ! there "$notes_signed_key"; then
-      immutable "$notes_signed" "$notes_signed_key" "text/plain; charset=utf-8"
-    fi
+    immutable "$notes_signed" "$notes_signed_key" "text/plain; charset=utf-8"
     immutable "$notes_file" "$notes_key" "application/json; charset=utf-8"
   fi
 fi

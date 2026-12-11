@@ -65,7 +65,7 @@ def cap_notes(text: str, max_bytes: int = MAX_ENTRY_BYTES, max_lines: int = MAX_
     candidate = join_with_ellipsis(lines, truncated)
     while len(candidate.encode("utf-8")) > max_bytes:
         truncated = True
-        if lines:
+        if len(lines) > 1:
             lines.pop()
             candidate = join_with_ellipsis(lines, True)
         else:

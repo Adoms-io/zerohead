@@ -648,7 +648,8 @@ fn cap_note_text(text: &str) -> String {
     };
     let mut out = join(&lines, truncated);
     while out.len() > MAX_NOTE_ENTRY_BYTES {
-        if let Some(_popped) = lines.pop() {
+        if lines.len() > 1 {
+            lines.pop();
             out = join(&lines, true);
         } else {
             // Single long line exceeding 16 KiB: slice cleanly on a char boundary.
@@ -1064,5 +1065,14 @@ mod tests {
             matches!(result, Err(Unpack::Disk(_))),
             "a full disk is Disk"
         );
+    }
+
+    #[test]
+    fn cap_note_text_slices_single_oversized_line_instead_of_discarding_it() {
+        let single = "a".repeat(MAX_NOTE_ENTRY_BYTES + 100);
+        let capped = cap_note_text(&single);
+        assert!(capped.len() <= MAX_NOTE_ENTRY_BYTES);
+        assert!(capped.starts_with("aaaa"));
+        assert!(capped.ends_with("\n…"));
     }
 }

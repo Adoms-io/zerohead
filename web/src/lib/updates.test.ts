@@ -288,7 +288,9 @@ describe("release notes helpers (plan/37)", () => {
       version: `0.${10 - i}.0`,
       notes: `- Item ${i}`,
     }));
-    expect(formatReleaseNotesMarkdown(ten)).toContain("Earlier releases omitted.");
+    const md = formatReleaseNotesMarkdown(ten);
+    expect(md).toContain("## 0.10.0\n\n- Item 0");
+    expect(md).toContain("Earlier releases omitted.");
     expect(formatReleaseNotesMarkdown(ten.slice(0, 2))).not.toContain("Earlier releases omitted.");
   });
 

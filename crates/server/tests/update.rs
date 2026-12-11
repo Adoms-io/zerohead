@@ -966,10 +966,12 @@ async fn an_update_asked_for_during_the_trial_neither_ends_it_nor_starts_a_run()
 }
 
 #[tokio::test]
-async fn a_check_during_the_trial_is_answered_and_the_trial_goes_on() {
+async fn a_check_during_the_trial_is_refused_and_the_trial_goes_on() {
     let site = Site::good();
     let (server, mut client, company, _ada) = on_trial(&site).await;
-    client.ok("update.check", json!({})).await;
+    let error = client.call("update.check", json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("finishing an update"), "{error:?}");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(status(&mut client).await["phase"]["state"], "trial");
     assert!(runs(&mut client, &company).await.is_empty());

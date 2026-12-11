@@ -197,7 +197,7 @@ export function formatReleaseNotesMarkdown(entries: ReleaseNoteEntry[]): string 
         ]
       : entries.map((entry) => {
           const title = entry.date ? `${entry.version} (${entry.date})` : entry.version;
-          return `#### ${title}\n\n${entry.notes}`;
+          return `## ${title}\n\n${entry.notes}`;
         });
   if (entries.length >= MAX_BUNDLED_RELEASES) {
     sections.push("*Earlier releases omitted.*");

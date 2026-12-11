@@ -142,6 +142,7 @@ pub struct NotesPopup {
     pub title: String,
     pub lines: Vec<String>,
     pub scroll: usize,
+    max_scroll: std::cell::Cell<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,10 +156,13 @@ impl NotesPopup {
         title: String,
         entries: &[zerohead_core::update::ReleaseNoteEntry],
     ) -> Self {
+        let lines = format_notes_lines(entries);
+        let max_scroll = lines.len().saturating_sub(1);
         Self {
             title,
-            lines: format_notes_lines(entries),
+            lines,
             scroll: 0,
+            max_scroll: std::cell::Cell::new(max_scroll),
         }
     }
 
@@ -168,10 +172,7 @@ impl NotesPopup {
             | crossterm::event::KeyCode::Enter
             | crossterm::event::KeyCode::Char('q' | 'w') => NotesPopupKey::Close,
             crossterm::event::KeyCode::Down | crossterm::event::KeyCode::Char('j') => {
-                self.scroll = self
-                    .scroll
-                    .saturating_add(1)
-                    .min(self.lines.len().saturating_sub(1));
+                self.scroll = self.scroll.saturating_add(1).min(self.max_scroll.get());
                 NotesPopupKey::Stay
             }
             crossterm::event::KeyCode::Up | crossterm::event::KeyCode::Char('k') => {
@@ -179,10 +180,7 @@ impl NotesPopup {
                 NotesPopupKey::Stay
             }
             crossterm::event::KeyCode::PageDown => {
-                self.scroll = self
-                    .scroll
-                    .saturating_add(10)
-                    .min(self.lines.len().saturating_sub(1));
+                self.scroll = self.scroll.saturating_add(10).min(self.max_scroll.get());
                 NotesPopupKey::Stay
             }
             crossterm::event::KeyCode::PageUp => {
@@ -194,14 +192,51 @@ impl NotesPopup {
     }
 }
 
+fn wrap_notes_lines(
+    raw_lines: &[String],
+    width: usize,
+    palette: &crate::theme::Palette,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::Line;
+
+    let mut wrapped = Vec::new();
+    for line in raw_lines {
+        let clean = crate::memory_ui::clean(line);
+        let is_version_header = !clean.is_empty()
+            && !clean.starts_with(' ')
+            && !clean.starts_with('-')
+            && !clean.starts_with('#')
+            && clean.chars().next().is_some_and(|c| c.is_ascii_digit());
+        let style = if is_version_header {
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.text_secondary)
+        };
+        if clean.is_empty() {
+            wrapped.push(Line::styled(String::new(), style));
+            continue;
+        }
+        let rows = crate::memory_ui::wrap_plain(&clean, width);
+        if rows.is_empty() {
+            wrapped.push(Line::styled(String::new(), style));
+        } else {
+            for row in rows {
+                wrapped.push(Line::styled(row, style));
+            }
+        }
+    }
+    wrapped
+}
+
 /// Render a release-notes popup over the current screen using theme tokens only.
 pub(crate) fn render_notes_popup(
     frame: &mut ratatui::Frame,
     popup: &NotesPopup,
     palette: &crate::theme::Palette,
 ) {
-    use ratatui::style::{Modifier, Style};
-    use ratatui::text::Line;
     use ratatui::widgets::Clear;
 
     let area = frame.area();
@@ -213,30 +248,16 @@ pub(crate) fn render_notes_popup(
     let box_area = crate::memory_ui::centered(width, height, area);
     frame.render_widget(Clear, box_area);
     let title = format!(" {} (Esc Close) ", crate::memory_ui::clean(&popup.title));
-    frame.render_widget(crate::memory_ui::popup_block(title, palette), box_area);
-    let inner = crate::memory_ui::inset(box_area);
-    let lines: Vec<Line<'static>> = popup
-        .lines
-        .iter()
-        .map(|line| {
-            let clean = crate::memory_ui::clean(line);
-            let is_version_header = !clean.is_empty()
-                && !clean.starts_with(' ')
-                && !clean.starts_with('-')
-                && !clean.starts_with('#')
-                && clean.chars().next().is_some_and(|c| c.is_ascii_digit());
-            let style = if is_version_header {
-                Style::default()
-                    .fg(palette.text)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette.text_secondary)
-            };
-            Line::styled(clean, style)
-        })
-        .collect();
-    let scroll =
-        u16::try_from(popup.scroll.min(popup.lines.len().saturating_sub(1))).unwrap_or(u16::MAX);
+    let block = crate::memory_ui::popup_block(title, palette);
+    let inner = crate::memory_ui::inset(block.inner(box_area));
+    frame.render_widget(block, box_area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let lines = wrap_notes_lines(&popup.lines, usize::from(inner.width), palette);
+    let max_scroll = lines.len().saturating_sub(usize::from(inner.height));
+    popup.max_scroll.set(max_scroll);
+    let scroll = u16::try_from(popup.scroll.min(max_scroll)).unwrap_or(u16::MAX);
     crate::memory_ui::paint_on(frame, inner, lines, scroll, palette.raised_bg);
 }
 
@@ -262,6 +283,12 @@ pub fn format_notes_lines(entries: &[zerohead_core::update::ReleaseNoteEntry]) -
         for line in body.lines() {
             lines.push(line.to_string());
         }
+    }
+    if entries.len() >= 10 {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Earlier releases omitted.".to_string());
     }
     lines
 }
@@ -302,6 +329,9 @@ pub fn should_show_home_whats_new(
     remote_dismissed_version: Option<&str>,
 ) -> bool {
     if api_level < UPDATE_NOTES_API_LEVEL {
+        return false;
+    }
+    if !matches!(status.phase, UpdatePhase::Done { .. } | UpdatePhase::Idle) {
         return false;
     }
     if status.whats_new_unseen != Some(true) {
@@ -345,6 +375,91 @@ mod changelog_tests {
         assert!(!should_show_home_whats_new(&s, 34, None));
         assert!(should_show_home_whats_new(&s, 35, None));
         assert!(!should_show_home_whats_new(&s, 35, Some(&s.running)));
+
+        s.phase = UpdatePhase::Trial {
+            version: "0.14.0".into(),
+        };
+        assert!(!should_show_home_whats_new(&s, 35, None));
+        s.phase = UpdatePhase::Done {
+            version: "0.14.0".into(),
+        };
+        assert!(should_show_home_whats_new(&s, 35, None));
+    }
+
+    #[test]
+    fn format_notes_appends_earlier_releases_omitted_at_ten_entries() {
+        let ten: Vec<ReleaseNoteEntry> = (0..10)
+            .map(|i| ReleaseNoteEntry {
+                version: format!("0.{}.0", 10 - i),
+                date: None,
+                notes: format!("- Item {i}"),
+            })
+            .collect();
+        assert_eq!(
+            format_notes_lines(&ten).last().map(String::as_str),
+            Some("Earlier releases omitted.")
+        );
+        assert!(
+            !format_notes_lines(&ten[..2])
+                .iter()
+                .any(|l| l == "Earlier releases omitted.")
+        );
+    }
+
+    #[test]
+    fn notes_popup_wraps_long_lines_and_scrolls_to_bottom() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let long_bullet = format!(
+            "- {} TAIL_MARKER",
+            std::iter::repeat_n("word", 60)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let entries = vec![ReleaseNoteEntry {
+            version: "0.15.0".into(),
+            date: Some("2026-12-11".into()),
+            notes: long_bullet,
+        }];
+        let mut popup = NotesPopup::from_entries("What's new in 0.15.0".into(), &entries);
+        // Only 2 logical lines (header + 1 long bullet).
+        assert_eq!(popup.lines.len(), 2);
+
+        let palette = crate::theme::Palette::for_state(crate::theme::ColorMode::Plain, None);
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("terminal");
+        let render_text = |term: &mut Terminal<TestBackend>, p: &NotesPopup| -> String {
+            term.draw(|frame| render_notes_popup(frame, p, &palette))
+                .expect("draw");
+            let buf = term.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let first = render_text(&mut terminal, &popup);
+        assert!(!first.contains("TAIL_MARKER"), "tail should be below fold");
+        assert!(
+            popup.max_scroll.get() > popup.lines.len(),
+            "wrapped visual scroll limit ({}) should exceed logical line count ({})",
+            popup.max_scroll.get(),
+            popup.lines.len()
+        );
+
+        for _ in 0..popup.max_scroll.get() {
+            popup.key(KeyEvent::from(KeyCode::Down));
+        }
+        let bottom = render_text(&mut terminal, &popup);
+        assert!(
+            bottom.contains("TAIL_MARKER"),
+            "scrolling to bottom must reach wrapped tail:\n{bottom}"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 37. Display changelog and release notes on updating
 
-Status: proposed (not built). Builds on `plan/10` (auto-update, signed releases, `crates/update`, `update_state`, `UpdatesCard.tsx`, `UpdateNotice.tsx`, `crates/tui/src/updates.rs`) and `plan/07` (`SafeMarkdown`, plain-text non-amber update UI).
+Status: Built. Builds on `plan/10` (auto-update, signed releases, `crates/update`, `update_state`, `UpdatesCard.tsx`, `UpdateNotice.tsx`, `crates/tui/src/updates.rs`) and `plan/07` (`SafeMarkdown`, plain-text non-amber update UI).
 
 ## 1. Why
 

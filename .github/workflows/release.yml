@@ -159,9 +159,10 @@ jobs:
       - name: Sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           scripts/release-sign.sh dist linux-x86_64 macos-aarch64 windows-x86_64
-          test -f "dist/releases/${{ needs.plan.outputs.version }}/notes.json.signed"
+          test -f "dist/releases/$VERSION/notes.json.signed"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
