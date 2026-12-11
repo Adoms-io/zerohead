@@ -941,10 +941,12 @@ fn assistants_create_thread(
     state: &AppState,
     p: AssistantsCreateThreadParams,
 ) -> Outcome<AssistantsCreateThreadResult> {
-    let message = required(&p.message, "message")?;
+    if p.message.trim().is_empty() {
+        return Err(RpcError::invalid("message cannot be empty").into());
+    }
     let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let db = state.store.company(&p.company_id)?;
-    let (thread, comment) = db.create_chat_thread(&p.agent_id, &message, title)?;
+    let (thread, comment) = db.create_chat_thread(&p.agent_id, &p.message, title)?;
     state.engine.publish(
         &p.company_id,
         Event::TaskCreated {
@@ -964,9 +966,11 @@ fn assistants_send_message(
     state: &AppState,
     p: AssistantsSendMessageParams,
 ) -> Outcome<AssistantsSendMessageResult> {
-    let body = required(&p.body, "body")?;
+    if p.body.trim().is_empty() {
+        return Err(RpcError::invalid("body cannot be empty").into());
+    }
     let db = state.store.company(&p.company_id)?;
-    let (thread, comment) = db.send_chat_message(&p.thread_id, &body)?;
+    let (thread, comment) = db.send_chat_message(&p.thread_id, &p.body)?;
     state
         .engine
         .publish(&p.company_id, Event::TaskUpdated { task: thread });
@@ -1037,6 +1041,11 @@ fn tasks_get(state: &AppState, p: TasksGetParams) -> Outcome<TaskResult> {
 }
 
 fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
+    if p.kind == Some(TaskKind::Chat) {
+        return Err(
+            RpcError::invalid("Use assistants.create_thread to start a chat thread.").into(),
+        );
+    }
     let new = NewTask {
         title: p.title.trim().to_owned(),
         description: p.description.unwrap_or_default(),

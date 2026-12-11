@@ -18,6 +18,8 @@ use zerohead_core::{
 };
 
 use crate::client::RpcClient;
+use crate::confirm::{Confirm, ConfirmKey};
+use crate::keys;
 use crate::memory_ui::{
     bold, clean, fit, into_view, muted_line, muted_style, paint, secondary_style, text_line,
     text_style,
@@ -26,6 +28,8 @@ use crate::state::{AppState, ago_words};
 use crate::theme::Palette;
 
 pub const ASSISTANTS_API_LEVEL: u32 = 33;
+const MAX_CHAT_DRAFT_CHARS: usize = 4_000;
+const MAX_PROMOTE_TITLE_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AssistantsView {
@@ -65,6 +69,7 @@ pub struct AssistantsState {
     pub scroll: usize,
     pub show_details: bool,
     pub compose: Option<ComposeMode>,
+    pub confirm_stop: Option<Confirm<RunId>>,
     pub loaded: bool,
     pub loading: bool,
     pub busy: bool,
@@ -283,7 +288,104 @@ fn suggest_title(text: &str) -> String {
 
 impl AssistantsState {
     pub fn is_capturing_text(&self) -> bool {
-        self.compose.is_some()
+        self.compose.is_some() || self.confirm_stop.is_some()
+    }
+
+    /// Updates live thread list state when a `TaskCreated` or `TaskUpdated` event arrives.
+    pub fn on_task_event(&mut self, task: &Task) {
+        if task.kind != zerohead_core::TaskKind::Chat {
+            return;
+        }
+        let Some(agent_id) = task.assignee_agent_id.clone() else {
+            return;
+        };
+        let last_message_at = task.last_message_at.unwrap_or(task.updated_at);
+        if let Some(existing) = self.threads.iter_mut().find(|t| t.id == task.id) {
+            existing.agent_id = agent_id;
+            existing.title = task.title.clone();
+            existing.status = task.status;
+            existing.last_message_at = existing.last_message_at.max(last_message_at);
+        } else {
+            self.threads.push(ChatThreadSummary {
+                id: task.id.clone(),
+                agent_id,
+                title: task.title.clone(),
+                status: task.status,
+                last_message_at,
+                last_preview: String::new(),
+                has_running_run: false,
+                pending_approvals: 0,
+                unseen_failed: false,
+                cost_e7: 0,
+                created_at: task.created_at,
+            });
+        }
+        self.sort_threads();
+    }
+
+    /// Updates the open chat and thread list preview when a `CommentCreated` event arrives.
+    pub fn on_comment_event(&mut self, comment: &TaskComment) {
+        if let AssistantsView::Chat { thread_id } = &self.view
+            && thread_id == &comment.task_id
+            && !self.comments.iter().any(|c| c.id == comment.id)
+        {
+            self.comments.push(comment.clone());
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == comment.task_id) {
+            if comment.created_at >= thread.last_message_at {
+                thread.last_message_at = comment.created_at;
+                if comment.author != zerohead_core::Actor::System && !comment.body.trim().is_empty()
+                {
+                    thread.last_preview = preview_snippet(&comment.body);
+                }
+            }
+            self.sort_threads();
+        }
+    }
+
+    /// Updates the open chat's runs (keeping newest-first order) and thread indicators when
+    /// `RunStarted`, `RunUpdated`, or `RunFinished` arrives.
+    pub fn on_run_event(&mut self, run: &Run) {
+        let Some(task_id) = &run.task_id else {
+            return;
+        };
+        if let AssistantsView::Chat { thread_id } = &self.view
+            && thread_id == task_id
+        {
+            if let Some(slot) = self.runs.iter_mut().find(|r| r.id == run.id) {
+                *slot = run.clone();
+            } else {
+                // Keep newest-first order matching `runs.list` (`ORDER BY id DESC`).
+                self.runs.insert(0, run.clone());
+            }
+        }
+        if let Some(thread) = self.threads.iter_mut().find(|t| &t.id == task_id) {
+            thread.has_running_run = matches!(run.status, RunStatus::Queued | RunStatus::Running);
+            if matches!(run.status, RunStatus::Failed | RunStatus::TimedOut)
+                && run.seen_at.is_none()
+            {
+                thread.unseen_failed = true;
+            }
+            if run.status == RunStatus::Succeeded
+                && let Some(text) = run
+                    .result_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let finished = run.finished_at.unwrap_or(run.updated_at);
+                if finished >= thread.last_message_at {
+                    thread.last_message_at = finished;
+                    thread.last_preview = preview_snippet(text);
+                }
+            }
+            self.sort_threads();
+        }
+    }
+
+    fn sort_threads(&mut self) {
+        self.threads
+            .sort_by(|a, b| (b.last_message_at, &b.id).cmp(&(a.last_message_at, &a.id)));
     }
 
     pub fn ensure_loaded(&mut self, company_id: &CompanyId, api_level: u32) -> Vec<AssistantsCall> {
@@ -415,6 +517,7 @@ impl AssistantsState {
                 self.busy = false;
                 match res {
                     Ok(()) => {
+                        self.confirm_stop = None;
                         self.notice = Some("Stopped reply.".into());
                         if let (Some(cid), AssistantsView::Chat { thread_id }) =
                             (company_id, &self.view)
@@ -427,7 +530,11 @@ impl AssistantsState {
                         Vec::new()
                     }
                     Err(err) => {
-                        self.error = Some(err);
+                        if let Some(confirm) = self.confirm_stop.as_mut() {
+                            confirm.fail(&err);
+                        } else {
+                            self.error = Some(err);
+                        }
                         Vec::new()
                     }
                 }
@@ -444,6 +551,23 @@ impl AssistantsState {
     ) -> Option<AssistantsEffect> {
         if api_level < ASSISTANTS_API_LEVEL {
             return None;
+        }
+        if let Some(confirm) = self.confirm_stop.as_mut() {
+            return Some(match confirm.key(key) {
+                ConfirmKey::Stay => AssistantsEffect::Handled,
+                ConfirmKey::Close => {
+                    self.confirm_stop = None;
+                    AssistantsEffect::Handled
+                }
+                ConfirmKey::Send => {
+                    let run_id = confirm.kind.clone();
+                    self.busy = true;
+                    AssistantsEffect::Calls(vec![AssistantsCall::CancelRun {
+                        company_id: company_id.clone(),
+                        run_id,
+                    }])
+                }
+            });
         }
         if let Some(mode) = self.compose.take() {
             return Some(self.on_compose_key(mode, key, company_id));
@@ -541,7 +665,7 @@ impl AssistantsState {
                     self.show_details = !self.show_details;
                     Some(AssistantsEffect::Handled)
                 }
-                KeyCode::Char('m') => {
+                KeyCode::Char('c') => {
                     self.compose = Some(ComposeMode::Reply {
                         thread_id,
                         draft: String::new(),
@@ -550,10 +674,10 @@ impl AssistantsState {
                     Some(AssistantsEffect::Handled)
                 }
                 KeyCode::Char('p') => {
+                    // `runs` is ordered newest-first (`ORDER BY id DESC`).
                     let latest_text = self
                         .runs
                         .iter()
-                        .rev()
                         .find_map(|r| {
                             r.result_text
                                 .as_deref()
@@ -578,11 +702,15 @@ impl AssistantsState {
                         .iter()
                         .find(|r| matches!(r.status, RunStatus::Queued | RunStatus::Running));
                     if let Some(run) = running {
-                        self.busy = true;
-                        Some(AssistantsEffect::Calls(vec![AssistantsCall::CancelRun {
-                            company_id: company_id.clone(),
-                            run_id: run.id.clone(),
-                        }]))
+                        self.confirm_stop = Some(Confirm::new(
+                            run.id.clone(),
+                            "Stop this reply?",
+                            "The assistant will stop working on this reply.",
+                            "Stop reply",
+                            "Stopping…",
+                        ));
+                        self.notice = None;
+                        Some(AssistantsEffect::Handled)
                     } else {
                         self.notice = Some("No active reply to stop.".into());
                         Some(AssistantsEffect::Handled)
@@ -609,34 +737,41 @@ impl AssistantsState {
         key: KeyEvent,
         company_id: &CompanyId,
     ) -> AssistantsEffect {
+        if self.busy {
+            self.compose = Some(mode);
+            return AssistantsEffect::Handled;
+        }
         match key.code {
             KeyCode::Esc => AssistantsEffect::Handled,
-            KeyCode::Enter => match mode {
+            KeyCode::Enter => match &mode {
                 ComposeMode::NewChat { agent_id, draft } => {
-                    let body = draft.trim().to_owned();
-                    if body.is_empty() {
-                        self.compose = Some(ComposeMode::NewChat { agent_id, draft });
+                    if draft.trim().is_empty() {
+                        self.compose = Some(mode);
                         return AssistantsEffect::Handled;
                     }
-                    self.busy = true;
-                    AssistantsEffect::Calls(vec![AssistantsCall::CreateThread {
+                    let call = AssistantsCall::CreateThread {
                         company_id: company_id.clone(),
-                        agent_id,
-                        message: body,
-                    }])
+                        agent_id: agent_id.clone(),
+                        message: draft.clone(),
+                    };
+                    // Keep the draft until the server confirms so a failure does not lose it.
+                    self.compose = Some(mode);
+                    self.busy = true;
+                    AssistantsEffect::Calls(vec![call])
                 }
                 ComposeMode::Reply { thread_id, draft } => {
-                    let body = draft.trim().to_owned();
-                    if body.is_empty() {
-                        self.compose = Some(ComposeMode::Reply { thread_id, draft });
+                    if draft.trim().is_empty() {
+                        self.compose = Some(mode);
                         return AssistantsEffect::Handled;
                     }
-                    self.busy = true;
-                    AssistantsEffect::Calls(vec![AssistantsCall::SendMessage {
+                    let call = AssistantsCall::SendMessage {
                         company_id: company_id.clone(),
-                        thread_id,
-                        body,
-                    }])
+                        thread_id: thread_id.clone(),
+                        body: draft.clone(),
+                    };
+                    self.compose = Some(mode);
+                    self.busy = true;
+                    AssistantsEffect::Calls(vec![call])
                 }
                 ComposeMode::Promote {
                     thread_id,
@@ -645,47 +780,29 @@ impl AssistantsState {
                 } => {
                     let trimmed = title.trim().to_owned();
                     if trimmed.is_empty() {
-                        self.compose = Some(ComposeMode::Promote {
-                            thread_id,
-                            title,
-                            description,
-                        });
+                        self.compose = Some(mode);
                         return AssistantsEffect::Handled;
                     }
-                    self.busy = true;
-                    AssistantsEffect::Calls(vec![AssistantsCall::PromoteToTask {
+                    let call = AssistantsCall::PromoteToTask {
                         company_id: company_id.clone(),
-                        thread_id,
+                        thread_id: thread_id.clone(),
                         title: trimmed,
-                        description,
-                    }])
+                        description: description.clone(),
+                    };
+                    self.compose = Some(mode);
+                    self.busy = true;
+                    AssistantsEffect::Calls(vec![call])
                 }
             },
-            KeyCode::Backspace => {
-                match &mut mode {
-                    ComposeMode::NewChat { draft, .. } | ComposeMode::Reply { draft, .. } => {
-                        draft.pop();
-                    }
-                    ComposeMode::Promote { title, .. } => {
-                        title.pop();
-                    }
-                }
-                self.compose = Some(mode);
-                AssistantsEffect::Handled
-            }
-            KeyCode::Char(ch) => {
-                match &mut mode {
-                    ComposeMode::NewChat { draft, .. } | ComposeMode::Reply { draft, .. } => {
-                        draft.push(ch);
-                    }
-                    ComposeMode::Promote { title, .. } => {
-                        title.push(ch);
-                    }
-                }
-                self.compose = Some(mode);
-                AssistantsEffect::Handled
-            }
             _ => {
+                match &mut mode {
+                    ComposeMode::NewChat { draft, .. } | ComposeMode::Reply { draft, .. } => {
+                        keys::edit_line(draft, key, MAX_CHAT_DRAFT_CHARS);
+                    }
+                    ComposeMode::Promote { title, .. } => {
+                        keys::edit_line(title, key, MAX_PROMOTE_TITLE_CHARS);
+                    }
+                }
                 self.compose = Some(mode);
                 AssistantsEffect::Handled
             }
@@ -693,16 +810,31 @@ impl AssistantsState {
     }
 }
 
+fn preview_snippet(text: &str) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= 120 {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(119).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub fn keybar(app: &AppState) -> &'static str {
-    if app.assistants.is_capturing_text() {
-        return "Enter Send  Esc Cancel";
+    if app.assistants.confirm_stop.is_some() {
+        return "←→ Choose  Enter Confirm  Esc Cancel";
+    }
+    if app.assistants.compose.is_some() {
+        return "Enter Send  Esc Cancel  Ctrl+U Clear";
     }
     match app.assistants.view {
         AssistantsView::List => {
             "Tab Assistant  ↑↓ Thread  Enter Open  n New chat  a Archived  r Refresh"
         }
         AssistantsView::Chat { .. } => {
-            "m Message  p Turn into task  d Details  x Stop  r Refresh  Esc Back"
+            "c Compose  p Turn into task  d Details  x Stop  r Refresh  Esc Back"
         }
     }
 }
@@ -901,6 +1033,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     let view_scroll = into_view(app.assistants.scroll, area.height, lines.len());
     paint(frame, area, lines, view_scroll, palette);
+
+    if let Some(confirm) = &app.assistants.confirm_stop {
+        crate::confirm::render(frame, confirm, palette);
+    }
 }
 
 #[cfg(test)]
@@ -990,10 +1126,17 @@ mod tests {
         st.on_key(key(KeyCode::BackTab), &c, &agents, ASSISTANTS_API_LEVEL);
         assert_eq!(st.selected_agent_idx, 0);
 
-        // New chat flow: n -> type -> Enter emits CreateThread.
+        // New chat flow: n -> type -> Enter emits CreateThread; draft stays until server responds.
         st.on_key(key(KeyCode::Char('n')), &c, &agents, ASSISTANTS_API_LEVEL);
         assert!(st.is_capturing_text());
         st.on_key(key(KeyCode::Char('H')), &c, &agents, ASSISTANTS_API_LEVEL);
+        // Ctrl+x is ignored by keys::edit_line.
+        st.on_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &c,
+            &agents,
+            ASSISTANTS_API_LEVEL,
+        );
         st.on_key(key(KeyCode::Char('i')), &c, &agents, ASSISTANTS_API_LEVEL);
         let eff = st
             .on_key(key(KeyCode::Enter), &c, &agents, ASSISTANTS_API_LEVEL)
@@ -1006,8 +1149,18 @@ mod tests {
                 message: "Hi".into(),
             }])
         );
+        assert!(st.compose.is_some(), "draft preserved while in flight");
+        // Simulate server error: draft is still preserved.
+        st.apply(
+            AssistantsResult::Created(Box::new(Err("network".into()))),
+            Some(&c),
+        );
+        assert!(st.compose.is_some());
+        // Esc closes the composer.
+        st.on_key(key(KeyCode::Esc), &c, &agents, ASSISTANTS_API_LEVEL);
+        assert!(st.compose.is_none());
 
-        // Open thread, send message, promote to task.
+        // Open thread, send message with 'c' ('m' is left free for More), promote picks newest run.
         let eff = st
             .on_key(key(KeyCode::Enter), &c, &agents, ASSISTANTS_API_LEVEL)
             .unwrap();
@@ -1018,7 +1171,12 @@ mod tests {
                 thread_id: TaskId::from("t1"),
             }])
         );
-        st.on_key(key(KeyCode::Char('m')), &c, &agents, ASSISTANTS_API_LEVEL);
+        assert!(
+            st.on_key(key(KeyCode::Char('m')), &c, &agents, ASSISTANTS_API_LEVEL)
+                .is_none(),
+            "'m' must not be captured so global More still opens"
+        );
+        st.on_key(key(KeyCode::Char('c')), &c, &agents, ASSISTANTS_API_LEVEL);
         st.on_key(key(KeyCode::Char('O')), &c, &agents, ASSISTANTS_API_LEVEL);
         st.on_key(key(KeyCode::Char('K')), &c, &agents, ASSISTANTS_API_LEVEL);
         let eff = st
@@ -1032,15 +1190,76 @@ mod tests {
                 body: "OK".into(),
             }])
         );
+        st.busy = false;
+        st.compose = None;
 
+        // runs are newest-first (ORDER BY id DESC); 'p' must pick the newest reply.
+        let make_run = |id: &str, status: RunStatus, text: Option<&str>| Run {
+            id: RunId::from(id),
+            agent_id: AgentId::from("a1"),
+            task_id: Some(TaskId::from("t1")),
+            status,
+            started_at: Some(1),
+            finished_at: Some(2),
+            exit_code: Some(0),
+            error: None,
+            session_id: None,
+            result_text: text.map(str::to_owned),
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            estimated_cost_e7: None,
+            seen_at: None,
+            created_at: 1,
+            updated_at: 2,
+        };
+        st.runs = vec![
+            make_run("r_new", RunStatus::Succeeded, Some("Newest answer")),
+            make_run("r_old", RunStatus::Succeeded, Some("Older answer")),
+        ];
         st.on_key(key(KeyCode::Char('p')), &c, &agents, ASSISTANTS_API_LEVEL);
         let eff = st
             .on_key(key(KeyCode::Enter), &c, &agents, ASSISTANTS_API_LEVEL)
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             eff,
-            AssistantsEffect::Calls(ref calls)
-                if matches!(calls.as_slice(), [AssistantsCall::PromoteToTask { .. }])
-        ));
+            AssistantsEffect::Calls(vec![AssistantsCall::PromoteToTask {
+                company_id: c.clone(),
+                thread_id: TaskId::from("t1"),
+                title: "Newest answer".into(),
+                description: "Newest answer".into(),
+            }])
+        );
+        st.busy = false;
+        st.compose = None;
+
+        // 'x' opens two-button confirmation defaulting to Go back before cancelling.
+        st.on_run_event(&make_run("r_live", RunStatus::Running, None));
+        let eff = st
+            .on_key(key(KeyCode::Char('x')), &c, &agents, ASSISTANTS_API_LEVEL)
+            .unwrap();
+        assert_eq!(eff, AssistantsEffect::Handled);
+        assert!(st.confirm_stop.is_some());
+        assert!(!st.confirm_stop.as_ref().unwrap().focus_confirm);
+        // Pressing Enter immediately closes harmlessly (Go back).
+        let eff = st
+            .on_key(key(KeyCode::Enter), &c, &agents, ASSISTANTS_API_LEVEL)
+            .unwrap();
+        assert_eq!(eff, AssistantsEffect::Handled);
+        assert!(st.confirm_stop.is_none());
+
+        // Re-open, move to Stop reply, Enter sends CancelRun.
+        st.on_key(key(KeyCode::Char('x')), &c, &agents, ASSISTANTS_API_LEVEL);
+        st.on_key(key(KeyCode::Right), &c, &agents, ASSISTANTS_API_LEVEL);
+        let eff = st
+            .on_key(key(KeyCode::Enter), &c, &agents, ASSISTANTS_API_LEVEL)
+            .unwrap();
+        assert_eq!(
+            eff,
+            AssistantsEffect::Calls(vec![AssistantsCall::CancelRun {
+                company_id: c.clone(),
+                run_id: RunId::from("r_live"),
+            }])
+        );
     }
 }

@@ -114,8 +114,10 @@ impl CompanyDb {
             ],
         )?;
         set_blockers(&tx, &id, &new.blocked_by, now)?;
+        let created = get_task(&tx, &id)?;
+        super::assistants::validate_chat_invariant(&tx, &created)?;
         tx.commit()?;
-        get_task(&conn, &id)
+        Ok(created)
     }
 
     pub fn get_task(&self, id: &TaskId) -> Result<Task> {
@@ -603,6 +605,7 @@ pub(super) fn insert_task_bundle(
         insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
     }
     let created = get_task(tx, &id)?;
+    super::assistants::validate_chat_invariant(tx, &created)?;
     super::inbox::sync_task_inbox(tx, None, &created, &new.created_by, now)?;
     Ok(id)
 }

@@ -351,3 +351,72 @@ async fn mcp_refuses_task_set_status_on_chat_and_task_list_mine_excludes_chats()
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn tasks_create_refuses_chat_kind_and_chat_preserves_indentation() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let company_id = setup_company(&mut client).await;
+
+    let assistant = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Bo",
+                "title": "Assistant",
+                "adapter": "process",
+                "adapter_config": {"command": "echo ok"},
+                "independent": true,
+                "paused": true,
+            }),
+        )
+        .await;
+    let agent_id = assistant["agent"]["id"].as_str().unwrap().to_owned();
+
+    let err = client
+        .call(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Bad chat",
+                "kind": "chat",
+                "assignee_agent_id": agent_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("assistants.create_thread"),
+        "expected refusal pointing to assistants.create_thread, got: {err:?}"
+    );
+
+    let indented = "    fn main() {\n        println!(\"hi\");\n    }";
+    let created = client
+        .ok(
+            "assistants.create_thread",
+            json!({
+                "company_id": company_id,
+                "agent_id": agent_id,
+                "message": indented,
+            }),
+        )
+        .await;
+    assert_eq!(created["comment"]["body"].as_str().unwrap(), indented);
+
+    let thread_id = created["thread"]["id"].as_str().unwrap().to_owned();
+    let follow_up = "  - item 1\n    - nested";
+    let sent = client
+        .ok(
+            "assistants.send_message",
+            json!({
+                "company_id": company_id,
+                "thread_id": thread_id,
+                "body": follow_up,
+            }),
+        )
+        .await;
+    assert_eq!(sent["comment"]["body"].as_str().unwrap(), follow_up);
+
+    server.stop().await;
+}

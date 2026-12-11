@@ -479,7 +479,7 @@ impl Engine {
                 let comments = db.list_comments(&task.id)?;
                 let is_chat = task.kind == zerohead_core::TaskKind::Chat;
                 let chat_turns = if is_chat {
-                    build_chat_turns(db, &task.id, &comments)
+                    build_chat_turns(db, &task.id, &agent.id, &comments)
                 } else {
                     Vec::new()
                 };
@@ -999,21 +999,52 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
 }
 
 /// Assembles chronological owner messages and finished assistant replies for a `TaskKind::Chat`
-/// prompt (`plan/31` §5). System notes are omitted.
+/// prompt (`plan/31` §5). System notes and low-trust runs' replies are omitted so low-trust
+/// output never enters another prompt without owner approval.
 fn build_chat_turns(
     db: &CompanyDb,
     task_id: &zerohead_core::TaskId,
+    current_agent_id: &AgentId,
     comments: &[zerohead_core::TaskComment],
 ) -> Vec<prompt::ChatTurn> {
-    let mut turns: Vec<prompt::ChatTurn> = comments
-        .iter()
-        .filter(|c| c.author != zerohead_core::Actor::System && !c.body.trim().is_empty())
-        .map(|c| prompt::ChatTurn {
-            from_owner: c.author == zerohead_core::Actor::User,
-            created_at: c.created_at,
-            body: c.body.clone(),
-        })
-        .collect();
+    let mut agents_cache: HashMap<AgentId, Option<Agent>> = HashMap::new();
+    let mut lookup_agent = |id: &AgentId| -> Option<Agent> {
+        agents_cache
+            .entry(id.clone())
+            .or_insert_with(|| db.get_agent(id).ok())
+            .clone()
+    };
+
+    let mut turns: Vec<prompt::ChatTurn> = Vec::new();
+    for c in comments {
+        if c.body.trim().is_empty() {
+            continue;
+        }
+        match &c.author {
+            zerohead_core::Actor::System => {}
+            zerohead_core::Actor::User => {
+                turns.push(prompt::ChatTurn {
+                    from_owner: true,
+                    speaker: "Owner".to_owned(),
+                    created_at: c.created_at,
+                    body: c.body.clone(),
+                });
+            }
+            zerohead_core::Actor::Agent(author_id) => {
+                let speaker = if author_id == current_agent_id {
+                    "You".to_owned()
+                } else {
+                    lookup_agent(author_id).map_or_else(|| "Another agent".to_owned(), |a| a.name)
+                };
+                turns.push(prompt::ChatTurn {
+                    from_owner: false,
+                    speaker,
+                    created_at: c.created_at,
+                    body: c.body.clone(),
+                });
+            }
+        }
+    }
     if let Ok(runs) = db.list_runs(
         &zerohead_store::RunFilter {
             task_id: Some(task_id.clone()),
@@ -1025,14 +1056,26 @@ fn build_chat_turns(
             if run.status != RunStatus::Succeeded {
                 continue;
             }
+            let Some(run_agent) = lookup_agent(&run.agent_id) else {
+                continue;
+            };
+            if run_agent.trust == zerohead_core::AgentTrust::Low {
+                continue;
+            }
             let Some(text) = run.result_text.as_deref().map(str::trim) else {
                 continue;
             };
             if text.is_empty() {
                 continue;
             }
+            let speaker = if &run.agent_id == current_agent_id {
+                "You".to_owned()
+            } else {
+                run_agent.name
+            };
             turns.push(prompt::ChatTurn {
                 from_owner: false,
+                speaker,
                 created_at: run.finished_at.unwrap_or(run.updated_at),
                 body: text.to_owned(),
             });

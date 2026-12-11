@@ -290,10 +290,14 @@ pub(super) fn archive_in(
     }
 
     // Its open tasks: unassigned, each with a `system` comment (which wakes nobody).
+    // Chat threads (`kind = 'chat'`) stay linked to the assistant so they remain readable while
+    // archived and resume if the assistant is restored (`plan/31`).
     let open: Vec<String> = {
         let mut statement = tx.prepare(
             "SELECT id FROM tasks
-                 WHERE assignee_agent_id = ?1 AND status NOT IN ('done', 'cancelled')
+                 WHERE assignee_agent_id = ?1
+                   AND kind <> 'chat'
+                   AND status NOT IN ('done', 'cancelled')
                  ORDER BY number",
         )?;
         let rows = statement.query_map([id.as_str()], |row| row.get(0))?;
@@ -909,5 +913,44 @@ mod tests {
         let archived = db.archive_agent(&bo.id).unwrap().agent.archived_at.unwrap();
         assert!(db.archived_by(archived - 1).unwrap().is_empty());
         assert_eq!(db.archived_by(archived).unwrap(), vec![bo.id]);
+    }
+
+    #[test]
+    fn archiving_an_assistant_keeps_its_chats_linked_read_only_and_restorable() {
+        let (_dir, db) = company_db();
+        let mut assistant = new_agent("Bo", None);
+        assistant.independent = true;
+        let bo = db.create_agent(assistant).unwrap();
+
+        let (thread, _) = db
+            .create_chat_thread(&bo.id, "Plan my week", Some("Weekly plan"))
+            .unwrap();
+        let work_task = db
+            .create_task(new_task("Regular task", Some(&bo.id)))
+            .unwrap();
+
+        let archived = db.archive_agent(&bo.id).unwrap();
+        // Regular work task is unassigned, but the chat thread stays linked to Bo.
+        assert_eq!(
+            archived.tasks.iter().map(|t| &t.id).collect::<Vec<_>>(),
+            vec![&work_task.id]
+        );
+        let kept_chat = db.get_task(&thread.id).unwrap();
+        assert_eq!(kept_chat.assignee_agent_id.as_ref(), Some(&bo.id));
+
+        // Chat is still listed for the archived assistant, and sending is refused (read-only).
+        let listed = db.list_chat_threads(Some(&bo.id), false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, thread.id);
+        assert!(matches!(
+            db.send_chat_message(&thread.id, "Still there?"),
+            Err(StoreError::Invalid(msg)) if msg.contains("archived")
+        ));
+
+        // Restoring the assistant brings the chat back to writable.
+        db.restore_agent(&bo.id).unwrap();
+        let (updated, comment) = db.send_chat_message(&thread.id, "Welcome back").unwrap();
+        assert_eq!(updated.id, thread.id);
+        assert_eq!(comment.body, "Welcome back");
     }
 }

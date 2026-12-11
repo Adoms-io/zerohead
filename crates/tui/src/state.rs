@@ -4137,10 +4137,12 @@ impl AppState {
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
+                self.assistants.on_task_event(task);
                 EventSideEffect::None
             }
             Event::CommentCreated { comment } => {
                 browse::push_comment(&mut self.browse, comment.clone());
+                self.assistants.on_comment_event(comment);
                 EventSideEffect::None
             }
             Event::ProjectCreated { project } | Event::ProjectUpdated { project } => {
@@ -4154,11 +4156,13 @@ impl AppState {
             }
             Event::RunStarted { run } => {
                 upsert_run(&mut self.company_data.runs, run.clone());
+                self.assistants.on_run_event(run);
                 EventSideEffect::LoadRunLog
             }
             Event::RunUpdated { run } => {
                 replace_run(&mut self.company_data.runs, run);
                 self.note_unseen(run);
+                self.assistants.on_run_event(run);
                 EventSideEffect::None
             }
             Event::RunFinished { run } => {
@@ -4171,6 +4175,7 @@ impl AppState {
                 }
                 upsert_run(&mut self.company_data.runs, merged.clone());
                 self.note_unseen(&merged);
+                self.assistants.on_run_event(&merged);
                 EventSideEffect::RefreshCompanySummary
             }
             Event::RunEvent { run_id, entry } => {

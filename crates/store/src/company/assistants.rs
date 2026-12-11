@@ -154,8 +154,10 @@ impl CompanyDb {
                      WHERE r.task_id = t.id
                  ), 0) AS cost_e7
              FROM tasks t
+             JOIN agents a ON a.id = t.assignee_agent_id
              WHERE t.kind = 'chat'
-               AND t.assignee_agent_id IS NOT NULL
+               AND a.independent = 1
+               AND a.deleted_at IS NULL
                AND (?1 IS NULL OR t.assignee_agent_id = ?1)
                AND (?2 = 1 OR t.status NOT IN ('done', 'cancelled'))
              ORDER BY COALESCE(t.last_message_at, t.updated_at) DESC, t.id DESC",
@@ -391,6 +393,13 @@ impl CompanyDb {
              WHERE id = ?1",
             params![thread_id.as_str(), next_title, enum_str(&next_status), now,],
         )?;
+        if next_status == TaskStatus::Done {
+            tx.execute(
+                "UPDATE wakeups SET status = 'done', updated_at = ?2
+                 WHERE task_id = ?1 AND status = 'pending'",
+                params![thread_id.as_str(), now],
+            )?;
+        }
         let after = get_task(&tx, thread_id)?;
         let mut changes = serde_json::Map::new();
         if before.title != after.title {
@@ -696,5 +705,38 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::Invalid(_)));
+
+        // Direct create_task with TaskKind::Chat enforces chat invariants too.
+        let worker = db.create_agent(new_agent("Ada", None)).unwrap();
+        let mut invalid_chat = new_task("Bad chat", Some(&worker.id));
+        invalid_chat.kind = TaskKind::Chat;
+        assert!(matches!(
+            db.create_task(invalid_chat),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let mut unassigned_chat = new_task("Orphan chat", None);
+        unassigned_chat.kind = TaskKind::Chat;
+        assert!(matches!(
+            db.create_task(unassigned_chat),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn archiving_chat_thread_drops_its_pending_wakeups() {
+        let (_dir, db) = company_db();
+        let assistant = independent_agent(&db, "Bo");
+        let (thread, _) = db
+            .create_chat_thread(&assistant.id, "Draft something", None)
+            .unwrap();
+        assert_eq!(db.pending_wakeups().unwrap().len(), 1);
+
+        let (_, archived) = db.update_chat_thread(&thread.id, None, Some(true)).unwrap();
+        assert_eq!(archived.status, TaskStatus::Done);
+        assert!(
+            db.pending_wakeups().unwrap().is_empty(),
+            "archiving a chat marks its pending wakeups done"
+        );
     }
 }

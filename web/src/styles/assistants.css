@@ -273,7 +273,7 @@
 }
 
 .assistants-stream-inner {
-  max-width: var(--column);
+  max-width: var(--column-width);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -421,7 +421,7 @@
 }
 
 .assistants-composer-inner {
-  max-width: var(--column);
+  max-width: var(--column-width);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -468,7 +468,7 @@
 }
 
 .assistants-empty {
-  max-width: var(--column);
+  max-width: var(--column-width);
   margin: 48px auto;
   padding: 0 24px;
   display: flex;
