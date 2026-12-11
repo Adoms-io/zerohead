@@ -29,7 +29,8 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::update::{UpdateMode, UpdateStatus};
 use zerohead_core::{
-    AdapterKind, ComposioStatus, Device, DeviceId, OpenRouterStatus, RemoteComputer, RemoteId,
+    AdapterKind, CompaniesExportParams, CompaniesExportResult, CompanyId, ComposioStatus, Device,
+    DeviceId, OpenRouterStatus, RemoteComputer, RemoteId,
 };
 
 use crate::client::RpcClient;
@@ -322,6 +323,7 @@ pub enum AddKind {
     Rename(usize),
     Account,
     ToolPath(AdapterKind),
+    ExportPath,
 }
 
 // ---- What is asked and answered -----------------------------------------------------
@@ -376,6 +378,7 @@ pub enum SettingsCall {
     /// `composio.status`, `set_key`, `test_key`, `remove_key` (API level 11) and
     /// `set_triggers` (API level 12).
     Composio(ComposioCall),
+    ExportCompany(CompaniesExportParams),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -432,6 +435,10 @@ pub enum SettingsResult {
     OpenRouter(OpenRouterAsked, Result<OpenRouterStatus, String>),
     /// What every install-level `composio.*` call answers: the status, never the key.
     Composio(ComposioAsked, Result<ComposioAnswer, String>),
+    ExportCompany {
+        dry_run: bool,
+        result: Result<CompaniesExportResult, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -590,6 +597,13 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
             let asked = call.asked();
             SettingsResult::Composio(asked, crate::composio::execute(client, call).await)
         }
+        SettingsCall::ExportCompany(params) => SettingsResult::ExportCompany {
+            dry_run: params.dry_run,
+            result: client
+                .call::<_, CompaniesExportResult>("companies.export", &params)
+                .await
+                .map_err(words),
+        },
         SettingsCall::InstallTool { harness, command } => tool(
             harness,
             ToolAction::Install,
@@ -693,6 +707,7 @@ pub enum Section {
     Updates,
     OpenRouter,
     Composio,
+    Export,
 }
 
 impl Section {
@@ -707,6 +722,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::OpenRouter => "OpenRouter",
             Section::Composio => "Composio",
+            Section::Export => "Company bundle",
         }
     }
 }
@@ -735,6 +751,10 @@ impl<T> Load<T> {
         self.loading = true;
         self.asked = true;
         self.error = None;
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 
     fn done(&mut self, result: Result<T, String>, what: &str) {
@@ -863,6 +883,12 @@ pub struct Settings {
     pub last_poll_ms: i64,
     /// An outstanding rename or add whose answer should be reported once.
     pub remotes_error: Option<String>,
+    /// Active company `(id, name)` for `Section::Export`.
+    pub export_company: Option<(CompanyId, String)>,
+    pub export_preview: Load<CompaniesExportResult>,
+    pub export_strict: bool,
+    pub export_busy: bool,
+    pub export_last_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -889,6 +915,11 @@ impl Default for Settings {
             pair_busy: false,
             last_poll_ms: 0,
             remotes_error: None,
+            export_company: None,
+            export_preview: Load::default(),
+            export_strict: false,
+            export_busy: false,
+            export_last_path: None,
         }
     }
 }
@@ -913,6 +944,9 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
     if view.api_level >= COMPOSIO_API_LEVEL {
         // Not `c` (the company picker) nor `k` (Up): compos`i`o.
         rows.push((Section::Composio, 'i'));
+    }
+    if view.api_level >= crate::actions::TEMPLATES_API_LEVEL {
+        rows.push((Section::Export, 'b'));
     }
     rows
 }
@@ -1021,6 +1055,7 @@ impl Settings {
             view.api_level >= OPENROUTER_API_LEVEL,
             view.api_level >= COMPOSIO_API_LEVEL,
             view.api_level >= crate::composio::COMPOSIO_CLI_API_LEVEL,
+            view.api_level >= crate::actions::TEMPLATES_API_LEVEL,
         )
     }
 
@@ -1028,9 +1063,10 @@ impl Settings {
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false, false, false, false, false)
+        self.open_calls_for(self.section, false, false, false, false, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_calls_for(
         &mut self,
         section: Section,
@@ -1039,6 +1075,7 @@ impl Settings {
         openrouter_ok: bool,
         composio_ok: bool,
         cli_ok: bool,
+        export_ok: bool,
     ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
@@ -1077,6 +1114,21 @@ impl Settings {
             self.composio_cli_asked = true;
             calls.push(SettingsCall::Composio(ComposioCall::CliLoad));
         }
+        if section == Section::Export
+            && export_ok
+            && !self.export_preview.asked
+            && let Some((company_id, _)) = &self.export_company
+        {
+            self.export_preview.begin();
+            calls.push(SettingsCall::ExportCompany(CompaniesExportParams {
+                company_id: company_id.clone(),
+                include_handoffs: false,
+                include_task_templates: false,
+                strict: self.export_strict,
+                dry_run: true,
+                out_path: None,
+            }));
+        }
         calls
     }
 
@@ -1089,6 +1141,7 @@ impl Settings {
         self.openrouter.asked = false;
         self.composio.asked = false;
         self.composio_cli_asked = false;
+        self.export_preview.clear();
         self.open_calls(self.section, view)
     }
 
@@ -1433,6 +1486,36 @@ impl Settings {
                     }
                 }
             }
+            SettingsResult::ExportCompany { dry_run, result } => {
+                if dry_run {
+                    self.export_preview.done(result, "the bundle preview");
+                } else {
+                    self.export_busy = false;
+                    match result {
+                        Ok(out) => {
+                            let saved = out.written_path.clone();
+                            self.export_last_path = saved.clone();
+                            self.close_overlay();
+                            applied.notice = Some(match saved {
+                                Some(p) => format!("Exported company bundle to {p}."),
+                                None => "Exported company bundle.".into(),
+                            });
+                        }
+                        Err(message) => {
+                            let msg = if message.trim().is_empty() {
+                                "Export failed.".into()
+                            } else {
+                                message
+                            };
+                            if self.overlay.is_some() {
+                                self.fail_overlay(&msg);
+                            } else {
+                                applied.notice = Some(msg);
+                            }
+                        }
+                    }
+                }
+            }
         }
         applied
     }
@@ -1571,6 +1654,7 @@ impl Settings {
             (Section::Updates, _) => self.updates_key(key, view),
             (Section::OpenRouter, _) => self.openrouter_key(key, view),
             (Section::Composio, _) => self.composio_key(key, view),
+            (Section::Export, _) => self.export_key(key, view),
         }
     }
 
@@ -2016,6 +2100,38 @@ impl Settings {
         }
     }
 
+    fn export_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let KeyCode::Char(ch) = key.code else {
+            return None;
+        };
+        match ch {
+            's' => {
+                self.export_strict = !self.export_strict;
+                Some(SettingsEffect::Notice(if self.export_strict {
+                    "Strict mode on: export stops if anything looks like a secret.".into()
+                } else {
+                    "Strict mode off: export warns if anything looks like a secret.".into()
+                }))
+            }
+            'e' => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                if self.export_company.is_none() {
+                    return Some(SettingsEffect::Notice("Pick a company first.".into()));
+                }
+                let default_path = self
+                    .export_company
+                    .as_ref()
+                    .map(|(_, name)| format!("./{}.zerohead.tar.gz", slug_hint(name)))
+                    .unwrap_or_else(|| "./company.zerohead.tar.gz".into());
+                self.overlay = Some(Overlay::Form(Box::new(export_form(&default_path))));
+                Some(SettingsEffect::Handled)
+            }
+            _ => None,
+        }
+    }
+
     fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
         let len = self.tools.data.as_ref().map_or(0, Vec::len);
         if self.walk(key.code, len) {
@@ -2337,6 +2453,30 @@ impl Settings {
                             }])
                         }
                     }
+                    AddKind::ExportPath => {
+                        let path = form.fields[0].text_value().trim().to_owned();
+                        if path.is_empty() {
+                            form.reject("Type a path ending in .zerohead.tar.gz or a directory.");
+                            SettingsEffect::Handled
+                        } else if self.export_busy {
+                            SettingsEffect::Handled
+                        } else if let Some((company_id, _)) = &self.export_company {
+                            self.export_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::ExportCompany(
+                                CompaniesExportParams {
+                                    company_id: company_id.clone(),
+                                    include_handoffs: false,
+                                    include_task_templates: false,
+                                    strict: self.export_strict,
+                                    dry_run: false,
+                                    out_path: Some(path),
+                                },
+                            )])
+                        } else {
+                            form.reject("Pick a company first.");
+                            SettingsEffect::Handled
+                        }
+                    }
                 };
                 // As with a confirmation: the press that sent is latched, so a held Enter does
                 // nothing once the form has closed. A form that only rejected sent nothing.
@@ -2384,6 +2524,38 @@ fn account_params(
         params["marketing_opt_in"] = Value::Bool(true);
     }
     params
+}
+
+fn slug_hint(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "company".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+pub fn export_form(default_path: &str) -> Form<AddKind> {
+    Form::new(
+        AddKind::ExportPath,
+        "Export company bundle",
+        "Secrets, keys, local paths and run history stay out. End with .zerohead.tar.gz for one archive, or name a folder.",
+        vec![FormField::text("Destination path", None, default_path, 512)],
+        "Exporting…",
+        "Export",
+    )
 }
 
 /// The sign-in form. `news` adds "Email me news about zerohead" as the last field, for a computer

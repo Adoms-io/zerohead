@@ -59,7 +59,7 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
     // No sidebar until a company exists (`plan/09` §4).
     if app.is_first_company() {
         render_first_company(frame, body_area, app, &palette);
-        render_first_company_keybar(frame, keybar_area, &palette);
+        render_first_company_keybar(frame, keybar_area, app, &palette);
         crate::computers::render_picker(frame, area, &app.computers, &palette);
         return;
     }
@@ -100,6 +100,8 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
         render_more_overlay(frame, area, app, &palette);
     } else if app.computers.picker.is_some() {
         crate::computers::render_picker(frame, area, &app.computers, &palette);
+    } else if app.new_company_open {
+        render_new_company_overlay(frame, area, app, &palette);
     } else if app.company_picker_open {
         render_company_picker(frame, area, app, &palette);
     } else if app.help_open {
@@ -1223,8 +1225,15 @@ fn render_scrolled(
 }
 
 fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let card_w = area.width.saturating_sub(4).min(58);
-    let card_h = area.height.saturating_sub(2).min(15);
+    let has_templates =
+        app.api_level >= crate::actions::TEMPLATES_API_LEVEL && !app.first_company.templates.is_empty();
+    let card_w = area.width.saturating_sub(4).min(64);
+    let extra = if has_templates {
+        u16::try_from(app.first_company.templates.len() + 3).unwrap_or(8)
+    } else {
+        0
+    };
+    let card_h = area.height.saturating_sub(2).min(15 + extra);
     let container = centered_rect(card_w, card_h, area);
 
     let rows = Layout::default()
@@ -1257,15 +1266,57 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
         rows[0],
     );
 
+    render_company_form_card(
+        frame,
+        rows[1],
+        " Create your first company ",
+        "Organise your agents, tasks, projects and runs under one roof.",
+        &app.first_company,
+        has_templates,
+        palette,
+    );
+}
+
+fn render_new_company_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let has_templates =
+        app.api_level >= crate::actions::TEMPLATES_API_LEVEL && !app.new_company.templates.is_empty();
+    let card_w = area.width.saturating_sub(4).min(64);
+    let extra = if has_templates {
+        u16::try_from(app.new_company.templates.len() + 3).unwrap_or(8)
+    } else {
+        0
+    };
+    let card_h = area.height.saturating_sub(2).min(13 + extra);
+    let popup = centered_rect(card_w, card_h, area);
+    frame.render_widget(Clear, popup);
+    render_company_form_card(
+        frame,
+        popup,
+        " New company ",
+        "Start blank or clone an embedded starter template (agents start paused).",
+        &app.new_company,
+        has_templates,
+        palette,
+    );
+}
+
+fn render_company_form_card(
+    frame: &mut Frame,
+    rect: Rect,
+    title: &str,
+    intro: &str,
+    form: &crate::actions::FirstCompanyForm,
+    has_templates: bool,
+    palette: &Palette,
+) {
     let block = Block::default()
-        .title(" Create your first company ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.line))
         .style(Style::default().bg(palette.raised_bg).fg(palette.text));
-    let inner = block.inner(rows[1]);
-    frame.render_widget(block, rows[1]);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
 
-    let form = &app.first_company;
     let padded = Rect::new(
         inner.x.saturating_add(1),
         inner.y.saturating_add(1),
@@ -1278,18 +1329,44 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
 
     let mut lines = vec![
         Line::from(Span::styled(
-            "Organise your agents, tasks, projects and runs under one roof.",
+            intro,
             Style::default().fg(palette.text_secondary),
         )),
         Line::raw(""),
-        Line::from(Span::styled(
-            "Company name",
+    ];
+    if has_templates {
+        lines.push(Line::from(Span::styled(
+            "Starting point (Tab / ↑ / ↓)",
             Style::default()
                 .fg(palette.text)
                 .add_modifier(Modifier::BOLD),
-        )),
-        input_line(&form.name, "Acme Labs", !form.submitting, palette),
-    ];
+        )));
+        let blank_sel = form.selected_template.is_none();
+        lines.push(Line::from(Span::styled(
+            if blank_sel {
+                "▸ Blank company"
+            } else {
+                "  Blank company"
+            },
+            nav_style(palette, blank_sel),
+        )));
+        for (i, tpl) in form.templates.iter().enumerate() {
+            let sel = form.selected_template == Some(i);
+            let marker = if sel { "▸ " } else { "  " };
+            lines.push(Line::from(Span::styled(
+                format!("{marker}{} ({} agents)", tpl.name, tpl.agent_count),
+                nav_style(palette, sel),
+            )));
+        }
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "Company name",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(&form.name, "Acme Labs", !form.submitting, palette));
     if let Some(err) = form.error.as_deref() {
         lines.push(Line::from(Span::styled(
             format!("▲ {err}"),
@@ -1299,6 +1376,8 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
     lines.push(Line::raw(""));
     let btn_label = if form.submitting {
         " Creating… "
+    } else if form.selected_template.is_some() {
+        " Create from template "
     } else {
         " Create company "
     };
@@ -1315,8 +1394,19 @@ fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: 
     );
 }
 
-fn render_first_company_keybar(frame: &mut Frame, area: Rect, palette: &Palette) {
-    let text = "Enter Create company  Ctrl-U Clear  Ctrl-C Quit";
+fn render_first_company_keybar(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    palette: &Palette,
+) {
+    let text = if app.api_level >= crate::actions::TEMPLATES_API_LEVEL
+        && !app.first_company.templates.is_empty()
+    {
+        "Tab/↑/↓ Template  Enter Create  Ctrl-U Clear  Ctrl-C Quit"
+    } else {
+        "Enter Create company  Ctrl-U Clear  Ctrl-C Quit"
+    };
     let bar = Paragraph::new(truncate(text, area.width as usize))
         .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
     frame.render_widget(bar, area);
@@ -2311,8 +2401,8 @@ fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &
 }
 
 fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let height = (app.companies.len() as u16 + 4).min(area.height.saturating_sub(2));
-    let popup = centered_rect(36, height, area);
+    let height = (app.companies.len() as u16 + 5).min(area.height.saturating_sub(2));
+    let popup = centered_rect(38, height, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(" Switch company ")
@@ -2322,7 +2412,7 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines: Vec<Line<'static>> = app
+    let mut lines: Vec<Line<'static>> = app
         .companies
         .iter()
         .enumerate()
@@ -2344,6 +2434,17 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
             ))
         })
         .collect();
+    if !lines.is_empty() && usize::from(inner.height) > lines.len() + 1 {
+        lines.push(Line::raw(""));
+    }
+    if usize::from(inner.height) > lines.len() {
+        lines.push(Line::from(Span::styled(
+            "  n  New company / template",
+            Style::default()
+                .fg(palette.text_muted)
+                .bg(palette.raised_bg),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

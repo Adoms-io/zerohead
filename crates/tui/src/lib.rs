@@ -438,6 +438,14 @@ async fn event_loop(
                                 let _ = tx.send(ActionResult::CreateCompany(res));
                             });
                         }
+                        KeyAction::ImportCompany(params) => {
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c.import_company(&params).await.map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::ImportCompany(res));
+                            });
+                        }
                         KeyAction::DecideApproval(params) => {
                             let c = s.client.clone();
                             let tx = s.action_tx.clone();

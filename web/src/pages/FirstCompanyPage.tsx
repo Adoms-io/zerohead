@@ -1,20 +1,14 @@
-import { useState } from "react";
-import type { FormEvent } from "react";
-import { ArrowLeft, ArrowRight, Building2 } from "lucide-react";
+import { ArrowLeft, Building2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
-import { useCreateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { Button, Card, Field, Input } from "../components/ui";
-import { formatErrorMessage } from "../lib/errors";
+import { NewCompanyFlow } from "../components/NewCompanyFlow";
+import { Button, Card } from "../components/ui";
 import { listRouteForDetailPath } from "../lib/routes";
 
 export function FirstCompanyPage() {
   const { setActiveCompanyId, connection, isRemote, activeRemote, selectComputer } = useApi();
   const location = useLocation();
   const navigate = useNavigate();
-  const createCompany = useCreateCompany();
-  const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
 
   function handleSwitchBack() {
     selectComputer(null);
@@ -24,25 +18,9 @@ export function FirstCompanyPage() {
     }
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed) {
-      setError("Enter a name for your company.");
-      return;
-    }
-    setError(null);
-    try {
-      const company = await createCompany.mutateAsync({ name: trimmed });
-      setActiveCompanyId(company.id);
-    } catch (err) {
-      setError(formatErrorMessage(err, "Could not create the company."));
-    }
-  }
-
   return (
     <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4 py-8">
-      <div className="w-full max-w-md space-y-4">
+      <div className="w-full max-w-lg space-y-4">
         <div className="flex items-center gap-2.5">
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-[var(--accent-solid-text)]">
             z
@@ -69,34 +47,12 @@ export function FirstCompanyPage() {
                 Create your first company
               </h2>
               <p className="text-xs text-[var(--text-muted)]">
-                Organise your agents, tasks, projects and runs under one roof.
+                Start blank, pick a starter template, or import a portable bundle.
               </p>
             </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <Field label="Company name" htmlFor="first-company-name" error={error}>
-              <Input
-                id="first-company-name"
-                placeholder="Acme Labs"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                autoFocus
-                disabled={createCompany.isPending}
-              />
-            </Field>
-            <Button
-              type="submit"
-              variant="primary"
-              className="w-full"
-              disabled={createCompany.isPending}
-            >
-              <span>
-                {createCompany.isPending ? "Creating…" : "Create company"}
-              </span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </Button>
-          </form>
+          <NewCompanyFlow onCreated={(id) => setActiveCompanyId(id)} />
         </Card>
 
         {isRemote ? (

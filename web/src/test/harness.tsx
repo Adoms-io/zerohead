@@ -79,6 +79,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "skills.list": { skills: [] },
   "skills.sources.list": { sources: [] },
   "skills.run_context": { feedback: null, used_skills: [] },
+  "templates.list": { templates: [] },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

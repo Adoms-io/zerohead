@@ -387,3 +387,13 @@ export const SKILLS_API_LEVEL = 35;
 export function hasSkills(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports company starter templates and portable bundle export/import
+ * (`templates.list`, `companies.export`, `companies.import_preview`, `companies.import`; `plan/36`).
+ */
+export const TEMPLATES_API_LEVEL = 36;
+
+export function hasTemplates(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TEMPLATES_API_LEVEL;
+}

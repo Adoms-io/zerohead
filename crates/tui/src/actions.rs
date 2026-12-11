@@ -15,9 +15,12 @@ use zerohead_core::governance::{
 };
 use zerohead_core::rpc::{CompaniesCreateParams, TasksCreateParams};
 use zerohead_core::{
-    Agent, AgentId, AgentStatus, CompanyId, ErrorCode, Project, ProjectId, Task, TaskId, TaskKind,
-    TaskPriority, TaskStatus,
+    Agent, AgentId, AgentStatus, BundleSource, CompaniesImportParams, CompanyId, ErrorCode, Project,
+    ProjectId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TemplateSummary,
 };
+
+/// Minimum server `api_level` supporting Company templates & portable export/import (`plan/36`).
+pub const TEMPLATES_API_LEVEL: u32 = 36;
 
 pub const MAX_APPROVAL_REASON_CHARS: usize = 2_000;
 const E7_PER_DOLLAR: u128 = 10_000_000;
@@ -179,33 +182,88 @@ fn held_confirm(latched: &mut bool, code: KeyCode) -> bool {
     }
 }
 
-// ---- First company ---------------------------------------------------------
+// ---- First company / New company -------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FirstCompanyOutcome {
+    None,
+    CreateBlank(CompaniesCreateParams),
+    ImportTemplate(CompaniesImportParams),
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FirstCompanyForm {
     pub name: String,
+    pub templates: Vec<TemplateSummary>,
+    pub selected_template: Option<usize>,
     pub error: Option<String>,
     pub submitting: bool,
-    /// Set only when `companies.create` was actually emitted. `fail` does not clear it.
+    /// Set only when `companies.create` / `companies.import` was actually emitted. `fail` does not clear it.
     pub confirm_held: bool,
 }
 
 impl FirstCompanyForm {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<CompaniesCreateParams> {
+        match self.handle_key_with_templates(key, 0) {
+            FirstCompanyOutcome::CreateBlank(params) => Some(params),
+            _ => None,
+        }
+    }
+
+    pub fn handle_key_with_templates(
+        &mut self,
+        key: KeyEvent,
+        api_level: u32,
+    ) -> FirstCompanyOutcome {
         if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
-            return None;
+            return FirstCompanyOutcome::None;
+        }
+        let can_templates = api_level >= TEMPLATES_API_LEVEL && !self.templates.is_empty();
+        if can_templates {
+            let count = self.templates.len() + 1;
+            let cur = self.selected_template.map_or(0, |i| i + 1);
+            match key.code {
+                KeyCode::Tab | KeyCode::Down | KeyCode::Right => {
+                    let next = (cur + 1) % count;
+                    self.selected_template = if next == 0 { None } else { Some(next - 1) };
+                    self.error = None;
+                    return FirstCompanyOutcome::None;
+                }
+                KeyCode::BackTab | KeyCode::Up | KeyCode::Left => {
+                    let next = cur.checked_sub(1).unwrap_or(count - 1);
+                    self.selected_template = if next == 0 { None } else { Some(next - 1) };
+                    self.error = None;
+                    return FirstCompanyOutcome::None;
+                }
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Enter => {
                 let trimmed = self.name.trim();
+                if let Some(idx) = self.selected_template
+                    && let Some(tpl) = self.templates.get(idx)
+                {
+                    self.error = None;
+                    self.submitting = true;
+                    self.confirm_held = true;
+                    return FirstCompanyOutcome::ImportTemplate(CompaniesImportParams {
+                        source: BundleSource::Template {
+                            template_id: tpl.id.clone(),
+                        },
+                        name: (!trimmed.is_empty()).then_some(trimmed.to_owned()),
+                        mapping: None,
+                        introduce_on_resume: false,
+                    });
+                }
                 if trimmed.is_empty() {
                     self.error = Some("Enter a name for your company.".into());
-                    return None;
+                    return FirstCompanyOutcome::None;
                 }
                 self.error = None;
                 self.submitting = true;
                 self.confirm_held = true;
-                Some(CompaniesCreateParams {
+                FirstCompanyOutcome::CreateBlank(CompaniesCreateParams {
                     name: trimmed.to_owned(),
                 })
             }
@@ -213,7 +271,7 @@ impl FirstCompanyForm {
                 if edit_text(&mut self.name, key, 100) {
                     self.error = None;
                 }
-                None
+                FirstCompanyOutcome::None
             }
         }
     }
