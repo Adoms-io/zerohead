@@ -627,6 +627,16 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
     // handled for good (`crate::triggers`).
     let hooks = tokio::spawn(async move {
         while let Some(delivery) = hooks.recv().await {
+            if crate::chat::maybe_handle_whatsapp_hook(
+                &hook_state,
+                &delivery.body,
+                delivery.webhook_signature.as_deref(),
+            )
+            .await
+            {
+                delivery.ack();
+                continue;
+            }
             let input = crate::triggers::HookInput {
                 received_at_ms: delivery.received_at_ms,
                 webhook_id: delivery.webhook_id.clone(),

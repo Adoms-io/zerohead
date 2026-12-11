@@ -106,6 +106,13 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "skills.sources.add",
   "skills.sources.remove",
   "skills.sources.sync",
+  "chat.configure",
+  "chat.remove",
+  "chat.pair_start",
+  "chat.pair_cancel",
+  "chat.unpair",
+  "chat.set_options",
+  "chat.test",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -178,6 +185,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "skills.run_context",
   "skills.scan",
   "skills.sources.list",
+  "chat.status",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

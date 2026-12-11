@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::chat::*;
 use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
@@ -131,7 +132,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 146] = [
+pub const METHODS: [&str; 154] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -278,6 +279,14 @@ pub const METHODS: [&str; 146] = [
     "skills.sources.remove",
     "skills.sources.sync",
     "update.dismiss_notes",
+    "chat.status",
+    "chat.configure",
+    "chat.remove",
+    "chat.pair_start",
+    "chat.pair_cancel",
+    "chat.unpair",
+    "chat.set_options",
+    "chat.test",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1625,6 +1634,22 @@ pub struct Methods {
     #[ts(rename = "skills.sources.sync")]
     pub skills_sources_sync:
         MethodDef<crate::skills::SkillSourcesSyncParams, crate::skills::SkillSourcesSyncResult>,
+    #[ts(rename = "chat.status")]
+    pub chat_status: MethodDef<Empty, ChatBridgeStatus>,
+    #[ts(rename = "chat.configure")]
+    pub chat_configure: MethodDef<ChatConfigureParams, ChatBridgeStatus>,
+    #[ts(rename = "chat.remove")]
+    pub chat_remove: MethodDef<ChatPlatformParams, ChatBridgeStatus>,
+    #[ts(rename = "chat.pair_start")]
+    pub chat_pair_start: MethodDef<ChatPlatformParams, ChatPairStartResult>,
+    #[ts(rename = "chat.pair_cancel")]
+    pub chat_pair_cancel: MethodDef<ChatPlatformParams, ChatBridgeStatus>,
+    #[ts(rename = "chat.unpair")]
+    pub chat_unpair: MethodDef<ChatPlatformParams, ChatBridgeStatus>,
+    #[ts(rename = "chat.set_options")]
+    pub chat_set_options: MethodDef<ChatSetOptionsParams, ChatBridgeStatus>,
+    #[ts(rename = "chat.test")]
+    pub chat_test: MethodDef<ChatPlatformParams, ChatTestResult>,
 }
 
 #[cfg(test)]

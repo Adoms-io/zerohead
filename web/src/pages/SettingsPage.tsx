@@ -17,6 +17,7 @@ import { hasHarnesses } from "../api/serverInfo";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { OpenRouterCard } from "../components/OpenRouterCard";
+import { ChatBridgeCard } from "../components/ChatBridgeCard";
 import { ComposioCard } from "../components/ComposioCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { OtherComputersCard } from "../components/OtherComputersCard";
@@ -283,6 +284,7 @@ export function SettingsPage() {
       <ComposioCard />
 
       <OpenRouterCard />
+      <ChatBridgeCard />
 
       <ThemeCard />
 

@@ -18,6 +18,8 @@ test-composio = ["zerohead-connectors/test-support"]
 # Only for tests: `Server::point_openrouter_at` sends OpenRouter key checks to a stand-in on
 # loopback. Never in a release: `scripts/check-release-features.sh` refuses it.
 test-openrouter = ["zerohead-connectors/test-support"]
+# Only for tests: overrides chat platform API base URLs to loopback stand-ins.
+test-chat = []
 
 [dependencies]
 zerohead-connectors.workspace = true
@@ -44,10 +46,12 @@ p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 ureq = { workspace = true, features = ["rustls"] }
 url.workspace = true
 semver = "1"
+sha2.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 zeroize = "1"
 
 [dev-dependencies]
-zerohead-server = { path = ".", features = ["test-composio", "test-openrouter"] }
+zerohead-server = { path = ".", features = ["test-composio", "test-openrouter", "test-chat"] }
 zerohead-connectors = { workspace = true, features = ["test-support"] }
 zerohead-link = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true

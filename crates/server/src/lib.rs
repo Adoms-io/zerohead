@@ -1,6 +1,7 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod chat;
 mod composio;
 mod composio_cli;
 mod connect;
@@ -120,6 +121,8 @@ pub(crate) struct AppState {
     pub composio: Arc<composio::ComposioRuntime>,
     /// The OpenRouter key check and `openrouter.changed`.
     pub openrouter: Arc<openrouter::OpenRouterRuntime>,
+    /// Chat-app bridge (`plan/35`, API level 37): Telegram, Slack, WhatsApp.
+    pub chat: Arc<chat::ChatRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -177,6 +180,7 @@ pub struct Server {
     sweeping: JoinHandle<()>,
     syncing_composio: JoinHandle<()>,
     refreshing_models: JoinHandle<()>,
+    chat_bridge: JoinHandle<()>,
 }
 
 impl Server {
@@ -296,6 +300,7 @@ impl Server {
 
         let openrouter =
             Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
+        let chat = Arc::new(chat::ChatRuntime::new());
         let connect_store = store.clone();
         let state = AppState {
             store,
@@ -306,6 +311,7 @@ impl Server {
             connectors,
             composio,
             openrouter,
+            chat,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
@@ -334,6 +340,7 @@ impl Server {
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
         let syncing_composio = tokio::spawn(composio::sync_accounts(state.clone()));
         let refreshing_models = tokio::spawn(refresh_models_daily(state.clone()));
+        let chat_bridge = chat::spawn(state.clone());
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let live_state = state.clone();
@@ -356,6 +363,7 @@ impl Server {
             sweeping,
             syncing_composio,
             refreshing_models,
+            chat_bridge,
         })
     }
 
@@ -374,6 +382,42 @@ impl Server {
             return Err("the OpenRouter stand-in must be a loopback http:// address".into());
         }
         self.state.openrouter.point_at(base_url.to_owned())
+    }
+
+    /// Points the Telegram Bot API client at a loopback stand-in server. Tests only.
+    #[cfg(feature = "test-chat")]
+    pub fn point_telegram_at(&self, base_url: &str, poll_timeout_s: u64) {
+        self.state
+            .chat
+            .point_telegram_at(base_url.to_owned(), poll_timeout_s);
+    }
+
+    /// Points the Slack API client at a loopback stand-in server. Tests only.
+    #[cfg(feature = "test-chat")]
+    pub fn point_slack_at(&self, base_url: &str) {
+        self.state.chat.point_slack_at(base_url.to_owned());
+    }
+
+    /// Points the WhatsApp Cloud API client at a loopback stand-in server. Tests only.
+    #[cfg(feature = "test-chat")]
+    pub fn point_whatsapp_at(&self, base_url: &str) {
+        self.state.chat.point_whatsapp_at(base_url.to_owned());
+    }
+
+    /// Points the voice transcription API client at a loopback stand-in server. Tests only.
+    #[cfg(feature = "test-chat")]
+    pub fn point_voice_api_at(&self, base_url: &str) {
+        self.state.chat.point_voice_api_at(base_url.to_owned());
+    }
+
+    /// Delivers a simulated Connect-relayed WhatsApp webhook payload. Tests only.
+    #[cfg(feature = "test-chat")]
+    pub async fn deliver_whatsapp_hook_for_test(
+        &self,
+        raw_body: &[u8],
+        signature_header: Option<&str>,
+    ) -> bool {
+        chat::maybe_handle_whatsapp_hook(&self.state, raw_body, signature_header).await
     }
 
     /// Drops wake-ups that waited more than a week for the OpenRouter key, as saving a key does
@@ -430,6 +474,7 @@ impl Server {
         let _ = self.sweeping.await;
         let _ = self.syncing_composio.await;
         let _ = self.refreshing_models.await;
+        let _ = self.chat_bridge.await;
         self.state.engine.shutdown().await;
     }
 }

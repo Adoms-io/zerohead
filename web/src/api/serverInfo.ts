@@ -399,3 +399,13 @@ export const SKILLS_API_LEVEL = 35;
 export function hasSkills(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= SKILLS_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports the chat-app bridge (Telegram, Slack, WhatsApp:
+ * `chat.*` RPCs and `chat.changed` install event; `plan/35`).
+ */
+export const CHAT_BRIDGE_API_LEVEL = 37;
+
+export function hasChatBridge(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
+}

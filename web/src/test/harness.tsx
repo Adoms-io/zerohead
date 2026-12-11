@@ -66,6 +66,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "remotes.list": { remotes: [], local_name: "This computer" },
   "composio.status": { key: { set: false } },
   "openrouter.status": { key: { set: false } },
+  "chat.status": { channels: [] },
   "openrouter.waiting": { agents: [] },
   "openrouter.models": { source: "fallback", models: [] },
   "composio.toolkits": { toolkits: [] },

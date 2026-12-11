@@ -2,6 +2,7 @@
 //! `disconnect`, and `agent` inside an agent's run.
 
 mod agent;
+mod chat;
 mod connect;
 mod finish;
 mod harness;
@@ -129,6 +130,11 @@ enum Command {
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
+    },
+    /// Configure and inspect the chat-app bridge (Telegram, Slack, WhatsApp).
+    Chat {
+        #[command(subcommand)]
+        action: chat::ChatAction,
     },
     /// Check for a newer release, install it, or choose how zerohead updates: `--check` only
     /// asks, `--mode off|notify|auto` sets the mode, and with neither it installs the latest
@@ -385,6 +391,7 @@ fn main() -> Result<()> {
             HarnessAction::Connect { name, path } => harness::connect(&home, name, path.as_deref()),
             HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
         },
+        Command::Chat { action } => chat::run(&home, action),
         Command::Update {
             check,
             mode,
