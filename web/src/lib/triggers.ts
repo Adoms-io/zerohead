@@ -1,4 +1,9 @@
-import type { Trigger, TriggerEvent } from "../api/types";
+import type { Trigger, TriggerEvent, TriggerResume, TriggerRule } from "../api/types";
+
+export const TRIGGER_DEFAULT_PER_HOUR = 6;
+export const TRIGGER_DEFAULT_PER_DAY = 30;
+export const TRIGGER_MAX_PER_DAY = 60;
+export const TRIGGER_DEFAULT_RESUME: TriggerResume = "owner";
 
 /** What became of one event, in the words of `plan/11` §6. */
 export function describeOutcome(
@@ -194,4 +199,108 @@ export function buildTriggerConfig(
     }
   }
   return { config, missing };
+}
+
+/**
+ * Splits a trigger's schema fields into those that must be filled before saving (required with no
+ * default) and those that are optional or already carry a schema default (kept under More options).
+ */
+export function partitionConfigFields(fields: readonly ConfigField[]): {
+  essential: ConfigField[];
+  optional: ConfigField[];
+} {
+  const essential: ConfigField[] = [];
+  const optional: ConfigField[] = [];
+  for (const field of fields) {
+    if (field.required && !field.initial.trim()) {
+      essential.push(field);
+    } else {
+      optional.push(field);
+    }
+  }
+  return { essential, optional };
+}
+
+/** Initial string values map for a trigger's config fields from schema defaults. */
+export function defaultConfigValues(fields: readonly ConfigField[]): Record<string, string> {
+  const initial: Record<string, string> = {};
+  for (const f of fields) initial[f.name] = f.initial;
+  return initial;
+}
+
+/** Parses a whole-number cap input (`0..=60`), returning `null` if invalid. */
+export function parseTriggerCap(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 0 || n > TRIGGER_MAX_PER_DAY) return null;
+  return n;
+}
+
+/** One-line summary of active options shown while "More options" is collapsed. */
+export function describeTriggerDefaults(opts: {
+  rule: TriggerRule;
+  template: string;
+  perHour: string;
+  perDay: string;
+  resume: TriggerResume;
+  optionalFields: readonly ConfigField[];
+  values: Record<string, string>;
+}): string {
+  const parts: string[] = [];
+  let customized = false;
+
+  if (opts.rule === "create_task") {
+    const hour = parseTriggerCap(opts.perHour);
+    const day = parseTriggerCap(opts.perDay);
+    if (hour === null || day === null) {
+      parts.push("check task caps");
+      customized = true;
+    } else {
+      parts.push(`up to ${hour}/hr, ${day}/day`);
+      if (hour !== TRIGGER_DEFAULT_PER_HOUR || day !== TRIGGER_DEFAULT_PER_DAY) {
+        customized = true;
+      }
+    }
+    if (opts.resume === "auto") {
+      parts.push("auto-resumes at cap");
+      customized = true;
+    } else {
+      parts.push("pauses for you at cap");
+    }
+    if (opts.template.trim()) {
+      parts.push("custom title");
+      customized = true;
+    }
+  }
+
+  if (opts.optionalFields.length > 0) {
+    let customizedFields = 0;
+    let prefilledDefaults = 0;
+    for (const f of opts.optionalFields) {
+      const initial = f.initial.trim();
+      const current = (opts.values[f.name] ?? "").trim();
+      if (initial) prefilledDefaults += 1;
+      if (current !== initial) customizedFields += 1;
+    }
+    if (customizedFields > 0) {
+      customized = true;
+      parts.push(
+        `${customizedFields} custom trigger ${customizedFields === 1 ? "setting" : "settings"}`,
+      );
+    } else if (prefilledDefaults > 0 && prefilledDefaults === opts.optionalFields.length) {
+      parts.push("using default trigger settings");
+    } else if (prefilledDefaults > 0) {
+      parts.push(
+        `${opts.optionalFields.length} trigger ${opts.optionalFields.length === 1 ? "setting" : "settings"} (${prefilledDefaults} preset)`,
+      );
+    } else {
+      parts.push(
+        `${opts.optionalFields.length} optional trigger ${opts.optionalFields.length === 1 ? "setting" : "settings"}`,
+      );
+    }
+  }
+
+  if (parts.length === 0) return "";
+  return `${customized ? "Options" : "Defaults"}: ${parts.join(" · ")}.`;
 }

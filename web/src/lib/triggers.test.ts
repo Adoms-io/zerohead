@@ -3,11 +3,15 @@ import type { Trigger, TriggerEvent } from "../api/types";
 import {
   buildTriggerConfig,
   configFields,
+  defaultConfigValues,
   describeHold,
   describeOutcome,
   describeRule,
   describeToday,
+  describeTriggerDefaults,
   heldTriggerSentence,
+  parseTriggerCap,
+  partitionConfigFields,
 } from "./triggers";
 
 const base: Trigger = {
@@ -162,6 +166,91 @@ describe("trigger config form", () => {
     expect(buildTriggerConfig(fields, { labelIds: "INBOX", interval: "x" })).toEqual({
       missing: ["interval"],
       config: { labelIds: "INBOX" },
+    });
+  });
+
+  it("partitions required-without-default fields from optional/defaulted ones and summarizes defaults", () => {
+    const fields = configFields({
+      type: "object",
+      required: ["channel_id", "labelIds"],
+      properties: {
+        channel_id: { type: "string", title: "Channel" },
+        labelIds: { type: "string", title: "Label", default: "INBOX" },
+        interval: { type: "integer", default: 1 },
+      },
+    });
+    const { essential, optional } = partitionConfigFields(fields);
+    expect(essential.map((f) => f.name)).toEqual(["channel_id"]);
+    expect(optional.map((f) => f.name)).toEqual(["labelIds", "interval"]);
+
+    const values = defaultConfigValues(fields);
+    expect(values).toEqual({ channel_id: "", labelIds: "INBOX", interval: "1" });
+    expect(
+      describeTriggerDefaults({
+        rule: "create_task",
+        template: "",
+        perHour: "6",
+        perDay: "30",
+        resume: "owner",
+        optionalFields: optional,
+        values,
+      }),
+    ).toBe("Defaults: up to 6/hr, 30/day · pauses for you at cap · using default trigger settings.");
+    expect(
+      describeTriggerDefaults({
+        rule: "create_task",
+        template: "Email: {subject}",
+        perHour: "",
+        perDay: "30",
+        resume: "auto",
+        optionalFields: optional,
+        values: { ...values, labelIds: "SENT" },
+      }),
+    ).toBe("Options: check task caps · auto-resumes at cap · custom title · 1 custom trigger setting.");
+    expect(
+      describeTriggerDefaults({
+        rule: "record",
+        template: "",
+        perHour: "6",
+        perDay: "30",
+        resume: "owner",
+        optionalFields: [],
+        values: {},
+      }),
+    ).toBe("");
+    expect(parseTriggerCap("0")).toBe(0);
+    expect(parseTriggerCap("6")).toBe(6);
+    expect(parseTriggerCap("60")).toBe(60);
+    expect(parseTriggerCap("-1")).toBeNull();
+    expect(parseTriggerCap("61")).toBeNull();
+    expect(parseTriggerCap("1.5")).toBeNull();
+    expect(parseTriggerCap("")).toBeNull();
+  });
+
+  it("handles falsy defaults (false, 0, empty/populated lists) cleanly through partition and build", () => {
+    const fields = configFields({
+      type: "object",
+      required: ["include_spam", "min_age", "empty_tags", "preset_tags"],
+      properties: {
+        include_spam: { type: "boolean", title: "Spam", default: false },
+        min_age: { type: "integer", title: "Min age", default: 0 },
+        empty_tags: { type: "array", title: "Empty tags", default: [] },
+        preset_tags: { type: "array", title: "Preset tags", default: ["a", "b"] },
+      },
+    });
+    const { essential, optional } = partitionConfigFields(fields);
+    expect(essential.map((f) => f.name)).toEqual(["empty_tags"]);
+    expect(optional.map((f) => f.name)).toEqual(["include_spam", "min_age", "preset_tags"]);
+
+    const values = { ...defaultConfigValues(fields), empty_tags: "urgent" };
+    expect(buildTriggerConfig(fields, values)).toEqual({
+      missing: [],
+      config: {
+        include_spam: false,
+        min_age: 0,
+        empty_tags: ["urgent"],
+        preset_tags: ["a", "b"],
+      },
     });
   });
 });

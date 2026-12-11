@@ -218,6 +218,7 @@ test("Composio key, Connect Link, tool picker, approval-gated execution, version
     await expect(toolItems.first()).toContainText("GMAIL_FETCH_EMAILS");
     await expect(toolItems.first()).toContainText("Read-only");
 
+    await page.getByRole("button", { name: "Customize per agent" }).click();
     await page.getByLabel("Agent", { exact: true }).selectOption({ label: "Ada" });
     const picker = page.getByTestId("grant-tool-picker");
     await expect(picker).toBeVisible();

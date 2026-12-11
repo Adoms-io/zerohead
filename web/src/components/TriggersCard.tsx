@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
-import { Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import {
   useAgents,
   useKnownAgents,
@@ -24,12 +24,21 @@ import type {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import {
+  TRIGGER_DEFAULT_PER_DAY,
+  TRIGGER_DEFAULT_PER_HOUR,
+  TRIGGER_DEFAULT_RESUME,
+  TRIGGER_MAX_PER_DAY,
   buildTriggerConfig,
   configFields,
+  defaultConfigValues,
   describeHold,
   describeOutcome,
   describeRule,
   describeToday,
+  describeTriggerDefaults,
+  parseTriggerCap,
+  partitionConfigFields,
+  type ConfigField,
 } from "../lib/triggers";
 import { Button, Card, Field, InlineAlert, Input, LoadingState, Select } from "./ui";
 
@@ -72,8 +81,7 @@ export function TriggersCard({
         ) : null}
       </div>
       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-        A trigger takes events from {connector.name}, such as a new email. It records each one, or
-        creates one task for an agent and adds later events to that task while it is open.
+        Start an agent task or record events automatically when something happens in {connector.name}.
       </p>
       {status && !on ? (
         <p className="text-xs text-[var(--text-secondary)]" data-testid="triggers-off">
@@ -164,7 +172,6 @@ function TriggerRow({
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-sm font-medium text-[var(--text)]">{trigger.name}</span>
-        <span className="font-mono text-xs break-all text-[var(--text-muted)]">{trigger.slug}</span>
       </div>
       <p className="text-xs text-[var(--text-secondary)]">
         {describeRule(trigger, agentName)}
@@ -310,6 +317,47 @@ function TriggerEvents({
   );
 }
 
+function TriggerConfigField({
+  field,
+  value,
+  onChange,
+}: {
+  field: ConfigField;
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  return (
+    <Field
+      label={field.required ? field.label : `${field.label} (optional)`}
+      htmlFor={`trigger-config-${field.name}`}
+      hint={
+        field.kind === "list"
+          ? `${field.description} Separate items with commas.`.trim()
+          : field.description
+      }
+    >
+      {field.kind === "boolean" ? (
+        <Select
+          id={`trigger-config-${field.name}`}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          <option value="">Not set</option>
+          <option value="true">Yes</option>
+          <option value="false">No</option>
+        </Select>
+      ) : (
+        <Input
+          id={`trigger-config-${field.name}`}
+          inputMode={field.kind === "number" ? "decimal" : undefined}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </Field>
+  );
+}
+
 function AddTrigger({
   companyId,
   connector,
@@ -323,27 +371,78 @@ function AddTrigger({
 }) {
   const typesQuery = useTriggerTypes(companyId, connector.id, true);
   const create = useCreateTrigger();
-  const [slug, setSlug] = useState("");
-  const [values, setValues] = useState<Record<string, string>>({});
-  const [rule, setRule] = useState<TriggerRule>("record");
-  const [agentId, setAgentId] = useState("");
+  const [slugChoice, setSlugChoice] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
+  const [customValues, setCustomValues] = useState<Record<string, string>>({});
+  const [ruleChoice, setRuleChoice] = useState<TriggerRule | null>(null);
+  const [agentChoice, setAgentChoice] = useState<string | null>(null);
   const [template, setTemplate] = useState("");
-  const [perHour, setPerHour] = useState("6");
-  const [perDay, setPerDay] = useState("30");
-  const [resume, setResume] = useState<TriggerResume>("owner");
+  const [perHour, setPerHour] = useState(String(TRIGGER_DEFAULT_PER_HOUR));
+  const [perDay, setPerDay] = useState(String(TRIGGER_DEFAULT_PER_DAY));
+  const [resume, setResume] = useState<TriggerResume>(TRIGGER_DEFAULT_RESUME);
+  const [showMore, setShowMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lock = useRef(false);
 
-  const types = typesQuery.data ?? [];
+  const types = useMemo(() => typesQuery.data ?? [], [typesQuery.data]);
+  const slug = slugChoice || (types.length === 1 ? types[0]!.slug : "");
   const type = types.find((t) => t.slug === slug);
   const fields = useMemo(() => (type ? configFields(type.config) : []), [type]);
+  const { essential, optional } = useMemo(() => partitionConfigFields(fields), [fields]);
+  const values = useMemo(
+    () => ({ ...defaultConfigValues(fields), ...customValues }),
+    [fields, customValues],
+  );
+
+  const matchingTypes = useMemo(() => {
+    const q = typeFilter.trim().toLowerCase();
+    if (!q) return types;
+    return types.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q),
+    );
+  }, [types, typeFilter]);
+  const filteredTypes = useMemo(() => {
+    if (!typeFilter.trim() || !type || matchingTypes.some((t) => t.slug === type.slug)) {
+      return matchingTypes;
+    }
+    return [type, ...matchingTypes];
+  }, [matchingTypes, typeFilter, type]);
+
+  // Default to starting an agent task when at least one active agent exists; clamp to record if none.
+  const rule: TriggerRule =
+    agents.length === 0 ? "record" : (ruleChoice ?? "create_task");
+  const effectiveAgentId = (() => {
+    if (agentChoice !== null) {
+      return agents.some((a) => a.id === agentChoice) ? agentChoice : "";
+    }
+    return agents.length === 1 ? agents[0]!.id : "";
+  })();
+
+  const hasMoreOptions = rule === "create_task" || optional.length > 0;
+  const defaultsSummary = useMemo(
+    () =>
+      describeTriggerDefaults({
+        rule,
+        template,
+        perHour,
+        perDay,
+        resume,
+        optionalFields: optional,
+        values,
+      }),
+    [rule, template, perHour, perDay, resume, optional, values],
+  );
 
   function pick(next: string) {
-    setSlug(next);
-    const chosen = types.find((t) => t.slug === next);
-    const initial: Record<string, string> = {};
-    for (const f of chosen ? configFields(chosen.config) : []) initial[f.name] = f.initial;
-    setValues(initial);
+    setSlugChoice(next);
+    setCustomValues({});
+    setError(null);
+  }
+
+  function setFieldValue(name: string, next: string) {
+    setCustomValues((prev) => ({ ...prev, [name]: next }));
   }
 
   async function submit(event: React.FormEvent) {
@@ -351,13 +450,41 @@ function AddTrigger({
     if (lock.current || !type) return;
     const { config, missing } = buildTriggerConfig(fields, values);
     if (missing.length > 0) {
+      const missingInOptional = optional.some((f) => missing.includes(f.label));
+      if (missingInOptional) setShowMore(true);
       setError(`Fill in: ${missing.join(", ")}.`);
       return;
     }
-    if (rule === "create_task" && !agentId) {
-      setError("Choose the agent its tasks go to.");
-      return;
+
+    let extra: {
+      agent_id?: string;
+      template?: string;
+      per_hour?: number;
+      per_day?: number;
+      resume?: TriggerResume;
+    } = {};
+
+    if (rule === "create_task") {
+      if (!effectiveAgentId) {
+        setError("Choose the agent its tasks go to.");
+        return;
+      }
+      const hour = parseTriggerCap(perHour);
+      const day = parseTriggerCap(perDay);
+      if (hour === null || day === null) {
+        setShowMore(true);
+        setError(`Enter whole numbers from 0 to ${TRIGGER_MAX_PER_DAY} for the task caps.`);
+        return;
+      }
+      extra = {
+        agent_id: effectiveAgentId,
+        ...(template.trim() ? { template: template.trim() } : {}),
+        per_hour: hour,
+        per_day: day,
+        resume,
+      };
     }
+
     lock.current = true;
     setError(null);
     try {
@@ -367,15 +494,7 @@ function AddTrigger({
         slug: type.slug,
         config,
         rule,
-        ...(rule === "create_task"
-          ? {
-              agent_id: agentId,
-              ...(template.trim() ? { template: template.trim() } : {}),
-              per_hour: Number(perHour),
-              per_day: Number(perDay),
-              resume,
-            }
-          : {}),
+        ...extra,
       });
       onDone();
     } catch (err) {
@@ -395,10 +514,26 @@ function AddTrigger({
       {typesQuery.isError ? (
         <InlineAlert>{formatErrorMessage(typesQuery.error, "Could not load the trigger types.")}</InlineAlert>
       ) : null}
+      {types.length > 8 ? (
+        <div className="space-y-1">
+          <Input
+            aria-label="Filter triggers"
+            placeholder="Filter triggers…"
+            value={typeFilter}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.preventDefault();
+            }}
+            onChange={(e) => setTypeFilter(e.target.value)}
+          />
+          {typeFilter.trim() && matchingTypes.length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">No matching triggers.</p>
+          ) : null}
+        </div>
+      ) : null}
       <Field label="Trigger" htmlFor="trigger-type">
         <Select id="trigger-type" value={slug} onChange={(e) => pick(e.target.value)}>
-          <option value="">Choose…</option>
-          {types.map((t) => (
+          {types.length !== 1 ? <option value="">Choose…</option> : null}
+          {filteredTypes.map((t) => (
             <option key={t.slug} value={t.slug}>
               {t.name}
             </option>
@@ -408,48 +543,36 @@ function AddTrigger({
       {type?.description ? (
         <p className="text-xs text-[var(--text-muted)]">{type.description}</p>
       ) : null}
-      {fields.map((f) => (
-        <Field
+
+      {essential.map((f) => (
+        <TriggerConfigField
           key={f.name}
-          label={f.required ? f.label : `${f.label} (optional)`}
-          htmlFor={`trigger-config-${f.name}`}
-          hint={f.kind === "list" ? `${f.description} Separate items with commas.`.trim() : f.description}
-        >
-          {f.kind === "boolean" ? (
-            <Select
-              id={`trigger-config-${f.name}`}
-              value={values[f.name] ?? ""}
-              onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
-            >
-              <option value="">Not set</option>
-              <option value="true">Yes</option>
-              <option value="false">No</option>
-            </Select>
-          ) : (
-            <Input
-              id={`trigger-config-${f.name}`}
-              inputMode={f.kind === "number" ? "decimal" : undefined}
-              value={values[f.name] ?? ""}
-              onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
-            />
-          )}
-        </Field>
+          field={f}
+          value={values[f.name] ?? ""}
+          onChange={(next) => setFieldValue(f.name, next)}
+        />
       ))}
-      <Field label="When an event comes" htmlFor="trigger-rule">
-        <Select id="trigger-rule" value={rule} onChange={(e) => setRule(e.target.value as TriggerRule)}>
-          <option value="record">Record it</option>
-          <option value="create_task">Create a task</option>
-        </Select>
-      </Field>
-      {rule === "create_task" ? (
-        <>
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-            An event then starts a run of the agent you choose. One task at a time: while it is
-            open, later events are added to it and wake nobody. The caps below hold the trigger
-            when they are reached.
-          </p>
+
+      <div className={rule === "create_task" ? "grid grid-cols-1 gap-3 sm:grid-cols-2" : undefined}>
+        <Field label="When an event comes" htmlFor="trigger-rule">
+          <Select
+            id="trigger-rule"
+            value={rule}
+            onChange={(e) => setRuleChoice(e.target.value as TriggerRule)}
+          >
+            <option value="create_task" disabled={agents.length === 0}>
+              Create a task
+            </option>
+            <option value="record">Record it</option>
+          </Select>
+        </Field>
+        {rule === "create_task" ? (
           <Field label="Agent" htmlFor="trigger-agent">
-            <Select id="trigger-agent" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+            <Select
+              id="trigger-agent"
+              value={effectiveAgentId}
+              onChange={(e) => setAgentChoice(e.target.value)}
+            >
               <option value="">Choose…</option>
               {agents.map((a) => (
                 <option key={a.id} value={a.id}>
@@ -458,52 +581,104 @@ function AddTrigger({
               ))}
             </Select>
           </Field>
-          <Field
-            label="Task title (optional)"
-            htmlFor="trigger-template"
-            hint="Use {field} for a field of the event, such as `New email from {sender}`."
-          >
-            <Input
-              id="trigger-template"
-              value={template}
-              maxLength={200}
-              onChange={(e) => setTemplate(e.target.value)}
-            />
-          </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Tasks an hour, at most" htmlFor="trigger-per-hour">
-              <Input
-                id="trigger-per-hour"
-                type="number"
-                min={0}
-                max={60}
-                value={perHour}
-                onChange={(e) => setPerHour(e.target.value)}
-              />
-            </Field>
-            <Field label="Tasks a day, at most" htmlFor="trigger-per-day" hint="60 at most.">
-              <Input
-                id="trigger-per-day"
-                type="number"
-                min={0}
-                max={60}
-                value={perDay}
-                onChange={(e) => setPerDay(e.target.value)}
-              />
-            </Field>
-          </div>
-          <Field label="At a cap" htmlFor="trigger-resume">
-            <Select
-              id="trigger-resume"
-              value={resume}
-              onChange={(e) => setResume(e.target.value as TriggerResume)}
+        ) : null}
+      </div>
+
+      {hasMoreOptions ? (
+        <div className="space-y-3 border-t border-[var(--border)] pt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {!showMore && defaultsSummary ? (
+              <p className="text-xs text-[var(--text-muted)]" data-testid="trigger-defaults-summary">
+                {defaultsSummary}
+              </p>
+            ) : (
+              <span />
+            )}
+            <button
+              type="button"
+              aria-expanded={showMore}
+              className="inline-flex min-h-11 items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:underline sm:min-h-0"
+              onClick={() => setShowMore((v) => !v)}
             >
-              <option value="owner">Wait for me</option>
-              <option value="auto">Start again when the hour or day turns</option>
-            </Select>
-          </Field>
-        </>
+              {showMore ? (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {showMore ? "Hide options" : "More options"}
+            </button>
+          </div>
+          {showMore ? (
+            <div className="space-y-3">
+              {optional.map((f) => (
+                <TriggerConfigField
+                  key={f.name}
+                  field={f}
+                  value={values[f.name] ?? ""}
+                  onChange={(next) => setFieldValue(f.name, next)}
+                />
+              ))}
+              {rule === "create_task" ? (
+                <>
+                  <Field
+                    label="Task title (optional)"
+                    htmlFor="trigger-template"
+                    hint="Use {field} for a field of the event, such as `New email from {sender}`."
+                  >
+                    <Input
+                      id="trigger-template"
+                      value={template}
+                      maxLength={200}
+                      onChange={(e) => setTemplate(e.target.value)}
+                    />
+                  </Field>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Field label="Tasks an hour, at most" htmlFor="trigger-per-hour">
+                      <Input
+                        id="trigger-per-hour"
+                        type="number"
+                        min={0}
+                        max={TRIGGER_MAX_PER_DAY}
+                        value={perHour}
+                        onChange={(e) => setPerHour(e.target.value)}
+                      />
+                    </Field>
+                    <Field
+                      label="Tasks a day, at most"
+                      htmlFor="trigger-per-day"
+                      hint={`${TRIGGER_MAX_PER_DAY} at most.`}
+                    >
+                      <Input
+                        id="trigger-per-day"
+                        type="number"
+                        min={0}
+                        max={TRIGGER_MAX_PER_DAY}
+                        value={perDay}
+                        onChange={(e) => setPerDay(e.target.value)}
+                      />
+                    </Field>
+                  </div>
+                  <Field label="At a cap" htmlFor="trigger-resume">
+                    <Select
+                      id="trigger-resume"
+                      value={resume}
+                      onChange={(e) => setResume(e.target.value as TriggerResume)}
+                    >
+                      <option value="owner">Wait for me</option>
+                      <option value="auto">Start again when the hour or day turns</option>
+                    </Select>
+                  </Field>
+                  <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                    One task at a time: while a task is open, later events are added to it without
+                    starting another run.
+                  </p>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : null}
+
       {error ? <InlineAlert>{error}</InlineAlert> : null}
       <div className="grid grid-cols-2 gap-2">
         <Button variant="ghost" disabled={create.isPending} onClick={onDone}>
