@@ -8,11 +8,12 @@ use rusqlite::{
 use serde_json::json;
 use zerohead_core::{
     ActivityId, Actor, AgentId, CommentId, ProjectId, Run, RunId, Task, TaskComment, TaskId,
-    TaskKind, TaskPriority, TaskStatus, TeamId, WakeReason, WakeupId, enum_str, now_ms,
+    TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId, WorkspaceMode,
+    enum_str, now_ms, parse_enum,
 };
 
 use super::{CompanyDb, get_actor};
-use crate::db::{get_enum, get_id, get_opt_id};
+use crate::db::{bad_value, get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
 
 /// The engine's note on a task it marked done after a run. The app and the terminal say it as
@@ -34,6 +35,7 @@ pub struct NewTask {
     pub parent_task_id: Option<TaskId>,
     pub created_by: Actor,
     pub blocked_by: Vec<TaskId>,
+    pub workspace_mode: Option<WorkspaceMode>,
 }
 
 /// Changes to a task. `None` leaves a field alone; for the fields that can be cleared,
@@ -52,6 +54,7 @@ pub struct TaskPatch {
     pub parent_task_id: Option<Option<TaskId>>,
     /// Replaces the whole list of blockers.
     pub blocked_by: Option<Vec<TaskId>>,
+    pub workspace_mode: Option<Option<WorkspaceMode>>,
 }
 
 /// Which tasks `list_tasks` returns. Empty means all non-chat tasks.
@@ -105,9 +108,9 @@ impl CompanyDb {
         tx.execute(
             "INSERT INTO tasks (id, number, title, description, status, kind, priority,
                  project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-                 assignee_team_id, asked_agent_id, last_message_at)
+                 assignee_team_id, asked_agent_id, last_message_at, workspace_mode)
              VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11)",
+                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14)",
             params![
                 id.as_str(),
                 new.title,
@@ -122,6 +125,7 @@ impl CompanyDb {
                 now,
                 new.assignee_team_id.as_ref().map(TeamId::as_str),
                 asked.as_ref().map(AgentId::as_str),
+                new.workspace_mode.as_ref().map(enum_str),
             ],
         )?;
         set_blockers(&tx, &id, &new.blocked_by, now)?;
@@ -563,9 +567,9 @@ pub(super) fn insert_task_bundle(
     tx.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
              project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-             assignee_team_id, asked_agent_id, last_message_at)
+             assignee_team_id, asked_agent_id, last_message_at, workspace_mode)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11)",
+             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14)",
         params![
             id.as_str(),
             new.title,
@@ -580,6 +584,7 @@ pub(super) fn insert_task_bundle(
             now,
             new.assignee_team_id.as_ref().map(TeamId::as_str),
             asked.as_ref().map(AgentId::as_str),
+            new.workspace_mode.as_ref().map(enum_str),
         ],
     )?;
     set_blockers(tx, &id, &new.blocked_by, now)?;
@@ -678,11 +683,19 @@ pub(super) fn update_task_inner(
     if let Some(blocked_by) = &patch.blocked_by {
         after.blocked_by = blocked_by.clone();
     }
+    if let Some(workspace_mode) = patch.workspace_mode {
+        if before.worktree.is_some() && workspace_mode != before.workspace_mode {
+            return Err(StoreError::Conflict(
+                "Workspace mode is locked once a task worktree has been created.".into(),
+            ));
+        }
+        after.workspace_mode = workspace_mode;
+    }
     super::assistants::validate_chat_invariant(tx, &after)?;
     tx.execute(
         "UPDATE tasks SET title = ?2, description = ?3, status = ?4, priority = ?5,
              project_id = ?6, assignee_agent_id = ?7, parent_task_id = ?8,
-             assignee_team_id = ?10, asked_agent_id = ?11,
+             assignee_team_id = ?10, asked_agent_id = ?11, workspace_mode = ?12,
              status_version = status_version + (status <> ?4), updated_at = ?9 WHERE id = ?1",
         params![
             id.as_str(),
@@ -696,6 +709,7 @@ pub(super) fn update_task_inner(
             now,
             after.assignee_team_id.as_ref().map(TeamId::as_str),
             after.asked_agent_id.as_ref().map(AgentId::as_str),
+            after.workspace_mode.as_ref().map(enum_str),
         ],
     )?;
     if let Some(blocked_by) = &patch.blocked_by {
@@ -795,6 +809,17 @@ fn select_tasks(conn: &Connection, tail: &str, params: &[&dyn ToSql]) -> Result<
     for task in &mut tasks {
         task.blocked_by = blockers.remove(&task.id).unwrap_or_default();
     }
+
+    let mut wt_stmt = conn.prepare("SELECT * FROM task_worktrees")?;
+    let mut worktrees: HashMap<TaskId, TaskWorktree> = HashMap::new();
+    let wt_rows = wt_stmt.query_map([], super::worktrees::worktree_from_row)?;
+    for wt in wt_rows {
+        let wt = wt?;
+        worktrees.insert(wt.task_id.clone(), wt);
+    }
+    for task in &mut tasks {
+        task.worktree = worktrees.remove(&task.id);
+    }
     Ok(tasks)
 }
 
@@ -838,6 +863,11 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         blocked_by: Vec::new(),
         last_message_at: row.get("last_message_at")?,
         promoted_from_task_id: get_opt_id(row, "promoted_from_task_id")?,
+        workspace_mode: row
+            .get::<_, Option<String>>("workspace_mode")?
+            .map(|s| parse_enum::<WorkspaceMode>(&s).ok_or_else(|| bad_value("workspace_mode", &s)))
+            .transpose()?,
+        worktree: None,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -873,6 +903,7 @@ pub(crate) mod tests {
             parent_task_id: None,
             created_by: Actor::User,
             blocked_by: Vec::new(),
+            workspace_mode: None,
         }
     }
 

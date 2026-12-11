@@ -69,6 +69,8 @@ export const queryKeys = {
     ["task", companyId, taskId] as const,
   taskComments: (companyId: CompanyId, taskId: TaskId) =>
     ["task-comments", companyId, taskId] as const,
+  worktreeDiff: (companyId: CompanyId, taskId: TaskId) =>
+    ["worktree-diff", companyId, taskId] as const,
   assistantThreadsAll: (companyId: CompanyId) => ["assistant-threads", companyId] as const,
   assistantThreads: (
     companyId: CompanyId,
@@ -773,6 +775,16 @@ export function applyEventToQueryCache(
     case "skill.sources_updated": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
+      return;
+    }
+
+    case "task.worktree_updated": {
+      const { task_id, worktree } = frame.data;
+      queryClient.setQueryData<Task>(queryKeys.task(companyId, task_id), (prev) =>
+        prev ? { ...prev, worktree } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.worktreeDiff(companyId, task_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
       return;
     }
   }

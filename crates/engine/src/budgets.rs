@@ -116,6 +116,7 @@ fn hold_reason(
     budget_reserved: bool,
     usage_limited: bool,
     fallback_exhausted: bool,
+    sandbox_required: bool,
 ) -> Option<String> {
     let mut reasons = Vec::new();
     if fault {
@@ -129,6 +130,9 @@ fn hold_reason(
         reasons.push("primary and fallback models are unavailable");
     } else if usage_limited {
         reasons.push("subscription usage is full");
+    }
+    if sandbox_required {
+        reasons.push("sandbox required for low-trust agent");
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
 }
@@ -386,6 +390,39 @@ impl Engine {
             .any(|(_, _, check)| *check == StartCheck::Blocked))
     }
 
+    /// Fail-closed check for `low_trust_requires_sandbox` (`plan/34` §4.2).
+    /// Returns `true` when the agent is low-trust, the company requires sandboxes (or settings
+    /// cannot be read), and the task has no project or a `Local` project.
+    pub(super) fn sandbox_required_for_task(
+        &self,
+        db: &CompanyDb,
+        agent: &Agent,
+        task: Option<&zerohead_core::Task>,
+    ) -> bool {
+        if agent.trust != zerohead_core::AgentTrust::Low {
+            return false;
+        }
+        let requires_sandbox = match db.company_settings() {
+            Ok(s) => s.low_trust_requires_sandbox,
+            Err(error) => {
+                tracing::error!(
+                    agent = %agent.id,
+                    %error,
+                    "could not read company settings for sandbox policy; failing closed"
+                );
+                true
+            }
+        };
+        if !requires_sandbox {
+            return false;
+        }
+        let sandboxed = task
+            .and_then(|t| t.project_id.as_ref())
+            .and_then(|pid| db.get_project(pid).ok())
+            .is_some_and(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local);
+        !sandboxed
+    }
+
     /// Writes the hold columns when they differ from `agent`, and publishes `agent.updated`
     /// only then.
     pub(super) fn apply_holds(
@@ -489,6 +526,42 @@ impl Engine {
                 });
             }
         }
+        let sandbox_required = if agent.trust == zerohead_core::AgentTrust::Low
+            && settings.low_trust_requires_sandbox
+        {
+            let projects = db.list_projects()?;
+            let is_sandboxed_project = |pid: Option<&zerohead_core::ProjectId>| {
+                pid.and_then(|id| projects.iter().find(|p| &p.id == id))
+                    .is_some_and(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local)
+            };
+            let tasks = db.list_tasks(&zerohead_store::TaskFilter {
+                assignee_agent_id: Some(agent.id.clone()),
+                ..Default::default()
+            })?;
+            let open_tasks: Vec<_> = tasks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        zerohead_core::TaskStatus::Todo | zerohead_core::TaskStatus::InProgress
+                    )
+                })
+                .collect();
+            if open_tasks.is_empty() {
+                !projects
+                    .iter()
+                    .any(|p| p.sandbox_mode != zerohead_core::SandboxMode::Local)
+            } else {
+                open_tasks
+                    .iter()
+                    .any(|t| !is_sandboxed_project(t.project_id.as_ref()))
+            }
+        } else {
+            false
+        };
+        if sandbox_required {
+            holds.push(AgentHold::SandboxRequired);
+        }
         let budget_reserved = !budget_blocked
             && holds
                 .iter()
@@ -499,6 +572,7 @@ impl Engine {
             budget_reserved,
             usage_limited_until.is_some(),
             fallback_exhausted,
+            sandbox_required,
         );
         if agent.budget_blocked == budget_blocked
             && agent.usage_limited_until == usage_limited_until
@@ -735,12 +809,17 @@ impl Engine {
             .holds
             .iter()
             .any(|hold| matches!(hold, AgentHold::FallbackExhausted { .. }));
+        let sandbox_required = agent
+            .holds
+            .iter()
+            .any(|hold| matches!(hold, AgentHold::SandboxRequired));
         let reason = hold_reason(
             fault,
             true,
             false,
             agent.usage_limited_until.is_some(),
             fallback_exhausted,
+            sandbox_required,
         );
         let mut holds: Vec<AgentHold> = agent
             .holds

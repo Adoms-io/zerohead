@@ -1373,6 +1373,7 @@ impl TaskCreateDialog {
             assignee_team_id: None,
             parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
+            workspace_mode: None,
         })
     }
 
@@ -1509,6 +1510,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1866,6 +1868,10 @@ mod tests {
             name: "Core".into(),
             path: "/tmp/core".into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -1909,6 +1915,7 @@ mod tests {
                 assignee_team_id: None,
                 parent_task_id: None,
                 blocked_by: None,
+                workspace_mode: None,
             })
         );
         assert!(dialog.submitting);

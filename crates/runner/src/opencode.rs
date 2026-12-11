@@ -54,11 +54,19 @@ impl AgentAdapter for Opencode {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         check_prompt(&prompt_text(&spec))?;
         let program = config.command.as_deref().unwrap_or("opencode");
         // Reject the config and resolve the executable before creating the private config folder.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         let mcp_dir = match &spec.mcp {
             Some(mcp) => Some(
                 mcp_file::write_named(
@@ -94,10 +102,11 @@ impl AgentAdapter for Opencode {
         let secrets = for_run(&spec, &config.secrets);
         let session = agent_session::add(&mut command, &spec)?;
         // The prompt is passed as the positional message argument; stdin is closed immediately.
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
             String::new(),
-            spec.timeout,
             Parser::default(),
             secrets,
             mcp_dir.into_iter().chain(session).collect(),

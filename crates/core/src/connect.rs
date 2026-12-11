@@ -95,9 +95,12 @@ use crate::ids::{DeviceId, RemoteId};
 /// 37: Antigravity (`agy`) agent harness (`AdapterKind::Antigravity`; `plan/38`).
 /// 38: Company templates and portable export/import (`templates.list`, `companies.export`,
 /// `companies.import_preview`, `companies.import`; `plan/36`).
-/// 39: Chat-app bridge (Telegram, Slack, WhatsApp: `chat.*` RPCs and `chat.changed` install
+/// 39: Per-task Git worktrees and optional sandboxes (`WorkspaceMode`, `SandboxMode`,
+/// `TaskWorktree`, `projects.inspect_git`, `tasks.worktree_*`, `environments.check`,
+/// `task.worktree_updated`; `plan/34`).
+/// 40: Chat-app bridge (Telegram, Slack, WhatsApp: `chat.*` RPCs and `chat.changed` install
 /// event; `plan/35`).
-pub const API_LEVEL: u32 = 39;
+pub const API_LEVEL: u32 = 40;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -284,7 +287,7 @@ pub enum InstallEvent {
     OpenRouterChanged {
         status: Box<crate::openrouter::OpenRouterStatus>,
     },
-    /// The install's chat-app bridge state changed (`plan/35`, API level 39). Sent to every
+    /// The install's chat-app bridge state changed (`plan/35`, API level 40). Sent to every
     /// signed-in connection, remote ones included (secrets are never included).
     #[serde(rename = "chat.changed")]
     ChatChanged {

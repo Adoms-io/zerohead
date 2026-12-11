@@ -163,6 +163,12 @@ pub enum Event {
     /// Linked external skill folders were added, removed, or synced (`plan/33`, API level 35).
     #[serde(rename = "skill.sources_updated")]
     SkillSourcesUpdated {},
+    /// A task's git worktree was created, merged, discarded, or had its PR URL updated (`plan/34`, API level 39).
+    #[serde(rename = "task.worktree_updated")]
+    WorktreeUpdated {
+        task_id: TaskId,
+        worktree: crate::worktrees::TaskWorktree,
+    },
 }
 
 impl Event {

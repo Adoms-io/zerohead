@@ -18,6 +18,7 @@ use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
 use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
+use crate::worktrees::*;
 
 /// `{"id":"7","method":"tasks.create","params":{…}}`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -132,7 +133,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 158] = [
+pub const METHODS: [&str; 165] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -147,6 +148,7 @@ pub const METHODS: [&str; 158] = [
     "projects.list",
     "projects.create",
     "projects.update",
+    "projects.inspect_git",
     "agents.list",
     "agents.get",
     "agents.create",
@@ -283,6 +285,12 @@ pub const METHODS: [&str; 158] = [
     "companies.export",
     "companies.import_preview",
     "companies.import",
+    "tasks.worktree_diff",
+    "tasks.worktree_file_diff",
+    "tasks.worktree_merge",
+    "tasks.worktree_open_pr",
+    "tasks.worktree_discard",
+    "environments.check",
     "chat.status",
     "chat.configure",
     "chat.remove",
@@ -438,21 +446,29 @@ pub struct ProjectsListParams {
     pub company_id: CompanyId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProjectsListResult {
     pub projects: Vec<Project>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
 pub struct ProjectsCreateParams {
     pub company_id: CompanyId,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<SandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_config: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields)]
 pub struct ProjectsUpdateParams {
     pub company_id: CompanyId,
@@ -461,9 +477,27 @@ pub struct ProjectsUpdateParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "string | null")]
+    pub base_branch: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<SandboxMode>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<serde_json::Value>")]
+    pub environment_config: Option<Option<serde_json::Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProjectResult {
     pub project: Project,
@@ -602,6 +636,14 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<crate::fallback::FallbackMode>")]
     pub fallback_mode: Option<Option<crate::fallback::FallbackMode>>,
+    /// Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 39).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
+    pub workspace_mode: Option<Option<WorkspaceMode>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -629,6 +671,10 @@ pub struct CompanySettingsUpdateParams {
     pub default_fallback_chain: Option<Vec<crate::fallback::FallbackTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company_skills_need_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_mode: Option<WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_trust_requires_sandbox: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -716,6 +762,9 @@ pub struct TasksCreateParams {
     pub parent_task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<Vec<TaskId>>,
+    /// Optional per-task workspace mode override (`plan/34`, API level 34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -765,6 +814,15 @@ pub struct TasksUpdateParams {
     /// Replaces the whole list of blockers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<Vec<TaskId>>,
+    /// Per-task workspace mode override, or `null` to follow the agent/project (`plan/34`).
+    /// Locked once a worktree is created.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
+    pub workspace_mode: Option<Option<WorkspaceMode>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1651,6 +1709,21 @@ pub struct Methods {
     #[ts(rename = "companies.import")]
     pub companies_import:
         MethodDef<crate::templates::CompaniesImportParams, crate::templates::ImportResult>,
+    #[ts(rename = "projects.inspect_git")]
+    pub projects_inspect_git: MethodDef<ProjectsInspectGitParams, ProjectsInspectGitResult>,
+    #[ts(rename = "tasks.worktree_diff")]
+    pub tasks_worktree_diff: MethodDef<TasksWorktreeDiffParams, TasksWorktreeDiffResult>,
+    #[ts(rename = "tasks.worktree_file_diff")]
+    pub tasks_worktree_file_diff:
+        MethodDef<TasksWorktreeFileDiffParams, TasksWorktreeFileDiffResult>,
+    #[ts(rename = "tasks.worktree_merge")]
+    pub tasks_worktree_merge: MethodDef<TasksWorktreeMergeParams, WorktreeMergeResult>,
+    #[ts(rename = "tasks.worktree_open_pr")]
+    pub tasks_worktree_open_pr: MethodDef<TasksWorktreeOpenPrParams, TasksWorktreeOpenPrResult>,
+    #[ts(rename = "tasks.worktree_discard")]
+    pub tasks_worktree_discard: MethodDef<TasksWorktreeDiscardParams, TasksWorktreeDiscardResult>,
+    #[ts(rename = "environments.check")]
+    pub environments_check: MethodDef<EnvironmentsCheckParams, EnvironmentsCheckResult>,
     #[ts(rename = "chat.status")]
     pub chat_status: MethodDef<Empty, ChatBridgeStatus>,
     #[ts(rename = "chat.configure")]

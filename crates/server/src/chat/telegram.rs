@@ -167,7 +167,9 @@ impl TelegramClient {
             .read_to_string()
             .map_err(|e| self.redact(format!("Telegram {method} unreadable body: {e}")))?;
         let env: TgEnvelope<T> = serde_json::from_str(&text).map_err(|e| {
-            self.redact(format!("Telegram {method} invalid JSON (HTTP {status}): {e}"))
+            self.redact(format!(
+                "Telegram {method} invalid JSON (HTTP {status}): {e}"
+            ))
         })?;
         if env.ok
             && let Some(result) = env.result

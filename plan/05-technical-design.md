@@ -12,7 +12,7 @@ crates/
   core/             zerohead-core        domain types, IDs, errors, RPC and event types, the run event stream. No IO.
   store/            zerohead-store       SQLite: install database, per-company databases, migrations, queries
   connectors/       zerohead-connectors  outside MCP servers re-exposed to agents under zerohead's rules: client, vault, gateway, presets. No database, no server methods, no knowledge of runs. `crates/connectors/DESIGN.md`
-  runner/           zerohead-runner      process spawning, platform module, agent adapters, run event stream
+  runner/           zerohead-runner      process spawning, platform module, agent adapters, execution environment drivers (`env/`; local, Docker, SSH), run event stream
   memory/           zerohead-memory      company memory: Markdown in git, search index, change feed, undo
   engine/           zerohead-engine      wakeups, scheduler, task checkout, run lifecycle, budgets, approvals
   server/           zerohead-server      HTTP + WebSocket API, agent tool endpoint (MCP), pairing, static web app

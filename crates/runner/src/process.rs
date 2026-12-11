@@ -53,6 +53,23 @@ enum Ended {
     TimedOut,
 }
 
+pub(crate) fn start_with_env<P: StreamParser + Default>(
+    spec: &crate::RunSpec,
+    env: Option<&crate::env::RunEnvironment>,
+    command: Command,
+    prompt: String,
+    parser: P,
+    secrets: Vec<String>,
+    cleanup: Vec<PrivateFile>,
+) -> Result<RunHandle, RunnerError> {
+    if let Some(env) = env {
+        return crate::env::start_command_in_environment(
+            env, spec, command, prompt, parser, secrets, cleanup,
+        );
+    }
+    start(command, prompt, spec.timeout, parser, secrets, cleanup)
+}
+
 pub(crate) fn start<P: StreamParser + Default>(
     mut command: Command,
     prompt: String,

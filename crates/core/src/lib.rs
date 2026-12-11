@@ -25,6 +25,7 @@ pub mod teams;
 pub mod templates;
 pub mod triggers;
 pub mod update;
+pub mod worktrees;
 
 pub use assistants::*;
 pub use chat::*;
@@ -47,6 +48,7 @@ pub use teams::*;
 pub use templates::*;
 pub use triggers::*;
 pub use update::*;
+pub use worktrees::*;
 
 use serde::{Serialize, de::DeserializeOwned};
 

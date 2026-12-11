@@ -56,7 +56,7 @@ pub const HARNESS_API_LEVEL: u32 = 4;
 pub const MARKETING_API_LEVEL: u32 = 15;
 /// From this level the computer supports the chat-app bridge (`chat.*` RPCs and `chat.changed`;
 /// `plan/35`). Below it Settings hides Chat bridge and makes no `chat.*` calls.
-pub const CHAT_BRIDGE_API_LEVEL: u32 = 39;
+pub const CHAT_BRIDGE_API_LEVEL: u32 = 40;
 
 /// What the server says for a remote session that asks to pair (`plan/08` §4.4).
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
@@ -384,15 +384,15 @@ pub enum SettingsCall {
     /// `set_triggers` (API level 12).
     Composio(ComposioCall),
     ExportCompany(CompaniesExportParams),
-    /// `chat.status` (API level 39).
+    /// `chat.status` (API level 40).
     LoadChat,
-    /// `chat.set_options` (API level 39).
+    /// `chat.set_options` (API level 40).
     ChatSetOptions(ChatSetOptionsParams),
-    /// `chat.pair_start` (API level 39).
+    /// `chat.pair_start` (API level 40).
     ChatPairStart(ChatPlatform),
-    /// `chat.unpair` (API level 39).
+    /// `chat.unpair` (API level 40).
     ChatUnpair(ChatPlatform),
-    /// `chat.test` (API level 39).
+    /// `chat.test` (API level 40).
     ChatTest(ChatPlatform),
 }
 
@@ -959,7 +959,7 @@ pub struct Settings {
     pub export_strict: bool,
     pub export_busy: bool,
     pub export_last_path: Option<String>,
-    /// `chat.status` of the computer on show (API level 39), kept current by `chat.changed`.
+    /// `chat.status` of the computer on show (API level 40), kept current by `chat.changed`.
     pub chat: Load<ChatBridgeStatus>,
     pub chat_busy: bool,
     pub chat_pair_code: Option<(ChatPlatform, ChatPairCode)>,

@@ -31,6 +31,7 @@ import {
   hasTaskCosts,
   hasTriggers,
   hasUpdates,
+  hasWorktrees,
 } from "./serverInfo";
 import { isApiError } from "./types";
 import { scopeParams } from "../lib/memoryScope";
@@ -75,6 +76,20 @@ import type {
   InboxMarkReadParams,
   InboxMarkReadResult,
   ChatThreadSummary,
+  EnvironmentsCheckParams,
+  EnvironmentsCheckResult,
+  ProjectsInspectGitParams,
+  ProjectsInspectGitResult,
+  TasksWorktreeDiffResult,
+  TasksWorktreeDiscardParams,
+  TasksWorktreeDiscardResult,
+  TasksWorktreeFileDiffParams,
+  TasksWorktreeFileDiffResult,
+  TasksWorktreeMergeParams,
+  TasksWorktreeOpenPrParams,
+  TasksWorktreeOpenPrResult,
+  WorktreeDiff,
+  WorktreeMergeResult,
   AssistantsCreateThreadParams,
   AssistantsCreateThreadResult,
   AssistantsPromoteToTaskParams,
@@ -2483,7 +2498,7 @@ export function useTestOpenRouterKey() {
   );
 }
 
-// Chat-app bridge (`plan/35`, API level 39)
+// Chat-app bridge (`plan/35`, API level 40)
 
 export function useChatBridgeStatus() {
   const { client, connection } = useApi();
@@ -2787,7 +2802,7 @@ export function usePromoteAssistantThread() {
   });
 }
 
-// Company Skills & learning loop (`plan/33`, API level 34)
+// Company Skills & learning loop (`plan/33`, API level 35)
 
 export function useSkills(
   companyId: CompanyId | null,
@@ -2995,5 +3010,95 @@ export function useImportCompany() {
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
     },
+  });
+}
+
+// Per-task Git worktrees & execution sandboxes (`plan/34`, API level 39)
+
+export function useWorktreeDiff(companyId: CompanyId | null, taskId: TaskId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<WorktreeDiff | null>({
+    queryKey:
+      companyId && taskId ? queryKeys.worktreeDiff(companyId, taskId) : ["worktree-diff", "none"],
+    queryFn: async () => {
+      const res: TasksWorktreeDiffResult = await client.rpc("tasks.worktree_diff", {
+        company_id: companyId!,
+        task_id: taskId!,
+      });
+      return res.diff ?? null;
+    },
+    enabled: connected && hasWorktrees(connection.server) && Boolean(companyId) && Boolean(taskId),
+  });
+}
+
+export function useWorktreeFileDiff() {
+  const { client } = useApi();
+  return useMutation<TasksWorktreeFileDiffResult, unknown, TasksWorktreeFileDiffParams>({
+    mutationFn: async (params) => await client.rpc("tasks.worktree_file_diff", params),
+  });
+}
+
+export function useMergeWorktree() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<WorktreeMergeResult, unknown, TasksWorktreeMergeParams>({
+    mutationFn: async (params) => await client.rpc("tasks.worktree_merge", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.worktreeDiff(params.company_id, params.task_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.task(params.company_id, params.task_id),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(params.company_id) });
+    },
+  });
+}
+
+export function useOpenWorktreePr() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<TasksWorktreeOpenPrResult, unknown, TasksWorktreeOpenPrParams>({
+    mutationFn: async (params) => await client.rpc("tasks.worktree_open_pr", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.worktreeDiff(params.company_id, params.task_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.task(params.company_id, params.task_id),
+      });
+    },
+  });
+}
+
+export function useDiscardWorktree() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<TasksWorktreeDiscardResult, unknown, TasksWorktreeDiscardParams>({
+    mutationFn: async (params) => await client.rpc("tasks.worktree_discard", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.worktreeDiff(params.company_id, params.task_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.task(params.company_id, params.task_id),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(params.company_id) });
+    },
+  });
+}
+
+export function useInspectProjectGit() {
+  const { client } = useApi();
+  return useMutation<ProjectsInspectGitResult, unknown, ProjectsInspectGitParams>({
+    mutationFn: async (params) => await client.rpc("projects.inspect_git", params),
+  });
+}
+
+export function useCheckEnvironment() {
+  const { client } = useApi();
+  return useMutation<EnvironmentsCheckResult, unknown, EnvironmentsCheckParams>({
+    mutationFn: async (params) => await client.rpc("environments.check", params),
   });
 }

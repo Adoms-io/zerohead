@@ -38,6 +38,7 @@ import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
 import { TaskRunsCard } from "../components/task/TaskRunsCard";
 import { TaskSubtasksCard } from "../components/task/TaskSubtasksCard";
+import { TaskWorktreePanel } from "../components/task/TaskWorktreePanel";
 import {
   Button,
   Card,
@@ -640,6 +641,9 @@ export function TaskDetailPage() {
           </div>
 
           <div className="task-centre">
+            {activeCompanyId ? (
+              <TaskWorktreePanel key={task.id} companyId={activeCompanyId} task={task} />
+            ) : null}
             {!onNewest && shown ? (
               <p className="round-back">
                 <span>

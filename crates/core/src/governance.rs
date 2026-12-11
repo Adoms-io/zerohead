@@ -166,6 +166,8 @@ pub enum AgentHold {
         earliest_retry_at: i64,
         reasons: Vec<String>,
     },
+    /// The company requires a container or SSH sandbox for low-trust agents (`plan/34`).
+    SandboxRequired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]

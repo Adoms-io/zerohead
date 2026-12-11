@@ -8,6 +8,7 @@ import type { AgentTrust } from "./AgentTrust";
 import type { FallbackMode } from "./FallbackMode";
 import type { FallbackTarget } from "./FallbackTarget";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type Agent = { id: AgentId, name: string, title: string, reports_to: AgentId | null, adapter: AdapterKind, 
@@ -85,4 +86,8 @@ fallback_chain?: Array<FallbackTarget>,
 /**
  * How this agent resolves its fallback chain (`inherit`, `custom`, or `off`; `plan/32`).
  */
-fallback_mode?: FallbackMode, created_at: number, updated_at: number, };
+fallback_mode?: FallbackMode, 
+/**
+ * Optional per-agent workspace mode override (`plan/34`, API level 39).
+ */
+workspace_mode?: WorkspaceMode, created_at: number, updated_at: number, };

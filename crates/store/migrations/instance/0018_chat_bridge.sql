@@ -1,4 +1,4 @@
--- Chat-app bridge (`plan/35`, API level 39): Telegram, Slack, WhatsApp.
+-- Chat-app bridge (`plan/35`, API level 40): Telegram, Slack, WhatsApp.
 -- All bridge state belongs to the install because one bot serves every company.
 
 CREATE TABLE chat_bridges (

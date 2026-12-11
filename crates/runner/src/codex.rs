@@ -52,9 +52,17 @@ impl AgentAdapter for Codex {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         let program = config.command.as_deref().unwrap_or("codex");
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         command
             .args(arguments(&spec, &config)?)
             .current_dir(&spec.cwd)
@@ -66,10 +74,11 @@ impl AgentAdapter for Codex {
         let prompt = prompt_text(&spec);
         let secrets = for_run(&spec, &config.secrets);
         let session = agent_session::add(&mut command, &spec)?;
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
             prompt,
-            spec.timeout,
             Parser::default(),
             secrets,
             session.into_iter().collect(),

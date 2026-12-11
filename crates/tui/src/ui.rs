@@ -1504,7 +1504,7 @@ fn render_keybar(
         parts.join("  ")
     } else if app.screen == Screen::Tasks {
         let bar = crate::screens::tasks_keybar(app);
-        if app.browse.overlay.is_some() || app.browse.comment_armed {
+        if app.browse.overlay.is_some() || app.browse.comment_armed || app.worktrees.is_open() {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")
@@ -2619,6 +2619,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -2662,6 +2663,7 @@ mod tests {
             effective_effort: None,
             fallback_reason: None,
             fallback_index: None,
+            worktree_branch: None,
             created_at: 10_000,
             updated_at: 10_000,
         };
@@ -2848,6 +2850,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: zerohead_core::Actor::User,
             created_at: 1_000,
@@ -2947,6 +2951,10 @@ mod tests {
             name: "API server".into(),
             path: "/srv/api".into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -3158,6 +3166,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3285,6 +3295,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3438,6 +3450,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3498,6 +3512,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3614,6 +3630,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3904,6 +3922,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 2,
             updated_at: 2,
         };
@@ -3971,6 +3990,10 @@ mod tests {
             name: "Web app".into(),
             path: "/workspace/web-app".into(),
             environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
             created_at: 100_000,
             updated_at: 180_000,
         }];
@@ -6701,6 +6724,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,

@@ -299,10 +299,9 @@ impl Connect {
     /// §12.6) without overwriting Composio's trigger hook.
     pub(crate) async fn create_whatsapp_hook(&self, verify_token: &str) -> Result<String, String> {
         let active = self.lock().active.clone().ok_or("not linked")?;
-        let hook =
-            zerohead_link::create_whatsapp_hook(&active.cfg, &active.computer, verify_token)
-                .await
-                .map_err(|error| error.to_string())?;
+        let hook = zerohead_link::create_whatsapp_hook(&active.cfg, &active.computer, verify_token)
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(hook.url().to_owned())
     }
 

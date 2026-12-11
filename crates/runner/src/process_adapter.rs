@@ -75,6 +75,14 @@ impl AgentAdapter for Process {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         let program = config
             .command
@@ -82,7 +90,7 @@ impl AgentAdapter for Process {
             .expect("validated by parse_config");
         // Reject the config and resolve the executable before creating the private token file,
         // so a bad config or missing command leaves nothing behind.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         let token_file = match &spec.mcp {
             Some(mcp) => Some(
                 mcp_file::write_named("zerohead-token-", None, "token", "", &mcp.token).map_err(
@@ -121,10 +129,11 @@ impl AgentAdapter for Process {
         let prompt = prompt_text(&spec);
         let secrets = for_run(&spec, &config.secrets);
         let session = agent_session::add(&mut command, &spec)?;
-        process::start(
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
             prompt,
-            spec.timeout,
             PlainParser::default(),
             secrets,
             token_file.into_iter().chain(session).collect(),

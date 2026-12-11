@@ -74,18 +74,26 @@ impl AgentAdapter for Antigravity {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.start_in_environment(spec, None).await
+    }
+
+    async fn start_in_environment(
+        &self,
+        spec: RunSpec,
+        env: Option<crate::env::RunEnvironment>,
+    ) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         validate_resume_id(spec.resume_session.as_deref())?;
         let program = config.command.as_deref().unwrap_or("agy");
         // Reject the config and resolve the executable before touching settings or temp files.
-        let mut command = platform::command(program, HINT)?;
+        let mut command = platform::command_with_env(program, HINT, env.as_ref())?;
         command
             .args(arguments(&spec, &config)?)
             .current_dir(&spec.cwd)
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         let secrets = for_run(&spec, &config.secrets);
-        if spec.mcp.is_some() {
+        if spec.mcp.is_some() && env.is_none() {
             let home = home_of(&config, &spec).ok_or_else(|| {
                 RunnerError::Refused(
                     "could not find the home folder, so Antigravity's settings cannot be found. \
@@ -103,10 +111,12 @@ impl AgentAdapter for Antigravity {
             .map_err(RunnerError::Refused)?;
         }
         let session = agent_session::add(&mut command, &spec)?;
-        process::start(
+        let prompt = prompt_stdin(&spec);
+        process::start_with_env(
+            &spec,
+            env.as_ref(),
             command,
-            prompt_stdin(&spec),
-            spec.timeout,
+            prompt,
             Parser::default(),
             secrets,
             session.into_iter().collect(),

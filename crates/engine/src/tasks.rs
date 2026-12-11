@@ -197,15 +197,27 @@ impl Engine {
         if let Some(words) = self.openrouter_block(&agent)? {
             return Err(EngineError::Conflict(words));
         }
-        if let Some(task_id) = task_id
-            && db.get_task(task_id)?.assignee_agent_id.as_ref() != Some(agent_id)
-        {
-            return Err(EngineError::Invalid(format!(
-                "the task is not assigned to {}",
+        let task = match task_id {
+            Some(task_id) => {
+                let t = db.get_task(task_id)?;
+                if t.assignee_agent_id.as_ref() != Some(agent_id) {
+                    return Err(EngineError::Invalid(format!(
+                        "the task is not assigned to {}",
+                        agent.name
+                    )));
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        let now = now_ms();
+        if self.sandbox_required_for_task(&db, &agent, task.as_ref()) {
+            let _ = self.apply_holds(company_id, &db, &agent, now);
+            return Err(EngineError::Conflict(format!(
+                "{} is a low-trust agent and this company requires a Docker or SSH sandbox. Assign the task to a sandboxed project or turn off the low-trust sandbox rule in Settings.",
                 agent.name
             )));
         }
-        let now = now_ms();
         // Never answers success for a run that cannot start.
         if self.fault_in(company_id, &db)?.is_some() {
             return Err(Self::spend_fault_error());

@@ -419,6 +419,29 @@ impl RpcClient {
         Ok(result.comment)
     }
 
+    pub async fn worktree_diff(
+        &self,
+        params: &zerohead_core::TasksWorktreeDiffParams,
+    ) -> Result<Option<zerohead_core::WorktreeDiff>, TuiError> {
+        let result: zerohead_core::TasksWorktreeDiffResult =
+            self.call("tasks.worktree_diff", params).await?;
+        Ok(result.diff)
+    }
+
+    pub async fn worktree_merge(
+        &self,
+        params: &zerohead_core::TasksWorktreeMergeParams,
+    ) -> Result<zerohead_core::WorktreeMergeResult, TuiError> {
+        self.call("tasks.worktree_merge", params).await
+    }
+
+    pub async fn worktree_discard(
+        &self,
+        params: &zerohead_core::TasksWorktreeDiscardParams,
+    ) -> Result<zerohead_core::TasksWorktreeDiscardResult, TuiError> {
+        self.call("tasks.worktree_discard", params).await
+    }
+
     pub async fn load_comments(
         &self,
         params: &TasksCommentsParams,

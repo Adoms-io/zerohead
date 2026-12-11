@@ -214,7 +214,8 @@ pub(crate) fn format_inbox_outbound(
             if is_delete_agent {
                 // High-risk guard: NEVER offer one-tap Approve for delete_agent!
                 if bridge.config.confirm_delete_by_reply
-                    && let Some(target_name) = approval.as_ref().and_then(approval_target_agent_name)
+                    && let Some(target_name) =
+                        approval.as_ref().and_then(approval_target_agent_name)
                 {
                     text.push_str(&format!(
                         "\n\nHigh-risk action: open zerohead to approve, or reply `DELETE {target_name}`."
@@ -609,6 +610,7 @@ pub(crate) fn handle_inbound_callback(
                 assignee_team_id: Some(None),
                 parent_task_id: None,
                 blocked_by: None,
+                workspace_mode: None,
             };
             match state
                 .engine
@@ -1393,6 +1395,7 @@ fn handle_quick_task(
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
+                workspace_mode: None,
             },
         )
         .map_err(|e| e.to_string())?;

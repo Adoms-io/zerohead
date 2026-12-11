@@ -2207,6 +2207,8 @@ mod tests {
             blocked_by: vec![],
             last_message_at: None,
             promoted_from_task_id: None,
+            workspace_mode: None,
+            worktree: None,
             created_at: BASE,
             updated_at: BASE,
         }
@@ -2234,6 +2236,7 @@ mod tests {
             effective_effort: None,
             fallback_reason: None,
             fallback_index: None,
+            worktree_branch: None,
             created_at: BASE,
             updated_at: BASE + MIN,
         }

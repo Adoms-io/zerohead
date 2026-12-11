@@ -1,4 +1,4 @@
-//! Chat-app bridge storage in `instance.sqlite` (`plan/35`, API level 39).
+//! Chat-app bridge storage in `instance.sqlite` (`plan/35`, API level 40).
 //!
 //! Secrets (`secrets_sealed`, `voice_api_key_sealed`) are stored only in their sealed form;
 //! this crate never opens or prints them. Pairing codes are stored only as SHA-256 hex hashes
@@ -1212,7 +1212,12 @@ mod tests {
             })
             .unwrap();
         store.remove_chat_bridge(ChatPlatform::Telegram).unwrap();
-        assert!(store.get_chat_bridge(ChatPlatform::Telegram).unwrap().is_none());
+        assert!(
+            store
+                .get_chat_bridge(ChatPlatform::Telegram)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             store
                 .find_chat_delivery_by_message(ChatPlatform::Telegram, "chat-2", "99")

@@ -29,9 +29,10 @@ pub use company::{
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewComposioConnector,
     NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewRunFeedback,
-    NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
-    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, RunTargetInfo,
-    StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
+    NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
+    ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter,
+    RunFinish, RunTargetInfo, StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
+    UpsertTaskWorktree,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

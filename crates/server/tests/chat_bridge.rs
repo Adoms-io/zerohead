@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the chat-app bridge (`plan/35`, API level 39) against
+//! End-to-end integration tests for the chat-app bridge (`plan/35`, API level 40) against
 //! loopback stand-in servers. Zero real network calls are made.
 
 mod common;
@@ -481,6 +481,7 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             parent_task_id: None,
             created_by: Actor::User,
             blocked_by: vec![],
+            workspace_mode: None,
         })
         .unwrap();
     let flagged = db
@@ -816,10 +817,12 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
         }
     }));
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Paired with zerohead"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Paired with zerohead")
+        })
     })
     .await;
 
@@ -843,16 +846,23 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
         )
         .unwrap();
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Deploy staging build"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Deploy staging build")
+        })
     })
     .await;
     let ap_msg_id = standin
         .sent()
         .into_iter()
-        .find(|m| m["text"].as_str().unwrap_or("").contains("Deploy staging build"))
+        .find(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Deploy staging build")
+        })
         .unwrap()["_message_id"]
         .as_i64()
         .unwrap();
@@ -906,20 +916,28 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
+                workspace_mode: None,
             },
         )
         .unwrap();
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Release notes ready"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Release notes ready")
+        })
     })
     .await;
     let rev_msg_id = standin
         .sent()
         .into_iter()
-        .find(|m| m["text"].as_str().unwrap_or("").contains("Release notes ready"))
+        .find(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Release notes ready")
+        })
         .unwrap()["_message_id"]
         .as_i64()
         .unwrap();
@@ -940,7 +958,8 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
 }
 
 #[tokio::test]
-async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_channel_ignores_callbacks() {
+async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_channel_ignores_callbacks()
+ {
     let standin = TelegramStandin::start("888:del-token").await;
     let server = TestServer::start().await;
     server.server.point_telegram_at(&standin.url, 1);
@@ -1022,10 +1041,12 @@ async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_
         }
     }));
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("Paired with zerohead"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Paired with zerohead")
+        })
     })
     .await;
 
@@ -1077,10 +1098,12 @@ async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_
         }
     }));
     wait_for(|| {
-        standin
-            .sent()
-            .iter()
-            .any(|m| m["text"].as_str().unwrap_or("").contains("reply exactly: DELETE Grace"))
+        standin.sent().iter().any(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("reply exactly: DELETE Grace")
+        })
     })
     .await;
     assert_eq!(
@@ -1162,7 +1185,8 @@ async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_
 }
 
 #[tokio::test]
-async fn whatsapp_connect_hook_coexists_with_composio_verifies_challenge_and_rejects_stale_or_disabled() {
+async fn whatsapp_connect_hook_coexists_with_composio_verifies_challenge_and_rejects_stale_or_disabled()
+ {
     let service = FakeService::start().await;
     let cfg = ConnectConfig::new(service.url.clone()).unwrap();
     let login = start_device_login(&cfg).await.unwrap();
@@ -1247,7 +1271,8 @@ async fn whatsapp_connect_hook_coexists_with_composio_verifies_challenge_and_rej
     assert_eq!(composio_status, 200);
 
     // 4. Meta GET hub.challenge verification succeeds with right verify_token and fails with wrong one.
-    let bad_url = format!("{wa_hook_url}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=ch123");
+    let bad_url =
+        format!("{wa_hook_url}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=ch123");
     let bad_status = tokio::task::spawn_blocking(move || {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -1584,9 +1609,7 @@ async fn slack_socket_mode_validates_xapp_handles_ping_and_links_quick_task_thre
     let code = pair["pair"]["code"].as_str().unwrap().to_owned();
 
     // Send a WebSocket Ping first — socket must reply with Pong and stay connected!
-    ws_tx
-        .send(AxumWsMsg::Ping(b"hi".to_vec().into()))
-        .unwrap();
+    ws_tx.send(AxumWsMsg::Ping(b"hi".to_vec().into())).unwrap();
     wait_for(|| st.lock().unwrap().pong_received).await;
 
     // Pair via Slack DM.
@@ -1685,7 +1708,11 @@ async fn slack_socket_mode_validates_xapp_handles_ping_and_links_quick_task_thre
     let tasks = db
         .list_tasks(&zerohead_store::TaskFilter::default())
         .unwrap();
-    assert_eq!(tasks.len(), 1, "thread reply must comment on #1, not create a duplicate task");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "thread reply must comment on #1, not create a duplicate task"
+    );
     let comments = db.list_comments(&tasks[0].id).unwrap();
     assert!(
         comments

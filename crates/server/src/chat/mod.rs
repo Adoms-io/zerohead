@@ -1,4 +1,4 @@
-//! Chat-app bridge runtime (`plan/35`, API level 39): Telegram, Slack, WhatsApp, and optional
+//! Chat-app bridge runtime (`plan/35`, API level 40): Telegram, Slack, WhatsApp, and optional
 //! voice-note transcription.
 
 pub(crate) mod router;
@@ -860,7 +860,10 @@ async fn sync_company_inbox(state: &AppState, company_id: &CompanyId) {
                     && let Ok(ap) = db.get_approval(ap_id)
                 {
                     approval_footer(&ap)
-                } else if matches!(delivery.kind.as_str(), "question" | "decision" | "team_task") {
+                } else if matches!(
+                    delivery.kind.as_str(),
+                    "question" | "decision" | "team_task"
+                ) {
                     "✓ Answered"
                 } else {
                     "✓ Read"

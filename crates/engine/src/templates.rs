@@ -856,6 +856,7 @@ fn apply_import_in_staging(
             parent_task_id: None,
             created_by: zerohead_core::Actor::User,
             blocked_by: Vec::new(),
+            workspace_mode: None,
         })?;
         counts.tasks += 1;
     }
@@ -2993,6 +2994,7 @@ mod tests {
             parent_task_id: None,
             created_by: zerohead_core::Actor::User,
             blocked_by: Vec::new(),
+            workspace_mode: None,
         })
         .unwrap();
 
@@ -3258,6 +3260,7 @@ mod tests {
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: Vec::new(),
+                workspace_mode: None,
             })
             .unwrap();
 

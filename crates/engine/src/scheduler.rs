@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use serde_json::json;
 use tokio::sync::mpsc::{self, Receiver};
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentStatus, Approval, CompanyId, Event, Run, RunEvent, RunId,
-    RunOutcome, RunStatus, Task, WakeReason, now_ms,
+    Actor, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId, Event, Project, Run,
+    RunEvent, RunId, RunOutcome, RunStatus, SandboxMode, Task, WakeReason, WorkspaceMode, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
 use zerohead_store::{CompanyDb, RunFinish, RunTargetInfo, new_token};
@@ -33,6 +33,12 @@ struct Planned {
     decisions: Vec<Approval>,
     /// Where the agent runs, or why it can't.
     cwd: std::result::Result<PathBuf, String>,
+    /// When the task should run in a per-task git worktree, prepared in `launch()` before
+    /// `start_adapter` and `mark_started` (`plan/34` §2.4).
+    worktree_target: Option<(Project, Task)>,
+    /// The task's project, if any, used to select `DockerDriver` / `SshDriver` and enforce
+    /// `low_trust_requires_sandbox` (`plan/34` §4).
+    sandbox_project: Option<Project>,
     /// The scheduler clock when this run was planned.
     clock: i64,
 }
@@ -72,6 +78,7 @@ impl Engine {
         for company in self.inner.store.list_companies()? {
             let db = self.inner.store.company(&company.id)?;
             self.kill_orphaned_processes(&db);
+            self.kill_orphaned_runtimes(&db);
             // A run lost in a crash may have spent money without reporting it. It is charged
             // before it is marked failed, so a second crash cannot lose the charge, and the
             // charge is written once however often recovery runs. A run that was only queued
@@ -137,6 +144,43 @@ impl Engine {
                         "could not kill an agent process left behind by a restart"
                     );
                     record_kill_failure(db, &process.run_id, &note);
+                }
+            }
+        }
+    }
+
+    /// Kills external sandbox runtimes (e.g. Docker containers) left behind by a crash (`plan/34` §4.2).
+    fn kill_orphaned_runtimes(&self, db: &CompanyDb) {
+        let recorded = match db.orphaned_runtimes() {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(%error, "could not list sandbox runtimes left by a restart");
+                return;
+            }
+        };
+        for rt in recorded {
+            if rt.kind == "docker" {
+                match std::process::Command::new("docker")
+                    .args(["rm", "-f", &rt.handle])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => tracing::warn!(
+                        run = %rt.run_id,
+                        container = %rt.handle,
+                        "removed an orphaned Docker container left behind by a restart"
+                    ),
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        if !stderr.contains("No such container") {
+                            let note =
+                                format!("could not remove container {}: {stderr}", rt.handle);
+                            record_kill_failure(db, &rt.run_id, &note);
+                        }
+                    }
+                    Err(error) => {
+                        let note = format!("could not remove container {}: {error}", rt.handle);
+                        record_kill_failure(db, &rt.run_id, &note);
+                    }
                 }
             }
         }
@@ -380,6 +424,13 @@ impl Engine {
                     continue;
                 }
             }
+            // Optional low-trust sandbox policy (`plan/34` §4.2): fail-closed on DB read error.
+            // When enabled, low-trust agents assigned to a local project (or no project) stay held
+            // until moved to a Docker or SSH project.
+            if self.sandbox_required_for_task(db, &agent, task.as_ref()) {
+                let _ = self.apply_holds(company_id, db, &agent, now);
+                continue;
+            }
             // Pre-start target resolution (`plan/32` §2): walks [primary, fallback_1..N], skipping
             // targets whose usage window is full or on cooldown, while never routing around a
             // deliberately disconnected primary harness or missing primary OpenRouter key.
@@ -479,7 +530,7 @@ impl Engine {
                 }
             };
             match self.brief(company_id, db, &agent, task, &notes) {
-                Ok((prompt, cwd)) => {
+                Ok((prompt, cwd, worktree_target, sandbox_project)) => {
                     planned.push(Planned {
                         context,
                         agent,
@@ -487,6 +538,8 @@ impl Engine {
                         prompt,
                         decisions: notes,
                         cwd,
+                        worktree_target,
+                        sandbox_project,
                         clock: now,
                     });
                 }
@@ -504,7 +557,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The prompt and the working folder for a run.
+    /// The prompt, working folder, and optional worktree target for a run.
+    #[allow(clippy::type_complexity)]
     fn brief(
         &self,
         company_id: &CompanyId,
@@ -512,12 +566,27 @@ impl Engine {
         agent: &Agent,
         task: Option<Task>,
         approvals: &[Approval],
-    ) -> Result<(String, std::result::Result<PathBuf, String>)> {
+    ) -> Result<(
+        String,
+        std::result::Result<PathBuf, String>,
+        Option<(Project, Task)>,
+        Option<Project>,
+    )> {
         let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
             Some(project_id) => Some(db.get_project(project_id)?),
             None => None,
         };
-        let cwd = match project {
+        let worktree_target = match (&project, &task) {
+            (Some(project), Some(task))
+                if task.kind != zerohead_core::TaskKind::Chat
+                    && crate::worktrees::resolve_workspace_mode(task, agent, project)
+                        == WorkspaceMode::Worktree =>
+            {
+                Some((project.clone(), task.clone()))
+            }
+            _ => None,
+        };
+        let cwd = match &project {
             Some(project) => {
                 if project.path.trim().is_empty() {
                     Err(format!(
@@ -616,6 +685,8 @@ impl Engine {
                 has_reports,
             ),
             cwd,
+            worktree_target,
+            project,
         ))
     }
 
@@ -625,11 +696,145 @@ impl Engine {
             context,
             agent,
             target,
-            prompt,
+            mut prompt,
             decisions,
-            cwd,
+            mut cwd,
+            worktree_target,
+            sandbox_project,
             clock,
         } = planned;
+        let mut worktree_branch: Option<String> = None;
+        // Prepare or reuse per-task git worktree off the async threads, before `start_adapter`
+        // and `mark_started`, so a failed worktree setup never records spend (`plan/34` §2.4).
+        if let (Ok(_), Some((project, task))) = (&cwd, worktree_target) {
+            let engine = self.clone();
+            let company_id = context.company_id.clone();
+            let run_id = context.run_id.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let wt = engine.prepare_task_worktree(&company_id, &project, &task)?;
+                if let Ok(db) = engine.inner.store.company(&company_id) {
+                    let _ = db.set_run_worktree_branch(&run_id, &wt.branch);
+                }
+                Ok::<_, EngineError>(wt)
+            })
+            .await;
+            match prepared {
+                Ok(Ok(wt)) => {
+                    worktree_branch = Some(wt.branch.clone());
+                    cwd = Ok(PathBuf::from(&wt.path));
+                    prompt.push_str(&prompt::worktree_notice(&wt.branch, &wt.base_branch));
+                }
+                Ok(Err(err)) => {
+                    cwd = Err(err.to_string());
+                }
+                Err(join_err) => {
+                    cwd = Err(format!("worktree preparation failed: {join_err}"));
+                }
+            }
+        }
+        // Fail-closed enforcement before starting on the host: never run a low-trust agent on
+        // the host when `low_trust_requires_sandbox` is enabled or unreadable.
+        let sandbox_mode = sandbox_project
+            .as_ref()
+            .map(|p| p.sandbox_mode)
+            .unwrap_or(SandboxMode::Local);
+        if cwd.is_ok() && sandbox_mode == SandboxMode::Local && agent.trust == AgentTrust::Low {
+            let engine = self.clone();
+            let company_id = context.company_id.clone();
+            let requires_sandbox = tokio::task::spawn_blocking(move || {
+                engine
+                    .inner
+                    .store
+                    .company(&company_id)
+                    .and_then(|db| db.company_settings())
+                    .map(|s| s.low_trust_requires_sandbox)
+                    .unwrap_or(true)
+            })
+            .await
+            .unwrap_or(true);
+            if requires_sandbox {
+                cwd = Err(
+                    "low-trust agent requires a Docker or SSH sandbox; refusing to start on host"
+                        .to_owned(),
+                );
+            }
+        }
+        // Prepare Docker/SSH sandbox driver, MCP bridge endpoint, and runtime handle (`plan/34` §4).
+        let mut run_env: Option<zerohead_runner::env::RunEnvironment> = None;
+        let mut mcp_url_override: Option<String> = None;
+        if let (Ok(host_workspace), Some(project)) =
+            (cwd.as_ref().cloned(), sandbox_project.as_ref())
+            && project.sandbox_mode != SandboxMode::Local
+        {
+            match zerohead_runner::env::driver_for(
+                project.sandbox_mode,
+                project.environment_config.as_ref(),
+            ) {
+                Ok(driver) => {
+                    let bridge_res = match &self.inner.config.mcp_bridge {
+                        Some(starter) => match (starter)(project.sandbox_mode).await {
+                            Ok(endpoint) => Ok(Some(endpoint)),
+                            Err(err) => Err(err),
+                        },
+                        None => Ok(None),
+                    };
+                    match bridge_res {
+                        Ok(bridge) => {
+                            let mcp_local_port = bridge.as_ref().map(|b| b.local_port);
+                            if let Some(ep) = bridge {
+                                mcp_url_override = Some(ep.url);
+                            }
+                            let staging_root = self
+                                .inner
+                                .store
+                                .company_dir(&context.company_id)
+                                .join("sandbox-staging");
+                            let ws_ctx = zerohead_runner::env::WorkspaceCtx {
+                                run_id: context.run_id.to_string(),
+                                company_id: context.company_id.to_string(),
+                                host_workspace,
+                                worktree_branch: worktree_branch.clone(),
+                                staging_root,
+                                mcp_local_port,
+                            };
+                            match driver.prepare_workspace(&ws_ctx).await {
+                                Ok(workspace) => {
+                                    if let Some(handle) = workspace.runtime_handle.clone() {
+                                        let engine = self.clone();
+                                        let company_id = context.company_id.clone();
+                                        let run_id = context.run_id.clone();
+                                        let kind = zerohead_core::enum_str(&project.sandbox_mode)
+                                            .to_owned();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if let Ok(db) = engine.inner.store.company(&company_id)
+                                            {
+                                                let _ =
+                                                    db.record_run_runtime(&run_id, &kind, &handle);
+                                            }
+                                        })
+                                        .await;
+                                    }
+                                    run_env = Some(zerohead_runner::env::RunEnvironment {
+                                        driver,
+                                        workspace,
+                                        company_id: Some(context.company_id.to_string()),
+                                    });
+                                }
+                                Err(err) => {
+                                    cwd = Err(err.to_string());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            cwd = Err(format!("could not start sandbox MCP bridge: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    cwd = Err(err.to_string());
+                }
+            }
+        }
         // The token must work before the agent's first tool call, so the run is registered
         // before the process starts.
         let token = new_token();
@@ -644,6 +849,9 @@ impl Engine {
                 clock,
             },
         );
+        let sync_env = run_env
+            .as_ref()
+            .map(|e| (e.driver.clone(), e.workspace.clone()));
         let started = match cwd {
             Ok(cwd) => {
                 let engine = self.clone();
@@ -652,7 +860,17 @@ impl Engine {
                 let start_target = target.clone();
                 let start = tokio::spawn(async move {
                     engine
-                        .start_adapter(&run_id, task_id, &agent, &start_target, cwd, prompt, token)
+                        .start_adapter(
+                            &run_id,
+                            task_id,
+                            &agent,
+                            &start_target,
+                            cwd,
+                            prompt,
+                            token,
+                            mcp_url_override,
+                            run_env,
+                        )
                         .await
                 })
                 .await;
@@ -669,6 +887,7 @@ impl Engine {
             }
             Err(error) => Err(error),
         };
+        let run_did_start = started.is_ok();
         let events = match started {
             Ok(run) => {
                 let engine = self.clone();
@@ -698,8 +917,11 @@ impl Engine {
                 events
             }
         };
+        let sync_for_pump = if run_did_start { sync_env } else { None };
         let engine = self.clone();
-        let pump = tokio::task::spawn_blocking(move || engine.pump(&context, &target, events));
+        let pump = tokio::task::spawn_blocking(move || {
+            engine.pump(&context, &target, events, sync_for_pump)
+        });
         let mut pumps = lock(&self.inner.pumps);
         pumps.retain(|pump| !pump.is_finished());
         pumps.push(pump);
@@ -741,6 +963,8 @@ impl Engine {
         cwd: PathBuf,
         prompt: String,
         token: String,
+        mcp_url_override: Option<String>,
+        run_env: Option<zerohead_runner::env::RunEnvironment>,
     ) -> std::result::Result<RunHandle, String> {
         let config = &self.inner.config;
         let saved = &target.config;
@@ -832,19 +1056,30 @@ impl Engine {
             cwd,
             prompt,
             system_append: None,
-            mcp: config.mcp_url.clone().map(|url| McpEndpoint { url, token }),
+            mcp: mcp_url_override
+                .or_else(|| config.mcp_url.clone())
+                .map(|url| McpEndpoint { url, token }),
             env,
             resume_session: None,
             timeout: config.run_timeout,
         };
         adapter
-            .start(spec)
+            .start_in_environment(spec, run_env)
             .await
             .map_err(|error| agent_config::redact(&error.to_string(), &run_config_for_errors))
     }
 
     /// Runs on a blocking thread for the life of the run.
-    fn pump(&self, context: &RunContext, target: &ResolvedTarget, events: Receiver<RunEvent>) {
+    fn pump(
+        &self,
+        context: &RunContext,
+        target: &ResolvedTarget,
+        events: Receiver<RunEvent>,
+        sync_env: Option<(
+            std::sync::Arc<dyn zerohead_runner::env::EnvironmentDriver>,
+            zerohead_runner::env::PreparedWorkspace,
+        )>,
+    ) {
         let db = match self.inner.store.company(&context.company_id) {
             Ok(db) => db,
             Err(error) => {
@@ -857,7 +1092,25 @@ impl Engine {
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match self.pump_events(context, target, &db, events) {
-                Ok((finish, had_tool, obs_full)) => {
+                Ok((mut finish, had_tool, obs_full)) => {
+                    if let Some((driver, workspace)) = sync_env
+                        && let Err(err) =
+                            tokio::runtime::Handle::current().block_on(driver.sync_back(&workspace))
+                    {
+                        tracing::error!(
+                            run = %context.run_id,
+                            %err,
+                            "sandbox sync_back failed after run completion"
+                        );
+                        let msg = format!("sandbox sync_back failed: {err}");
+                        finish.error = Some(match finish.error.take() {
+                            Some(prev) => format!("{prev}; {msg}"),
+                            None => msg,
+                        });
+                        if finish.status == zerohead_core::RunStatus::Succeeded {
+                            finish.status = zerohead_core::RunStatus::Failed;
+                        }
+                    }
                     self.finish(context, target, &db, finish, had_tool, obs_full)
                 }
                 // Dropping `events` above has already told the adapter to kill the process.
@@ -1403,6 +1656,7 @@ mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };
@@ -1694,6 +1948,8 @@ mod tests {
                 dir.path().to_path_buf(),
                 String::new(),
                 "token-0123456789".to_owned(),
+                None,
+                None,
             )
             .await
             .err()

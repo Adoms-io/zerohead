@@ -2388,6 +2388,7 @@ pub(crate) mod tests {
             deleted_at: None,
             fallback_chain: Vec::new(),
             fallback_mode: None,
+            workspace_mode: None,
             created_at: 1,
             updated_at: 1,
         }

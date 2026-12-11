@@ -153,8 +153,9 @@ fn verify_telegram_token(token: &str) -> Result<String> {
         .body_mut()
         .read_to_string()
         .map_err(|e| anyhow::anyhow!("{}", redact(format!("Telegram getMe unreadable: {e}"))))?;
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| anyhow::anyhow!("Telegram getMe returned invalid JSON (HTTP {status}): {e}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        anyhow::anyhow!("Telegram getMe returned invalid JSON (HTTP {status}): {e}")
+    })?;
     if parsed.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         let desc = parsed
             .get("description")

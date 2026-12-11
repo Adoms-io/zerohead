@@ -2129,6 +2129,60 @@ async fn a_remote_session_cannot_turn_triggers_on_or_off() {
 }
 
 #[tokio::test]
+async fn a_remote_session_cannot_run_host_local_worktree_or_environment_rpcs() {
+    let (service, _server, mut client) = linked_server().await;
+    let company_id = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task_id = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Remote check"}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    for (method, params) in [
+        ("projects.inspect_git", json!({"path": "/tmp"})),
+        ("environments.check", json!({"kind": "local"})),
+        (
+            "tasks.worktree_merge",
+            json!({"company_id": company_id, "task_id": task_id}),
+        ),
+        (
+            "tasks.worktree_open_pr",
+            json!({"company_id": company_id, "task_id": task_id}),
+        ),
+        (
+            "tasks.worktree_discard",
+            json!({"company_id": company_id, "task_id": task_id, "force": false}),
+        ),
+    ] {
+        let refused = remote.call(method, params).await.unwrap_err();
+        assert_eq!(refused.code, zerohead_core::ErrorCode::Conflict, "{method}");
+        assert_eq!(
+            refused.message, "Do this on the computer itself.",
+            "{method}"
+        );
+    }
+
+    // Read-only diff RPCs remain allowed remotely.
+    let diff = remote
+        .ok(
+            "tasks.worktree_diff",
+            json!({"company_id": company_id, "task_id": task_id}),
+        )
+        .await;
+    assert_eq!(diff["diff"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_remote_session_cannot_mint_access_but_can_take_it_away() {
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");

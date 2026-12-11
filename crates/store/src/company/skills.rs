@@ -645,6 +645,7 @@ mod tests {
                 assignee_team_id: None,
                 kind: TaskKind::Work,
                 created_by: Actor::User,
+                workspace_mode: None,
             })
             .unwrap();
         let _ = db

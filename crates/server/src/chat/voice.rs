@@ -156,9 +156,7 @@ pub(crate) fn transcribe_audio(
                         if Instant::now() >= deadline {
                             let _ = child.kill();
                             let _ = child.wait();
-                            return Err(VoiceError::Failed(
-                                "local transcription timed out".into(),
-                            ));
+                            return Err(VoiceError::Failed("local transcription timed out".into()));
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
