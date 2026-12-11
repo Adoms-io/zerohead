@@ -134,25 +134,17 @@ impl OpenRouterClient {
         }
     }
 
-    /// Fetches the OpenRouter model catalog (`GET /api/v1/models`), capped at 10 seconds and 4 MiB.
-    /// Sends the optional key as a sensitive bearer header when provided, and never logs or
-    /// returns it.
+    /// Fetches the public OpenRouter model catalog (`GET /api/v1/models`), capped at 10 seconds and
+    /// 4 MiB. Never sends an API key or `Authorization` header.
     pub async fn list_models(
         &self,
-        key: Option<&Secret>,
         cancel: &CancellationToken,
     ) -> Result<Vec<OpenRouterModel>, String> {
-        let mut request = self
+        let request = self
             .http
             .get(format!("{}/api/v1/models", self.base_url))
             .header(ACCEPT, "application/json")
             .timeout(TIMEOUT);
-        if let Some(key) = key
-            && let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
-        {
-            bearer.set_sensitive(true);
-            request = request.header(AUTHORIZATION, bearer);
-        }
         let work = async {
             let mut response = request
                 .send()
@@ -249,27 +241,35 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn list_models_parses_reasoning_and_context_length() {
+    async fn list_models_parses_reasoning_and_context_length_without_authorization() {
+        let saw_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_route = saw_auth.clone();
         let app = Router::new().route(
             "/api/v1/models",
-            get(|| async {
-                r#"{
-                    "data": [
-                        {
-                            "id": "anthropic/claude-sonnet-5.5",
-                            "name": "Anthropic: Claude Sonnet 5.5",
-                            "description": "Fast reasoning model",
-                            "context_length": 200000,
-                            "supported_parameters": ["temperature", "reasoning"]
-                        },
-                        {
-                            "id": "meta-llama/llama-3.3-70b",
-                            "name": "Meta: Llama 3.3 70B",
-                            "context_length": 131072,
-                            "supported_parameters": ["temperature"]
-                        }
-                    ]
-                }"#
+            get(move |headers: axum::http::HeaderMap| {
+                let saw_auth = saw_auth_route.clone();
+                async move {
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        saw_auth.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    r#"{
+                        "data": [
+                            {
+                                "id": "anthropic/claude-sonnet-5.5",
+                                "name": "Anthropic: Claude Sonnet 5.5",
+                                "description": "Fast reasoning model",
+                                "context_length": 200000,
+                                "supported_parameters": ["temperature", "reasoning"]
+                            },
+                            {
+                                "id": "meta-llama/llama-3.3-70b",
+                                "name": "Meta: Llama 3.3 70B",
+                                "context_length": 131072,
+                                "supported_parameters": ["temperature"]
+                            }
+                        ]
+                    }"#
+                }
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -281,9 +281,13 @@ mod tests {
         let client = OpenRouterClient::for_test(format!("http://{addr}"), &Limits::default())
             .expect("client");
         let models = client
-            .list_models(None, &CancellationToken::new())
+            .list_models(&CancellationToken::new())
             .await
             .expect("models");
+        assert!(
+            !saw_auth.load(std::sync::atomic::Ordering::SeqCst),
+            "public /api/v1/models fetch must never send an Authorization header"
+        );
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "anthropic/claude-sonnet-5.5");
         assert_eq!(models[0].name, "Anthropic: Claude Sonnet 5.5");

@@ -127,13 +127,81 @@ const findLine = (label: string) =>
 const save = () => screen.getByRole("button", { name: "Save" });
 
 describe("Model catalog & Effort (plan/30)", () => {
-  it("makes zero catalog RPC calls below API level 32 and falls back cleanly", async () => {
+  it("makes zero catalog RPC calls below API level 32, hides Effort on Claude, and keeps Pi Thinking level editable", async () => {
     const { calls } = await openAgent({
       agent: { ...ADA, adapter: "claude_code", adapter_config: { model: "sonnet[1m]" } },
       level: 31,
     });
     expect(await findLine("Model")).toHaveTextContent("Claude Sonnet (1M context)");
+    expect(screen.queryByRole("button", { name: /^Effort\b/ })).toBeNull();
     expect(calls.some((c) => c.method === "harness.models" || c.method === "openrouter.models")).toBe(false);
+  });
+
+  it("below API level 32 keeps Pi legacy Thinking level editable and saves thinking without effort", async () => {
+    const { user, sent } = await openAgent({
+      agent: { ...ADA, adapter: "pi", adapter_config: { model: "anthropic/claude-sonnet-4-5", thinking: "low" } },
+      level: 31,
+    });
+    expect(screen.queryByRole("button", { name: /^Effort\b/ })).toBeNull();
+    const thinkingBtn = await findLine("Thinking level");
+    expect(thinkingBtn).toHaveTextContent("low");
+    await user.click(thinkingBtn);
+    await user.selectOptions(screen.getByLabelText("Thinking level"), "high");
+    await user.click(save());
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      company_id: "comp-1",
+      agent_id: ADA.id,
+      adapter_config: { model: "anthropic/claude-sonnet-4-5", thinking: "high" },
+    });
+  });
+
+  it("skips harness.models for http and process agents at API level 32", async () => {
+    const { calls } = await openAgent({
+      agent: { ...ADA, adapter: "http", adapter_config: { url: "https://agent.example.com/run" } },
+      level: 32,
+    });
+    expect(calls.some((c) => c.method === "harness.models")).toBe(false);
+  });
+
+  it("does not duplicate option labels in short-list ModelPicker when a Cursor variant ID matches a base model", async () => {
+    const shortCursor: HarnessModels = {
+      harness: "cursor",
+      source: "discovered",
+      account_note: "Cursor Pro",
+      fetched_at: Date.now() - 10_000,
+      models: [
+        {
+          id: "auto",
+          label: "Auto",
+          effort_levels: [],
+          default_effort: null,
+          effort_model_ids: {},
+          is_default: true,
+          secondary: false,
+          source: "discovered",
+        },
+        {
+          id: "gpt-5.3-codex",
+          label: "Codex 5.3",
+          effort_levels: ["low", "high"],
+          default_effort: "high",
+          effort_model_ids: { low: "gpt-5.3-codex-low", high: "gpt-5.3-codex-high" },
+          is_default: false,
+          secondary: false,
+          source: "discovered",
+        },
+      ],
+    };
+    const { user } = await openAgent({
+      agent: { ...ADA, adapter: "cursor", adapter_config: { model: "gpt-5.3-codex-high" } },
+      handlers: { "harness.models": () => ({ catalogs: [shortCursor] }) },
+    });
+    expect(await findLine("Model")).toHaveTextContent("Codex 5.3");
+    await user.click(line("Model"));
+    const menu = screen.getByLabelText("Model");
+    const codexOptions = within(menu).getAllByRole("option", { name: "Codex 5.3" });
+    expect(codexOptions).toHaveLength(1);
   });
 
   it("shows discovered subscription caption, Refresh button, and Show older models toggle", async () => {

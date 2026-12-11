@@ -9,7 +9,7 @@ import {
   modelLabel,
   resolveModelOption,
 } from "../../lib/models";
-import { Pick } from "./AgentLines";
+import { Pick } from "./Pick";
 
 export interface ModelPickerValue {
   value: string;
@@ -89,9 +89,11 @@ export function ModelPicker({
     () => (showOlder ? [...primaryModels, ...olderModels] : primaryModels),
     [primaryModels, olderModels, showOlder],
   );
-  const knownInSelect =
-    draft.value !== "" && shownInSelect.some((m) => m.id === draft.value);
-  const isCustomInSelect = draft.value !== "" && !knownInSelect;
+  const resolvedInSelect = useMemo(
+    () => (draft.value !== "" ? resolveModelOption(draft.value, shownInSelect) : null),
+    [draft.value, shownInSelect],
+  );
+  const isCustomInSelect = draft.value !== "" && resolvedInSelect === null;
 
   const selectDefaultLabel = defaultModelLabel(models);
 
@@ -136,6 +138,12 @@ export function ModelPicker({
     ) : null;
 
   if (!large) {
+    const selectValue =
+      draft.other !== null
+        ? OTHER_CHOICE
+        : resolvedInSelect
+          ? resolvedInSelect.option.id
+          : draft.value;
     const resolvedOwnLabel = isCustomInSelect
       ? modelLabel(draft.value, models)
       : "";
@@ -143,7 +151,7 @@ export function ModelPicker({
       <>
         <Pick
           id={id}
-          value={draft.other !== null ? OTHER_CHOICE : draft.value}
+          value={selectValue}
           onChange={(e) =>
             onChange(
               e.target.value === OTHER_CHOICE
@@ -380,7 +388,7 @@ function SearchableModelPicker({
             {filtered.length === 0 && !showDefaultOption ? (
               <p className="model-empty">No matching models</p>
             ) : null}
-            <div className="menu-sep" role="separator" />
+            <div className="menu-sep" aria-hidden="true" />
             <button
               type="button"
               role="option"

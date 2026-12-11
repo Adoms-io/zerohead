@@ -359,15 +359,6 @@ const PI_FIELDS: &[SettingFieldSpec] = &[
         },
     },
     SettingFieldSpec {
-        key: "effort",
-        label: "Effort",
-        placeholder: "",
-        kind: SettingInputKind::Select {
-            options: EFFORT_LEVELS_LEGACY_PI,
-            default_label: "Pi's default",
-        },
-    },
-    SettingFieldSpec {
         key: "tools",
         label: "Tools allowed",
         placeholder: "",
@@ -5121,5 +5112,28 @@ mod tests {
         let new_cfg = new_form.build_adapter_config().unwrap();
         assert_eq!(new_cfg["effort"], "high");
         assert!(new_cfg.get("thinking").is_none());
+    }
+
+    #[test]
+    fn adapter_setting_specs_have_no_duplicate_field_keys() {
+        for kind in [
+            AdapterKind::ClaudeCode,
+            AdapterKind::Codex,
+            AdapterKind::Opencode,
+            AdapterKind::Cursor,
+            AdapterKind::Pi,
+            AdapterKind::Http,
+            AdapterKind::Process,
+        ] {
+            let spec = spec_for(kind);
+            let mut seen = std::collections::HashSet::new();
+            for field in spec.fields {
+                assert!(
+                    seen.insert(field.key),
+                    "duplicate field key `{}` in {kind:?} spec",
+                    field.key
+                );
+            }
+        }
     }
 }

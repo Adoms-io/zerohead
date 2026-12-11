@@ -125,7 +125,6 @@ describe("the agent's page at rest", () => {
       "Runs on",
       "Command",
       "Model",
-      "Effort",
       "Permission mode",
       "Tools blocked",
       "Environment",

@@ -165,7 +165,7 @@ const PI: &[Setting] = &[
     opt("command", Ty::Text),
     opt("provider", Ty::Text),
     opt("model", Ty::Text),
-    opt("effort", Ty::OneOf(EFFORT_LEVELS)),
+    opt("effort", Ty::OneOf(THINKING_LEVELS)),
     opt("thinking", Ty::OneOf(THINKING_LEVELS)),
     opt("tools", Ty::Text),
     opt("exclude_tools", Ty::Text),
@@ -1281,5 +1281,12 @@ mod tests {
         );
         assert_eq!(unified["effort"], json!("xhigh"));
         assert!(unified.get("thinking").is_none());
+
+        // Pi validates effort against THINKING_LEVELS (rejecting `ultra`).
+        for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let saved = ok(AdapterKind::Pi, None, json!({"effort": level}));
+            assert_eq!(saved["effort"], json!(level));
+        }
+        assert!(err(AdapterKind::Pi, None, json!({"effort": "ultra"})).contains("effort"));
     }
 }
