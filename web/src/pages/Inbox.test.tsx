@@ -137,6 +137,62 @@ describe("Inbox screen and routine Tell me", () => {
     await waitFor(() => expect(markedAll).toBe(true));
   });
 
+  it("strips internal UUIDs and collapses long verbose items behind Show more", async () => {
+    const user = userEvent.setup();
+    const uuid = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
+    const teamUuid = "01a25e26-15df-73c0-8dac-3032b140c834";
+    const adaWithUuid = { ...ADA, id: uuid };
+    const verboseBody = [
+      `**Updated ${ADA.name} (\`${uuid}\`) in Staff (\`${teamUuid}\`).**`,
+      "",
+      "### Details",
+      `- Assigned directly to \`${uuid}\`.`,
+      "",
+      "```diff",
+      "diff --git a/README.md b/README.md",
+      "+Full patch line",
+      "```",
+    ].join("\n");
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: INBOX_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [adaWithUuid] }),
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "rev-long",
+              kind: "in_review",
+              source: "system",
+              agent_id: uuid,
+              title: `Review for ${ADA.name} (${uuid})`,
+              body: verboseBody,
+            }),
+          ],
+          unread_count: 1,
+          needs_count: 0,
+        }),
+      },
+    });
+
+    const list = await screen.findByTestId("inbox-toread-list");
+    expect(within(list).getByText(`Review for ${ADA.name}`)).toBeInTheDocument();
+    expect(within(list).getByText(`Updated ${ADA.name} in Staff.`)).toBeInTheDocument();
+    expect(list.textContent).not.toContain(uuid);
+    expect(list.textContent).not.toContain(teamUuid);
+    expect(list.textContent).not.toContain("Full patch line");
+
+    await user.click(within(list).getByRole("button", { name: "Show more" }));
+    expect(within(list).getByText(/Full patch line/)).toBeInTheDocument();
+    expect(within(list).getByText(`Assigned directly to ${ADA.name}.`)).toBeInTheDocument();
+    expect(list.textContent).not.toContain(uuid);
+
+    await user.click(within(list).getByRole("button", { name: "Show less" }));
+    expect(list.textContent).not.toContain("Full patch line");
+  });
+
   it("saves the routine Tell me setting in place", async () => {
     const user = userEvent.setup();
     let routine = { ...ROUTINE };

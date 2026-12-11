@@ -11,6 +11,8 @@
 //! - at most 5 unread items per agent toward the owner;
 //! - at most 5 open reports from one employee to its manager.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use zerohead_core::{
@@ -127,13 +129,317 @@ fn inbox_item_from_row(row: &Row<'_>) -> rusqlite::Result<InboxItem> {
 }
 
 fn get_item(conn: &Connection, id: &InboxItemId) -> Result<InboxItem> {
-    conn.query_row(
-        "SELECT * FROM inbox_items WHERE id = ?1",
-        [id.as_str()],
-        inbox_item_from_row,
-    )
-    .optional()?
-    .ok_or_else(|| StoreError::NotFound(format!("inbox item {id}")))
+    let mut item = conn
+        .query_row(
+            "SELECT * FROM inbox_items WHERE id = ?1",
+            [id.as_str()],
+            inbox_item_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("inbox item {id}")))?;
+    sanitize_inbox_items(conn, std::slice::from_mut(&mut item))?;
+    Ok(item)
+}
+
+/// Maps internal zerohead entity UUIDs (lowercase) to owner-friendly display names
+/// (agent name, team name, `#<task number>`, connector name, routine title).
+fn load_entity_names(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut names = HashMap::new();
+    for sql in [
+        "SELECT id, name FROM agents",
+        "SELECT id, name FROM teams",
+        "SELECT id, name FROM connectors",
+        "SELECT id, title FROM routines",
+    ] {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                names.insert(id.to_ascii_lowercase(), trimmed.to_owned());
+            }
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id, number FROM tasks")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (id, number) = row?;
+        names.insert(id.to_ascii_lowercase(), format!("#{number}"));
+    }
+    Ok(names)
+}
+
+fn is_uuid_bytes(b: &[u8]) -> bool {
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_uuid(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 36 {
+        return false;
+    }
+    for i in 0..=b.len() - 36 {
+        if b[i + 8] == b'-' && is_uuid_bytes(&b[i..i + 36]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when a parenthetical comma-segment is purely an internal UUID (optionally wrapped
+/// in backticks and/or preceded by a short label like `id:`, `agent`, `team`, `task`, `run`).
+fn is_uuid_only_segment(seg: &str) -> bool {
+    let mut s = seg.trim();
+    if s.is_empty() {
+        return false;
+    }
+    // Strip optional label prefix such as `id:`, `agent_id:`, `team `, `task:`, etc.
+    for prefix in [
+        "agent_id",
+        "team_id",
+        "task_id",
+        "run_id",
+        "approval_id",
+        "connector_id",
+        "routine_id",
+        "proposal_id",
+        "agent",
+        "team",
+        "task",
+        "run",
+        "approval",
+        "connector",
+        "routine",
+        "id",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = &s[prefix.len()..];
+            if let Some(after) = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('='))
+                .or_else(|| rest.strip_prefix(' '))
+            {
+                s = after.trim();
+                break;
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        s = inner.trim();
+    }
+    is_uuid_bytes(s.as_bytes())
+}
+
+fn is_ident_boundary(b: &[u8], idx: usize) -> bool {
+    match b.get(idx) {
+        None => true,
+        Some(&c) => !c.is_ascii_alphanumeric() && c != b'_' && c != b'-',
+    }
+}
+
+/// Replaces standalone known entity UUIDs on one line (outside URLs).
+fn replace_standalone_uuids(line: &str, names: &HashMap<String, String>) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        // Preserve URLs intact.
+        if (line[i..].starts_with("http://") || line[i..].starts_with("https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            let start = i;
+            while i < b.len()
+                && !b[i].is_ascii_whitespace()
+                && !matches!(b[i], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
+            {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        // Backticked UUID: `` `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` ``
+        if b[i] == b'`'
+            && i + 38 <= b.len()
+            && b[i + 37] == b'`'
+            && is_uuid_bytes(&b[i + 1..i + 37])
+        {
+            let key = line[i + 1..i + 37].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 38;
+                continue;
+            }
+        }
+        // Bare UUID bounded by non-identifier characters.
+        if i + 36 <= b.len()
+            && is_uuid_bytes(&b[i..i + 36])
+            && (i == 0 || is_ident_boundary(b, i - 1))
+            && is_ident_boundary(b, i + 36)
+        {
+            let key = line[i..i + 36].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 36;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips redundant parenthetical UUIDs (e.g. `Name (`01a2...`)`, `Task #49 (`01a2...`, parent #48)`)
+/// and replaces standalone known entity UUIDs with their human names, preserving URLs and fenced
+/// code blocks.
+pub(crate) fn clean_inbox_text(text: &str, names: &HashMap<String, String>) -> String {
+    if !contains_uuid(text) {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            result.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            result.push_str(line);
+            continue;
+        }
+        if in_fence || !contains_uuid(line) {
+            result.push_str(line);
+            continue;
+        }
+        result.push_str(&clean_inbox_line(line, names));
+    }
+    result
+}
+
+fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        // Preserve URLs intact.
+        if (line[i..].starts_with("http://") || line[i..].starts_with("https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            let start = i;
+            while i < b.len()
+                && !b[i].is_ascii_whitespace()
+                && !matches!(b[i], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
+            {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        // Simple non-nested parenthetical `(...)` containing a UUID.
+        if b[i] == b'(' {
+            let mut close = None;
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == b'(' {
+                    break;
+                }
+                if b[j] == b')' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close {
+                let inner = &line[i + 1..end];
+                if contains_uuid(inner) {
+                    let kept: Vec<String> = inner
+                        .split(',')
+                        .filter(|seg| !is_uuid_only_segment(seg))
+                        .map(|seg| replace_standalone_uuids(seg.trim(), names))
+                        .filter(|seg| !seg.is_empty())
+                        .collect();
+                    if kept.is_empty() {
+                        if out.ends_with(' ') {
+                            out.pop();
+                        }
+                    } else {
+                        out.push('(');
+                        out.push_str(&kept.join(", "));
+                        out.push(')');
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // Standalone UUID (backticked or bare).
+        if b[i] == b'`'
+            && i + 38 <= b.len()
+            && b[i + 37] == b'`'
+            && is_uuid_bytes(&b[i + 1..i + 37])
+        {
+            let key = line[i + 1..i + 37].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 38;
+                continue;
+            }
+        }
+        if i + 36 <= b.len()
+            && is_uuid_bytes(&b[i..i + 36])
+            && (i == 0 || is_ident_boundary(b, i - 1))
+            && is_ident_boundary(b, i + 36)
+        {
+            let key = line[i..i + 36].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 36;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_inbox_items(conn: &Connection, items: &mut [InboxItem]) -> Result<()> {
+    let any_uuid = items
+        .iter()
+        .any(|item| contains_uuid(&item.title) || contains_uuid(&item.body));
+    if !any_uuid {
+        return Ok(());
+    }
+    let names = load_entity_names(conn)?;
+    for item in items {
+        if contains_uuid(&item.title) {
+            item.title = clean_inbox_text(&item.title, &names);
+        }
+        if contains_uuid(&item.body) {
+            item.body = clean_inbox_text(&item.body, &names);
+        }
+    }
+    Ok(())
 }
 
 fn validate_agent_notice(params: &AgentNoticeParams) -> Result<(String, String, Vec<String>)> {
@@ -1112,13 +1418,14 @@ impl CompanyDb {
              ORDER BY updated_at DESC, created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
-        let items: Vec<InboxItem> = if include_earlier {
+        let mut items: Vec<InboxItem> = if include_earlier {
             stmt.query_map([cutoff], inbox_item_from_row)?
                 .collect::<rusqlite::Result<_>>()?
         } else {
             stmt.query_map([], inbox_item_from_row)?
                 .collect::<rusqlite::Result<_>>()?
         };
+        sanitize_inbox_items(&conn, &mut items)?;
         let unread_count: u32 = conn.query_row(
             "SELECT COUNT(*) FROM inbox_items WHERE read_at IS NULL AND done_at IS NULL",
             [],
@@ -1780,5 +2087,86 @@ mod tests {
             refreshed.done_at.is_none(),
             "mark_all_inbox_read must never close pending skill_proposal items"
         );
+    }
+
+    #[test]
+    fn inbox_items_strip_parenthetical_uuids_and_resolve_known_entity_uuids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Marketing Lead".into(),
+                title: "Marketing".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let team = db
+            .create_team("Staff", &zerohead_core::TeamPlace::default())
+            .unwrap();
+        let task = db
+            .create_task(NewTask {
+                title: "Daily playbook".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+
+        let raw_body = format!(
+            "- **Agent:** Marketing Lead (`{agent_id}`) in **Staff** (`{team_id}`).\n\
+             - **Task #{num}** (`{task_id}`, parent `#1`) assigned to `{agent_id}`.\n\
+             - Link stays intact: https://example.com/a/{agent_id}\n\
+             ```json\n{{\"id\": \"{agent_id}\"}}\n```",
+            agent_id = agent.id,
+            team_id = team.id,
+            num = task.number,
+            task_id = task.id,
+        );
+        let outcome = db
+            .flag_for_owner(
+                AgentNoticeParams {
+                    agent_id: agent.id.clone(),
+                    run_id: None,
+                    kind: AgentFlagKind::Review,
+                    title: format!("Update for Marketing Lead ({})", agent.id),
+                    body: raw_body,
+                    task_id: Some(task.id.clone()),
+                    options: vec![],
+                    wait: false,
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(outcome.item.title, "Update for Marketing Lead");
+        let expected_body = format!(
+            "- **Agent:** Marketing Lead in **Staff**.\n\
+             - **Task #{num}** (parent `#1`) assigned to Marketing Lead.\n\
+             - Link stays intact: https://example.com/a/{agent_id}\n\
+             ```json\n{{\"id\": \"{agent_id}\"}}\n```",
+            num = task.number,
+            agent_id = agent.id,
+        );
+        assert_eq!(outcome.item.body, expected_body);
+
+        let listed = db.list_inbox_items(false, 200).unwrap();
+        assert_eq!(listed.items[0].title, "Update for Marketing Lead");
+        assert_eq!(listed.items[0].body, expected_body);
     }
 }

@@ -62,6 +62,7 @@ pub struct InboxState {
     pub index: usize,
     pub answering: Option<AnswerMode>,
     pub latch: Option<KeyCode>,
+    pub expanded_id: Option<InboxItemId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +579,16 @@ impl InboxState {
                 });
                 Some(InboxEffect::Handled)
             }
+            KeyCode::Char('e') => {
+                if let Some(item) = ordered.get(self.index) {
+                    if self.expanded_id.as_ref() == Some(&item.id) {
+                        self.expanded_id = None;
+                    } else {
+                        self.expanded_id = Some(item.id.clone());
+                    }
+                }
+                Some(InboxEffect::Handled)
+            }
             KeyCode::Char('f') => {
                 if self.loading {
                     return Some(InboxEffect::Handled);
@@ -601,9 +612,9 @@ pub fn keybar(app: &AppState) -> String {
         };
     }
     if app.api_level >= SKILLS_API_LEVEL {
-        "j/k Move  r Mark read  R Mark all  a Answer  +/- Rate run  f Refresh".into()
+        "j/k Move  e More/less  r Mark read  R Mark all  a Answer  +/- Rate  f Refresh".into()
     } else {
-        "j/k Move  r Mark read  R Mark all read  a Answer  f Refresh".into()
+        "j/k Move  e More/less  r Mark read  R Mark all read  a Answer  f Refresh".into()
     }
 }
 
@@ -734,11 +745,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         right.push(muted_line(&meta, palette));
         right.push(Line::raw(""));
         if !item.body.trim().is_empty() {
-            for line in item.body.lines() {
+            let expanded = app.inbox.expanded_id.as_ref() == Some(&item.id);
+            let (preview, truncated) = body_preview(
+                &item.body,
+                item.done_at.is_none() && item.kind.needs_answer(),
+            );
+            if truncated && !expanded {
                 right.push(Line::from(Span::styled(
-                    clean(line),
+                    clean(&preview),
                     secondary_style(palette),
                 )));
+                right.push(muted_line("Press e to show full update.", palette));
+            } else {
+                for line in item.body.lines() {
+                    right.push(Line::from(Span::styled(
+                        clean(line),
+                        secondary_style(palette),
+                    )));
+                }
+                if truncated {
+                    right.push(muted_line("Press e to show less.", palette));
+                }
             }
             right.push(Line::raw(""));
         }
@@ -800,6 +827,99 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     let offset = into_view(selected_row_line, area.height, left.len());
     paint_split(frame, area, left, right, offset, palette);
+}
+
+/// Builds a concise opening preview for a long or structured Inbox body in the TUI detail pane.
+fn body_preview(body: &str, needs_answer: bool) -> (String, bool) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let max_chars = if needs_answer { 320 } else { 220 };
+    let max_lines = if needs_answer { 4 } else { 3 };
+    let mut non_empty = 0usize;
+    let mut structured = false;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.starts_with("# ")
+            || t.starts_with("## ")
+            || t.starts_with("### ")
+            || t == "---"
+            || t == "***"
+        {
+            structured = true;
+        }
+    }
+    if !structured && trimmed.chars().count() <= max_chars && non_empty <= max_lines {
+        return (trimmed.to_owned(), false);
+    }
+
+    let mut in_fence = false;
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_lead = false;
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if t.is_empty() || t == "---" || t == "***" {
+            if in_lead {
+                break;
+            }
+            continue;
+        }
+        if in_lead && (t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ")) {
+            break;
+        }
+        let plain = t
+            .trim_start_matches('#')
+            .trim_start_matches(['>', '-', '*', ' '])
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if plain.is_empty() {
+            continue;
+        }
+        parts.push(plain);
+        in_lead = true;
+        if parts.join(" ").chars().count() >= max_chars {
+            break;
+        }
+    }
+    let joined = parts.join(" ");
+    let text = if joined.is_empty() {
+        trimmed.lines().next().unwrap_or(trimmed).trim().to_owned()
+    } else {
+        joined
+    };
+    if text.chars().count() <= max_chars {
+        return (text, true);
+    }
+    let slice: String = text.chars().take(max_chars).collect();
+    let trimmed_slice = slice.trim_end();
+    let cut = match trimmed_slice.rfind(' ') {
+        Some(pos) if pos > (trimmed_slice.len() * 3) / 5 => &trimmed_slice[..pos],
+        _ => trimmed_slice,
+    };
+    (
+        format!(
+            "{}…",
+            cut.trim_end_matches([',', ':', ';', '.', '-', '–', '—'])
+                .trim_end()
+        ),
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -935,5 +1055,34 @@ mod tests {
                 note: "ok".into(),
             }]))
         );
+    }
+
+    #[test]
+    fn body_preview_collapses_verbose_updates_and_e_toggles_expansion() {
+        let short = body_preview("Ready to review.", false);
+        assert_eq!(short, ("Ready to review.".into(), false));
+
+        let long = "**Shipped the doc fixes.**\n\n### Details\n- Updated README.\n\n```diff\n+Antigravity\n```";
+        let (preview, truncated) = body_preview(long, false);
+        assert!(truncated);
+        assert_eq!(preview, "Shipped the doc fixes.");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        let mut it = item("long-1", InboxItemKind::InReview, None, None);
+        it.body = long.into();
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![it],
+                unread_count: 1,
+                needs_count: 0,
+            })),
+            Some(&c),
+        );
+        assert!(st.expanded_id.is_none());
+        st.on_key(key(KeyCode::Char('e')), &c, INBOX_API_LEVEL);
+        assert_eq!(st.expanded_id, Some(InboxItemId::from("long-1")));
+        st.on_key(key(KeyCode::Char('e')), &c, INBOX_API_LEVEL);
+        assert!(st.expanded_id.is_none());
     }
 }

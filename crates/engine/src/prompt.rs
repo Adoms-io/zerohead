@@ -613,8 +613,10 @@ fn how_to_chat(prompt: &mut String, cli: bool) {
         "
 ## How to respond
 
-- Reply directly in your final response. Do not call task_comment just to repeat your answer, and \
-do not try to close or change the status of this chat thread.
+- Reply directly in your final response. Keep replies concise, lead with the takeaway, and refer \
+to people, teams, and tasks by name or `#number` — never paste internal UUIDs. Do not call \
+task_comment just to repeat your answer, and do not try to close or change the status of this chat \
+thread.
 - Use your own memory (memory_list, memory_search, memory_read, memory_write) to remember the \
 owner's preferences, context, and decisions across conversations. It is yours alone: no other \
 agent can read it, and the memory tools reach only it.
@@ -766,7 +768,8 @@ review, or note; optional wait: true on a question or decision blocks your task 
 Use it only when the owner's eyes change what happens next: a question only the owner can answer, \
 a choice that costs money or cannot be undone, work about to leave the company, or a company-wide \
 risk they would be upset to learn late. Do not use it for progress, for work done as asked, or for \
-what your result already says.
+what your result already says. Keep it concise (lead with a 1–2 sentence takeaway or question) and \
+never paste internal UUIDs.
 - report_up: send a question, decision, review or note to your manager (same fields as \
 flag_for_owner). Prefer report_up over flag_for_owner whenever your manager can decide (a call your \
 manager owns, a choice inside the team, work your manager asked for that needs a check). When you \
@@ -802,8 +805,10 @@ under skills/ (or teams/<team id>/skills/) with name, when_to_use, and triggers 
 Do not create skills for one-off tasks.
 - Keep pages short and factual. Never store secrets.
 
-Before you stop, comment on the task with what you did and set its status. This run ends when \
-you stop. You are run again when someone assigns you a task or comments on one of yours.
+Before you stop, comment on the task with a concise summary of what you did (lead with a 1–2 \
+sentence takeaway; refer to agents, teams, and tasks by name or `#number` — never paste internal \
+UUIDs) and set its status. This run ends when you stop. You are run again when someone assigns you \
+a task or comments on one of yours.
 ",
     );
 }

@@ -84,6 +84,17 @@
   line-height: 1.5;
 }
 
+.inbox-item-preview {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .inbox-item-actions {
   display: flex;
   flex-wrap: wrap;
