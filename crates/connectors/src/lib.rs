@@ -52,8 +52,8 @@ pub use gateway::{
     GatewayError, Listing, Problem,
 };
 pub use openrouter::{
-    KeyCheck, OpenRouterClient, open_openrouter_key, open_openrouter_secret,
-    openrouter_key_problem, seal_openrouter_key,
+    KeyCheck, OpenRouterClient, OpenRouterModel, open_openrouter_key, open_openrouter_secret,
+    openrouter_key_problem, parse_openrouter_models, seal_openrouter_key,
 };
 pub use presets::{Preset, PresetServer, PresetStatus, presets};
 pub use secret::{MIN_SECRET_LEN, Secret};

@@ -18,6 +18,7 @@ pub mod inbox;
 pub mod keys;
 pub mod memory;
 pub mod memory_ui;
+pub mod models;
 pub mod openrouter;
 pub mod problems;
 pub mod screens;
@@ -156,10 +157,20 @@ enum LoopNote {
     Snapshot {
         generation: u64,
         harnesses: Option<Option<Vec<HarnessInfo>>>,
+        harness_models: Option<Vec<zerohead_core::harness::HarnessModels>>,
+        openrouter_models: Option<Box<zerohead_core::harness::OpenRouterModelsResult>>,
         /// `update.status`, read with the snapshot at API level 8, so Home can say when new runs
         /// are held without Settings having been opened.
-        update: Option<zerohead_core::update::UpdateStatus>,
+        update: Option<Box<zerohead_core::update::UpdateStatus>>,
         data: Option<Box<CompanyData>>,
+    },
+    HarnessModels {
+        generation: u64,
+        catalogs: Vec<zerohead_core::harness::HarnessModels>,
+    },
+    OpenRouterModels {
+        generation: u64,
+        result: zerohead_core::harness::OpenRouterModelsResult,
     },
     RunLog {
         generation: u64,
@@ -242,11 +253,26 @@ async fn event_loop(
             maybe_note = s.note_rx.recv() => {
                 let Some(note) = maybe_note else { break };
                 match note {
-                    LoopNote::Snapshot { generation: note_gen, harnesses, update, data } => {
+                    LoopNote::Snapshot {
+                        generation: note_gen,
+                        harnesses,
+                        harness_models,
+                        openrouter_models,
+                        update,
+                        data,
+                    } => {
                         s.gate.inflight = false;
                         if note_gen == s.generation {
                             if let Some(harnesses) = harnesses {
                                 app.harnesses = harnesses;
+                            }
+                            if let Some(catalogs) = harness_models {
+                                for catalog in catalogs {
+                                    app.model_catalogs.harnesses.insert(catalog.harness, catalog);
+                                }
+                            }
+                            if let Some(result) = openrouter_models {
+                                app.model_catalogs.openrouter = Some(*result);
                             }
                             if let Some(update) = update {
                                 app.settings.note_update_status(&update);
@@ -292,6 +318,18 @@ async fn event_loop(
                         {
                             let log = app.company_data.run_logs.entry(run_id).or_default();
                             crate::state::merge_run_log(log, entries);
+                        }
+                    }
+                    LoopNote::HarnessModels { generation: note_gen, catalogs } => {
+                        if note_gen == s.generation {
+                            for catalog in catalogs {
+                                app.model_catalogs.harnesses.insert(catalog.harness, catalog);
+                            }
+                        }
+                    }
+                    LoopNote::OpenRouterModels { generation: note_gen, result } => {
+                        if note_gen == s.generation {
+                            app.model_catalogs.openrouter = Some(result);
                         }
                     }
                     LoopNote::Reconnect { epoch: note_epoch, result } => {
@@ -505,6 +543,38 @@ async fn event_loop(
                                     &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                                 );
                             }
+                            EventSideEffect::RefreshHarnessModels(harness) => {
+                                let loader = s.client.clone();
+                                let tx = s.note_tx.clone();
+                                let note_gen = s.generation;
+                                let api_level = s.api_level;
+                                tokio::spawn(async move {
+                                    if let Ok(Some(catalogs)) =
+                                        loader.load_harness_models(api_level, Some(harness), false).await
+                                    {
+                                        let _ = tx.send(LoopNote::HarnessModels {
+                                            generation: note_gen,
+                                            catalogs,
+                                        });
+                                    }
+                                });
+                            }
+                            EventSideEffect::RefreshOpenRouterModels => {
+                                let loader = s.client.clone();
+                                let tx = s.note_tx.clone();
+                                let note_gen = s.generation;
+                                let api_level = s.api_level;
+                                tokio::spawn(async move {
+                                    if let Ok(Some(result)) =
+                                        loader.load_openrouter_models(api_level, false).await
+                                    {
+                                        let _ = tx.send(LoopNote::OpenRouterModels {
+                                            generation: note_gen,
+                                            result,
+                                        });
+                                    }
+                                });
+                            }
                         }
                     }
                     Some(ServerMessage::InstallEvent(frame)) => {
@@ -681,8 +751,16 @@ fn request_refresh(
         if do_subscribe {
             let _ = client.subscribe_company(&company_id).await;
         }
-        let harnesses = client.load_harnesses(api_level).await.ok();
-        let update = client.load_update_status(api_level).await.ok().flatten();
+        let (harnesses_res, harness_models_res, openrouter_models_res, update_res) = tokio::join!(
+            client.load_harnesses(api_level),
+            client.load_harness_models(api_level, None, false),
+            client.load_openrouter_models(api_level, false),
+            client.load_update_status(api_level),
+        );
+        let harnesses = harnesses_res.ok();
+        let harness_models = harness_models_res.ok().flatten();
+        let openrouter_models = openrouter_models_res.ok().flatten();
+        let update = update_res.ok().flatten();
         let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
         let data = client
             .load_company_snapshot(&company_id, api_level, harness_ref)
@@ -691,7 +769,9 @@ fn request_refresh(
         let _ = tx.send(LoopNote::Snapshot {
             generation,
             harnesses,
-            update,
+            harness_models,
+            openrouter_models: openrouter_models.map(Box::new),
+            update: update.map(Box::new),
             data: data.map(Box::new),
         });
     });

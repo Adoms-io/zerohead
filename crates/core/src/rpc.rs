@@ -8,7 +8,10 @@ use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
 use crate::governance::*;
-use crate::harness::HarnessInfo;
+use crate::harness::{
+    HarnessInfo, HarnessModelsParams, HarnessModelsResult, OpenRouterModelsParams,
+    OpenRouterModelsResult,
+};
 use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
@@ -128,7 +131,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 125] = [
+pub const METHODS: [&str; 127] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -217,6 +220,8 @@ pub const METHODS: [&str; 125] = [
     "harness.disconnect",
     "harness.install",
     "harness.waiting",
+    "harness.models",
+    "openrouter.models",
     "composio.status",
     "composio.set_key",
     "composio.remove_key",
@@ -1411,6 +1416,8 @@ pub struct Methods {
     pub harness_install: MethodDef<HarnessInstallParams, HarnessResult>,
     #[ts(rename = "harness.waiting")]
     pub harness_waiting: MethodDef<HarnessWaitingParams, HarnessWaitingResult>,
+    #[ts(rename = "harness.models")]
+    pub harness_models: MethodDef<HarnessModelsParams, HarnessModelsResult>,
     #[ts(rename = "update.status")]
     pub update_status: MethodDef<Empty, UpdateStatus>,
     #[ts(rename = "update.check")]
@@ -1505,6 +1512,8 @@ pub struct Methods {
     pub openrouter_test_key: MethodDef<Empty, OpenRouterTestKeyResult>,
     #[ts(rename = "openrouter.waiting")]
     pub openrouter_waiting: MethodDef<OpenRouterWaitingParams, OpenRouterWaitingResult>,
+    #[ts(rename = "openrouter.models")]
+    pub openrouter_models: MethodDef<OpenRouterModelsParams, OpenRouterModelsResult>,
     #[ts(rename = "inbox.list")]
     pub inbox_list: MethodDef<crate::inbox::InboxListParams, crate::inbox::InboxListResult>,
     #[ts(rename = "inbox.mark_read")]

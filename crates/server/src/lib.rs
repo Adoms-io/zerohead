@@ -175,6 +175,7 @@ pub struct Server {
     updating: JoinHandle<()>,
     sweeping: JoinHandle<()>,
     syncing_composio: JoinHandle<()>,
+    refreshing_models: JoinHandle<()>,
 }
 
 impl Server {
@@ -331,6 +332,7 @@ impl Server {
         let updating = tokio::spawn(update::supervise(updates, on_trial));
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
         let syncing_composio = tokio::spawn(composio::sync_accounts(state.clone()));
+        let refreshing_models = tokio::spawn(refresh_models_daily(state.clone()));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let live_state = state.clone();
@@ -352,6 +354,7 @@ impl Server {
             updating,
             sweeping,
             syncing_composio,
+            refreshing_models,
         })
     }
 
@@ -425,7 +428,49 @@ impl Server {
         let _ = self.updating.await;
         let _ = self.sweeping.await;
         let _ = self.syncing_composio.await;
+        let _ = self.refreshing_models.await;
         self.state.engine.shutdown().await;
+    }
+}
+
+/// How often connected harnesses and OpenRouter refresh their cached model catalogs (`plan/30`).
+const MODEL_REFRESH_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Refreshes connected harnesses and OpenRouter (when a key is set) every 24 hours while
+/// `zerohead serve` runs, skipping whenever an update hold is active.
+async fn refresh_models_daily(state: AppState) {
+    let first = tokio::time::Instant::now() + MODEL_REFRESH_EVERY;
+    let mut every = tokio::time::interval_at(first, MODEL_REFRESH_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            () = state.shutdown.cancelled() => return,
+        }
+        if state.harnesses.is_held() {
+            continue;
+        }
+        for kind in zerohead_runner::harness::HARNESSES {
+            if state.shutdown.is_cancelled() || state.harnesses.is_held() {
+                break;
+            }
+            let _ = state
+                .harnesses
+                .refresh_models(kind, Some(&state.engine))
+                .await;
+        }
+        if state.shutdown.is_cancelled() || state.harnesses.is_held() {
+            continue;
+        }
+        let has_openrouter_key = state
+            .store
+            .get_openrouter_config()
+            .ok()
+            .is_some_and(|c| c.api_key_sealed.is_some());
+        if has_openrouter_key {
+            let cancel = state.shutdown.child_token();
+            let _ = openrouter::refresh_models(&state, &cancel).await;
+        }
     }
 }
 

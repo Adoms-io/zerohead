@@ -7,7 +7,9 @@ import {
   useCreateTeam,
   useDeleteTeam,
   useHarnesses,
+  useOpenRouterModels,
   useOpenRouterStatus,
+  useRefreshOpenRouterModels,
   useTeams,
   useUpdateTeam,
 } from "../api/hooks";
@@ -16,6 +18,7 @@ import {
   hasAgentOnboarding,
   hasHarnesses,
   hasIndependentAgents,
+  hasModelCatalog,
   hasOpenRouter,
   hasPausedCreate,
   hasTeamBudgets,
@@ -58,6 +61,8 @@ export function AgentsPage() {
   const createAgent = useCreateAgent();
   const tools = useHarnesses();
   const openRouter = useOpenRouterStatus();
+  const openRouterModels = useOpenRouterModels();
+  const refreshOpenRouterModels = useRefreshOpenRouterModels();
   const { state, rows } = useAgentLines(companyId);
   const month = useThisMonth();
   const costs = useCostsSummary(companyId, month, "agent");
@@ -259,6 +264,11 @@ export function AgentsPage() {
         everyTool={!hasHarnesses(connection.server)}
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
         openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
+        openRouterCatalog={openRouterModels.data}
+        onRefreshOpenRouterModels={
+          hasModelCatalog(connection.server) ? () => refreshOpenRouterModels.mutate() : undefined
+        }
+        refreshingOpenRouterModels={refreshOpenRouterModels.isPending}
       />
     </div>
   );

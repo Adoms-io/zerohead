@@ -578,6 +578,8 @@ async fn every_method_in_the_design_is_implemented() {
                 | "connect.pair_cancel"
                 | "remotes.list"
                 | "harness.list"
+                | "harness.models"
+                | "openrouter.models"
                 | "composio.status"
                 | "composio.remove_key"
                 | "composio.test_key"
@@ -606,7 +608,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 125);
+    assert_eq!(METHODS.len(), 127);
     server.stop().await;
 }
 

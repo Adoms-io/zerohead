@@ -8,14 +8,18 @@ import {
   useApprovals,
   useArchiveAgent,
   useDeleteAgent,
+  useHarnessModels,
   useRestoreAgent,
   useCostsSummary,
   useCreateRoutine,
   useCreateTask,
   useKnownAgents,
   useMemoryProposals,
+  useOpenRouterModels,
   useOpenRouterStatus,
   useCompanySettings,
+  useRefreshHarnessModels,
+  useRefreshOpenRouterModels,
   useTeams,
   useProjects,
   useReloadAgent,
@@ -31,6 +35,7 @@ import {
   hasArchive,
   hasBlockTools,
   hasIndependentAgents,
+  hasModelCatalog,
   hasOpenRouter,
   hasOwnInstructions,
   hasRoutines,
@@ -132,6 +137,10 @@ export function AgentDetailPage() {
   const reloadAgent = useReloadAgent();
   const runAgentNow = useRunAgentNow();
   const openRouterStatus = useOpenRouterStatus();
+  const harnessModels = useHarnessModels(agentQuery.data?.adapter);
+  const refreshHarnessModels = useRefreshHarnessModels();
+  const openRouterModels = useOpenRouterModels();
+  const refreshOpenRouterModels = useRefreshOpenRouterModels();
   const companySettings = useCompanySettings(activeCompanyId);
   const teamsQuery = useTeams(activeCompanyId);
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
@@ -619,6 +628,20 @@ export function AgentDetailPage() {
               onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+              modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
+              onRefreshModels={
+                hasModelCatalog(connection.server)
+                  ? () => refreshHarnessModels.mutate(agent.adapter)
+                  : undefined
+              }
+              refreshingModels={refreshHarnessModels.isPending}
+              openRouterCatalog={openRouterModels.data}
+              onRefreshOpenRouterModels={
+                hasModelCatalog(connection.server)
+                  ? () => refreshOpenRouterModels.mutate()
+                  : undefined
+              }
+              refreshingOpenRouterModels={refreshOpenRouterModels.isPending}
               ownInstructions={
                 hasOwnInstructions(connection.server)
                   ? { company: companySettings.data?.agents_edit_own_instructions }

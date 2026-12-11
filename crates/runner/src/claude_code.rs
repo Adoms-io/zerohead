@@ -19,8 +19,8 @@ const HINT: &str = "Install Claude Code so `claude` is on PATH, or set `command`
 config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, permission_mode, allowed_tools, disallowed_tools, \
-env, secrets";
+const CONFIG_KEYS: &str = "command, model, effort, permission_mode, allowed_tools, \
+disallowed_tools, env, secrets";
 
 /// `--permission-mode` choices from the captured help text.
 const PERMISSION_MODES: &[&str] = &[
@@ -41,6 +41,8 @@ struct Config {
     /// The program to run instead of `claude`.
     command: Option<String>,
     model: Option<String>,
+    /// Passed to `--effort`.
+    effort: Option<String>,
     /// Defaults to `bypassPermissions` when omitted.
     permission_mode: Option<String>,
     /// Passed to `--allowedTools` as one argument.
@@ -105,6 +107,13 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     let config = Config::deserialize(config)
         .map_err(|error| RunnerError::InvalidConfig(error.to_string()))?;
     permission_mode(&config)?;
+    if let Some(effort) = config.effort.as_deref()
+        && zerohead_core::EffortLevel::from_name(effort).is_none()
+    {
+        return Err(RunnerError::InvalidConfig(format!(
+            "effort `{effort}` is not a valid effort level"
+        )));
+    }
     Ok(config)
 }
 
@@ -138,6 +147,9 @@ fn arguments(
     ];
     if let Some(model) = &config.model {
         args.extend(["--model".to_owned(), model.clone()]);
+    }
+    if let Some(effort) = &config.effort {
+        args.extend(["--effort".to_owned(), effort.clone()]);
     }
     if let Some(system_append) = &spec.system_append {
         args.extend(["--append-system-prompt".to_owned(), system_append.clone()]);
@@ -370,5 +382,15 @@ mod tests {
         let config = parse_config(&json!({"command": "/bin/fake", "env": {"A": "1"}})).unwrap();
         assert_eq!(config.command.as_deref(), Some("/bin/fake"));
         assert_eq!(config.env["A"], "1");
+        assert!(parse_config(&json!({"effort": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn effort_passes_flag_on_command_line() {
+        let spec = spec();
+        let config = parse_config(&json!({"model": "opus", "effort": "xhigh"})).unwrap();
+        let args = arguments(&spec, &config, None).unwrap();
+        let pos = args.iter().position(|a| a == "--effort").expect("--effort");
+        assert_eq!(args[pos + 1], "xhigh");
     }
 }

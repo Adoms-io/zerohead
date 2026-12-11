@@ -341,3 +341,15 @@ export const INBOX_API_LEVEL = 31;
 export function hasInbox(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= INBOX_API_LEVEL;
 }
+
+/**
+ * From this level the computer discovers and caches model catalogs (`harness.models`,
+ * `openrouter.models`, `harness.models_updated`, `openrouter.models_updated`, and unified
+ * `effort` in `adapter_config`; `plan/30`). Below it a client makes zero catalog calls and
+ * falls back cleanly to its built-in proper-name catalog.
+ */
+export const MODEL_CATALOG_API_LEVEL = 32;
+
+export function hasModelCatalog(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= MODEL_CATALOG_API_LEVEL;
+}

@@ -13,6 +13,7 @@ pub mod cursor_stream;
 pub mod harness;
 pub mod http;
 mod mcp_file;
+pub mod models;
 mod opencode;
 pub mod opencode_stream;
 mod pi;

@@ -291,6 +291,7 @@ pub(crate) async fn serve<T: Transport>(
                         "connectors.test"
                             | "harness.check"
                             | "harness.connect"
+                            | "harness.models"
                             | "composio.set_key"
                             | "composio.test_key"
                             | "composio.toolkits"
@@ -307,6 +308,7 @@ pub(crate) async fn serve<T: Transport>(
                             | "composio.cli_install"
                             | "openrouter.set_key"
                             | "openrouter.test_key"
+                            | "openrouter.models"
                             | "triggers.list"
                             | "triggers.types"
                             | "triggers.create"
@@ -557,6 +559,7 @@ async fn run_slow(
         {
             run_composio(state, device, request, remote, cancel).await
         }
+        "harness.models" => run_harness_models(state, device, request, cancel).await,
         _ => run_harness(state, device, request, cancel).await,
     }
 }
@@ -631,10 +634,62 @@ async fn run_harness(
             result = work => result?,
             () = cancel.cancelled() => return Err(RpcError::internal("the connection closed").into()),
         };
+        let should_refresh = method == "harness.connect"
+            || (harness.state == zerohead_core::HarnessState::Connected
+                && harness
+                    .check
+                    .as_ref()
+                    .is_some_and(|c| c.sign_in == zerohead_core::SignIn::SignedIn));
+        if should_refresh {
+            let refresh = state
+                .harnesses
+                .refresh_models(p.harness, Some(&state.engine));
+            let _ = tokio::select! {
+                res = refresh => res,
+                () = cancel.cancelled() => Err(RpcError::internal("the connection closed")),
+            };
+        }
         rpc::result(zerohead_core::rpc::HarnessResult {
             harness,
             notice: None,
         })
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
+}
+
+/// `harness.models`: reads cached model catalogs or runs coalesced zero-token discovery when
+/// `refresh: true`. Allowed on both local and remote sessions.
+async fn run_harness_models(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let outcome = async {
+        let p: zerohead_core::HarnessModelsParams = params(
+            request
+                .params
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        )?;
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        let work = state.harnesses.models(p, Some(&state.engine));
+        let catalogs = tokio::select! {
+            result = work => result?,
+            () = cancel.cancelled() => return Err(RpcError::internal("the connection closed").into()),
+        };
+        rpc::result(catalogs)
     }
     .await;
     match outcome {
@@ -948,7 +1003,23 @@ async fn handle(
             .await?;
             crate::connect::remotes::dispatch(&state, &method, raw, session.remote).await
         }
-        "openrouter.status" | "openrouter.remove_key" | "openrouter.waiting" => {
+        "harness.models" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            let p: zerohead_core::HarnessModelsParams = params(raw)?;
+            let catalogs = state.harnesses.models(p, Some(&state.engine)).await?;
+            rpc::result(catalogs)
+        }
+        "openrouter.status"
+        | "openrouter.remove_key"
+        | "openrouter.waiting"
+        | "openrouter.models" => {
             let checked = state.clone();
             blocking(move || {
                 if !checked.store.device_exists(&device)? {

@@ -662,6 +662,7 @@ mod tests {
             teams,
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let open = |id: &str| TeamState {
             open_agent: Some(id.into()),

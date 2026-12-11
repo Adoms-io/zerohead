@@ -75,7 +75,12 @@ use crate::ids::{DeviceId, RemoteId};
 /// `{live}` on both answers. The live notification itself is a push, not a method.
 /// 30: Composio through its CLI (`composio.cli_status`, `cli_login`, `cli_logout`, `cli_install`;
 /// `plan/28`). The project key remains for triggers, Windows, and **Use a project key instead**.
-pub const API_LEVEL: u32 = 31;
+/// 31: the owner's Inbox (`inbox.*`, `inbox.updated`, `inbox.bulk_read`), `flag_for_owner`,
+/// `report_up`, and routine notification modes (`plan/29`).
+/// 32: model discovery and unified effort (`harness.models`, `openrouter.models`,
+/// `harness.models_updated`, `openrouter.models_updated`, and `effort` across all five harnesses;
+/// `plan/30`).
+pub const API_LEVEL: u32 = 32;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

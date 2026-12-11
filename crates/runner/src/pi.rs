@@ -22,7 +22,7 @@ the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
 const CONFIG_KEYS: &str =
-    "command, provider, model, thinking, tools, exclude_tools, session_dir, env, secrets";
+    "command, provider, model, effort, thinking, tools, exclude_tools, session_dir, env, secrets";
 
 /// `--thinking` levels from the captured Pi 1.7.0 help text.
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -68,7 +68,9 @@ struct Config {
     provider: Option<String>,
     /// Passed to `--model` (`provider/id` and optional `:<thinking>`).
     model: Option<String>,
-    /// Passed to `--thinking`.
+    /// Unified effort level, passed to `--thinking` (takes precedence over legacy `thinking`).
+    effort: Option<String>,
+    /// Legacy alias for `effort`, passed to `--thinking`.
     thinking: Option<String>,
     /// Passed to `--tools` (comma-separated allowlist).
     tools: Option<String>,
@@ -153,6 +155,13 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
             "`provider` requires `model` for the pi adapter".to_owned(),
         ));
     }
+    if let Some(level) = config.effort.as_deref()
+        && zerohead_core::EffortLevel::from_name(level).is_none()
+    {
+        return Err(RunnerError::InvalidConfig(format!(
+            "effort `{level}` is not a valid effort level"
+        )));
+    }
     if let Some(level) = config.thinking.as_deref()
         && !THINKING_LEVELS.contains(&level)
     {
@@ -172,8 +181,8 @@ fn arguments(spec: &RunSpec, config: &Config, agent_dir: &Path) -> Vec<String> {
     if let Some(model) = &config.model {
         args.extend(["--model".to_owned(), model.clone()]);
     }
-    if let Some(thinking) = &config.thinking {
-        args.extend(["--thinking".to_owned(), thinking.clone()]);
+    if let Some(thinking) = config.effort.as_deref().or(config.thinking.as_deref()) {
+        args.extend(["--thinking".to_owned(), thinking.to_owned()]);
     }
     if let Some(tools) = &config.tools {
         args.extend(["--tools".to_owned(), tools.clone()]);
@@ -389,5 +398,35 @@ mod tests {
         let err = parse_config(&json!({"typo": 1})).unwrap_err().to_string();
         assert!(err.contains("typo"), "{err}");
         assert!(parse_config(&Value::Null).unwrap().command.is_none());
+    }
+
+    #[test]
+    fn effort_maps_to_thinking_and_falls_back_to_legacy_thinking() {
+        let run = spec();
+        let dir = PathBuf::from("/tmp/pi-agent");
+
+        let cfg = parse_config(&json!({"effort": "xhigh"})).unwrap();
+        let args = arguments(&run, &cfg, &dir);
+        let pos = args
+            .iter()
+            .position(|a| a == "--thinking")
+            .expect("--thinking");
+        assert_eq!(args[pos + 1], "xhigh");
+
+        let both = parse_config(&json!({"effort": "high", "thinking": "low"})).unwrap();
+        let args = arguments(&run, &both, &dir);
+        let pos = args
+            .iter()
+            .position(|a| a == "--thinking")
+            .expect("--thinking");
+        assert_eq!(args[pos + 1], "high");
+
+        let legacy = parse_config(&json!({"thinking": "medium"})).unwrap();
+        let args = arguments(&run, &legacy, &dir);
+        let pos = args
+            .iter()
+            .position(|a| a == "--thinking")
+            .expect("--thinking");
+        assert_eq!(args[pos + 1], "medium");
     }
 }

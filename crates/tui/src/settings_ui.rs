@@ -88,7 +88,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         Section::Access => access(&mut lines, s, &view, width, now_ms, palette),
         Section::Pair => pair(&mut lines, s, &view, width, now_ms, palette),
         Section::Computers => computers(&mut lines, s, &view, width, now_ms, palette),
-        Section::Tools => tools(&mut lines, s, width, palette),
+        Section::Tools => tools(&mut lines, s, &app.model_catalogs, &view, width, palette),
         Section::Updates => updates(
             &mut lines,
             s,
@@ -863,7 +863,14 @@ fn state_words(tool: &HarnessInfo) -> &'static str {
     }
 }
 
-fn tools(lines: &mut Vec<Line<'static>>, s: &Settings, width: usize, palette: &Palette) -> usize {
+fn tools(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    catalogs: &crate::models::ModelCatalogs,
+    view: &SettingsView<'_>,
+    width: usize,
+    palette: &Palette,
+) -> usize {
     lines.push(muted_line(
         fit(
             "Only a connected tool runs agents. Install, then connect it on purpose.",
@@ -942,7 +949,26 @@ fn tools(lines: &mut Vec<Line<'static>>, s: &Settings, width: usize, palette: &P
                 "No agent runs through it until you connect it. o connects.",
                 palette,
             )),
-            HarnessState::Connected => {}
+            HarnessState::Connected => {
+                if let Some(summary) = catalogs.tier_summary(tool.harness) {
+                    lines.push(muted_line(
+                        fit(&format!("Models  {}", clean(&summary)), width),
+                        palette,
+                    ));
+                }
+                if let Some(problem) = catalogs.catalog_problem(tool.harness) {
+                    lines.push(Line::from(Span::styled(
+                        format!("▲ {}", fit(&clean(problem), width.saturating_sub(2))),
+                        amber_style(palette),
+                    )));
+                }
+                if view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL {
+                    lines.push(muted_line(
+                        "c  Check   r  Refresh models   d  Disconnect",
+                        palette,
+                    ));
+                }
+            }
         }
         if let Some(run) = tool.install.run.as_ref() {
             let words = match run.state {

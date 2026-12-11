@@ -125,6 +125,7 @@ describe("the agent's page at rest", () => {
       "Runs on",
       "Command",
       "Model",
+      "Effort",
       "Permission mode",
       "Tools blocked",
       "Environment",
@@ -132,7 +133,7 @@ describe("the agent's page at rest", () => {
     ]) {
       expect(await findLine(label)).toBeInTheDocument();
     }
-    expect(line("Model")).toHaveTextContent("sonnet");
+    expect(line("Model")).toHaveTextContent("Claude Sonnet");
     expect(line("Permission mode")).toHaveTextContent("Default (bypassPermissions)");
     expect(line("Tools blocked")).toHaveTextContent("None");
     // Gone: nothing to load or limit, and nothing to allow in the default permission mode.
@@ -178,7 +179,7 @@ describe("the agent's page at rest", () => {
   it("an archived agent's lines are plain text: nothing on the page edits it", async () => {
     await page({ agent: { ...CODER, archived_at: 5 }, level: 14 });
     const settings = await screen.findByTestId("agent-settings");
-    expect(within(settings).getByText("sonnet")).toBeInTheDocument();
+    expect(within(settings).getByText("Claude Sonnet")).toBeInTheDocument();
     expect(screen.getByText("API_KEY")).toBeInTheDocument();
     for (const label of ["Name", "What it does", "Reports to", "Wakes", "Memory trust", "Runs on", "Model", "Environment", "Instructions"]) {
       expect(screen.queryByRole("button", { name: new RegExp(`^${label}\\b`) })).toBeNull();
@@ -493,21 +494,18 @@ describe("pickers for the tool's settings", () => {
       expect(menu.tagName).toBe("SELECT");
       expect(menu).toHaveValue("sonnet");
       expect(options("Model")).toEqual([
-        "Default",
-        "sonnet",
-        "opus",
-        "haiku",
-        "fable",
-        "opusplan",
-        "sonnet[1m]",
-        "opus[1m]",
+        "Default (Claude Opus)",
+        "Claude Opus",
+        "Claude Sonnet",
+        "Claude Fable",
+        "Claude Haiku",
         "Other model…",
       ]);
       await user.selectOptions(menu, "haiku");
       await user.click(save());
       await waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0]).toEqual({ ...IDS, adapter_config: { model: "haiku", env: { API_KEY: { set: true } } } });
-      expect(await findLine("Model")).toHaveTextContent("haiku");
+      expect(await findLine("Model")).toHaveTextContent("Claude Haiku");
     });
 
     it("Default is today's blank: the model is left out", async () => {
@@ -577,29 +575,30 @@ describe("pickers for the tool's settings", () => {
       await page({ agent: on("codex") });
       await userEvent.click(await findLine("Model"));
       expect(options("Model")).toEqual([
-        "Default",
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
-        "gpt-6.1-sol",
-        "gpt-6.1-terra",
-        "gpt-6-astra",
-        "gpt-6-luna",
+        "Default (GPT-6 Luna)",
+        "GPT-6 Luna",
+        "GPT-5.6 Luna",
         "Other model…",
       ]);
       cleanup();
 
       await page({ agent: on("cursor") });
       await userEvent.click(await findLine("Model"));
-      expect(options("Model")).toEqual(["Default", "auto", "gpt-5", "sonnet-4-thinking", "Other model…"]);
+      expect(options("Model")).toEqual([
+        "Default (Auto)",
+        "Auto",
+        "GPT-5",
+        "Claude Sonnet 4 Thinking",
+        "Other model…",
+      ]);
       cleanup();
 
       await page({ agent: on("opencode") });
       await userEvent.click(await findLine("Model"));
       expect(options("Model")).toEqual([
-        "Default",
-        "anthropic/claude-sonnet-5-5",
-        "openai/gpt-6.1-sol",
-        "openrouter/anthropic/claude-sonnet-5.5",
+        "Default (Anthropic: Claude Sonnet 4.5)",
+        "Anthropic: Claude Sonnet 4.5",
+        "OpenAI: GPT-5",
         "Other model…",
       ]);
       cleanup();
@@ -607,12 +606,9 @@ describe("pickers for the tool's settings", () => {
       await page({ agent: on("pi") });
       await userEvent.click(await findLine("Model"));
       expect(options("Model")).toEqual([
-        "Default",
-        "sonnet",
-        "haiku",
-        "gpt-4o",
-        "gpt-4o-mini",
-        "openai/gpt-4o",
+        "Default (Anthropic: Claude Sonnet 4.5)",
+        "Anthropic: Claude Sonnet 4.5",
+        "OpenAI: GPT-5",
         "Other model…",
       ]);
     });
@@ -922,19 +918,29 @@ describe("pickers for the tool's settings", () => {
       const { user, sent } = await page({ agent: on("pi", settings), level: 12 });
       await user.click(await findLine("Model"));
       // No Default (a provider needs a model) and no name without a vendor.
-      expect(options("Model")).toEqual(["openai/gpt-4o", "anthropic/claude-sonnet-5.5", "Other model…"]);
-      expect(screen.getByLabelText("Model")).toHaveValue("anthropic/claude-sonnet-5.5");
+      expect(options("Model")).toEqual([
+        "Anthropic: Claude Sonnet 4.5",
+        "OpenAI: GPT-5",
+        "anthropic/claude-sonnet-5.5",
+        "Other model…",
+      ]);
+      const menu = screen.getByLabelText("Model");
+      expect(menu).toHaveValue("anthropic/claude-sonnet-5.5");
       const field = KIND_SPECS.pi.fields.find((candidate) => candidate.key === "model");
       if (!field) throw new Error("Pi has a model");
-      for (const offered of options("Model").slice(0, -1)) {
-        expect(settingProblem("pi", field, offered ?? "", settings)).toBeNull();
+      const values = within(menu)
+        .getAllByRole("option")
+        .map((o) => (o as HTMLOptionElement).value)
+        .filter((v) => v !== OTHER);
+      for (const offered of values) {
+        expect(settingProblem("pi", field, offered, settings)).toBeNull();
       }
-      // Why the rest is not there.
+      // Why Default is not there.
       expect(
-        screen.getByText("On OpenRouter, a model name looks like vendor/model, such as anthropic/claude-sonnet-4-5."),
+        screen.getByText(/A provider is set, and a provider needs a model\./),
       ).toBeInTheDocument();
       // Typed, such a name is refused here and not by the computer.
-      await user.selectOptions(screen.getByLabelText("Model"), OTHER);
+      await user.selectOptions(menu, OTHER);
       const box = screen.getByLabelText("Other model");
       await user.clear(box);
       await user.type(box, "sonnet");
@@ -950,7 +956,12 @@ describe("pickers for the tool's settings", () => {
     it("on Pi, Default is not offered while a provider is set, nor a provider while no model is", async () => {
       await page({ agent: on("pi", { provider: "openai", model: "gpt-4o" }), level: 12 });
       await userEvent.click(await findLine("Model"));
-      expect(options("Model")).toEqual(["sonnet", "haiku", "gpt-4o", "gpt-4o-mini", "openai/gpt-4o", "Other model…"]);
+      expect(options("Model")).toEqual([
+        "Anthropic: Claude Sonnet 4.5",
+        "OpenAI: GPT-5",
+        "gpt-4o",
+        "Other model…",
+      ]);
       expect(
         screen.getByText(
           "A provider is set, and a provider needs a model. To use Pi's default model, set Provider to Not set first.",
@@ -1420,14 +1431,14 @@ describe("OpenRouter on the page", () => {
     expect(await screen.findByTestId("openrouter-key-notice")).toHaveTextContent(/No OpenRouter key is set/);
     await user.click(save());
     expect(await screen.findByRole("alert")).toHaveTextContent(/Name a model/);
-    await user.type(screen.getByLabelText("OpenRouter model"), "anthropic/claude-sonnet-4-5");
+    await user.selectOptions(screen.getByLabelText("OpenRouter model"), "anthropic/claude-sonnet-4-5");
     await user.click(save());
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({
       ...IDS,
       adapter_config: { thinking: "low", provider: "openrouter", model: "anthropic/claude-sonnet-4-5" },
     });
-    expect(await findLine("Use OpenRouter")).toHaveTextContent("anthropic/claude-sonnet-4-5");
+    expect(await findLine("Use OpenRouter")).toHaveTextContent("Anthropic: Claude Sonnet 4.5");
 
     // Off again: Pi's own provider and model settings are cleared of it.
     await user.click(line("Use OpenRouter"));
@@ -1449,7 +1460,8 @@ describe("OpenRouter on the page", () => {
     const onTypeOff = async () => {
       await user.click(await findLine("Use OpenRouter"));
       await user.click(screen.getByRole("switch", { name: "Use OpenRouter" }));
-      const model = screen.getByLabelText("OpenRouter model");
+      await user.selectOptions(screen.getByLabelText("OpenRouter model"), "__other__");
+      const model = screen.getByLabelText("Other model");
       await user.clear(model);
       await user.type(model, "anthropic/claude-sonnet-4-5");
       await user.click(screen.getByRole("switch", { name: "Use OpenRouter" }));

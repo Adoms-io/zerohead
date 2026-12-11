@@ -3614,6 +3614,7 @@ mod tests {
                 teams: &app.company_data.teams,
                 tasks: &app.company_data.tasks,
                 zone: None,
+                model_catalogs: None,
             };
             crate::team::archive_question(&app.company_data.agents[0], &view, 1_796_126_400_000)
         };

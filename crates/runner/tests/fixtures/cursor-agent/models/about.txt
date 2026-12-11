@@ -1,0 +1,10 @@
+About Cursor CLI
+
+CLI Version         2026.11.22-e9042b2
+Latest              2026.12.10-bbb5732 (update available — run `agent update`)
+Model               Auto
+Subscription Tier   Premium
+OS                  linux (x64)
+Terminal            unknown
+Shell               zsh
+User Email          user@example.com

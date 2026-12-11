@@ -163,7 +163,8 @@ const PERMISSION_MODES: &[&str] = &[
     "plan",
 ];
 const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
-const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_LEVELS_LEGACY_PI: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const ENV_LIST: SecretListSpec = SecretListSpec {
     key: "env",
@@ -193,6 +194,15 @@ const CLAUDE_FIELDS: &[SettingFieldSpec] = &[
         label: "Model",
         placeholder: "sonnet",
         kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: EFFORT_LEVELS_LEGACY_PI,
+            default_label: "Default",
+        },
     },
     SettingFieldSpec {
         key: "permission_mode",
@@ -231,6 +241,15 @@ const CODEX_FIELDS: &[SettingFieldSpec] = &[
         kind: SettingInputKind::Text { required: false },
     },
     SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: EFFORT_LEVELS_LEGACY_PI,
+            default_label: "Default",
+        },
+    },
+    SettingFieldSpec {
         key: "sandbox",
         label: "Sandbox",
         placeholder: "",
@@ -263,6 +282,15 @@ const OPENCODE_FIELDS: &[SettingFieldSpec] = &[
         kind: SettingInputKind::Text { required: false },
     },
     SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: EFFORT_LEVELS_LEGACY_PI,
+            default_label: "Default",
+        },
+    },
+    SettingFieldSpec {
         key: "agent",
         label: "OpenCode agent",
         placeholder: "",
@@ -291,6 +319,15 @@ const CURSOR_FIELDS: &[SettingFieldSpec] = &[
         placeholder: "auto",
         kind: SettingInputKind::Text { required: false },
     },
+    SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: EFFORT_LEVELS_LEGACY_PI,
+            default_label: "Default",
+        },
+    },
 ];
 
 const PI_FIELDS: &[SettingFieldSpec] = &[
@@ -313,11 +350,20 @@ const PI_FIELDS: &[SettingFieldSpec] = &[
         kind: SettingInputKind::Text { required: false },
     },
     SettingFieldSpec {
-        key: "thinking",
-        label: "Thinking level",
+        key: "effort",
+        label: "Effort",
         placeholder: "",
         kind: SettingInputKind::Select {
-            options: THINKING_LEVELS,
+            options: EFFORT_LEVELS_LEGACY_PI,
+            default_label: "Default",
+        },
+    },
+    SettingFieldSpec {
+        key: "effort",
+        label: "Effort",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: EFFORT_LEVELS_LEGACY_PI,
             default_label: "Pi's default",
         },
     },
@@ -825,6 +871,16 @@ pub struct AgentFormDialog {
     pub can_openrouter: bool,
     /// The computer has Claude Code's Tools blocked (`BLOCK_TOOLS_API_LEVEL`).
     pub can_block_tools: bool,
+    /// The computer has discovered/fallback model catalogs & unified `effort` (`MODEL_CATALOG_API_LEVEL`).
+    pub can_model_catalog: bool,
+    /// Snapshot of model catalogs for this computer.
+    pub model_catalogs: crate::models::ModelCatalogs,
+    /// When true, the Model field is in raw text entry mode ("Other model…").
+    pub custom_model: bool,
+    /// Open searchable Model picker popup, if active.
+    pub model_picker: Option<ModelPickerState>,
+    /// One-line note shown below Effort when switching models cleared an unsupported effort.
+    pub effort_reset_note: Option<String>,
     /// Editing an agent in a team: its manager is the team's agent above, so the
     /// form neither shows nor sends Reports to or Works on its own.
     pub in_team: bool,
@@ -838,6 +894,30 @@ pub struct AgentFormDialog {
     pub held: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerState {
+    pub filter: String,
+    pub index: usize,
+    pub show_secondary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPickerItem {
+    Default {
+        label: String,
+    },
+    Model {
+        id: String,
+        label: String,
+        secondary: bool,
+        effort_count: usize,
+    },
+    ToggleSecondary {
+        hidden_count: usize,
+    },
+    OtherModel,
+}
+
 fn values_from_config(
     kind: AdapterKind,
     config: &Value,
@@ -846,7 +926,11 @@ fn values_from_config(
     let mut bools = HashMap::new();
     let spec = spec_for(kind);
     for field in spec.fields {
-        let stored = config.get(field.key);
+        let stored = if field.key == "effort" && kind == AdapterKind::Pi {
+            config.get("effort").or_else(|| config.get("thinking"))
+        } else {
+            config.get(field.key)
+        };
         match field.kind {
             SettingInputKind::Checkbox { default_value } => {
                 let v = stored.and_then(Value::as_bool).unwrap_or(default_value);
@@ -943,6 +1027,11 @@ impl AgentFormDialog {
             can_independent: false,
             can_openrouter: false,
             can_block_tools: false,
+            can_model_catalog: false,
+            model_catalogs: crate::models::ModelCatalogs::default(),
+            custom_model: false,
+            model_picker: None,
+            effort_reset_note: None,
             in_team: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
@@ -981,6 +1070,11 @@ impl AgentFormDialog {
             can_independent: false,
             can_openrouter: false,
             can_block_tools: false,
+            can_model_catalog: false,
+            model_catalogs: crate::models::ModelCatalogs::default(),
+            custom_model: false,
+            model_picker: None,
+            effort_reset_note: None,
             in_team: agent.team_id.is_some(),
             heartbeat: agent
                 .heartbeat_interval_s
@@ -1081,9 +1175,213 @@ impl AgentFormDialog {
             .unwrap_or("Top of org (no manager)")
     }
 
-    /// Whether this computer has the setting (Tools blocked needs `BLOCK_TOOLS_API_LEVEL`).
+    /// Whether this computer has the setting (Tools blocked needs `BLOCK_TOOLS_API_LEVEL`;
+    /// unified Effort needs `MODEL_CATALOG_API_LEVEL`, except Pi keeps legacy `thinking` below it).
     pub fn shows(&self, field: &SettingFieldSpec) -> bool {
-        field.key != "disallowed_tools" || self.can_block_tools
+        if field.key == "disallowed_tools" {
+            return self.can_block_tools;
+        }
+        if field.key == "effort" {
+            if !self.can_model_catalog {
+                return self.adapter == AdapterKind::Pi;
+            }
+            let current_effort = self
+                .text_values
+                .get("effort")
+                .map(|s| s.trim())
+                .unwrap_or("");
+            return !self.valid_effort_levels().is_empty() || !current_effort.is_empty();
+        }
+        true
+    }
+
+    /// Catalog models for the currently selected adapter (or OpenRouter when routed through it).
+    pub fn active_catalog_models(&self) -> Vec<zerohead_core::harness::ModelOption> {
+        if self.uses_openrouter() {
+            self.model_catalogs.openrouter_models()
+        } else {
+            self.model_catalogs.harness_catalog(self.adapter).models
+        }
+    }
+
+    /// The raw model ID/slug used for catalog lookup (stripping OpenCode's `openrouter/` prefix).
+    pub fn active_model_id(&self) -> &str {
+        let raw = self
+            .text_values
+            .get("model")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if self.adapter == AdapterKind::Opencode && self.uses_openrouter() {
+            raw.strip_prefix("openrouter/").unwrap_or(raw)
+        } else {
+            raw
+        }
+    }
+
+    /// Human-readable display label for the currently selected model.
+    pub fn model_display_label(&self) -> String {
+        let models = self.active_catalog_models();
+        let id = self.active_model_id();
+        if self.uses_openrouter() {
+            crate::models::openrouter_display_label(&models, id)
+        } else {
+            crate::models::model_display_label(self.adapter, &models, id)
+        }
+    }
+
+    /// The `ModelOption` matching the currently selected model (or the harness default when empty).
+    pub fn selected_model_option(&self) -> Option<zerohead_core::harness::ModelOption> {
+        let models = self.active_catalog_models();
+        let id = self.active_model_id();
+        crate::models::resolve_model(&models, id).map(|(m, _)| m.clone())
+    }
+
+    /// Valid effort levels for the currently selected model (or union of catalog levels for custom).
+    pub fn valid_effort_levels(&self) -> Vec<zerohead_core::harness::EffortLevel> {
+        let models = self.active_catalog_models();
+        let id = self.active_model_id();
+        if let Some((opt, _)) = crate::models::resolve_model(&models, id) {
+            return opt.effort_levels.clone();
+        }
+        if id.is_empty() {
+            return Vec::new();
+        }
+        // Custom / unlisted / legacy model ID: allow the harness's union of effort levels.
+        crate::models::union_effort_levels(&models)
+    }
+
+    /// Selectable choices for the Effort picker: `None` (Default) followed by valid levels.
+    pub fn effort_choices(&self) -> Vec<Option<zerohead_core::harness::EffortLevel>> {
+        let mut out = vec![None];
+        for level in self.valid_effort_levels() {
+            out.push(Some(level));
+        }
+        out
+    }
+
+    /// Display label for the Effort field's current value.
+    pub fn effort_display_label(&self) -> String {
+        let cur = self
+            .text_values
+            .get("effort")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if cur.is_empty() {
+            if let Some(def) = self.selected_model_option().and_then(|m| m.default_effort) {
+                return format!("Default ({})", crate::models::effort_label(def));
+            }
+            return "Default".to_owned();
+        }
+        crate::models::effort_str_label(cur)
+            .map(str::to_owned)
+            .unwrap_or_else(|| cur.to_owned())
+    }
+
+    /// Builds the items shown in the searchable Model picker popup.
+    pub fn model_picker_items(&self, filter: &str, show_secondary: bool) -> Vec<ModelPickerItem> {
+        let models = self.active_catalog_models();
+        let default_label = if self.uses_openrouter() {
+            crate::models::openrouter_display_label(&models, "")
+        } else {
+            crate::models::model_display_label(self.adapter, &models, "")
+        };
+        let q = filter.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+        if q.is_empty() {
+            items.push(ModelPickerItem::Default {
+                label: default_label,
+            });
+            for m in models.iter().filter(|m| !m.secondary) {
+                items.push(ModelPickerItem::Model {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    secondary: false,
+                    effort_count: m.effort_levels.len(),
+                });
+            }
+            let secondary: Vec<_> = models.iter().filter(|m| m.secondary).collect();
+            if !secondary.is_empty() {
+                items.push(ModelPickerItem::ToggleSecondary {
+                    hidden_count: secondary.len(),
+                });
+                if show_secondary {
+                    for m in secondary {
+                        items.push(ModelPickerItem::Model {
+                            id: m.id.clone(),
+                            label: m.label.clone(),
+                            secondary: true,
+                            effort_count: m.effort_levels.len(),
+                        });
+                    }
+                }
+            }
+            items.push(ModelPickerItem::OtherModel);
+            return items;
+        }
+
+        if default_label.to_ascii_lowercase().contains(&q) || "default".contains(&q) {
+            items.push(ModelPickerItem::Default {
+                label: default_label,
+            });
+        }
+        for m in &models {
+            let matches = m.label.to_ascii_lowercase().contains(&q)
+                || m.id.to_ascii_lowercase().contains(&q)
+                || m.resolved_id
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(&q));
+            if matches {
+                items.push(ModelPickerItem::Model {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    secondary: m.secondary,
+                    effort_count: m.effort_levels.len(),
+                });
+            }
+        }
+        items.push(ModelPickerItem::OtherModel);
+        items
+    }
+
+    /// Selects a model ID (empty for Default), resetting Effort if the new model doesn't support it.
+    pub fn select_model(&mut self, id: &str) {
+        let next_value = if id.trim().is_empty() {
+            if self.adapter == AdapterKind::Opencode && self.uses_openrouter() {
+                "openrouter/".to_owned()
+            } else {
+                String::new()
+            }
+        } else if self.adapter == AdapterKind::Opencode && self.uses_openrouter() {
+            format!("openrouter/{}", id.trim())
+        } else {
+            id.trim().to_owned()
+        };
+        self.text_values.insert("model".into(), next_value);
+        self.custom_model = false;
+        self.error = None;
+
+        let old_effort = self
+            .text_values
+            .get("effort")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if old_effort.is_empty() {
+            self.effort_reset_note = None;
+            return;
+        }
+        let valid = self.valid_effort_levels();
+        let still_valid = zerohead_core::harness::EffortLevel::from_name(&old_effort)
+            .is_some_and(|lvl| valid.contains(&lvl));
+        if !still_valid {
+            self.text_values.insert("effort".into(), String::new());
+            let model_name = self.model_display_label();
+            let effort_name = crate::models::effort_str_label(&old_effort).unwrap_or(&old_effort);
+            self.effort_reset_note = Some(format!(
+                "Effort reset to Default — {model_name} does not use {effort_name}."
+            ));
+        } else {
+            self.effort_reset_note = None;
+        }
     }
 
     fn build_adapter_config(&self) -> Result<Value, String> {
@@ -1124,13 +1422,27 @@ impl AgentFormDialog {
                     config.insert(field.key.to_owned(), Value::String(text.to_owned()));
                 }
                 SettingInputKind::Select { .. } => {
+                    if field.key == "effort"
+                        && !self.can_model_catalog
+                        && self.adapter != AdapterKind::Pi
+                    {
+                        continue;
+                    }
                     let text = self
                         .text_values
                         .get(field.key)
                         .map(|s| s.trim())
                         .unwrap_or("");
                     if !text.is_empty() {
-                        config.insert(field.key.to_owned(), Value::String(text.to_owned()));
+                        let out_key = if field.key == "effort"
+                            && !self.can_model_catalog
+                            && self.adapter == AdapterKind::Pi
+                        {
+                            "thinking"
+                        } else {
+                            field.key
+                        };
+                        config.insert(out_key.to_owned(), Value::String(text.to_owned()));
                     }
                 }
             }
@@ -1354,6 +1666,8 @@ pub struct TeamView<'a> {
     pub teams: &'a [zerohead_core::Team],
     /// The device's zone for the "deleted for good on" day. `None` is UTC.
     pub zone: Option<&'a TimeZone>,
+    /// Model catalogs (`MODEL_CATALOG_API_LEVEL`). `None` falls back to built-in catalogs.
+    pub model_catalogs: Option<&'a crate::models::ModelCatalogs>,
 }
 
 impl TeamView<'_> {
@@ -1363,6 +1677,10 @@ impl TeamView<'_> {
             .iter()
             .chain(self.archived.iter())
             .find(|a| a.id.as_str() == id)
+    }
+
+    pub fn catalogs(&self) -> Option<&crate::models::ModelCatalogs> {
+        self.model_catalogs
     }
 }
 
@@ -1491,6 +1809,10 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
             form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
             form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
             form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
+            form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
+            if let Some(catalogs) = view.catalogs() {
+                form.model_catalogs = catalogs.clone();
+            }
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             Some(TeamEffect::Handled)
         }
@@ -1801,7 +2123,7 @@ fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffec
     };
     match overlay {
         TeamOverlay::Onboard(dialog) => onboard_key(team, *dialog, key, view),
-        TeamOverlay::AgentForm(form) => agent_form_key(team, *form, key),
+        TeamOverlay::AgentForm(form) => agent_form_key(team, *form, key, view),
         TeamOverlay::RunNow(confirm) => run_now_key(team, confirm, key, view),
         TeamOverlay::Pause(confirm) => pause_key(team, confirm, key, view),
         TeamOverlay::ProjectForm(form) => project_form_key(team, form, key),
@@ -1959,6 +2281,10 @@ fn onboard_key(
                 form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
                 form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
                 form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
+                form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
+                if let Some(catalogs) = view.catalogs() {
+                    form.model_catalogs = catalogs.clone();
+                }
                 form.name = d.name;
                 form.title = d.role;
                 if let Some(kind) = chosen {
@@ -2050,8 +2376,73 @@ fn onboard_key(
     }
 }
 
-fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> TeamEffect {
+fn agent_form_key(
+    team: &mut Team,
+    mut form: AgentFormDialog,
+    key: KeyEvent,
+    view: &TeamView<'_>,
+) -> TeamEffect {
+    if let Some(catalogs) = view.catalogs() {
+        form.model_catalogs = catalogs.clone();
+    }
     if form.submitting || held_confirm(&mut form.held, key.code) {
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        return TeamEffect::Handled;
+    }
+
+    // Searchable Model picker popup inside AgentFormDialog.
+    if let Some(mut picker) = form.model_picker.take() {
+        let items = form.model_picker_items(&picker.filter, picker.show_secondary);
+        clamp_index(&mut picker.index, items.len());
+        match key.code {
+            KeyCode::Esc => {
+                // Close picker without changing the model.
+            }
+            KeyCode::Up => {
+                picker.index = cycle(picker.index, items.len(), false);
+                form.model_picker = Some(picker);
+            }
+            KeyCode::Down => {
+                picker.index = cycle(picker.index, items.len(), true);
+                form.model_picker = Some(picker);
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                picker.index = cycle(picker.index, items.len(), false);
+                form.model_picker = Some(picker);
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                picker.index = cycle(picker.index, items.len(), true);
+                form.model_picker = Some(picker);
+            }
+            KeyCode::Enter => {
+                if let Some(item) = items.get(picker.index).cloned() {
+                    match item {
+                        ModelPickerItem::Default { .. } => {
+                            form.select_model("");
+                        }
+                        ModelPickerItem::Model { id, .. } => {
+                            form.select_model(&id);
+                        }
+                        ModelPickerItem::ToggleSecondary { .. } => {
+                            picker.show_secondary = !picker.show_secondary;
+                            let next_items =
+                                form.model_picker_items(&picker.filter, picker.show_secondary);
+                            clamp_index(&mut picker.index, next_items.len());
+                            form.model_picker = Some(picker);
+                        }
+                        ModelPickerItem::OtherModel => {
+                            form.custom_model = true;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if edit_line(&mut picker.filter, key, 100) {
+                    picker.index = 0;
+                }
+                form.model_picker = Some(picker);
+            }
+        }
         team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
         return TeamEffect::Handled;
     }
@@ -2093,6 +2484,11 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
     if key.code == KeyCode::Esc {
         if form.secret_edit.is_some() {
             form.secret_edit = None;
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        if form.custom_model {
+            form.custom_model = false;
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             return TeamEffect::Handled;
         }
@@ -2249,61 +2645,160 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
         AgentFormField::Setting(setting_idx) => {
             let spec = spec_for(form.adapter);
             if let Some(field) = spec.fields.get(setting_idx) {
-                match field.kind {
-                    SettingInputKind::Checkbox { default_value } => match key.code {
-                        KeyCode::Char(' ')
-                        | KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Char('h')
-                        | KeyCode::Char('l') => {
-                            let cur = form
-                                .bool_values
-                                .get(field.key)
-                                .copied()
-                                .unwrap_or(default_value);
-                            form.bool_values.insert(field.key.to_owned(), !cur);
+                if field.key == "model"
+                    && form.can_model_catalog
+                    && crate::state::is_harness_adapter(form.adapter)
+                {
+                    if form.custom_model {
+                        if key.code == KeyCode::Enter {
+                            form.custom_model = false;
+                            form.focus_index = cycle(form.focus_index, fields.len(), true);
+                        } else {
+                            let entry = form.text_values.entry("model".to_owned()).or_default();
+                            if edit_line(entry, key, 4096) {
+                                form.error = None;
+                                form.effort_reset_note = None;
+                            }
+                        }
+                    } else {
+                        let primary_ids: Vec<String> = std::iter::once(String::new())
+                            .chain(
+                                form.active_catalog_models()
+                                    .into_iter()
+                                    .filter(|m| !m.secondary)
+                                    .map(|m| m.id),
+                            )
+                            .collect();
+                        let cur_id = form.active_model_id().to_owned();
+                        let pos = primary_ids.iter().position(|id| id == &cur_id).unwrap_or(0);
+                        match key.code {
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                let next = &primary_ids[cycle(pos, primary_ids.len(), false)];
+                                form.select_model(next);
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                let next = &primary_ids[cycle(pos, primary_ids.len(), true)];
+                                form.select_model(next);
+                            }
+                            KeyCode::Char(' ') | KeyCode::Char('/') => {
+                                let items = form.model_picker_items("", false);
+                                let idx = items
+                                    .iter()
+                                    .position(|item| match item {
+                                        ModelPickerItem::Default { .. } => cur_id.is_empty(),
+                                        ModelPickerItem::Model { id, .. } => id == &cur_id,
+                                        _ => false,
+                                    })
+                                    .unwrap_or(0);
+                                form.model_picker = Some(ModelPickerState {
+                                    filter: String::new(),
+                                    index: idx,
+                                    show_secondary: false,
+                                });
+                            }
+                            KeyCode::Enter => {
+                                form.focus_index = cycle(form.focus_index, fields.len(), true);
+                            }
+                            KeyCode::Char(ch) if !ch.is_control() => {
+                                form.model_picker = Some(ModelPickerState {
+                                    filter: ch.to_string(),
+                                    index: 0,
+                                    show_secondary: false,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if field.key == "effort" && form.can_model_catalog {
+                    let choices = form.effort_choices();
+                    let cur = form
+                        .text_values
+                        .get("effort")
+                        .map(|s| s.trim())
+                        .and_then(zerohead_core::harness::EffortLevel::from_name);
+                    let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            let next = choices[cycle(pos, choices.len(), false)];
+                            form.text_values.insert(
+                                "effort".to_owned(),
+                                next.map_or(String::new(), |l| l.as_str().to_owned()),
+                            );
+                            form.effort_reset_note = None;
+                            form.error = None;
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                            let next = choices[cycle(pos, choices.len(), true)];
+                            form.text_values.insert(
+                                "effort".to_owned(),
+                                next.map_or(String::new(), |l| l.as_str().to_owned()),
+                            );
+                            form.effort_reset_note = None;
                             form.error = None;
                         }
                         KeyCode::Enter => {
                             form.focus_index = cycle(form.focus_index, fields.len(), true);
                         }
                         _ => {}
-                    },
-                    SettingInputKind::Select { options, .. } => {
-                        let cur = form
-                            .text_values
-                            .get(field.key)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        let mut choices = vec![""];
-                        choices.extend_from_slice(options);
-                        let pos = choices.iter().position(|&c| c == cur).unwrap_or(0);
-                        match key.code {
-                            KeyCode::Left | KeyCode::Char('h') => {
-                                let next = choices[cycle(pos, choices.len(), false)];
-                                form.text_values
-                                    .insert(field.key.to_owned(), next.to_owned());
-                                form.error = None;
-                            }
-                            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
-                                let next = choices[cycle(pos, choices.len(), true)];
-                                form.text_values
-                                    .insert(field.key.to_owned(), next.to_owned());
+                    }
+                } else {
+                    match field.kind {
+                        SettingInputKind::Checkbox { default_value } => match key.code {
+                            KeyCode::Char(' ')
+                            | KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Char('h')
+                            | KeyCode::Char('l') => {
+                                let cur = form
+                                    .bool_values
+                                    .get(field.key)
+                                    .copied()
+                                    .unwrap_or(default_value);
+                                form.bool_values.insert(field.key.to_owned(), !cur);
                                 form.error = None;
                             }
                             KeyCode::Enter => {
                                 form.focus_index = cycle(form.focus_index, fields.len(), true);
                             }
                             _ => {}
+                        },
+                        SettingInputKind::Select { options, .. } => {
+                            let cur = form
+                                .text_values
+                                .get(field.key)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let mut choices = vec![""];
+                            choices.extend_from_slice(options);
+                            let pos = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                            match key.code {
+                                KeyCode::Left | KeyCode::Char('h') => {
+                                    let next = choices[cycle(pos, choices.len(), false)];
+                                    form.text_values
+                                        .insert(field.key.to_owned(), next.to_owned());
+                                    form.error = None;
+                                }
+                                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                                    let next = choices[cycle(pos, choices.len(), true)];
+                                    form.text_values
+                                        .insert(field.key.to_owned(), next.to_owned());
+                                    form.error = None;
+                                }
+                                KeyCode::Enter => {
+                                    form.focus_index = cycle(form.focus_index, fields.len(), true);
+                                }
+                                _ => {}
+                            }
                         }
-                    }
-                    SettingInputKind::Text { .. } => {
-                        if key.code == KeyCode::Enter {
-                            form.focus_index = cycle(form.focus_index, fields.len(), true);
-                        } else {
-                            let entry = form.text_values.entry(field.key.to_owned()).or_default();
-                            if edit_line(entry, key, 4096) {
-                                form.error = None;
+                        SettingInputKind::Text { .. } => {
+                            if key.code == KeyCode::Enter {
+                                form.focus_index = cycle(form.focus_index, fields.len(), true);
+                            } else {
+                                let entry =
+                                    form.text_values.entry(field.key.to_owned()).or_default();
+                                if edit_line(entry, key, 4096) {
+                                    form.error = None;
+                                }
                             }
                         }
                     }
@@ -3024,6 +3519,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team::default();
         // Press n -> opens step-by-step onboard at API level 6
@@ -3094,6 +3590,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team::default();
         on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -3126,6 +3623,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team::default();
         let blocked = on_team_key(&mut team, key(KeyCode::Char('R')), &view_unconnected);
@@ -3154,6 +3652,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
         assert!(matches!(
@@ -3209,6 +3708,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -3286,6 +3786,7 @@ mod tests {
                 teams: &[],
                 tasks: &[],
                 zone: None,
+                model_catalogs: None,
             };
             let mut team = Team {
                 open_agent: Some("a1".into()),
@@ -3404,6 +3905,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some(ada.id.as_str().into()),
@@ -3475,6 +3977,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -3588,6 +4091,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
 
         // Pause starts on Go back, confirms once
@@ -3661,6 +4165,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -3735,6 +4240,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             overlay: Some(TeamOverlay::Onboard(Box::new(AgentOnboardDialog::new(
@@ -3808,6 +4314,7 @@ mod tests {
                 teams: &[],
                 tasks: &[],
                 zone: None,
+                model_catalogs: None,
             };
             let mut team = Team::default();
             on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -3859,6 +4366,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team::default();
         let mut sends = 0;
@@ -3900,6 +4408,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
 
         // Projects: Enter opens Edit, two Tabs reach Save, one Enter sends.
@@ -3981,6 +4490,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -4042,6 +4552,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
 
         for creating in [true, false] {
@@ -4203,6 +4714,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team::default();
         for _ in 0..5 {
@@ -4241,6 +4753,7 @@ mod tests {
             teams: &[],
             tasks: &tasks,
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("bo".into()),
@@ -4301,6 +4814,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("ada".into()),
@@ -4325,6 +4839,7 @@ mod tests {
             teams: &[],
             tasks: &[],
             zone: None,
+            model_catalogs: None,
         };
         let mut team = Team {
             open_agent: Some("dee".into()),
@@ -4400,5 +4915,211 @@ mod tests {
         assert_eq!(notice.as_deref(), Some("Deleted Dee."));
         assert!(team.overlay.is_none());
         assert!(team.open_agent.is_none(), "a deleted agent's page closes");
+    }
+
+    fn sample_claude_catalog() -> crate::models::ModelCatalogs {
+        use zerohead_core::harness::{EffortLevel, HarnessModels, ModelOption, ModelSource};
+        let mut catalogs = crate::models::ModelCatalogs::default();
+        catalogs.harnesses.insert(
+            AdapterKind::ClaudeCode,
+            HarnessModels {
+                harness: AdapterKind::ClaudeCode,
+                source: ModelSource::Discovered,
+                account_note: Some("Claude Max".into()),
+                fetched_at: Some(1_000),
+                models: vec![
+                    ModelOption {
+                        id: "opus".into(),
+                        label: "Claude Opus 5.5".into(),
+                        resolved_id: Some("claude-opus-5-5".into()),
+                        description: None,
+                        context_window: None,
+                        effort_levels: vec![
+                            EffortLevel::Low,
+                            EffortLevel::Medium,
+                            EffortLevel::High,
+                            EffortLevel::Xhigh,
+                            EffortLevel::Max,
+                        ],
+                        default_effort: None,
+                        effort_model_ids: Default::default(),
+                        is_default: true,
+                        secondary: false,
+                        subscription_note: None,
+                        source: ModelSource::Discovered,
+                    },
+                    ModelOption {
+                        id: "claude-opus-4-6".into(),
+                        label: "Claude Opus 4.6".into(),
+                        resolved_id: None,
+                        description: None,
+                        context_window: None,
+                        effort_levels: vec![
+                            EffortLevel::Low,
+                            EffortLevel::Medium,
+                            EffortLevel::High,
+                            EffortLevel::Max,
+                        ],
+                        default_effort: None,
+                        effort_model_ids: Default::default(),
+                        is_default: false,
+                        secondary: true,
+                        subscription_note: None,
+                        source: ModelSource::Discovered,
+                    },
+                    ModelOption {
+                        id: "claude-haiku-4-5-20251001".into(),
+                        label: "Claude Haiku 4.5".into(),
+                        resolved_id: None,
+                        description: None,
+                        context_window: None,
+                        effort_levels: vec![],
+                        default_effort: None,
+                        effort_model_ids: Default::default(),
+                        is_default: false,
+                        secondary: true,
+                        subscription_note: None,
+                        source: ModelSource::Discovered,
+                    },
+                ],
+                problem: None,
+            },
+        );
+        catalogs
+    }
+
+    #[test]
+    fn model_picker_shows_human_labels_filters_and_supports_other_model() {
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({ "model": "opus", "effort": "xhigh" });
+        let catalogs = sample_claude_catalog();
+        let company = CompanyId::from("c1");
+        let view = TeamView {
+            company_id: &company,
+            api_level: crate::models::MODEL_CATALOG_API_LEVEL,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: Some(&catalogs),
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        let Some(TeamOverlay::AgentForm(form)) = team.overlay.as_ref() else {
+            panic!("expected agent form");
+        };
+        assert_eq!(form.model_display_label(), "Claude Opus 5.5");
+        assert_eq!(form.effort_display_label(), "Extra high");
+
+        // Unfiltered list hides secondary models behind "Show older models (2)" and ends with Other model…
+        let items = form.model_picker_items("", false);
+        assert!(matches!(
+            items.first(),
+            Some(ModelPickerItem::Default { .. })
+        ));
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, ModelPickerItem::ToggleSecondary { hidden_count: 2 }))
+        );
+        assert!(!items.iter().any(|i| matches!(
+            i,
+            ModelPickerItem::Model { id, .. } if id == "claude-opus-4-6"
+        )));
+        assert_eq!(items.last(), Some(&ModelPickerItem::OtherModel));
+
+        // Typing a filter finds secondary models too.
+        let filtered = form.model_picker_items("haiku", false);
+        assert!(filtered.iter().any(|i| matches!(
+            i,
+            ModelPickerItem::Model { id, .. } if id == "claude-haiku-4-5-20251001"
+        )));
+        assert_eq!(filtered.last(), Some(&ModelPickerItem::OtherModel));
+    }
+
+    #[test]
+    fn effort_visibility_and_reset_when_switching_models() {
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({ "model": "opus", "effort": "xhigh" });
+        let catalogs = sample_claude_catalog();
+        let mut form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[ada.clone()]);
+        form.can_model_catalog = true;
+        form.model_catalogs = catalogs;
+
+        let effort_field = spec_for(AdapterKind::ClaudeCode)
+            .fields
+            .iter()
+            .find(|f| f.key == "effort")
+            .unwrap();
+        assert!(form.shows(effort_field));
+
+        // Switching to Claude Opus 4.6 (which has no xhigh) resets effort with a note.
+        form.select_model("claude-opus-4-6");
+        assert_eq!(form.text_values.get("effort").map(String::as_str), Some(""));
+        assert_eq!(
+            form.effort_reset_note.as_deref(),
+            Some("Effort reset to Default — Claude Opus 4.6 does not use Extra high.")
+        );
+        assert!(form.shows(effort_field));
+
+        // Switching to Claude Haiku 4.5 (no effort_levels) hides Effort when effort is empty.
+        form.select_model("claude-haiku-4-5-20251001");
+        assert!(!form.shows(effort_field));
+
+        // If an agent already has a saved effort on Haiku 4.5, Effort stays visible so it can be cleared.
+        form.text_values.insert("effort".into(), "low".into());
+        assert!(form.shows(effort_field));
+    }
+
+    #[test]
+    fn pi_legacy_thinking_stays_backwards_compatible() {
+        let mut pi = make_agent(
+            "p1",
+            "Pi",
+            "Engineer",
+            None,
+            AdapterKind::Pi,
+            AgentStatus::Active,
+        );
+        pi.adapter = AdapterKind::Pi;
+        pi.adapter_config = json!({ "model": "openai/gpt-5", "thinking": "high" });
+
+        // Below API level 32: reads thinking, writes thinking.
+        let mut old_form = AgentFormDialog::new_edit(CompanyId::from("c1"), &pi, &[pi.clone()]);
+        old_form.can_model_catalog = false;
+        assert_eq!(
+            old_form.text_values.get("effort").map(String::as_str),
+            Some("high")
+        );
+        let old_cfg = old_form.build_adapter_config().unwrap();
+        assert_eq!(old_cfg["thinking"], "high");
+        assert!(old_cfg.get("effort").is_none());
+
+        // At API level 32+: reads thinking, writes unified effort.
+        let mut new_form = AgentFormDialog::new_edit(CompanyId::from("c1"), &pi, &[pi.clone()]);
+        new_form.can_model_catalog = true;
+        let new_cfg = new_form.build_adapter_config().unwrap();
+        assert_eq!(new_cfg["effort"], "high");
+        assert!(new_cfg.get("thinking").is_none());
     }
 }

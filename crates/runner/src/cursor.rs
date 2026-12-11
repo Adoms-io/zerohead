@@ -29,7 +29,7 @@ const HINT: &str = "Install Cursor's command-line agent so `cursor-agent` is on 
 cursor.com/cli), or set `command` in the adapter config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, env, secrets";
+const CONFIG_KEYS: &str = "command, model, effort, env, secrets";
 
 pub struct Cursor;
 
@@ -39,8 +39,13 @@ pub struct Cursor;
 struct Config {
     /// The program to run instead of `cursor-agent`.
     command: Option<String>,
-    /// Passed to `--model`.
+    /// Passed to `--model` (or resolved via `resolved_model` when `effort` maps to a variant ID).
     model: Option<String>,
+    /// Unified reasoning effort level. Resolved to a concrete Cursor model variant ID before launch;
+    /// never emitted as unsupported bracket syntax.
+    effort: Option<String>,
+    /// Optional concrete Cursor CLI model ID resolved from the cached catalog for `(model, effort)`.
+    resolved_model: Option<String>,
     /// Extra environment variables. `CURSOR_API_KEY` goes here.
     env: BTreeMap<String, String>,
     /// Redacted from output, in addition to the MCP token.
@@ -272,6 +277,18 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     {
         return Err(RunnerError::InvalidConfig(problem.to_owned()));
     }
+    if let Some(model) = &config.resolved_model
+        && let Some(problem) = model_problem(model)
+    {
+        return Err(RunnerError::InvalidConfig(problem.to_owned()));
+    }
+    if let Some(effort) = config.effort.as_deref()
+        && zerohead_core::EffortLevel::from_name(effort).is_none()
+    {
+        return Err(RunnerError::InvalidConfig(format!(
+            "effort `{effort}` is not a valid effort level"
+        )));
+    }
     Ok(config)
 }
 
@@ -321,8 +338,8 @@ fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
     .to_vec();
     // No `--approve-mcps`: that would start every MCP server there is, the project's included.
     // zerohead's own server is approved before the run with `mcp enable` (see `approve`).
-    if let Some(model) = &config.model {
-        args.extend(["--model".to_owned(), model.clone()]);
+    if let Some(model) = config.resolved_model.as_deref().or(config.model.as_deref()) {
+        args.extend(["--model".to_owned(), model.to_owned()]);
     }
     if let Ok(Some(session)) = resume_id(spec) {
         args.extend(["--resume".to_owned(), session.to_owned()]);
@@ -508,5 +525,27 @@ mod tests {
             std::env::home_dir(),
             "falls back to the server's"
         );
+    }
+
+    #[test]
+    fn resolved_model_overrides_base_without_bracket_syntax() {
+        let run = spec();
+        let config = parse_config(&json!({
+            "model": "gpt-5.3-codex",
+            "effort": "high",
+            "resolved_model": "gpt-5.3-codex-high"
+        }))
+        .unwrap();
+        let args = arguments(&run, &config);
+        let pos = args.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(args[pos + 1], "gpt-5.3-codex-high");
+        assert!(args.iter().all(|a| !a.contains('[')));
+
+        // Without resolved_model, raw model is passed as-is with no bracket syntax.
+        let raw = parse_config(&json!({"model": "my-custom", "effort": "high"})).unwrap();
+        let args = arguments(&run, &raw);
+        let pos = args.iter().position(|a| a == "--model").expect("--model");
+        assert_eq!(args[pos + 1], "my-custom");
+        assert!(args.iter().all(|a| !a.contains('[')));
     }
 }
