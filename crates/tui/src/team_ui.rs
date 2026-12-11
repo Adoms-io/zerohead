@@ -82,6 +82,9 @@ pub fn keybar(app: &AppState) -> String {
                 "Tab Move  Enter Confirm  Esc Go back".into()
             }
             TeamOverlay::Move(_) => "j/k Pick  Enter Choose  Esc Close".into(),
+            TeamOverlay::Fallback(_) => {
+                "←/→ Mode  a Add tool  d Remove  Enter Save  Esc Cancel".into()
+            }
         };
     }
     if app.screen == Screen::Projects {
@@ -94,6 +97,9 @@ pub fn keybar(app: &AppState) -> String {
             .any(|a| a.id.as_str() == id)
         {
             "u Restore  d Delete now  Esc Back".into()
+        } else if app.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
+            "e Edit  f Fallback  p Pause/Resume  R Run now  n New task  m Move  a Archive  Esc Back"
+                .into()
         } else if app.api_level >= crate::teams::TEAMS_API_LEVEL {
             "e Edit  p Pause/Resume  R Run now  n New task  m Move  a Archive  Esc Back".into()
         } else if app.api_level >= team::ARCHIVE_API_LEVEL {
@@ -567,6 +573,22 @@ fn render_agent_detail(
         .collect();
 
     lines.push(meta_pair("Adapter", &adapter_text, palette));
+    if app.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL
+        && matches!(
+            agent.adapter,
+            AdapterKind::ClaudeCode
+                | AdapterKind::Codex
+                | AdapterKind::Opencode
+                | AdapterKind::Cursor
+                | AdapterKind::Pi
+        )
+    {
+        let fb_summary = crate::fallback::summarize_agent_fallback(
+            agent,
+            &app.company_data.default_fallback_chain,
+        );
+        lines.push(meta_pair("Fallback", &fb_summary, palette));
+    }
     lines.push(meta_pair("Memory trust", trust_word, palette));
     lines.push(meta_pair(
         "Heartbeat",
@@ -920,7 +942,83 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &TeamOverlay, pale
         TeamOverlay::ProjectForm(f) => render_project_form(frame, f, palette),
         TeamOverlay::Lifecycle(c) => crate::confirm::render(frame, c, palette),
         TeamOverlay::Move(d) => render_move(frame, d, palette),
+        TeamOverlay::Fallback(d) => render_fallback_dialog(frame, d, palette),
     }
+}
+
+fn render_fallback_dialog(
+    frame: &mut Frame,
+    d: &crate::fallback::FallbackDialog,
+    palette: &Palette,
+) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(4).min(64);
+    let h = (d.chain.len() as u16 + 11).min(area.height);
+    let popup = centered(w, h, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(format!(" Fallback models · {} ", d.agent_name))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Mode: ", muted_style(palette)),
+            Span::styled(
+                format!("< {} >", crate::fallback::mode_label(d.mode)),
+                text_style(palette).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+    if d.mode == zerohead_core::FallbackMode::Off {
+        lines.push(muted_line(
+            "Fallback is off. This agent will wait for its primary model.",
+            palette,
+        ));
+    } else if d.chain.is_empty() {
+        lines.push(muted_line(
+            if d.mode == zerohead_core::FallbackMode::Inherit {
+                "No custom list — follows company default. Press a to add a tool."
+            } else {
+                "No fallback models yet. Press a to add a connected tool."
+            },
+            palette,
+        ));
+    } else {
+        for (i, target) in d.chain.iter().enumerate() {
+            lines.push(text_line(
+                format!(
+                    "  {}. {}",
+                    i + 1,
+                    crate::fallback::format_fallback_target(target)
+                ),
+                palette,
+            ));
+        }
+    }
+    if let Some(err) = d.error.as_deref() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("▲ {err}"),
+            amber_style(palette),
+        )));
+    }
+    lines.push(Line::raw(""));
+    lines.push(muted_line(
+        if d.submitting {
+            "Saving…"
+        } else {
+            "←/→ Mode  a Add tool  d Remove  Enter Save  Esc Cancel"
+        },
+        palette,
+    ));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// `m`: the teams to move an agent to, then the shared confirmation.

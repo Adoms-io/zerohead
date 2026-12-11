@@ -94,6 +94,49 @@ impl SkillBrief {
         }
         line
     }
+
+    /// Shrinks `when_to_use`, `required_connectors`, and `name` as needed so `rendered_line()`
+    /// fits within `max_chars` characters.
+    pub(crate) fn fit_within(mut self, max_chars: usize) -> Self {
+        if self.rendered_line().chars().count() <= max_chars {
+            return self;
+        }
+        // 1. Try trimming or dropping `when_to_use`.
+        let excess = self
+            .rendered_line()
+            .chars()
+            .count()
+            .saturating_sub(max_chars);
+        let when_len = self.when_to_use.chars().count();
+        if when_len > excess + 4 {
+            let keep = when_len - excess - 1;
+            let cut: String = self.when_to_use.chars().take(keep).collect();
+            self.when_to_use = format!("{}…", cut.trim_end());
+            if self.rendered_line().chars().count() <= max_chars {
+                return self;
+            }
+        }
+        self.when_to_use.clear();
+        if self.rendered_line().chars().count() <= max_chars {
+            return self;
+        }
+        // 2. Drop `required_connectors`.
+        self.required_connectors.clear();
+        if self.rendered_line().chars().count() <= max_chars {
+            return self;
+        }
+        // 3. Truncate `name` if still too long.
+        let excess = self
+            .rendered_line()
+            .chars()
+            .count()
+            .saturating_sub(max_chars);
+        let name_len = self.name.chars().count();
+        let keep = name_len.saturating_sub(excess + 1);
+        let cut: String = self.name.chars().take(keep).collect();
+        self.name = format!("{}…", cut.trim_end());
+        self
+    }
 }
 
 /// Relevant memory for a run: a search summary, team pages, and progressive-disclosure skills.
@@ -790,6 +833,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 0,
             updated_at: 0,
         }

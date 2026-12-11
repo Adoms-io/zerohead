@@ -1531,8 +1531,10 @@ impl Caller<'_> {
             let found = zerohead_engine::skills::read_external_skill(
                 self.db,
                 &args.path,
-                Some(&team_memory),
-                agent.independent,
+                zerohead_engine::skills::ExternalSkillAccess::Agent {
+                    team_memory: &team_memory,
+                    independent: agent.independent,
+                },
             )?
             .ok_or_else(|| format!("memory page not found: {}", args.path))?;
             let (_source, file) = found;
@@ -1569,13 +1571,26 @@ impl Caller<'_> {
 
     fn memory_write(&self, args: MemoryWrite) -> ToolOutcome {
         if args.path.starts_with("external/") {
-            let source_name = zerohead_engine::skills::parse_external_skill_path(&args.path)
-                .and_then(|(slug, _)| self.db.get_skill_source_by_slug(slug).ok().flatten())
-                .map(|s| s.name)
-                .unwrap_or_else(|| "external folder".to_owned());
-            return Err(format!(
-                "This skill is linked read-only from `{source_name}`. Copy it to `skills/` to customize it."
-            ));
+            let (_, _, agent) = self.memory()?;
+            let team_memory = self.team_memory(&agent)?;
+            let source_name = if agent.independent {
+                None
+            } else {
+                zerohead_engine::skills::parse_external_skill_path(&args.path)
+                    .and_then(|(slug, _)| self.db.get_skill_source_by_slug(slug).ok().flatten())
+                    .filter(|s| {
+                        s.team_id
+                            .as_ref()
+                            .is_none_or(|tid| team_memory.teams.iter().any(|t| &t.id == tid))
+                    })
+                    .map(|s| s.name)
+            };
+            return Err(match source_name {
+                Some(name) => format!(
+                    "This skill is linked read-only from `{name}`. Copy it to `skills/` to customize it."
+                ),
+                None => "Linked external skills are read-only. Copy the skill into `skills/` to customize it.".to_owned(),
+            });
         }
         let path = zerohead_memory::validate_path(&args.path)
             .map_err(|error| crate::rpc::map_memory_error(error, None).message)?;
@@ -1605,13 +1620,15 @@ impl Caller<'_> {
         Self::check_team_path(&self.team_memory(&agent)?, &path)?;
         let author = author_for_agent(&agent);
 
-        let company_skill_gated = is_skill
-            && !agent.independent
-            && zerohead_memory::skill_team_id(&path).is_none()
-            && self
-                .db
-                .company_settings()
-                .is_ok_and(|s| s.company_skills_need_approval);
+        let company_skill_gated =
+            if is_skill && !agent.independent && zerohead_memory::skill_team_id(&path).is_none() {
+                self.db
+                    .company_settings()
+                    .map_err(|e| format!("could not read company settings: {e}"))?
+                    .company_skills_need_approval
+            } else {
+                false
+            };
         let needs_proposal = agent.trust == AgentTrust::Low || company_skill_gated;
 
         if !needs_proposal {

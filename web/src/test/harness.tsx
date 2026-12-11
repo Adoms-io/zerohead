@@ -74,6 +74,8 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
+  "fallback.cooldowns": { cooldowns: [] },
+  "fallback.clear_cooldown": { cooldowns: [] },
   "skills.list": { skills: [] },
   "skills.sources.list": { sources: [] },
   "skills.run_context": { feedback: null, used_skills: [] },

@@ -430,11 +430,10 @@ impl MemoryRepo {
         }
         let conn = Connection::open(&self.index)?;
         let mut stmt = conn.prepare(
-            "SELECT path, bm25(pages) FROM pages \
+            "SELECT pages.path, bm25(pages) FROM pages \
+             INNER JOIN skills_meta ON skills_meta.path = pages.path \
              WHERE pages MATCH ?1 \
-               AND (substr(path, 1, 7) = 'skills/' \
-                    OR (substr(path, 1, 6) = 'teams/' AND instr(substr(path, 7), '/skills/') > 0)) \
-             ORDER BY bm25(pages), path LIMIT ?2",
+             ORDER BY bm25(pages), pages.path LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![tokens, limit as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
@@ -591,7 +590,7 @@ impl MemoryRepo {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_join(query, limit, " AND ", "")
+        self.search_with_join(query, limit, " AND ", "", false)
     }
 
     /// `skip`: a path prefix whose pages are left out before the limit applies ("" for none).
@@ -601,8 +600,16 @@ impl MemoryRepo {
         limit: usize,
         joiner: &str,
         skip: &str,
+        exclude_skills: bool,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_markers(query, limit, joiner, skip, &mut random_nonce)
+        self.search_with_markers(
+            query,
+            limit,
+            joiner,
+            skip,
+            exclude_skills,
+            &mut random_nonce,
+        )
     }
 
     /// Test hook: `search` with the source of marker values replaced.
@@ -613,7 +620,7 @@ impl MemoryRepo {
         limit: usize,
         marker_source: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_markers(query, limit, " AND ", "", marker_source)
+        self.search_with_markers(query, limit, " AND ", "", false, marker_source)
     }
 
     fn search_with_markers(
@@ -622,6 +629,7 @@ impl MemoryRepo {
         limit: usize,
         joiner: &str,
         skip: &str,
+        exclude_skills: bool,
         marker_nonce: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
@@ -634,13 +642,15 @@ impl MemoryRepo {
             let nonce = marker_nonce();
             let open = format!("\u{001e}ZH_M_S_{nonce}\u{001f}");
             let close = format!("\u{001e}ZH_M_E_{nonce}\u{001f}");
-            if let Some(hits) = run_search(&conn, &tokens, limit, skip, &open, &close)? {
+            if let Some(hits) =
+                run_search(&conn, &tokens, limit, skip, exclude_skills, &open, &close)?
+            {
                 return Ok(hits);
             }
         }
         // Every attempt met a page holding the markers. Give up on highlighting rather than
         // retry for as long as a page likes: the text comes back as one unmarked piece.
-        Ok(run_search(&conn, &tokens, limit, skip, "", "")?.unwrap_or_default())
+        Ok(run_search(&conn, &tokens, limit, skip, exclude_skills, "", "")?.unwrap_or_default())
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
@@ -664,7 +674,7 @@ impl MemoryRepo {
         // memory and in search, but a run's summary is for lasting facts, so they are left out
         // before the 40 best are taken. Skill pages are also left out because they are listed in
         // `## Available skills` (`plan/33` §3).
-        let hits = self.search_with_join(text, 40, " OR ", "handoffs/")?;
+        let hits = self.search_with_join(text, 40, " OR ", "handoffs/", true)?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();
@@ -1703,24 +1713,38 @@ fn run_search(
     tokens: &str,
     limit: usize,
     skip: &str,
+    exclude_skills: bool,
     open: &str,
     close: &str,
 ) -> Result<Option<Vec<SearchHit>>, MemoryError> {
     let mut stmt = conn.prepare(
         "SELECT path, title, snippet(pages, 2, ?3, ?4, '…', 12), bm25(pages), \
          instr(body, ?3) + instr(body, ?4) \
-         FROM pages WHERE pages MATCH ?1 AND (?5 = '' OR substr(path, 1, length(?5)) <> ?5) \
+         FROM pages \
+         WHERE pages MATCH ?1 \
+           AND (?5 = '' OR substr(path, 1, length(?5)) <> ?5) \
+           AND (?6 = 0 OR path NOT IN (SELECT path FROM skills_meta)) \
          ORDER BY bm25(pages), path LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![tokens, limit as i64, open, close, skip], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, f64>(3)?,
-            r.get::<_, i64>(4)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            tokens,
+            limit as i64,
+            open,
+            close,
+            skip,
+            exclude_skills as i64
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
     let mut hits = Vec::new();
     for row in rows {
         let (path, title, raw_snippet, score, marker_hit) = row?;

@@ -1621,6 +1621,8 @@ pub enum TeamOverlay {
     Lifecycle(Confirm<LifecycleAsk>),
     /// `m`: move the agent into a team or out of one (plan/22).
     Move(Box<crate::teams::MoveDialog>),
+    /// `f`: edit an agent's fallback mode and chain (plan/32).
+    Fallback(Box<crate::fallback::FallbackDialog>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1843,6 +1845,15 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
                 view.teams,
                 view.agents,
             ))));
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('f')
+            if view.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL
+                && crate::fallback::is_harness_adapter(agent.adapter) =>
+        {
+            team.overlay = Some(TeamOverlay::Fallback(Box::new(
+                crate::fallback::FallbackDialog::new(agent, view.harnesses.unwrap_or(&[])),
+            )));
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('a') if view.api_level >= ARCHIVE_API_LEVEL => {
@@ -2128,6 +2139,19 @@ fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffec
                 }
                 crate::teams::MoveKey::Send(call) => {
                     team.overlay = Some(TeamOverlay::Move(dialog));
+                    TeamEffect::Calls(vec![*call])
+                }
+            }
+        }
+        TeamOverlay::Fallback(mut dialog) => {
+            match crate::fallback::fallback_key(&mut dialog, key, view.company_id) {
+                crate::fallback::FallbackKey::Close => TeamEffect::Handled,
+                crate::fallback::FallbackKey::Stay => {
+                    team.overlay = Some(TeamOverlay::Fallback(dialog));
+                    TeamEffect::Handled
+                }
+                crate::fallback::FallbackKey::Send(call) => {
+                    team.overlay = Some(TeamOverlay::Fallback(dialog));
                     TeamEffect::Calls(vec![*call])
                 }
             }
@@ -2999,6 +3023,8 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             can_edit_own_instructions: None,
             use_all_connectors: None,
             team_id: None,
+            fallback_chain: None,
+            fallback_mode: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -3115,6 +3141,8 @@ fn pause_key(
                 can_edit_own_instructions: None,
                 use_all_connectors: None,
                 team_id: None,
+                fallback_chain: None,
+                fallback_mode: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -3256,6 +3284,9 @@ pub fn update_agent_finished(team: &mut Team, result: Result<Agent, String>) -> 
             }
             Some(TeamOverlay::AgentForm(_)) => Some(format!("Saved changes to {}.", agent.name)),
             Some(TeamOverlay::Move(d)) => d.confirm.map(|c| crate::teams::moved_words(&c.kind)),
+            Some(TeamOverlay::Fallback(_)) => {
+                Some(format!("Saved fallback models for {}.", agent.name))
+            }
             other => {
                 team.overlay = other;
                 None
@@ -3277,6 +3308,7 @@ pub fn update_agent_finished(team: &mut Team, result: Result<Agent, String>) -> 
                         c.fail(&message);
                     }
                 }
+                Some(TeamOverlay::Fallback(d)) => d.fail(message),
                 _ => {}
             }
             None
@@ -3370,6 +3402,8 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 1,
             updated_at: 1,
         }

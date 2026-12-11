@@ -7,6 +7,7 @@ mod company;
 mod composio;
 mod connect;
 mod db;
+mod fallback;
 mod harness;
 mod instance;
 mod models;
@@ -22,7 +23,7 @@ pub use company::{
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewComposioConnector,
     NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewRunFeedback,
     NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, ReportReplyPropagation,
-    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish,
+    ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter, RunFinish, RunTargetInfo,
     StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
 };
 pub use company::{

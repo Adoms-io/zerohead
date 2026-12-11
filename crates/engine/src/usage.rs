@@ -6,8 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zerohead_core::{Actor, AdapterKind, AgentId, Event, UsageWindow};
-use zerohead_store::CompanyDb;
+use zerohead_core::{Actor, AdapterKind, Event, UsageWindow};
 
 use crate::{Engine, EngineError, Result, lock};
 
@@ -83,24 +82,16 @@ impl Engine {
         Ok(())
     }
 
-    /// A `UsageWindow` event from a run of `agent_id`. A window that cannot be stored but is full
-    /// still holds its adapter, in memory, until its reset time, a newer stored observation or
-    /// `usage.clear`. A restart forgets it.
+    /// A `UsageWindow` event from a run executing on `adapter` (the run's effective adapter,
+    /// `plan/32`). A window that cannot be stored but is full still holds its adapter, in memory,
+    /// until its reset time, a newer stored observation or `usage.clear`. A restart forgets it.
     pub(super) fn record_usage_window(
         &self,
-        db: &CompanyDb,
-        agent_id: &AgentId,
+        adapter: AdapterKind,
         label: &str,
         used_pct: f32,
         resets_at: Option<i64>,
     ) {
-        let adapter = match db.get_agent(agent_id) {
-            Ok(agent) => agent.adapter,
-            Err(error) => {
-                tracing::error!(%error, "could not load the agent for a usage window");
-                return;
-            }
-        };
         let label = stored_label(label);
         let observed_at = zerohead_core::now_ms();
         match self.observe_usage(adapter, label, used_pct, resets_at) {

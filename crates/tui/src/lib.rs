@@ -13,6 +13,7 @@ pub mod computers;
 pub mod confirm;
 pub mod connectors;
 pub mod connectors_ui;
+pub mod fallback;
 pub mod follow;
 pub mod follow_ui;
 pub mod inbox;
@@ -1080,6 +1081,31 @@ fn spawn_browse_call(
                     .map(|r| r.skills)
                     .map_err(format_tui_error);
                 let _ = tx.send(ActionResult::SkillsLoaded { company_id, result });
+            });
+        }
+        Call::ReadSkill(params) => {
+            let company_id = params.company_id.clone();
+            let path = params.path.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .call::<_, zerohead_core::SkillsGetResult>("skills.get", &params)
+                    .await
+                    .map(|r| zerohead_core::MemoryPage {
+                        path: r.skill.summary.path,
+                        title: r.skill.summary.name,
+                        content: r.skill.raw,
+                        revision: r.skill.revision,
+                        changed_at: r.skill.summary.changed_at,
+                        changed_by: None,
+                    })
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryPageRead {
+                    company_id,
+                    path,
+                    result,
+                });
             });
         }
         Call::LoadMemoryDiff(params) => {

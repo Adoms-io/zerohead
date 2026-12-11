@@ -119,7 +119,7 @@ fn malformed_frontmatter_on_disk_does_not_break_open_or_indexing() {
     let broken_path = dir.path().join("memory/skills/hand-edited.md");
     fs::write(
         &broken_path,
-        "---\nunknown_field: oops\n---\n# Hand Edited\n\nBody text.\n",
+        "---\ntriggers: not-a-list\n---\n# Hand Edited\n\nBody text.\n",
     )
     .unwrap();
 

@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Sparkles, ThumbsDown, ThumbsUp, Wrench } from "lucide-react";
 import {
+  useAgents,
   useCreateTask,
   useRunFeedback,
   useRunSkillContext,
@@ -45,10 +46,14 @@ export function RunFeedbackBar({
 }: RunFeedbackBarProps) {
   const { activeCompanyId: companyId, connection } = useApi();
   const supported = hasSkills(connection.server);
+  const agentsQuery = useAgents(companyId);
   const contextQuery = useRunSkillContext(supported ? companyId : null, supported ? runId : null);
   const submitFeedback = useRunFeedback();
   const saveSkill = useSaveSkill();
   const createTask = useCreateTask();
+
+  const agent = agentId ? (agentsQuery.data ?? []).find((a) => a.id === agentId) : undefined;
+  const isIndependent = Boolean(agent?.independent);
 
   const [mode, setMode] = useState<"idle" | "save" | "fix">("idle");
   const [slug, setSlug] = useState(() => slugFromTitle(taskTitle ?? "workflow"));
@@ -66,12 +71,31 @@ export function RunFeedbackBar({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setMode("idle");
+    setSlug(slugFromTitle(taskTitle ?? "workflow"));
+    setName(taskTitle?.trim() || "New skill");
+    setWhenToUse(taskTitle ? `When working on tasks like "${taskTitle.trim()}"` : "");
+    setBody(
+      resultExcerpt?.trim()
+        ? `# ${taskTitle?.trim() || "Skill"}\n\n${resultExcerpt.trim()}\n`
+        : `# ${taskTitle?.trim() || "Skill"}\n\n1. \n`,
+    );
+    setFixNote("");
+    setSelectedSkillPath("");
+    setNotice(null);
+    setError(null);
+  }, [runId, taskTitle, resultExcerpt]);
+
   if (!companyId || !supported) return null;
 
   const feedback = contextQuery.data?.feedback ?? null;
   const usedSkills = contextQuery.data?.used_skills ?? [];
   const activeRating = feedback?.rating ?? null;
   const effectiveFixPath = selectedSkillPath || usedSkills[0]?.skill_path || "";
+  const isExternalFix = effectiveFixPath.startsWith("external/");
+  const skillLinkBase =
+    isIndependent && agentId ? `/agents/${encodeURIComponent(agentId)}/memory/skills` : "/memory/skills";
 
   async function rate(rating: RunFeedbackRating) {
     if (!companyId || submitFeedback.isPending) return;
@@ -113,6 +137,7 @@ export function RunFeedbackBar({
         },
         body,
         message: `Save skill from run ${runId}`,
+        ...(isIndependent && agentId ? { agent_id: agentId } : {}),
       });
       setMode("idle");
       setNotice(`Saved to ${path}.`);
@@ -141,7 +166,7 @@ export function RunFeedbackBar({
 
   async function handleAskAgentToFix(e: React.FormEvent) {
     e.preventDefault();
-    if (!companyId || !agentId || !effectiveFixPath || createTask.isPending) return;
+    if (!companyId || !agentId || !effectiveFixPath || isExternalFix || createTask.isPending) return;
     setError(null);
     setNotice(null);
     try {
@@ -317,15 +342,25 @@ export function RunFeedbackBar({
                   {u.skill_path}
                 </button>
                 <Link
-                  to={`/memory/skills/${encodeURIComponent(u.skill_path)}`}
+                  to={`${skillLinkBase}/${encodeURIComponent(u.skill_path)}`}
                   className="text-xs text-[var(--text-secondary)] underline"
                 >
-                  Edit inline
+                  {u.skill_path.startsWith("external/") ? "View skill" : "Edit inline"}
                 </Link>
               </div>
             ))}
           </div>
-          {agentId ? (
+          {isExternalFix ? (
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs text-[var(--text-secondary)]">
+                Linked external skills are read-only. Edit the file on disk or import it into company
+                memory to customize it.
+              </p>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setMode("idle")}>
+                Close
+              </Button>
+            </div>
+          ) : agentId ? (
             <>
               <label className="block space-y-1 text-xs text-[var(--text-secondary)]">
                 <span>Correction note</span>

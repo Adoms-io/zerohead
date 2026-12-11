@@ -15,7 +15,7 @@ use zerohead_core::{
     MemorySearchHit, SkillSummary, SkillsListParams,
 };
 
-pub const SKILLS_API_LEVEL: u32 = 34;
+pub const SKILLS_API_LEVEL: u32 = 35;
 
 use crate::browse::Call;
 use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
@@ -580,6 +580,7 @@ impl Memory {
                 self.pages_cache.remove(&touched.path);
             }
         }
+        self.skills_loaded = false;
     }
 
     pub fn is_capturing_text(&self) -> bool {
@@ -601,7 +602,7 @@ pub struct MemoryView<'a> {
     pub agents: &'a [Agent],
     /// The teams whose folders New page offers (plan/22): empty below `TEAM_MEMORY_API_LEVEL`.
     pub teams: &'a [zerohead_core::Team],
-    /// Whether the server supports Company Skills (`SKILLS_API_LEVEL = 34`).
+    /// Whether the server supports Company Skills (`SKILLS_API_LEVEL = 35`).
     pub skills_supported: bool,
 }
 
@@ -747,22 +748,30 @@ fn skills_list_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Op
             let Some(skill) = mem.skills.get(mem.skill_index) else {
                 return Some(MemoryEffect::Handled);
             };
-            if skill.read_only {
-                return Some(MemoryEffect::Handled);
-            }
             let path = skill.path.clone();
+            let is_external = skill.read_only || path.starts_with("external/");
             mem.return_tab = MemoryTab::Skills;
             mem.open_path = Some(path.clone());
             mem.page_loading = Some(path.clone());
             mem.page_error = None;
             mem.page_stale = false;
-            Some(MemoryEffect::Calls(vec![Call::ReadMemoryPage(
-                MemoryReadParams {
-                    company_id: view.company_id.clone(),
-                    path,
-                    agent_id: None,
-                },
-            )]))
+            if is_external {
+                Some(MemoryEffect::Calls(vec![Call::ReadSkill(
+                    zerohead_core::SkillsGetParams {
+                        company_id: view.company_id.clone(),
+                        path,
+                        agent_id: None,
+                    },
+                )]))
+            } else {
+                Some(MemoryEffect::Calls(vec![Call::ReadMemoryPage(
+                    MemoryReadParams {
+                        company_id: view.company_id.clone(),
+                        path,
+                        agent_id: None,
+                    },
+                )]))
+            }
         }
         _ => None,
     }
@@ -789,11 +798,19 @@ pub fn reload_active(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
         mem.page_loading = Some(path.clone());
         mem.page_error = None;
         mem.page_stale = false;
-        calls.push(Call::ReadMemoryPage(MemoryReadParams {
-            company_id: company_id.clone(),
-            path,
-            agent_id: None,
-        }));
+        if path.starts_with("external/") {
+            calls.push(Call::ReadSkill(zerohead_core::SkillsGetParams {
+                company_id: company_id.clone(),
+                path,
+                agent_id: None,
+            }));
+        } else {
+            calls.push(Call::ReadMemoryPage(MemoryReadParams {
+                company_id: company_id.clone(),
+                path,
+                agent_id: None,
+            }));
+        }
     }
     if mem.tab == MemoryTab::Changes && !mem.changes_loading {
         mem.changes_loading = true;
@@ -887,7 +904,9 @@ fn page_view_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Opti
             Some(MemoryEffect::Handled)
         }
         KeyCode::Char('r') => Some(MemoryEffect::Reload(reload_active(mem, view.company_id))),
-        KeyCode::Char('e') | KeyCode::Char('x') if !current => Some(MemoryEffect::Handled),
+        KeyCode::Char('e') | KeyCode::Char('x') if !current || path.starts_with("external/") => {
+            Some(MemoryEffect::Handled)
+        }
         KeyCode::Char('e') => {
             if let Some(page) = mem.pages_cache.get(&path).cloned() {
                 mem.overlay = Some(MemoryOverlay::Editor(Box::new(MemoryEditor::new_edit(

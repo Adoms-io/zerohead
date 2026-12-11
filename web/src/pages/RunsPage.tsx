@@ -194,7 +194,7 @@ export function RunsPage() {
                           <LiveStep
                             companyId={companyId}
                             runId={run.id}
-                            adapter={agent?.adapter ?? null}
+                            adapter={run.effective_adapter ?? agent?.adapter ?? null}
                             projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
                           />
                         ) : sub ? (

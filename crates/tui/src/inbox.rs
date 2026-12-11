@@ -25,7 +25,7 @@ use crate::state::{AppState, ConnectionStatus, ago_words};
 use crate::theme::Palette;
 
 pub const INBOX_API_LEVEL: u32 = 31;
-pub const SKILLS_API_LEVEL: u32 = 34;
+pub const SKILLS_API_LEVEL: u32 = 35;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerMode {
@@ -542,6 +542,13 @@ impl InboxState {
                             options: item.options.clone(),
                             chosen: 0,
                         });
+                        Some(InboxEffect::Handled)
+                    }
+                    InboxItemKind::SkillProposal => {
+                        self.notice = Some(
+                            "Review and approve skill proposals in Memory → Proposals (press m, then p)."
+                                .into(),
+                        );
                         Some(InboxEffect::Handled)
                     }
                     _ => Some(InboxEffect::Handled),

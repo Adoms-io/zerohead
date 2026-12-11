@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { ArrowLeft, Code, RotateCcw } from "lucide-react";
 import {
@@ -10,21 +10,28 @@ import {
   useWriteMemoryPage,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasSkills } from "../api/serverInfo";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import { Button, Card, ErrorState, InlineAlert, LoadingState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { decodeMemoryPageSplat } from "../lib/memory";
 import { useMemoryScope } from "../lib/memoryScope";
 
 /**
  * Skill detail & structured editor (`/memory/skills/*`, `plan/33` §6).
  */
 export function SkillDetailPage() {
-  const { activeCompanyId: companyId } = useApi();
+  const { activeCompanyId: companyId, connection } = useApi();
   const scope = useMemoryScope();
+  const supported = hasSkills(connection.server);
   const params = useParams();
-  const rawParam = params["*"] ?? "";
-  const skillPath = decodeURIComponent(rawParam);
+  const skillPath = decodeMemoryPageSplat(params["*"]) ?? "";
 
-  const detailQuery = useSkillDetail(companyId, skillPath || null, scope.agentId);
+  const detailQuery = useSkillDetail(
+    supported ? companyId : null,
+    supported && skillPath ? skillPath : null,
+    scope.agentId,
+  );
   const teamsQuery = useTeams(companyId);
   const agentsQuery = useAgents(companyId);
   const saveSkill = useSaveSkill();
@@ -42,12 +49,25 @@ export function SkillDetailPage() {
   const [body, setBody] = useState("");
   const [rawContent, setRawContent] = useState("");
   const [commitMessage, setCommitMessage] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [undoTarget, setUndoTarget] = useState<{ id: string; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const hydratedPathRef = useRef<string | null>(null);
 
   const skill = detailQuery.data;
   useEffect(() => {
+    setDirty(false);
+    setError(null);
+    setNotice(null);
+    hydratedPathRef.current = null;
+  }, [skillPath, scope.agentId]);
+
+  useEffect(() => {
     if (!skill) return;
+    const pathChanged = hydratedPathRef.current !== skill.summary.path;
+    if (!pathChanged && dirty) return;
+    hydratedPathRef.current = skill.summary.path;
     setName(skill.frontmatter.name ?? skill.summary.name);
     setDescription(skill.frontmatter.description ?? "");
     setWhenToUse(skill.frontmatter.when_to_use ?? "");
@@ -57,9 +77,16 @@ export function SkillDetailPage() {
     setAppliesAgents(skill.frontmatter.applies_to.agents);
     setBody(skill.body);
     setRawContent(skill.raw);
-  }, [skill]);
+  }, [skill, dirty]);
 
   if (!companyId) return null;
+  if (!supported) {
+    return (
+      <Card className="p-4 text-sm text-[var(--text-secondary)]">
+        Update zerohead on this computer to manage Company Skills.
+      </Card>
+    );
+  }
   if (detailQuery.isLoading) return <LoadingState label="Loading skill…" />;
   if (detailQuery.isError || !skill) {
     return (
@@ -116,6 +143,7 @@ export function SkillDetailPage() {
         });
       }
       setCommitMessage("");
+      setDirty(false);
       setNotice("Saved.");
       void detailQuery.refetch();
     } catch (err) {
@@ -133,7 +161,9 @@ export function SkillDetailPage() {
         change_id: changeId,
         ...(scope.agentId ? { agent_id: scope.agentId } : {}),
       });
+      setDirty(false);
       setNotice("Change undone.");
+      setUndoTarget(null);
       void detailQuery.refetch();
     } catch (err) {
       setError(formatErrorMessage(err, "Could not undo change."));
@@ -196,7 +226,10 @@ export function SkillDetailPage() {
                 rows={16}
                 value={rawContent}
                 readOnly={readOnly}
-                onChange={(e) => setRawContent(e.target.value)}
+                onChange={(e) => {
+                  setRawContent(e.target.value);
+                  setDirty(true);
+                }}
                 className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 font-mono text-xs text-[var(--text)]"
               />
             </label>
@@ -209,7 +242,10 @@ export function SkillDetailPage() {
                     type="text"
                     value={name}
                     readOnly={readOnly}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      setDirty(true);
+                    }}
                     className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
                   />
                 </label>
@@ -219,7 +255,10 @@ export function SkillDetailPage() {
                     type="text"
                     value={description}
                     readOnly={readOnly}
-                    onChange={(e) => setDescription(e.target.value)}
+                    onChange={(e) => {
+                      setDescription(e.target.value);
+                      setDirty(true);
+                    }}
                     className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
                   />
                 </label>
@@ -230,7 +269,10 @@ export function SkillDetailPage() {
                   type="text"
                   value={whenToUse}
                   readOnly={readOnly}
-                  onChange={(e) => setWhenToUse(e.target.value)}
+                  onChange={(e) => {
+                    setWhenToUse(e.target.value);
+                    setDirty(true);
+                  }}
                   className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
                 />
               </label>
@@ -241,7 +283,10 @@ export function SkillDetailPage() {
                     type="text"
                     value={triggersText}
                     readOnly={readOnly}
-                    onChange={(e) => setTriggersText(e.target.value)}
+                    onChange={(e) => {
+                      setTriggersText(e.target.value);
+                      setDirty(true);
+                    }}
                     className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
                   />
                 </label>
@@ -251,7 +296,10 @@ export function SkillDetailPage() {
                     type="text"
                     value={connectorsText}
                     readOnly={readOnly}
-                    onChange={(e) => setConnectorsText(e.target.value)}
+                    onChange={(e) => {
+                      setConnectorsText(e.target.value);
+                      setDirty(true);
+                    }}
                     className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-sm text-[var(--text)]"
                   />
                 </label>
@@ -265,13 +313,14 @@ export function SkillDetailPage() {
                         <input
                           type="checkbox"
                           checked={appliesTeams.includes(team.id)}
-                          onChange={(e) =>
+                          onChange={(e) => {
                             setAppliesTeams((prev) =>
                               e.target.checked
                                 ? [...prev, team.id]
                                 : prev.filter((id) => id !== team.id),
-                            )
-                          }
+                            );
+                            setDirty(true);
+                          }}
                         />
                         <span>Team: {team.name}</span>
                       </label>
@@ -281,13 +330,14 @@ export function SkillDetailPage() {
                         <input
                           type="checkbox"
                           checked={appliesAgents.includes(agent.id)}
-                          onChange={(e) =>
+                          onChange={(e) => {
                             setAppliesAgents((prev) =>
                               e.target.checked
                                 ? [...prev, agent.id]
                                 : prev.filter((id) => id !== agent.id),
-                            )
-                          }
+                            );
+                            setDirty(true);
+                          }}
                         />
                         <span>{agent.name}</span>
                       </label>
@@ -301,7 +351,10 @@ export function SkillDetailPage() {
                   rows={12}
                   value={body}
                   readOnly={readOnly}
-                  onChange={(e) => setBody(e.target.value)}
+                  onChange={(e) => {
+                    setBody(e.target.value);
+                    setDirty(true);
+                  }}
                   className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 font-mono text-xs text-[var(--text)]"
                 />
               </label>
@@ -401,7 +454,7 @@ export function SkillDetailPage() {
                     variant="ghost"
                     size="sm"
                     disabled={undoChange.isPending}
-                    onClick={() => void handleUndo(ch.id)}
+                    onClick={() => setUndoTarget({ id: ch.id, message: ch.message })}
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Undo</span>
@@ -412,6 +465,23 @@ export function SkillDetailPage() {
           </ul>
         </Card>
       ) : null}
+
+      <ConfirmSheet
+        open={undoTarget !== null}
+        title="Undo this change?"
+        body={
+          undoTarget
+            ? `Revert "${undoTarget.message}" and restore the previous version of ${skill.summary.path}.`
+            : ""
+        }
+        action="Undo change"
+        onConfirm={async () => {
+          if (undoTarget) {
+            await handleUndo(undoTarget.id);
+          }
+        }}
+        onClose={() => setUndoTarget(null)}
+      />
     </div>
   );
 }

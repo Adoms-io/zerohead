@@ -1126,7 +1126,7 @@ impl CompanyDb {
         )?;
         let needs_count: u32 = conn.query_row(
             "SELECT COUNT(*) FROM inbox_items
-             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task')",
+             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')",
             [],
             |row| row.get(0),
         )?;
@@ -1139,6 +1139,51 @@ impl CompanyDb {
 
     pub fn get_inbox_item(&self, id: &InboxItemId) -> Result<InboxItem> {
         get_item(&self.conn(), id)
+    }
+
+    /// Records or refreshes the deduplicated `adapter_auth:<adapter>` Inbox item when an adapter
+    /// fails with an authentication / signed-out error (`plan/32`).
+    pub fn upsert_adapter_auth_inbox(
+        &self,
+        adapter: zerohead_core::AdapterKind,
+        title: &str,
+        body: &str,
+        now: i64,
+    ) -> Result<InboxItem> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item = upsert_system_item(
+            &tx,
+            SystemInboxDraft {
+                cause_key: format!("adapter_auth:{}", enum_str(&adapter)),
+                kind: InboxItemKind::Note,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                agent_id: None,
+                task_id: None,
+                run_id: None,
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            now,
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Closes the deduplicated `adapter_auth:<adapter>` Inbox item once the adapter reconnects or a
+    /// run on it succeeds (`plan/32`).
+    pub fn close_adapter_auth_inbox(
+        &self,
+        adapter: zerohead_core::AdapterKind,
+        now: i64,
+    ) -> Result<Option<InboxItem>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed = close_by_cause(&tx, &format!("adapter_auth:{}", enum_str(&adapter)), now)?;
+        tx.commit()?;
+        Ok(closed)
     }
 
     /// Marks one item (or all unread items for a `task_id` or `run_id`) read.
@@ -1163,14 +1208,14 @@ impl CompanyDb {
         } else if let Some(tid) = task_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([tid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         } else if let Some(rid) = run_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task')))",
+                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([rid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -1243,14 +1288,14 @@ impl CompanyDb {
              SET read_at = COALESCE(read_at, ?1),
                  done_at = COALESCE(done_at, ?1),
                  updated_at = ?1
-             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task')
+             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND (read_at IS NULL OR done_at IS NULL)",
             [now],
         )?;
         let needs = tx.execute(
             "UPDATE inbox_items
              SET read_at = ?1, updated_at = ?1
-             WHERE kind IN ('question', 'decision', 'approval', 'team_task')
+             WHERE kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND read_at IS NULL AND done_at IS NULL",
             [now],
         )?;
@@ -1670,5 +1715,69 @@ impl CompanyDb {
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use crate::company::NewAgent;
+    use zerohead_core::{AdapterKind, AgentTrust};
+
+    #[test]
+    fn skill_proposal_counts_as_needs_you_and_survives_mark_all_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Engineer".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+
+        let item = db
+            .open_skill_proposal_inbox_item(
+                "prop_1",
+                &agent.id,
+                None,
+                None,
+                "Skill update: Deploy",
+                "Proposed changes to skills/deploy.md",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.kind, InboxItemKind::SkillProposal);
+        assert!(item.done_at.is_none());
+
+        let before = db.list_inbox_items(false, 50).unwrap();
+        assert_eq!(before.needs_count, 1);
+        assert_eq!(before.unread_count, 1);
+
+        let (marked, _) = db.mark_all_inbox_read(2_000).unwrap();
+        assert_eq!(marked, 1);
+
+        let after = db.list_inbox_items(false, 50).unwrap();
+        assert_eq!(
+            after.needs_count, 1,
+            "skill_proposal must stay open after mark_all_inbox_read"
+        );
+        assert_eq!(after.unread_count, 0);
+        let refreshed = db.get_inbox_item(&item.id).unwrap();
+        assert!(refreshed.read_at.is_some());
+        assert!(
+            refreshed.done_at.is_none(),
+            "mark_all_inbox_read must never close pending skill_proposal items"
+        );
     }
 }

@@ -24,6 +24,7 @@ import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
 import { HiringCard } from "../components/HiringCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
+import { DefaultFallbackCard } from "../components/DefaultFallbackCard";
 import { OutsideToolsCard } from "../components/OutsideToolsCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
@@ -277,6 +278,7 @@ export function SettingsPage() {
       <HiringCard />
       <ConnectorsForAgentsCard />
       <OutsideToolsCard />
+      <DefaultFallbackCard />
 
       <ComposioCard />
 

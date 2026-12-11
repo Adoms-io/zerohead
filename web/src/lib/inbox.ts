@@ -54,9 +54,18 @@ export function partitionInbox(items: readonly InboxItem[]): InboxSections {
 export function inboxTargetLink(
   item: InboxItem,
   chatThreads?: ReadonlyMap<string, string>,
+  independentAgentIds?: ReadonlySet<string>,
 ): { to: string; label: string } | null {
   if (item.approval_id) return { to: `/approvals/${item.approval_id}`, label: "Open approval" };
-  if (item.proposal_id) return { to: "/memory/proposals", label: "Review in Proposals" };
+  if (item.proposal_id) {
+    if (item.agent_id && independentAgentIds?.has(item.agent_id)) {
+      return {
+        to: `/agents/${encodeURIComponent(item.agent_id)}/memory/proposals`,
+        label: "Review in Proposals",
+      };
+    }
+    return { to: "/memory/proposals", label: "Review in Proposals" };
+  }
   if (item.task_id) {
     const chatAgentId = chatThreads?.get(item.task_id);
     if (chatAgentId) {

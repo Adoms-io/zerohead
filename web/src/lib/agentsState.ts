@@ -389,6 +389,14 @@ export function agentLine(
   if (context.runningRun) {
     return { text: context.taskTitle ?? "Working", needsYou: false, ring: "working" };
   }
+  const fallbackExhausted = holdsOf(agent).find(
+    (h) => h.type === "fallback_exhausted" && h.earliest_retry_at > context.now,
+  );
+  if (fallbackExhausted?.type === "fallback_exhausted") {
+    return plain(
+      `Paused until ${clockTime(fallbackExhausted.earliest_retry_at, context.now)}, all models unavailable`,
+    );
+  }
   const usage = holdsOf(agent).find(
     (h) => h.type === "usage_exhausted" && h.resets_at > context.now,
   );

@@ -82,10 +82,15 @@ use crate::ids::{DeviceId, RemoteId};
 /// `plan/30`).
 /// 33: Personal Assistants (`assistants.*`, `Task.last_message_at`, `Task.promoted_from_task_id`,
 /// `kind` and `include_chat` on `tasks.list`; `plan/31`).
-/// 34: Company Skills and the learning loop (`skills.*`, `skills.sources.*`,
+/// 34: automatic fallback models on quota, sign-out, or transient overload (`fallback_chain` and
+/// `fallback_mode` on `Agent` and `agents.update`, `default_fallback_chain` on `CompanySettings`
+/// and `companies.update_settings`, `effective_adapter`/`effective_model`/`effective_effort`/
+/// `fallback_reason`/`fallback_index` on `Run`, `fallback.cooldowns`, `fallback.clear_cooldown`,
+/// and `fallback.changed`; `plan/32`).
+/// 35: Company Skills and the learning loop (`skills.*`, `skills.sources.*`,
 /// `CompanySettings.company_skills_need_approval`, `skill.feedback_updated`,
 /// `skill.sources_updated`, `InboxItemKind::SkillProposal`; `plan/33`).
-pub const API_LEVEL: u32 = 34;
+pub const API_LEVEL: u32 = 35;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

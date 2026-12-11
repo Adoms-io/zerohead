@@ -127,6 +127,7 @@ export const queryKeys = {
     groupBy: "agent" | "day",
   ) => ["costs", companyId, from, to, groupBy] as const,
   usageWindows: () => ["usage-windows"] as const,
+  fallbackCooldowns: () => ["fallback-cooldowns"] as const,
   harnesses: () => ["harnesses"] as const,
   harnessModelsAll: () => ["harness-models"] as const,
   harnessModels: (harness?: AdapterKind) => ["harness-models", harness ?? "all"] as const,
@@ -749,6 +750,12 @@ export function applyEventToQueryCache(
 
     case "openrouter.models_updated": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.openRouterModels() });
+      return;
+    }
+
+    case "fallback.changed": {
+      queryClient.setQueryData(queryKeys.fallbackCooldowns(), frame.data.cooldowns);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
       return;
     }
 

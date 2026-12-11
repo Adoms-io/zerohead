@@ -253,16 +253,13 @@ async fn skills_crud_external_sources_import_and_mcp_learning_loop() {
         "memory_write",
         json!({
             "path": "skills/bad.md",
-            "content": "---\nunknown_key: 1\n---\nBody",
+            "content": "---\ntriggers: not-a-list\n---\nBody",
             "message": "bad fm"
         }),
     )
     .await
     .unwrap_err();
-    assert!(
-        bad_fm_err.contains("unknown frontmatter field"),
-        "{bad_fm_err}"
-    );
+    assert!(bad_fm_err.contains("triggers"), "{bad_fm_err}");
 
     // Turn on company_skills_need_approval -> trusted agent write to skills/ becomes a proposal + Inbox item
     let updated_settings = client

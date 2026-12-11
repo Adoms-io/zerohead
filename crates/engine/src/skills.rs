@@ -42,7 +42,7 @@ pub fn slugify(input: &str) -> String {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             prev_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !prev_dash && !out.is_empty() {
+        } else if !prev_dash && !out.is_empty() {
             out.push('-');
             prev_dash = true;
         }
@@ -76,9 +76,95 @@ pub fn parse_external_skill_path(path: &str) -> Option<(&str, &str)> {
     Some((source_slug, skill_slug))
 }
 
+/// Access mode for [`read_external_skill`].
+#[derive(Debug, Clone, Copy)]
+pub enum ExternalSkillAccess<'a> {
+    /// Owner UI / RPC access: may read any linked company or team external skill source.
+    Owner,
+    /// Agent MCP access: independent agents cannot read company external sources, and team-scoped
+    /// sources require the agent to reach that team via `team_memory`.
+    Agent {
+        team_memory: &'a TeamMemory,
+        independent: bool,
+    },
+}
+
+fn is_windows_reserved_name(slug: &str) -> bool {
+    matches!(
+        slug,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Sanitizes an external filename or folder name into a safe, unique path segment slug that will
+/// always pass `parse_external_skill_path` and `validate_path`.
+fn sanitize_external_slug(raw: &str, seen: &mut HashSet<String>) -> String {
+    let mut base = slugify(raw);
+    if base.is_empty() || base == "skills" && !raw.trim().eq_ignore_ascii_case("skills") {
+        base = "skill".to_owned();
+    }
+    if is_windows_reserved_name(&base) {
+        base.push_str("-skill");
+    }
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Checks that a canonicalized external skill target stays inside `canonical_root`, is a regular
+/// `.md` file, and has no hidden (`.`-prefixed) path components under `canonical_root`.
+fn is_safe_external_md(canonical_root: &Path, canon: &Path) -> bool {
+    if !canon.starts_with(canonical_root) || !canon.is_file() {
+        return false;
+    }
+    if !canon
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return false;
+    }
+    let Ok(rel) = canon.strip_prefix(canonical_root) else {
+        return false;
+    };
+    !rel.components().any(|comp| match comp {
+        std::path::Component::Normal(os) => os.to_str().is_none_or(|s| s.starts_with('.')),
+        _ => true,
+    })
+}
+
 /// Scans a local folder for `<slug>.md` and `<slug>/SKILL.md` files with strict safety checks:
 /// - Only `.md` files are read; companion scripts/binaries are ignored.
-/// - Symlinks pointing outside `root` are rejected (`canonicalize` prefix check).
+/// - Symlinks pointing outside `root`, to non-`.md` files, or into hidden paths are rejected.
 /// - Capped at [`MAX_EXTERNAL_SKILLS_PER_SOURCE`] skills and [`MAX_EXTERNAL_SKILL_BYTES`] per file.
 pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, String> {
     let canonical_root = fs::canonicalize(root)
@@ -130,7 +216,7 @@ pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, Strin
             };
             target.and_then(|(rel, p)| {
                 let target_canon = fs::canonicalize(&p).ok()?;
-                if !target_canon.starts_with(&canonical_root) {
+                if !is_safe_external_md(&canonical_root, &target_canon) {
                     return None;
                 }
                 Some((file_name.to_owned(), rel, target_canon))
@@ -140,6 +226,7 @@ pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, Strin
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            && is_safe_external_md(&canonical_root, &canon)
         {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -152,12 +239,10 @@ pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, Strin
             None
         };
 
-        let Some((slug, relative_path, full_path)) = candidate else {
+        let Some((raw_slug, relative_path, full_path)) = candidate else {
             continue;
         };
-        if !seen_slugs.insert(slug.clone()) {
-            continue;
-        }
+        let slug = sanitize_external_slug(&raw_slug, &mut seen_slugs);
         let Ok(file_meta) = fs::metadata(&full_path) else {
             continue;
         };
@@ -188,14 +273,19 @@ pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, Strin
 }
 
 /// Resolves a read-only external skill path `external/<source_slug>/<skill_slug>.md` for an agent
-/// or the owner (`team_memory == None` when called by the owner).
+/// or the owner.
 pub fn read_external_skill(
     db: &CompanyDb,
     path: &str,
-    team_memory: Option<&TeamMemory>,
-    is_independent: bool,
+    access: ExternalSkillAccess<'_>,
 ) -> Result<Option<(SkillSource, ExternalSkillFile)>, String> {
-    if is_independent {
+    if matches!(
+        access,
+        ExternalSkillAccess::Agent {
+            independent: true,
+            ..
+        }
+    ) {
         return Ok(None);
     }
     let Some((source_slug, skill_slug)) = parse_external_skill_path(path) else {
@@ -207,8 +297,14 @@ pub fn read_external_skill(
     let Some(source) = source else {
         return Ok(None);
     };
-    if let (Some(required_team), Some(tm)) = (&source.team_id, team_memory)
-        && !tm.teams.iter().any(|t| &t.id == required_team)
+    if let (
+        Some(required_team),
+        ExternalSkillAccess::Agent {
+            team_memory,
+            independent: false,
+        },
+    ) = (&source.team_id, access)
+        && !team_memory.teams.iter().any(|t| &t.id == required_team)
     {
         return Err("that skill is linked to a team you are not in or above".to_owned());
     }
@@ -304,14 +400,17 @@ pub(crate) fn select_prompt_skills(
         if out.len() >= PROMPT_SKILLS_MAX {
             break;
         }
-        let brief = SkillBrief {
+        let mut brief = SkillBrief {
             path: c.path,
             name: c.meta.name,
             when_to_use: c.meta.when_to_use,
             required_connectors: c.meta.required_connectors,
         };
-        let line_len = brief.rendered_line().chars().count() + 1; // +1 for newline
-        if !out.is_empty() && chars_used + line_len > PROMPT_SKILLS_MAX_CHARS {
+        let mut line_len = brief.rendered_line().chars().count() + 1; // +1 for newline
+        if out.is_empty() && line_len > PROMPT_SKILLS_MAX_CHARS {
+            brief = brief.fit_within(PROMPT_SKILLS_MAX_CHARS.saturating_sub(1));
+            line_len = brief.rendered_line().chars().count() + 1;
+        } else if !out.is_empty() && chars_used + line_len > PROMPT_SKILLS_MAX_CHARS {
             break;
         }
         chars_used += line_len;
@@ -368,6 +467,8 @@ mod tests {
             can_edit_own_instructions: None,
             use_all_connectors: None,
             team_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -492,9 +593,50 @@ mod tests {
             dir.path().join("escape.md"),
         )
         .unwrap();
+        // Internal symlinks to hidden or non-.md files must also be rejected.
+        fs::write(dir.path().join(".env"), "API_KEY=secret\n").unwrap();
+        symlink(dir.path().join(".env"), dir.path().join("leak-env.md")).unwrap();
+        fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        fs::write(dir.path().join(".hidden/secret.md"), "# Hidden\n").unwrap();
+        symlink(
+            dir.path().join(".hidden/secret.md"),
+            dir.path().join("leak-hidden.md"),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("sneaky")).unwrap();
+        symlink(dir.path().join(".env"), dir.path().join("sneaky/SKILL.md")).unwrap();
 
         let files = scan_external_folder(dir.path()).unwrap();
         let slugs: Vec<&str> = files.iter().map(|f| f.slug.as_str()).collect();
         assert_eq!(slugs, vec!["deploy", "review"]);
+    }
+
+    #[test]
+    fn scan_external_folder_sanitizes_and_deduplicates_slugs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("my..weird: name.md"), "# Weird\n").unwrap();
+        fs::write(dir.path().join("my weird name.md"), "# Weird 2\n").unwrap();
+        fs::write(dir.path().join("CON.md"), "# Reserved\n").unwrap();
+
+        let files = scan_external_folder(dir.path()).unwrap();
+        let slugs: Vec<&str> = files.iter().map(|f| f.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["con-skill", "my-weird-name", "my-weird-name-2"]);
+        for slug in slugs {
+            let ext_path = format!("external/src/{slug}.md");
+            assert!(
+                parse_external_skill_path(&ext_path).is_some(),
+                "sanitized slug `{slug}` must parse cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn select_prompt_skills_caps_even_oversized_first_line() {
+        let agent = test_agent("a1");
+        let mut c = candidate("skills/huge.md", "Huge", &[], SkillAppliesTo::All);
+        c.meta.when_to_use = "word ".repeat(600);
+        let selected = select_prompt_skills(vec![c], &agent, &HashSet::new(), "", &HashMap::new());
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].rendered_line().chars().count() < PROMPT_SKILLS_MAX_CHARS);
     }
 }

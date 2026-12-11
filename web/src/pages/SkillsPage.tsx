@@ -50,9 +50,10 @@ function statsLabel(skill: SkillSummary): string {
  * search, scope filter, New skill drawer, and Import / Link folder sheet.
  */
 export function SkillsPage() {
-  const { activeCompanyId: companyId, connection } = useApi();
+  const { activeCompanyId: companyId, connection, hosted, isRemote } = useApi();
   const scope = useMemoryScope();
   const supported = hasSkills(connection.server);
+  const localOnlyBlocked = hosted || isRemote;
 
   const skillsQuery = useSkills(companyId, {
     agent_id: scope.agentId,
@@ -268,6 +269,30 @@ export function SkillsPage() {
     }
   }
 
+  async function handleSyncSources() {
+    if (!companyId || localOnlyBlocked || syncSources.isPending) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await syncSources.mutateAsync({ company_id: companyId });
+      setNotice(`Synced ${res.sources.length} linked folder${res.sources.length === 1 ? "" : "s"}.`);
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not sync linked folders."));
+    }
+  }
+
+  async function handleRemoveSource(sourceId: string, name: string) {
+    if (!companyId || localOnlyBlocked || removeSource.isPending) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await removeSource.mutateAsync({ company_id: companyId, source_id: sourceId });
+      setNotice(`Removed linked folder "${name}".`);
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not remove linked folder."));
+    }
+  }
+
   function renderSkillRow(skill: SkillSummary) {
     const href = `${scope.base}/skills/${encodeURIComponent(skill.path)}`;
     const scopeText =
@@ -333,7 +358,7 @@ export function SkillsPage() {
         </div>
         {scope.readOnly ? null : (
           <div className="flex flex-wrap items-center gap-2">
-            {!scope.agentId ? (
+            {!scope.agentId && !localOnlyBlocked ? (
               <Button
                 type="button"
                 variant="secondary"
@@ -470,7 +495,7 @@ export function SkillsPage() {
         </Card>
       ) : null}
 
-      {panel === "import" && !scope.agentId ? (
+      {panel === "import" && !scope.agentId && !localOnlyBlocked ? (
         <Card className="space-y-3 p-4">
           <h2 className="text-sm font-semibold text-[var(--text)]">Import or link a local skill folder</h2>
           <p className="text-xs text-[var(--text-secondary)]">
@@ -621,8 +646,8 @@ export function SkillsPage() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={syncSources.isPending}
-                  onClick={() => void syncSources.mutateAsync({ company_id: companyId })}
+                  disabled={syncSources.isPending || localOnlyBlocked}
+                  onClick={() => void handleSyncSources()}
                 >
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Sync all</span>
@@ -645,9 +670,8 @@ export function SkillsPage() {
                       variant="ghost"
                       size="sm"
                       aria-label={`Remove ${src.name}`}
-                      onClick={() =>
-                        void removeSource.mutateAsync({ company_id: companyId, source_id: src.id })
-                      }
+                      disabled={removeSource.isPending || localOnlyBlocked}
+                      onClick={() => void handleRemoveSource(src.id, src.name)}
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </Button>

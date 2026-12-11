@@ -182,7 +182,7 @@ fn default_true() -> bool {
 }
 
 /// A company's own settings, kept in its database (`companies.settings`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CompanySettings {
     /// Agents may change their own instructions in any run, not only during their
@@ -207,8 +207,13 @@ pub struct CompanySettings {
     /// off).
     #[serde(default)]
     pub agents_delete_without_approval: bool,
+    /// Company-wide default ordered fallback chain (`plan/32`, API level 34). Applies to agents
+    /// whose `fallback_mode` is unset/`inherit` and whose own `fallback_chain` is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub default_fallback_chain: Vec<crate::fallback::FallbackTarget>,
     /// Trusted agents' writes to company-wide `skills/` route through `MemoryProposal` + Inbox
-    /// for owner approval instead of committing directly. Off by default (API level 34, `plan/33`).
+    /// for owner approval instead of committing directly. Off by default (API level 35, `plan/33`).
     #[serde(default)]
     pub company_skills_need_approval: bool,
 }
@@ -221,6 +226,7 @@ impl Default for CompanySettings {
             agents_use_all_connectors: false,
             outside_calls_need_approval: true,
             agents_delete_without_approval: false,
+            default_fallback_chain: Vec::new(),
             company_skills_need_approval: false,
         }
     }
@@ -327,6 +333,15 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deleted_at: Option<i64>,
+    /// Ordered fallback models tried when the primary hits a usage window, sign-out, or
+    /// transient quota/overload error (`plan/32`, API level 33). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub fallback_chain: Vec<crate::fallback::FallbackTarget>,
+    /// How this agent resolves its fallback chain (`inherit`, `custom`, or `off`; `plan/32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_mode: Option<crate::fallback::FallbackMode>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -393,6 +408,10 @@ pub struct Wakeup {
     pub reason: WakeReason,
     pub status: WakeupStatus,
     pub run_id: Option<RunId>,
+    /// Target identity strings already tried on this wakeup (e.g. `"claude_code:claude-opus-4-6"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub attempted_fallbacks: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -422,6 +441,26 @@ pub struct Run {
     /// needs the owner until this is set. Omitted from the API while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<i64>,
+    /// The adapter that actually ran when a fallback was used (`plan/32`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effective_adapter: Option<AdapterKind>,
+    /// The model slug that actually ran when a fallback was used (`plan/32`, API level 33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effective_model: Option<String>,
+    /// The reasoning/thinking effort that actually ran when a fallback was used (`plan/32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effective_effort: Option<String>,
+    /// Why this run used a fallback instead of the agent's primary (`plan/32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_reason: Option<crate::fallback::FallbackReason>,
+    /// 1-based index in the effective fallback chain (`None` for primary runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_index: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

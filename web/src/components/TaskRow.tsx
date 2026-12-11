@@ -127,7 +127,7 @@ export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: 
             <LiveStep
               companyId={companyId}
               runId={going.id}
-              adapter={agentsById.get(going.agent_id)?.adapter ?? null}
+              adapter={going.effective_adapter ?? agentsById.get(going.agent_id)?.adapter ?? null}
               projectPath={project?.path ?? null}
               title={line}
             />

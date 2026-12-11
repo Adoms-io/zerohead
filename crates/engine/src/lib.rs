@@ -7,6 +7,7 @@ pub mod agent_config;
 mod approvals;
 mod archive;
 mod budgets;
+pub mod fallback;
 mod harness;
 pub mod hiring;
 pub mod managers;

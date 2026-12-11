@@ -152,8 +152,12 @@ export function InboxPage() {
 
   function renderItem(item: InboxItem, mode: "needs" | "to_read" | "earlier") {
     const isNeeds = mode === "needs";
+    const independentAgentIds = new Set(
+      (known.data ?? []).filter((a) => a.independent).map((a) => a.id),
+    );
+    const isIndependentProposal = Boolean(item.agent_id && independentAgentIds.has(item.agent_id));
     const isUnread = item.read_at == null && item.done_at == null;
-    const target = inboxTargetLink(item, chatAgentByThread);
+    const target = inboxTargetLink(item, chatAgentByThread, independentAgentIds);
     const who = item.agent_id ? agentNameOf(known.data, item.agent_id) : null;
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =
@@ -256,6 +260,7 @@ export function InboxPage() {
                   await approveProposal.mutateAsync({
                     company_id: activeCompanyId,
                     proposal_id: item.proposal_id,
+                    ...(isIndependentProposal && item.agent_id ? { agent_id: item.agent_id } : {}),
                   });
                 } catch (err) {
                   setError(formatErrorMessage(err, "Could not approve skill proposal."));
@@ -275,6 +280,7 @@ export function InboxPage() {
                   await rejectProposal.mutateAsync({
                     company_id: activeCompanyId,
                     proposal_id: item.proposal_id,
+                    ...(isIndependentProposal && item.agent_id ? { agent_id: item.agent_id } : {}),
                   });
                 } catch (err) {
                   setError(formatErrorMessage(err, "Could not reject skill proposal."));

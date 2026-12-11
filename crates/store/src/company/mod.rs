@@ -38,7 +38,7 @@ pub use connectors::{
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
-pub use runs::{RecordedProcess, RunFilter, RunFinish};
+pub use runs::{RecordedProcess, RunFilter, RunFinish, RunTargetInfo};
 pub use skills::{
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewRunFeedback, NewSkillSource,
 };
@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0024_delete_without_approval.sql"),
     include_str!("../../migrations/company/0025_inbox_and_routine_notify.sql"),
     include_str!("../../migrations/company/0026_personal_assistants.sql"),
+    include_str!("../../migrations/company/0027_fallback_models.sql"),
     include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
 ];
 
@@ -334,6 +335,7 @@ impl CompanyDb {
     }
 
     /// Changes the settings that are given, writes one activity row, and returns them all.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_company_settings(
         &self,
         agents_edit_own_instructions: Option<bool>,
@@ -341,9 +343,12 @@ impl CompanyDb {
         agents_use_all_connectors: Option<bool>,
         outside_calls_need_approval: Option<bool>,
         agents_delete_without_approval: Option<bool>,
+        default_fallback_chain: Option<&[zerohead_core::FallbackTarget]>,
         company_skills_need_approval: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
+        let fallback_json = default_fallback_chain
+            .map(|chain| serde_json::to_string(chain).unwrap_or_else(|_| "[]".to_owned()));
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -355,7 +360,8 @@ impl CompanyDb {
                  agents_use_all_connectors = COALESCE(?4, agents_use_all_connectors),
                  outside_calls_need_approval = COALESCE(?5, outside_calls_need_approval),
                  agents_delete_without_approval = COALESCE(?6, agents_delete_without_approval),
-                 company_skills_need_approval = COALESCE(?7, company_skills_need_approval),
+                 default_fallback_chain = COALESCE(?7, default_fallback_chain),
+                 company_skills_need_approval = COALESCE(?8, company_skills_need_approval),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -365,6 +371,7 @@ impl CompanyDb {
                 agents_use_all_connectors,
                 outside_calls_need_approval,
                 agents_delete_without_approval,
+                fallback_json,
                 company_skills_need_approval,
             ],
         )?;
@@ -381,6 +388,7 @@ impl CompanyDb {
                 "agents_use_all_connectors": settings.agents_use_all_connectors,
                 "outside_calls_need_approval": settings.outside_calls_need_approval,
                 "agents_delete_without_approval": settings.agents_delete_without_approval,
+                "default_fallback_chain": settings.default_fallback_chain,
                 "company_skills_need_approval": settings.company_skills_need_approval,
             }),
             now,
@@ -796,17 +804,19 @@ pub(super) fn insert_agent_with_introduction(
 
 /// The company's settings as stored. The one row is made by the migration.
 pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
-    let (edit, hire, all_connectors, outside_approval, delete, skills_approval): (
+    let (edit, hire, all_connectors, outside_approval, delete, fallback_json, skills_approval): (
         i64,
         i64,
         i64,
         i64,
         i64,
+        String,
         i64,
     ) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
                 agents_use_all_connectors, outside_calls_need_approval,
-                agents_delete_without_approval, company_skills_need_approval
+                agents_delete_without_approval, default_fallback_chain,
+                company_skills_need_approval
          FROM company_settings WHERE id = 1",
         [],
         |row| {
@@ -817,28 +827,35 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         },
     )?;
+    let default_fallback_chain = serde_json::from_str(&fallback_json)
+        .map_err(|_| bad_value("default_fallback_chain", &fallback_json))?;
     Ok(CompanySettings {
         agents_edit_own_instructions: edit != 0,
         agents_hire_without_approval: hire != 0,
         agents_use_all_connectors: all_connectors != 0,
         outside_calls_need_approval: outside_approval != 0,
         agents_delete_without_approval: delete != 0,
+        default_fallback_chain,
         company_skills_need_approval: skills_approval != 0,
     })
 }
 
 /// [`CompanyDb::save_agent`] on a connection or inside a transaction.
 pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
+    let fallback_chain =
+        serde_json::to_string(&agent.fallback_chain).unwrap_or_else(|_| "[]".to_owned());
+    let fallback_mode = agent.fallback_mode.map(|mode| enum_str(&mode));
     conn.execute(
         "UPDATE agents SET name = ?2, title = ?3,
              reports_to = CASE WHEN team_id IS NULL THEN ?4 ELSE reports_to END, adapter = ?5,
              adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
              instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
              updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
-             use_all_connectors = ?16,
+             use_all_connectors = ?16, fallback_chain = ?17, fallback_mode = ?18,
              heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
          WHERE id = ?1",
         params![
@@ -858,6 +875,8 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             agent.independent,
             agent.can_edit_own_instructions,
             agent.use_all_connectors,
+            fallback_chain,
+            fallback_mode,
         ],
     )?;
     Ok(())
@@ -887,6 +906,16 @@ pub(super) fn get_working_agent_in(conn: &Connection, id: &AgentId) -> Result<Ag
 pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
+    let fallback_json: String = row.get("fallback_chain")?;
+    let fallback_chain = serde_json::from_str(&fallback_json)
+        .map_err(|_| bad_value("fallback_chain", &fallback_json))?;
+    let fallback_mode_raw: Option<String> = row.get("fallback_mode")?;
+    let fallback_mode = match fallback_mode_raw {
+        Some(raw) => {
+            Some(zerohead_core::parse_enum(&raw).ok_or_else(|| bad_value("fallback_mode", &raw))?)
+        }
+        None => None,
+    };
     Ok(Agent {
         id: get_id(row, "id")?,
         name: row.get("name")?,
@@ -915,6 +944,8 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         team_id: get_opt_id(row, "team_id")?,
         archived_at: row.get("archived_at")?,
         deleted_at: row.get("deleted_at")?,
+        fallback_chain,
+        fallback_mode,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

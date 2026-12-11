@@ -150,12 +150,17 @@ pub enum Event {
     /// The cached OpenRouter model catalog was refreshed (`plan/30`, API level 32).
     #[serde(rename = "openrouter.models_updated")]
     OpenRouterModelsUpdated {},
-    /// Owner recorded or updated feedback on a run (`plan/33`, API level 34).
+    /// An install-wide adapter cooldown was set or cleared (`plan/32`, API level 34).
+    #[serde(rename = "fallback.changed")]
+    FallbackChanged {
+        cooldowns: Vec<crate::fallback::AdapterCooldown>,
+    },
+    /// Owner recorded or updated feedback on a run (`plan/33`, API level 35).
     #[serde(rename = "skill.feedback_updated")]
     SkillFeedbackUpdated {
         feedback: Box<crate::skills::RunFeedback>,
     },
-    /// Linked external skill folders were added, removed, or synced (`plan/33`, API level 34).
+    /// Linked external skill folders were added, removed, or synced (`plan/33`, API level 35).
     #[serde(rename = "skill.sources_updated")]
     SkillSourcesUpdated {},
 }
@@ -170,6 +175,7 @@ impl Event {
                 | Self::CompanyUpdated { .. }
                 | Self::HarnessModelsUpdated { .. }
                 | Self::OpenRouterModelsUpdated {}
+                | Self::FallbackChanged { .. }
         )
     }
 }

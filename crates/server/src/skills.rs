@@ -1,5 +1,5 @@
 //! RPC handlers for Company Skills, run feedback, and external skill folders (`plan/33`,
-//! API level 34).
+//! API level 35).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,7 +16,9 @@ use zerohead_core::{
     SkillsScanParams, SkillsScanResult, TeamId,
 };
 use zerohead_engine::memory::{MemoryScope, author_for_user, to_core_change};
-use zerohead_engine::skills::{read_external_skill, scan_external_folder, slugify};
+use zerohead_engine::skills::{
+    ExternalSkillAccess, read_external_skill, scan_external_folder, slugify,
+};
 use zerohead_memory::{
     SkillAppliesTo as MemAppliesTo, SkillFrontmatter as MemFrontmatter, is_skill_path,
     parse_skill_document, render_skill_document, revision_for, skill_team_id, validate_path,
@@ -110,8 +112,12 @@ fn connector_statuses(required: &[String], connectors: &[Connector]) -> Vec<Skil
 pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<SkillsListResult> {
     let db = state.store.company(&p.company_id)?;
     let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
+    let read_only_agent = match &scope {
+        MemoryScope::Agent(aid) => db.get_agent(aid)?.archived_at.is_some(),
+        MemoryScope::Company => false,
+    };
     let connectors = db.list_connectors()?;
-    let stats_map = db.skill_stats_map()?;
+    let stats_map = db.skill_stats_map(p.agent_id.as_ref())?;
     let page_times: HashMap<String, Option<i64>> = repo
         .list(None)
         .unwrap_or_default()
@@ -150,7 +156,7 @@ pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<Skil
             required_connectors: meta.required_connectors,
             connector_statuses: statuses,
             stats,
-            read_only: false,
+            read_only: read_only_agent,
             frontmatter_error: meta.frontmatter_error,
             changed_at,
         });
@@ -205,13 +211,13 @@ pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<Skil
 pub(crate) fn skills_get(state: &AppState, p: SkillsGetParams) -> Outcome<SkillsGetResult> {
     let db = state.store.company(&p.company_id)?;
     let connectors = db.list_connectors()?;
-    let stats_map = db.skill_stats_map()?;
+    let stats_map = db.skill_stats_map(p.agent_id.as_ref())?;
 
     if p.path.starts_with("external/") {
         if p.agent_id.is_some() {
             return Err(RpcError::not_found(format!("skill not found: {}", p.path)).into());
         }
-        let found = read_external_skill(&db, &p.path, None, false)
+        let found = read_external_skill(&db, &p.path, ExternalSkillAccess::Owner)
             .map_err(RpcError::invalid)?
             .ok_or_else(|| RpcError::not_found(format!("skill not found: {}", p.path)))?;
         let (source, file) = found;
@@ -238,8 +244,8 @@ pub(crate) fn skills_get(state: &AppState, p: SkillsGetParams) -> Outcome<Skills
             changed_at: file.modified_at,
         };
         let revision = revision_for(file.raw.as_bytes());
-        let recent_uses = db.list_skill_uses_for_path(&p.path, 20)?;
-        let recent_feedback = db.list_feedback_for_skill(&p.path, 20)?;
+        let recent_uses = db.list_skill_uses_for_path(&p.path, None, 20)?;
+        let recent_feedback = db.list_feedback_for_skill(&p.path, None, 20)?;
         return Ok(SkillsGetResult {
             skill: SkillDetail {
                 summary,
@@ -254,8 +260,15 @@ pub(crate) fn skills_get(state: &AppState, p: SkillsGetParams) -> Outcome<Skills
         });
     }
 
+    let path = validate_path(&p.path).map_err(|e| RpcError::invalid(e.to_string()))?;
+    if !is_skill_path(&path) {
+        return Err(RpcError::invalid(
+            "Skill path must be under skills/<slug>.md or teams/<team id>/skills/<slug>.md",
+        )
+        .into());
+    }
     let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
-    let detail = build_repo_skill_detail(&db, &repo, &scope, &p.path, &connectors, &stats_map)?;
+    let detail = build_repo_skill_detail(&db, &repo, &scope, &path, &connectors, &stats_map)?;
     Ok(SkillsGetResult { skill: detail })
 }
 
@@ -271,10 +284,14 @@ fn build_repo_skill_detail(
     let parsed = parse_skill_document(&page.path, &page.content);
     let meta = parsed.meta;
     let team_id = skill_team_id(&page.path).map(TeamId::from);
-    let skill_scope = match scope {
-        MemoryScope::Agent(_) => SkillScope::Agent,
-        MemoryScope::Company if team_id.is_some() => SkillScope::Team,
-        MemoryScope::Company => SkillScope::Company,
+    let (skill_scope, scope_agent_id, read_only) = match scope {
+        MemoryScope::Agent(aid) => (
+            SkillScope::Agent,
+            Some(aid),
+            db.get_agent(aid)?.archived_at.is_some(),
+        ),
+        MemoryScope::Company if team_id.is_some() => (SkillScope::Team, None, false),
+        MemoryScope::Company => (SkillScope::Company, None, false),
     };
     let stats = stats_map.get(&page.path).cloned().unwrap_or_default();
     let statuses = connector_statuses(&meta.required_connectors, connectors);
@@ -293,7 +310,7 @@ fn build_repo_skill_detail(
         required_connectors: meta.required_connectors,
         connector_statuses: statuses,
         stats,
-        read_only: false,
+        read_only,
         frontmatter_error: meta.frontmatter_error,
         changed_at: page.changed_at,
     };
@@ -303,8 +320,8 @@ fn build_repo_skill_detail(
         .into_iter()
         .map(to_core_change)
         .collect();
-    let recent_uses = db.list_skill_uses_for_path(&page.path, 20)?;
-    let recent_feedback = db.list_feedback_for_skill(&page.path, 20)?;
+    let recent_uses = db.list_skill_uses_for_path(&page.path, scope_agent_id, 20)?;
+    let recent_feedback = db.list_feedback_for_skill(&page.path, scope_agent_id, 20)?;
     Ok(SkillDetail {
         summary,
         frontmatter: to_core_frontmatter(&parsed.frontmatter),
@@ -361,7 +378,7 @@ pub(crate) fn skills_save(state: &AppState, p: SkillsSaveParams) -> Outcome<Skil
             .publish(&p.company_id, scope.changed(change.clone()));
     }
     let connectors = db.list_connectors()?;
-    let stats_map = db.skill_stats_map()?;
+    let stats_map = db.skill_stats_map(p.agent_id.as_ref())?;
     let skill = build_repo_skill_detail(&db, &repo, &scope, &path, &connectors, &stats_map)?;
     Ok(SkillsSaveResult {
         change,

@@ -2,13 +2,27 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    AgentId, Run, RunId, RunStatus, TaskId, WakeReason, Wakeup, WakeupId, enum_str, now_ms,
+    AdapterKind, AgentId, FallbackReason, Run, RunId, RunStatus, TaskId, WakeReason, Wakeup,
+    WakeupId, enum_str, now_ms, parse_enum,
 };
 
 use super::CompanyDb;
 use super::tasks::checkout;
-use crate::db::{get_enum, get_id, get_opt_id};
+use crate::db::{bad_value, get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
+
+/// Target metadata recorded on a claimed run (`plan/32`).
+#[derive(Debug, Clone)]
+pub struct RunTargetInfo {
+    /// Canonical identity key for this target (e.g. `"claude_code:claude-opus-4-6"`).
+    pub target_key: String,
+    pub effective_adapter: Option<AdapterKind>,
+    pub effective_model: Option<String>,
+    pub effective_effort: Option<String>,
+    pub fallback_reason: Option<FallbackReason>,
+    /// 1-based index in the fallback chain (`None` for primary).
+    pub fallback_index: Option<i64>,
+}
 
 /// Which runs `list_runs` returns. Empty means all of them.
 #[derive(Debug, Clone, Default)]
@@ -92,10 +106,74 @@ impl CompanyDb {
         Ok(())
     }
 
+    /// Marks an exhausted handed-off wakeup done and runs the deferred failed-run Inbox and
+    /// chat-timestamp recording for its latest run, returning that run so the engine can post
+    /// the failure comment and release any team-task ask.
+    pub fn finalize_exhausted_wakeup(
+        &self,
+        id: &WakeupId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) -> Result<Option<Run>> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            params![id.as_str(), now],
+        )?;
+        let last_run_id: Option<String> = match task_id {
+            Some(tid) => tx
+                .query_row(
+                    "SELECT id FROM runs WHERE agent_id = ?1 AND task_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![agent_id.as_str(), tid.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => tx
+                .query_row(
+                    "SELECT id FROM runs WHERE agent_id = ?1 AND task_id IS NULL
+                     ORDER BY id DESC LIMIT 1",
+                    params![agent_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        let last_run = match last_run_id {
+            Some(rid) => {
+                let run = get_run(&tx, &RunId::from(rid))?;
+                if let Some(tid) = &run.task_id {
+                    tx.execute(
+                        "UPDATE tasks SET last_message_at = ?2, updated_at = ?2
+                         WHERE id = ?1 AND kind = 'chat'",
+                        params![tid.as_str(), now],
+                    )?;
+                }
+                super::inbox::record_failed_run_inbox(&tx, &run, now)?;
+                super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
+                Some(run)
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok(last_run)
+    }
+
     /// Turns a pending wakeup into a queued run, in one transaction: checks the wakeup's task out
     /// for the new run, creates the run and marks the wakeup claimed. Returns `None`, changing
     /// nothing, when another run has the task checked out or the wakeup is no longer pending.
     pub fn claim_wakeup(&self, wakeup: &Wakeup) -> Result<Option<Run>> {
+        self.claim_wakeup_with_target(wakeup, None)
+    }
+
+    /// Same as [`Self::claim_wakeup`], additionally recording effective fallback target details on
+    /// the run and appending `target_index` to `wakeups.attempted_fallbacks` (`plan/32`).
+    pub fn claim_wakeup_with_target(
+        &self,
+        wakeup: &Wakeup,
+        target: Option<&RunTargetInfo>,
+    ) -> Result<Option<Run>> {
         let run_id = RunId::new();
         let now = now_ms();
         let mut conn = self.conn();
@@ -105,21 +183,45 @@ impl CompanyDb {
         {
             return Ok(None);
         }
+        let eff_adapter = target
+            .and_then(|t| t.effective_adapter)
+            .map(|a| enum_str(&a));
+        let eff_model = target.and_then(|t| t.effective_model.as_deref());
+        let eff_effort = target.and_then(|t| t.effective_effort.as_deref());
+        let fb_reason = target.and_then(|t| t.fallback_reason).map(|r| enum_str(&r));
+        let fb_index = target.and_then(|t| t.fallback_index);
         tx.execute(
-            "INSERT INTO runs (id, agent_id, task_id, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
+            "INSERT INTO runs (
+                 id, agent_id, task_id, status,
+                 effective_adapter, effective_model, effective_effort,
+                 fallback_reason, fallback_index,
+                 created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![
                 run_id.as_str(),
                 wakeup.agent_id.as_str(),
                 wakeup.task_id.as_ref().map(TaskId::as_str),
+                eff_adapter,
+                eff_model,
+                eff_effort,
+                fb_reason,
+                fb_index,
                 now,
             ],
         )?;
+        let mut attempted = wakeup.attempted_fallbacks.clone();
+        if let Some(info) = target
+            && !attempted.contains(&info.target_key)
+        {
+            attempted.push(info.target_key.clone());
+        }
+        let attempted_json = serde_json::to_string(&attempted).unwrap_or_else(|_| "[]".to_owned());
         // A wakeup dropped since it was read (its agent archived, say) is not claimed.
         let claimed = tx.execute(
-            "UPDATE wakeups SET status = 'claimed', run_id = ?2, updated_at = ?3
+            "UPDATE wakeups
+             SET status = 'claimed', run_id = ?2, attempted_fallbacks = ?3, updated_at = ?4
              WHERE id = ?1 AND status = 'pending'",
-            params![wakeup.id.as_str(), run_id.as_str(), now],
+            params![wakeup.id.as_str(), run_id.as_str(), attempted_json, now],
         )?;
         if claimed != 1 {
             return Ok(None);
@@ -332,6 +434,18 @@ impl CompanyDb {
     /// Ends a run in one transaction: records the outcome, releases its task checkout and marks
     /// its wakeup done.
     pub fn finish_run(&self, id: &RunId, finish: RunFinish) -> Result<Run> {
+        self.finish_run_with_requeue(id, finish, false)
+    }
+
+    /// Ends a run in one transaction. When `requeue_wakeup` is `true` (early-failure fallback
+    /// handoff, `plan/32`), the wakeup is returned to `pending` (keeping `attempted_fallbacks`)
+    /// instead of marked `done`, and no failed-run Inbox item is raised yet.
+    pub fn finish_run_with_requeue(
+        &self,
+        id: &RunId,
+        finish: RunFinish,
+        requeue_wakeup: bool,
+    ) -> Result<Run> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -352,22 +466,81 @@ impl CompanyDb {
             "UPDATE tasks SET checkout_run_id = NULL, updated_at = ?2 WHERE checkout_run_id = ?1",
             params![id.as_str(), now],
         )?;
-        tx.execute(
-            "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE run_id = ?1",
-            params![id.as_str(), now],
-        )?;
-        let run = get_run(&tx, id)?;
-        if let Some(task_id) = &run.task_id {
+        if requeue_wakeup {
+            let claimed: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, agent_id, task_id
+                     FROM wakeups WHERE run_id = ?1",
+                    [id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((wid, agent_id, task_id)) = claimed {
+                // Check whether another pending wakeup already exists for the same (agent, task)
+                // (e.g. a fresh owner wakeup that arrived while this run was executing). If so,
+                // keep the new wakeup's own `attempted_fallbacks` untouched instead of inheriting
+                // stale attempts from the old wakeup, and retire the old claimed wakeup.
+                let existing_pending: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM wakeups
+                         WHERE status = 'pending' AND agent_id = ?1
+                           AND COALESCE(task_id, '') = COALESCE(?2, '')",
+                        params![agent_id, task_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing_pending.is_some() {
+                    tx.execute(
+                        "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE id = ?1",
+                        params![wid, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE wakeups SET status = 'pending', run_id = NULL, updated_at = ?2
+                         WHERE id = ?1",
+                        params![wid, now],
+                    )?;
+                }
+            }
+        } else {
             tx.execute(
-                "UPDATE tasks SET last_message_at = ?2, updated_at = ?2
-                 WHERE id = ?1 AND kind = 'chat'",
-                params![task_id.as_str(), now],
+                "UPDATE wakeups SET status = 'done', updated_at = ?2 WHERE run_id = ?1",
+                params![id.as_str(), now],
             )?;
         }
-        super::inbox::record_failed_run_inbox(&tx, &run, now)?;
-        super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
+        let run = get_run(&tx, id)?;
+        if !requeue_wakeup {
+            if let Some(task_id) = &run.task_id {
+                tx.execute(
+                    "UPDATE tasks SET last_message_at = ?2, updated_at = ?2
+                     WHERE id = ?1 AND kind = 'chat'",
+                    params![task_id.as_str(), now],
+                )?;
+            }
+            super::inbox::record_failed_run_inbox(&tx, &run, now)?;
+            super::inbox::sync_blocked_task_after_run(&tx, &run, now)?;
+        }
         tx.commit()?;
         Ok(run)
+    }
+
+    /// Reads the `attempted_fallbacks` list of the wakeup that owns `run_id`, if any.
+    pub fn wakeup_attempted_for_run(&self, run_id: &RunId) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT attempted_fallbacks FROM wakeups WHERE run_id = ?1",
+                [run_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(text) => {
+                Ok(serde_json::from_str(&text)
+                    .map_err(|_| bad_value("attempted_fallbacks", &text))?)
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Whether the agent has a run that is queued or running.
@@ -486,6 +659,9 @@ pub(super) fn get_run(conn: &Connection, id: &RunId) -> Result<Run> {
 }
 
 fn wakeup_from_row(row: &Row<'_>) -> rusqlite::Result<Wakeup> {
+    let attempted_raw: String = row.get("attempted_fallbacks")?;
+    let attempted_fallbacks = serde_json::from_str(&attempted_raw)
+        .map_err(|_| bad_value("attempted_fallbacks", &attempted_raw))?;
     Ok(Wakeup {
         id: get_id(row, "id")?,
         agent_id: get_id(row, "agent_id")?,
@@ -493,12 +669,23 @@ fn wakeup_from_row(row: &Row<'_>) -> rusqlite::Result<Wakeup> {
         reason: get_enum(row, "reason")?,
         status: get_enum(row, "status")?,
         run_id: get_opt_id(row, "run_id")?,
+        attempted_fallbacks,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
 }
 
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
+    let eff_adapter_raw: Option<String> = row.get("effective_adapter")?;
+    let effective_adapter = match eff_adapter_raw {
+        Some(raw) => Some(parse_enum(&raw).ok_or_else(|| bad_value("effective_adapter", &raw))?),
+        None => None,
+    };
+    let fb_reason_raw: Option<String> = row.get("fallback_reason")?;
+    let fallback_reason = match fb_reason_raw {
+        Some(raw) => Some(parse_enum(&raw).ok_or_else(|| bad_value("fallback_reason", &raw))?),
+        None => None,
+    };
     Ok(Run {
         id: get_id(row, "id")?,
         agent_id: get_id(row, "agent_id")?,
@@ -515,6 +702,11 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         cost_e7: row.get("cost_e7")?,
         estimated_cost_e7: row.get("estimated_cost_e7")?,
         seen_at: row.get("seen_at")?,
+        effective_adapter,
+        effective_model: row.get("effective_model")?,
+        effective_effort: row.get("effective_effort")?,
+        fallback_reason,
+        fallback_index: row.get("fallback_index")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

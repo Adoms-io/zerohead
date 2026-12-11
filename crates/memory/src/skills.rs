@@ -125,8 +125,11 @@ pub struct ParsedSkill {
     pub body: String,
 }
 
-/// Returns `true` if `path` is a company skill (`skills/...`), a team skill
-/// (`teams/<team_id>/skills/...`), or a linked external skill (`external/...`).
+/// Returns `true` if `path` is a repo skill path: a company/independent-agent skill
+/// (`skills/...`) or a team skill (`teams/<team_id>/skills/...`).
+///
+/// Linked external skills (`external/<source>/<slug>.md`) are virtual paths outside the memory
+/// repo and return `false`.
 pub fn is_skill_path(path: &str) -> bool {
     if path.starts_with("skills/") {
         return true;
@@ -515,12 +518,14 @@ fn normalize_frontmatter(fm: &SkillFrontmatter) -> SkillFrontmatter {
 fn yaml_scalar(s: &str) -> String {
     let needs_quotes = s.is_empty()
         || s.starts_with([
-            ' ', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"',
-            '%', '@', '`',
+            ' ', '\t', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'',
+            '"', '%', '@', '`',
         ])
-        || s.ends_with([' ', ':'])
+        || s.ends_with([' ', '\t', ':'])
         || s.contains(": ")
+        || s.contains(":\t")
         || s.contains(" #")
+        || s.contains("\t#")
         || matches!(
             s.to_ascii_lowercase().as_str(),
             "true" | "false" | "null" | "~" | "yes" | "no"
@@ -528,16 +533,28 @@ fn yaml_scalar(s: &str) -> String {
     if !needs_quotes {
         return s.to_owned();
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\t', "\\t");
     format!("\"{escaped}\"")
 }
 
 fn first_heading(body: &str) -> Option<String> {
     body.lines().find_map(|l| {
-        l.strip_prefix("# ")
+        let trimmed = l
+            .strip_prefix("# ")
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+            .filter(|s| !s.is_empty())?;
+        if trimmed.chars().count() <= MAX_SKILL_NAME_CHARS {
+            Some(trimmed.to_owned())
+        } else {
+            let cut: String = trimmed
+                .chars()
+                .take(MAX_SKILL_NAME_CHARS.saturating_sub(1))
+                .collect();
+            Some(format!("{}…", cut.trim_end()))
+        }
     })
 }
 
@@ -635,10 +652,20 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
                 fm.name = Some(parse_yaml_string(val, "name")?);
             }
             "description" => {
-                fm.description = Some(parse_yaml_string(val, "description")?);
+                if val.is_empty() {
+                    fm.description = None;
+                } else {
+                    let s = parse_yaml_string_allow_empty(val, "description")?;
+                    fm.description = if s.trim().is_empty() { None } else { Some(s) };
+                }
             }
             "when_to_use" => {
-                fm.when_to_use = Some(parse_yaml_string(val, "when_to_use")?);
+                if val.is_empty() {
+                    fm.when_to_use = None;
+                } else {
+                    let s = parse_yaml_string_allow_empty(val, "when_to_use")?;
+                    fm.when_to_use = if s.trim().is_empty() { None } else { Some(s) };
+                }
             }
             "triggers" => {
                 let (items, next_i) = parse_yaml_string_list(val, &lines, i, 0, "triggers")?;
@@ -656,10 +683,27 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
                 fm.applies_to = applies;
                 i = next_i;
             }
-            other => {
-                return Err(format!(
-                    "unknown frontmatter field `{other}`; allowed fields are name, description, when_to_use, triggers, applies_to, required_connectors"
-                ));
+            _unknown => {
+                // Tolerate unknown top-level frontmatter keys (e.g. `license`, `compatibility`,
+                // `metadata`, `allowed-tools`, `argument-hint`, `model` from `.agents/skills/` or
+                // `.claude/skills/`) by skipping any indented block or block list belonging to it.
+                if val.is_empty() || matches!(val, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                    while i < lines.len() {
+                        let next_raw = lines[i].trim_end_matches('\r');
+                        let next_trimmed = next_raw.trim();
+                        if next_trimmed.is_empty()
+                            || next_trimmed.starts_with('#')
+                            || next_raw.starts_with(' ')
+                            || next_raw.starts_with('\t')
+                            || next_trimmed.starts_with("- ")
+                            || next_trimmed == "-"
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -696,6 +740,9 @@ fn parse_applies_to(
                         }
                     }
                 }
+            }
+            if teams.is_empty() && agents.is_empty() {
+                return Ok((SkillAppliesTo::All, i));
             }
             return Ok((SkillAppliesTo::Scoped { teams, agents }, i));
         }
@@ -868,9 +915,9 @@ fn split_flow_top_level(input: &str) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
-fn parse_yaml_string(val: &str, field: &str) -> Result<String, String> {
+fn parse_yaml_string_allow_empty(val: &str, field: &str) -> Result<String, String> {
     if val.is_empty() {
-        return Err(format!("frontmatter `{field}` must not be empty"));
+        return Ok(String::new());
     }
     if val.starts_with('"') {
         if val.len() < 2 || !val.ends_with('"') {
@@ -906,6 +953,14 @@ fn parse_yaml_string(val: &str, field: &str) -> Result<String, String> {
         return Ok(val[1..val.len() - 1].replace("''", "'"));
     }
     Ok(val.to_owned())
+}
+
+fn parse_yaml_string(val: &str, field: &str) -> Result<String, String> {
+    let parsed = parse_yaml_string_allow_empty(val, field)?;
+    if parsed.trim().is_empty() {
+        return Err(format!("frontmatter `{field}` must not be empty"));
+    }
+    Ok(parsed)
 }
 
 fn parse_yaml_string_allow_flow(val: &str) -> String {
@@ -1061,10 +1116,63 @@ required_connectors:
         assert_eq!(parsed_bad.meta.slug, "broken");
         assert!(validate_skill_document(malformed).is_err());
 
-        let unknown_key = "---\nfoo: bar\n---\n# Hi\n";
-        assert!(validate_skill_document(unknown_key).is_err());
-        let parsed_unknown = parse_skill_document("skills/unknown.md", unknown_key);
-        assert!(parsed_unknown.meta.frontmatter_error.is_some());
+        // Very long first heading is truncated to MAX_SKILL_NAME_CHARS.
+        let long_h1 = format!("# {}\n\nBody.\n", "x".repeat(120));
+        let parsed_long = parse_skill_document("skills/long.md", &long_h1);
+        assert!(parsed_long.meta.name.chars().count() <= MAX_SKILL_NAME_CHARS);
+    }
+
+    #[test]
+    fn ignores_unknown_top_level_frontmatter_keys_while_validating_known_ones() {
+        let doc = "\
+---
+name: Code review
+description:
+when_to_use: When reviewing a pull request
+license: MIT
+compatibility: claude-code, codex
+allowed-tools: [Read, Grep]
+argument-hint: <pr-number>
+model: claude-sonnet-4-6
+metadata:
+  author: team
+  version: 2
+applies_to: {}
+---
+# Code review
+
+Check tests and edge cases.
+";
+        let fm = validate_skill_document(doc).unwrap().unwrap();
+        assert_eq!(fm.name.as_deref(), Some("Code review"));
+        assert_eq!(fm.description, None);
+        assert_eq!(
+            fm.when_to_use.as_deref(),
+            Some("When reviewing a pull request")
+        );
+        assert_eq!(fm.applies_to, SkillAppliesTo::All);
+
+        let parsed = parse_skill_document("skills/code-review/SKILL.md", doc);
+        assert_eq!(parsed.meta.frontmatter_error, None);
+        assert_eq!(parsed.meta.name, "Code review");
+        assert_eq!(parsed.meta.applies_to, SkillAppliesTo::All);
+
+        // Known fields are still strictly validated alongside unknown keys.
+        let invalid_known = format!(
+            "---\nlicense: MIT\nname: {}\n---\nBody\n",
+            "a".repeat(MAX_SKILL_NAME_CHARS + 1)
+        );
+        assert!(validate_skill_document(&invalid_known).is_err());
+
+        // Tab before `#` round-trips cleanly through yaml_scalar.
+        let tab_fm = SkillFrontmatter {
+            name: Some("Tab\t# comment".into()),
+            ..Default::default()
+        };
+        let rendered = render_skill_document(&tab_fm, "Body\n").unwrap();
+        let reparsed = parse_skill_document("skills/tab.md", &rendered);
+        assert_eq!(reparsed.meta.frontmatter_error, None);
+        assert_eq!(reparsed.meta.name, "Tab\t# comment");
     }
 
     #[test]

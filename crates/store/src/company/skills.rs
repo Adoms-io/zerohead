@@ -122,18 +122,37 @@ impl CompanyDb {
     }
 
     /// Recent uses of one skill path, newest first.
+    /// When `agent_id` is `Some`, scopes to that independent agent's runs; when `None`, scopes to
+    /// non-independent (company/team) agents so independent private skills never mix with company
+    /// skills of the same path.
     pub fn list_skill_uses_for_path(
         &self,
         skill_path: &str,
+        agent_id: Option<&AgentId>,
         limit: usize,
     ) -> Result<Vec<SkillUse>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT * FROM skill_uses WHERE skill_path = ?1
-             ORDER BY created_at DESC, id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![skill_path, limit as i64], skill_use_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        if let Some(aid) = agent_id {
+            let mut stmt = conn.prepare(
+                "SELECT su.* FROM skill_uses su
+                 WHERE su.skill_path = ?1 AND su.agent_id = ?2
+                 ORDER BY su.created_at DESC, su.id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![skill_path, aid.as_str(), limit as i64],
+                skill_use_from_row,
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT su.* FROM skill_uses su
+                 JOIN agents a ON a.id = su.agent_id
+                 WHERE su.skill_path = ?1 AND a.independent = 0
+                 ORDER BY su.created_at DESC, su.id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![skill_path, limit as i64], skill_use_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
     }
 
     /// Saves or updates the owner's thumbs-up / thumbs-down feedback for a run.
@@ -241,41 +260,84 @@ impl CompanyDb {
             .optional()?)
     }
 
-    /// Recent feedback linked to a skill path (either explicitly via `run_feedback.skill_path`
-    /// or on a run that read the skill in `skill_uses`), newest first.
+    /// Recent feedback linked to a skill path (attributed to `rf.skill_path` when explicitly set,
+    /// otherwise to each `su.skill_path` used by the run), newest first.
+    /// Scoped to `agent_id` when `Some` (independent agent), or to non-independent agents when
+    /// `None`.
     pub fn list_feedback_for_skill(
         &self,
         skill_path: &str,
+        agent_id: Option<&AgentId>,
         limit: usize,
     ) -> Result<Vec<RunFeedback>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT rf.* FROM run_feedback rf
-             LEFT JOIN skill_uses su ON su.run_id = rf.run_id
-             WHERE rf.skill_path = ?1 OR su.skill_path = ?1
-             ORDER BY rf.updated_at DESC, rf.id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![skill_path, limit as i64], run_feedback_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        if let Some(aid) = agent_id {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT rf.* FROM run_feedback rf
+                 JOIN runs r ON r.id = rf.run_id
+                 LEFT JOIN skill_uses su ON su.run_id = rf.run_id
+                 WHERE (rf.skill_path = ?1 OR (rf.skill_path IS NULL AND su.skill_path = ?1))
+                   AND r.agent_id = ?2
+                 ORDER BY rf.updated_at DESC, rf.id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![skill_path, aid.as_str(), limit as i64],
+                run_feedback_from_row,
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT rf.* FROM run_feedback rf
+                 JOIN runs r ON r.id = rf.run_id
+                 JOIN agents a ON a.id = r.agent_id
+                 LEFT JOIN skill_uses su ON su.run_id = rf.run_id
+                 WHERE (rf.skill_path = ?1 OR (rf.skill_path IS NULL AND su.skill_path = ?1))
+                   AND a.independent = 0
+                 ORDER BY rf.updated_at DESC, rf.id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![skill_path, limit as i64], run_feedback_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
     }
 
     /// Aggregated local stats for every skill path that has recorded uses or feedback.
-    pub fn skill_stats_map(&self) -> Result<HashMap<String, SkillStats>> {
+    /// When `agent_id` is `Some`, scopes to that independent agent's runs; when `None`, scopes to
+    /// non-independent (company/team) agents.
+    pub fn skill_stats_map(
+        &self,
+        agent_id: Option<&AgentId>,
+    ) -> Result<HashMap<String, SkillStats>> {
         let conn = self.conn();
         let mut out: HashMap<String, SkillStats> = HashMap::new();
 
         {
-            let mut stmt = conn.prepare(
-                "SELECT su.skill_path,
-                        COUNT(*) AS uses,
-                        COUNT(DISTINCT su.run_id) AS runs_used,
-                        SUM(CASE WHEN r.status = 'succeeded' THEN 1 ELSE 0 END) AS runs_succeeded,
-                        MAX(su.created_at) AS last_used_at
-                 FROM skill_uses su
-                 LEFT JOIN runs r ON r.id = su.run_id
-                 GROUP BY su.skill_path",
-            )?;
-            let rows = stmt.query_map([], |row| {
+            let mut stmt = if agent_id.is_some() {
+                conn.prepare(
+                    "SELECT su.skill_path,
+                            COUNT(*) AS uses,
+                            COUNT(DISTINCT su.run_id) AS runs_used,
+                            SUM(CASE WHEN r.status = 'succeeded' THEN 1 ELSE 0 END) AS runs_succeeded,
+                            MAX(su.created_at) AS last_used_at
+                     FROM skill_uses su
+                     LEFT JOIN runs r ON r.id = su.run_id
+                     WHERE su.agent_id = ?1
+                     GROUP BY su.skill_path",
+                )?
+            } else {
+                conn.prepare(
+                    "SELECT su.skill_path,
+                            COUNT(*) AS uses,
+                            COUNT(DISTINCT su.run_id) AS runs_used,
+                            SUM(CASE WHEN r.status = 'succeeded' THEN 1 ELSE 0 END) AS runs_succeeded,
+                            MAX(su.created_at) AS last_used_at
+                     FROM skill_uses su
+                     JOIN agents a ON a.id = su.agent_id
+                     LEFT JOIN runs r ON r.id = su.run_id
+                     WHERE a.independent = 0
+                     GROUP BY su.skill_path",
+                )?
+            };
+            let map_row = |row: &Row<'_>| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)? as u32,
@@ -283,9 +345,15 @@ impl CompanyDb {
                     row.get::<_, i64>(3)? as u32,
                     row.get::<_, Option<i64>>(4)?,
                 ))
-            })?;
-            for row in rows {
-                let (path, uses, runs_used, runs_succeeded, last_used_at) = row?;
+            };
+            let rows: Vec<_> = if let Some(aid) = agent_id {
+                stmt.query_map([aid.as_str()], map_row)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (path, uses, runs_used, runs_succeeded, last_used_at) in rows {
                 out.insert(
                     path,
                     SkillStats {
@@ -300,28 +368,54 @@ impl CompanyDb {
             }
         }
 
-        // Count thumbs up/down per skill (attributed via explicit skill_path or skill_uses).
+        // Count thumbs up/down per skill: attribute to `rf.skill_path` when explicitly set,
+        // otherwise to each `su.skill_path` used by the run (matching `list_feedback_for_skill`).
         {
-            let mut stmt = conn.prepare(
-                "SELECT path, rating, COUNT(*) FROM (
-                     SELECT DISTINCT rf.run_id,
-                            COALESCE(su.skill_path, rf.skill_path) AS path,
-                            rf.rating
-                     FROM run_feedback rf
-                     LEFT JOIN skill_uses su ON su.run_id = rf.run_id
-                     WHERE COALESCE(su.skill_path, rf.skill_path) IS NOT NULL
-                 )
-                 GROUP BY path, rating",
-            )?;
-            let rows = stmt.query_map([], |row| {
+            let mut stmt = if agent_id.is_some() {
+                conn.prepare(
+                    "SELECT path, rating, COUNT(*) FROM (
+                         SELECT DISTINCT rf.run_id,
+                                COALESCE(rf.skill_path, su.skill_path) AS path,
+                                rf.rating
+                         FROM run_feedback rf
+                         JOIN runs r ON r.id = rf.run_id
+                         LEFT JOIN skill_uses su ON su.run_id = rf.run_id
+                         WHERE COALESCE(rf.skill_path, su.skill_path) IS NOT NULL
+                           AND r.agent_id = ?1
+                     )
+                     GROUP BY path, rating",
+                )?
+            } else {
+                conn.prepare(
+                    "SELECT path, rating, COUNT(*) FROM (
+                         SELECT DISTINCT rf.run_id,
+                                COALESCE(rf.skill_path, su.skill_path) AS path,
+                                rf.rating
+                         FROM run_feedback rf
+                         JOIN runs r ON r.id = rf.run_id
+                         JOIN agents a ON a.id = r.agent_id
+                         LEFT JOIN skill_uses su ON su.run_id = rf.run_id
+                         WHERE COALESCE(rf.skill_path, su.skill_path) IS NOT NULL
+                           AND a.independent = 0
+                     )
+                     GROUP BY path, rating",
+                )?
+            };
+            let map_row = |row: &Row<'_>| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)? as u32,
                 ))
-            })?;
-            for row in rows {
-                let (path, rating, count) = row?;
+            };
+            let rows: Vec<_> = if let Some(aid) = agent_id {
+                stmt.query_map([aid.as_str()], map_row)?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (path, rating, count) in rows {
                 let entry = out.entry(path).or_default();
                 match rating.as_str() {
                     "up" => entry.thumbs_up += count,
@@ -389,7 +483,7 @@ impl CompanyDb {
         )
         .map_err(|err| {
             if let rusqlite::Error::SqliteFailure(code, _) = &err
-                && code.code == rusqlite::ErrorCode::ConstraintViolation
+                && code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
             {
                 StoreError::Conflict(format!(
                     "A skill source named `{}` already exists.",
@@ -510,5 +604,141 @@ impl CompanyDb {
         let closed = close_by_cause(&tx, &cause_key, now)?;
         tx.commit()?;
         Ok(closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use crate::company::{NewAgent, NewTask};
+    use zerohead_core::{AdapterKind, AgentTrust, TaskKind, TaskPriority, TaskStatus, WakeReason};
+
+    fn make_agent(db: &CompanyDb, name: &str, independent: bool) -> AgentId {
+        db.create_agent(NewAgent {
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::Process,
+            adapter_config: serde_json::json!({"command": "true"}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent,
+            paused: false,
+        })
+        .unwrap()
+        .id
+    }
+
+    fn make_run(db: &CompanyDb, agent_id: &AgentId) -> (RunId, TaskId) {
+        let task = db
+            .create_task(NewTask {
+                title: "Work".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                parent_task_id: None,
+                blocked_by: Vec::new(),
+                assignee_agent_id: Some(agent_id.clone()),
+                assignee_team_id: None,
+                kind: TaskKind::Work,
+                created_by: Actor::User,
+            })
+            .unwrap();
+        let _ = db
+            .add_wakeup(agent_id, Some(&task.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db
+            .pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.agent_id == *agent_id && w.task_id.as_ref() == Some(&task.id))
+            .unwrap();
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        (run.id, task.id)
+    }
+
+    #[test]
+    fn skill_stats_map_respects_explicit_skill_path_and_independent_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+
+        let team_agent = make_agent(&db, "Ada", false);
+        let indie_agent = make_agent(&db, "Solo", true);
+
+        // Run 1 (company agent): reads skills/a.md, owner gives thumbs down explicitly for skills/b.md.
+        let (run1, task1) = make_run(&db, &team_agent);
+        db.record_skill_use("skills/a.md", &run1, Some(&task1), &team_agent)
+            .unwrap();
+        db.upsert_run_feedback(NewRunFeedback {
+            run_id: run1.clone(),
+            rating: RunFeedbackRating::Down,
+            note: "Actually about skill B".into(),
+            skill_path: Some("skills/b.md".into()),
+            inbox_item_id: None,
+        })
+        .unwrap();
+
+        // Run 2 (company agent): reads skills/a.md, owner gives thumbs up with no explicit skill_path.
+        let (run2, task2) = make_run(&db, &team_agent);
+        db.record_skill_use("skills/a.md", &run2, Some(&task2), &team_agent)
+            .unwrap();
+        db.upsert_run_feedback(NewRunFeedback {
+            run_id: run2.clone(),
+            rating: RunFeedbackRating::Up,
+            note: "Great".into(),
+            skill_path: None,
+            inbox_item_id: None,
+        })
+        .unwrap();
+
+        // Run 3 (independent agent): reads its own skills/a.md and gets thumbs down.
+        let (run3, task3) = make_run(&db, &indie_agent);
+        db.record_skill_use("skills/a.md", &run3, Some(&task3), &indie_agent)
+            .unwrap();
+        db.upsert_run_feedback(NewRunFeedback {
+            run_id: run3.clone(),
+            rating: RunFeedbackRating::Down,
+            note: "Independent note".into(),
+            skill_path: None,
+            inbox_item_id: None,
+        })
+        .unwrap();
+
+        // Company stats: skills/a.md has 2 uses, 1 up, 0 down (run1 went to skills/b.md; run3 is independent).
+        let company_stats = db.skill_stats_map(None).unwrap();
+        let a_stats = company_stats.get("skills/a.md").unwrap();
+        assert_eq!(a_stats.uses, 2);
+        assert_eq!(a_stats.thumbs_up, 1);
+        assert_eq!(a_stats.thumbs_down, 0);
+
+        let b_stats = company_stats.get("skills/b.md").unwrap();
+        assert_eq!(b_stats.thumbs_up, 0);
+        assert_eq!(b_stats.thumbs_down, 1);
+
+        // `list_feedback_for_skill` matches `skill_stats_map` exactly.
+        let a_fb = db.list_feedback_for_skill("skills/a.md", None, 20).unwrap();
+        assert_eq!(a_fb.len(), 1);
+        assert_eq!(a_fb[0].run_id, run2);
+        let b_fb = db.list_feedback_for_skill("skills/b.md", None, 20).unwrap();
+        assert_eq!(b_fb.len(), 1);
+        assert_eq!(b_fb[0].run_id, run1);
+
+        // Independent agent stats only see its own run3.
+        let indie_stats = db.skill_stats_map(Some(&indie_agent)).unwrap();
+        let indie_a = indie_stats.get("skills/a.md").unwrap();
+        assert_eq!(indie_a.uses, 1);
+        assert_eq!(indie_a.thumbs_up, 0);
+        assert_eq!(indie_a.thumbs_down, 1);
+        assert!(!indie_stats.contains_key("skills/b.md"));
+        let indie_uses = db
+            .list_skill_uses_for_path("skills/a.md", Some(&indie_agent), 20)
+            .unwrap();
+        assert_eq!(indie_uses.len(), 1);
+        assert_eq!(indie_uses[0].run_id, run3);
     }
 }
