@@ -53,4 +53,11 @@ default_workspace_mode: WorkspaceMode,
  * When on, low-trust agents assigned to a local project stay held until moved to a Docker
  * or SSH sandbox (`plan/34`, API level 39). Off by default.
  */
-low_trust_requires_sandbox: boolean, };
+low_trust_requires_sandbox: boolean, 
+/**
+ * When on, per-agent connector overrides (`agents_use_all_connectors`,
+ * `Agent.use_all_connectors`) and explicit `connector_grants` govern access.
+ * When off (default), every live agent can use every enabled connector and all its
+ * enabled tools (`plan/41`, API level 41).
+ */
+granular_connector_access: boolean, };

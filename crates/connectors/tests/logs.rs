@@ -69,6 +69,7 @@ fn connector(slug: &str, url: &str, auth: AuthScheme) -> Connector {
         headers: BTreeMap::new(),
         enabled: true,
         approval: ApprovalRule::Never,
+        disabled_tools: Default::default(),
     };
     Connector::new(config, Some(Secret::new(CANARY))).unwrap()
 }

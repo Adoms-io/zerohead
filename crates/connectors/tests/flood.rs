@@ -42,6 +42,7 @@ async fn an_endless_stream_is_ended_by_the_time_limit_without_growing_memory() {
             headers: Default::default(),
             enabled: true,
             approval: ApprovalRule::Never,
+            disabled_tools: Default::default(),
         },
         None,
     )

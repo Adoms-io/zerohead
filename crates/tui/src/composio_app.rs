@@ -1092,6 +1092,8 @@ pub(crate) mod tests {
                 known: &self.agents,
                 api_level: self.api_level,
                 composio: self.status.as_ref(),
+                granular_connector_access: None,
+                use_all_connectors: None,
             }
         }
     }

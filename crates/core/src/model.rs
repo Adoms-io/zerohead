@@ -230,6 +230,12 @@ pub struct CompanySettings {
     /// or SSH sandbox (`plan/34`, API level 39). Off by default.
     #[serde(default)]
     pub low_trust_requires_sandbox: bool,
+    /// When on, per-agent connector overrides (`agents_use_all_connectors`,
+    /// `Agent.use_all_connectors`) and explicit `connector_grants` govern access.
+    /// When off (default), every live agent can use every enabled connector and all its
+    /// enabled tools (`plan/41`, API level 41).
+    #[serde(default)]
+    pub granular_connector_access: bool,
 }
 
 impl Default for CompanySettings {
@@ -244,6 +250,7 @@ impl Default for CompanySettings {
             company_skills_need_approval: false,
             default_workspace_mode: WorkspaceMode::Worktree,
             low_trust_requires_sandbox: false,
+            granular_connector_access: false,
         }
     }
 }

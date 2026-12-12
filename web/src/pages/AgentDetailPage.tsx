@@ -40,6 +40,7 @@ import {
   hasAntigravity,
   hasArchive,
   hasBlockTools,
+  hasConnectorToolControls,
   hasFallbackModels,
   hasIndependentAgents,
   hasModelCatalog,
@@ -685,7 +686,9 @@ export function AgentDetailPage() {
                   : undefined
               }
               useAllConnectors={
-                hasAllConnectors(connection.server)
+                hasAllConnectors(connection.server) &&
+                (!hasConnectorToolControls(connection.server) ||
+                  companySettings.data?.granular_connector_access === true)
                   ? { company: companySettings.data?.agents_use_all_connectors }
                   : undefined
               }

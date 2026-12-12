@@ -213,10 +213,31 @@ test("Composio key, Connect Link, tool picker, approval-gated execution, version
     });
     await assertScreenLayout(page, "composio-detail-connected", vp);
 
-    // 3. Tools are listed read-only first, and interactive tool picker grants GMAIL_SEND_EMAIL.
-    const toolItems = page.getByTestId("connector-tool");
-    await expect(toolItems.first()).toContainText("GMAIL_FETCH_EMAILS");
-    await expect(toolItems.first()).toContainText("Read-only");
+    // 3. Tools are grouped into Read tools and Write tools, with per-tool enable/disable.
+    const readSection = page.getByTestId("connector-tools-read");
+    const writeSection = page.getByTestId("connector-tools-write");
+    await expect(readSection).toContainText("GMAIL_FETCH_EMAILS");
+    await expect(writeSection).toContainText("GMAIL_SEND_EMAIL");
+
+    // Toggle GMAIL_SEND_EMAIL off and back on.
+    const sendEnable = writeSection.getByRole("switch", { name: "Enable GMAIL_SEND_EMAIL" });
+    await expect(sendEnable).toBeChecked();
+    await sendEnable.click();
+    await expect(sendEnable).not.toBeChecked();
+    await sendEnable.click();
+    await expect(sendEnable).toBeChecked();
+
+    // Enable granular control in Settings so Who may use it is available, then grant GMAIL_SEND_EMAIL.
+    const gmailUrl = page.url();
+    await expect(page.getByTestId("connector-access-default-note")).toContainText(
+      "All agents can use enabled tools",
+    );
+    await page.getByRole("link", { name: "Enable granular control in Settings" }).click();
+    const granularSwitch = page.getByRole("switch", { name: "Granular connector control" });
+    await expect(granularSwitch).not.toBeChecked();
+    await granularSwitch.click();
+    await expect(granularSwitch).toBeChecked();
+    await page.goto(gmailUrl);
 
     await page.getByRole("button", { name: "Customize per agent" }).click();
     await page.getByLabel("Agent", { exact: true }).selectOption({ label: "Ada" });

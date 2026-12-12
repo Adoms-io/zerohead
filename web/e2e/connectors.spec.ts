@@ -201,11 +201,27 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByTestId("credential-state")).toHaveText("Set");
       await noSecretInPage(page);
 
-      // 4. Test the connection: the tools, as plain text, each with a switch.
+      // 4. Test the connection: compact multi-column tools, descriptions hidden until toggled,
+      //    each with Enable and Needs approval switches.
       await page.getByRole("button", { name: "Test connection" }).click();
-      const tools = page.getByRole("list", { name: "Tools of this connector" });
+      const tools = page.getByTestId("connector-tools-write");
       await expect(tools).toBeVisible();
       await expect(tools.getByTestId("connector-tool").first()).toContainText("echo");
+      // Toggle description on and off via per-tool info button and top Show descriptions button.
+      const infoBtn = tools.getByRole("button", { name: "Description for echo" });
+      await expect(infoBtn).toHaveAttribute("aria-expanded", "false");
+      await infoBtn.click();
+      await expect(infoBtn).toHaveAttribute("aria-expanded", "true");
+      await infoBtn.click();
+      await expect(infoBtn).toHaveAttribute("aria-expanded", "false");
+      // Disable and re-enable echo via Enable switch.
+      const enableSwitch = tools.getByRole("switch", { name: "Enable echo" });
+      await expect(enableSwitch).toBeChecked();
+      await enableSwitch.click();
+      await expect(enableSwitch).not.toBeChecked();
+      await enableSwitch.click();
+      await expect(enableSwitch).toBeChecked();
+
       const echoSwitch = tools.getByRole("switch", { name: "Needs my approval: echo" });
       await expect(echoSwitch).toBeChecked();
       // Off, then on again: a tool's approval is the owner's switch.
@@ -220,7 +236,18 @@ for (const vp of VIEWPORTS) {
       await saveDarkScreenshot(page, `${vp.name}-connector-tested-dark.png`);
       await noSecretInPage(page);
 
-      // 5. Grant Ada one tool.
+      // 5. Default access is all agents; enable Granular connector control in Settings, then grant Ada one tool.
+      const connectorUrl = page.url();
+      await expect(page.getByTestId("connector-access-default-note")).toContainText(
+        "All agents can use enabled tools",
+      );
+      await page.getByRole("link", { name: "Enable granular control in Settings" }).click();
+      const granularSwitch = page.getByRole("switch", { name: "Granular connector control" });
+      await expect(granularSwitch).not.toBeChecked();
+      await granularSwitch.click();
+      await expect(granularSwitch).toBeChecked();
+      await page.goto(connectorUrl);
+
       await page.getByRole("button", { name: "Customize per agent" }).click();
       await page.getByLabel("Agent", { exact: true }).selectOption({ label: "Ada" });
       await page.getByLabel("What it may use").selectOption("tools");
