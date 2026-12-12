@@ -109,6 +109,7 @@ async fn mcp_attach_media_http_range_cookie_auth_and_chunked_rpc() {
         link
     };
 
+    #[allow(unused_mut)]
     let mut calls = vec![
         json!({
             "kind": "image",
