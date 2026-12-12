@@ -17,6 +17,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
+use crate::standalone_chat::*;
 use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 use crate::worktrees::*;
 
@@ -133,7 +134,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 165] = [
+pub const METHODS: [&str; 172] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -299,6 +300,13 @@ pub const METHODS: [&str; 165] = [
     "chat.unpair",
     "chat.set_options",
     "chat.test",
+    "standalone_chat.list",
+    "standalone_chat.get",
+    "standalone_chat.create",
+    "standalone_chat.send",
+    "standalone_chat.cancel",
+    "standalone_chat.update",
+    "standalone_chat.delete",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1742,6 +1750,20 @@ pub struct Methods {
     pub chat_set_options: MethodDef<ChatSetOptionsParams, ChatBridgeStatus>,
     #[ts(rename = "chat.test")]
     pub chat_test: MethodDef<ChatPlatformParams, ChatTestResult>,
+    #[ts(rename = "standalone_chat.list")]
+    pub standalone_chat_list: MethodDef<StandaloneChatListParams, StandaloneChatListResult>,
+    #[ts(rename = "standalone_chat.get")]
+    pub standalone_chat_get: MethodDef<StandaloneChatGetParams, StandaloneChatGetResult>,
+    #[ts(rename = "standalone_chat.create")]
+    pub standalone_chat_create: MethodDef<StandaloneChatCreateParams, StandaloneChatCreateResult>,
+    #[ts(rename = "standalone_chat.send")]
+    pub standalone_chat_send: MethodDef<StandaloneChatSendParams, StandaloneChatSendResult>,
+    #[ts(rename = "standalone_chat.cancel")]
+    pub standalone_chat_cancel: MethodDef<StandaloneChatCancelParams, StandaloneChatCancelResult>,
+    #[ts(rename = "standalone_chat.update")]
+    pub standalone_chat_update: MethodDef<StandaloneChatUpdateParams, StandaloneChatUpdateResult>,
+    #[ts(rename = "standalone_chat.delete")]
+    pub standalone_chat_delete: MethodDef<StandaloneChatDeleteParams, StandaloneChatDeleteResult>,
 }
 
 #[cfg(test)]

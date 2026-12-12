@@ -179,6 +179,7 @@ const CURSOR: &[Setting] = &[
     opt("command", Ty::Text),
     opt("model", Ty::Text),
     opt("effort", Ty::OneOf(EFFORT_LEVELS)),
+    opt("allow_force", Ty::Bool),
 ];
 const ANTIGRAVITY: &[Setting] = &[
     opt("command", Ty::Text),

@@ -4,6 +4,10 @@ import type { ComposioStatus } from "./ComposioStatus";
 import type { ConnectStatus } from "./ConnectStatus";
 import type { OpenRouterStatus } from "./OpenRouterStatus";
 import type { RemoteComputer } from "./RemoteComputer";
+import type { StandaloneChatId } from "./StandaloneChatId";
+import type { StandaloneChatMessage } from "./StandaloneChatMessage";
+import type { StandaloneChatMessageId } from "./StandaloneChatMessageId";
+import type { StandaloneChatSummary } from "./StandaloneChatSummary";
 import type { UpdateStatus } from "./UpdateStatus";
 
 /**
@@ -13,4 +17,4 @@ import type { UpdateStatus } from "./UpdateStatus";
  * `remotes.changed` is the list of remembered computers, and it is sent only to connections
  * that are not themselves remote.
  */
-export type InstallEvent = { "event": "connect.changed", "data": { status: ConnectStatus, } } | { "event": "remotes.changed", "data": { remotes: Array<RemoteComputer>, } } | { "event": "update.changed", "data": { status: UpdateStatus, } } | { "event": "composio.changed", "data": { status: ComposioStatus, } } | { "event": "openrouter.changed", "data": { status: OpenRouterStatus, } } | { "event": "chat.changed", "data": { status: ChatBridgeStatus, } };
+export type InstallEvent = { "event": "connect.changed", "data": { status: ConnectStatus, } } | { "event": "remotes.changed", "data": { remotes: Array<RemoteComputer>, } } | { "event": "update.changed", "data": { status: UpdateStatus, } } | { "event": "composio.changed", "data": { status: ComposioStatus, } } | { "event": "openrouter.changed", "data": { status: OpenRouterStatus, } } | { "event": "chat.changed", "data": { status: ChatBridgeStatus, } } | { "event": "standalone_chat.updated", "data": { chat: StandaloneChatSummary, message?: StandaloneChatMessage, } } | { "event": "standalone_chat.delta", "data": { chat_id: StandaloneChatId, message_id: StandaloneChatMessageId, seq: number, delta: string, activity?: string, } } | { "event": "standalone_chat.deleted", "data": { chat_id: StandaloneChatId, } };

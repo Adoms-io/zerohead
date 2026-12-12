@@ -15,6 +15,7 @@ mod models;
 mod openrouter;
 mod push;
 mod secret;
+mod standalone_chat;
 mod update;
 mod usage;
 
@@ -45,6 +46,10 @@ pub use models::CachedModelCatalog;
 pub use openrouter::StoredOpenRouterConfig;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;
+pub use standalone_chat::{
+    ExpectedStandaloneChatConfig, NewStandaloneChat, StandaloneChatFinish, StandaloneChatPatch,
+    StoredStandaloneChat, derive_standalone_chat_title,
+};
 pub use update::{
     HelperOutcome, UpdateCheck, UpdateMode, UpdatePhase, UpdateState, copy_data, data_copy_dir,
     prune_data_copies, restore_data, write_update_outcome,

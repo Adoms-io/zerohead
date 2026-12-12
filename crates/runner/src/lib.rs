@@ -45,6 +45,7 @@ pub use http::Http;
 pub use opencode::Opencode;
 pub use pi::Pi;
 pub use process_adapter::Process;
+pub use redact::redact as redact_text;
 pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 
 /// Everything needed to start one run.

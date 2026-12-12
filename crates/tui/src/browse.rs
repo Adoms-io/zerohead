@@ -203,6 +203,7 @@ pub enum Call {
         company_id: CompanyId,
         call: crate::assistants::AssistantsCall,
     },
+    StandaloneChat(crate::standalone_chat::StandaloneChatCall),
     /// Settings and Agent tools, and the remembered computers (Milestone 8). Not for a company:
     /// they belong to the computer on show, and a switch drops the channel they answer on.
     Settings(crate::settings::SettingsCall),
