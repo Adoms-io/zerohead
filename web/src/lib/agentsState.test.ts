@@ -393,7 +393,7 @@ describe("setup steps", () => {
     expect(none.filter((s) => !s.done)).toHaveLength(4);
     const some = setupSteps({ agents: 2, tasks: 0, memoryPages: 1, notificationsDone: true });
     expect(some.filter((s) => !s.done).map((s) => s.key)).toEqual(["task"]);
-    expect(some.map((s) => s.to)).toEqual(["/agents", "/tasks", "/memory/new", "/settings"]);
+    expect(some.map((s) => s.to)).toEqual(["/agents", "/tasks", "/memory/new", "/settings/notifications"]);
   });
 
   it("omits notifications when includeNotifications is false", () => {

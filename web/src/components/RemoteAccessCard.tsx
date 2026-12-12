@@ -317,7 +317,7 @@ export function RemoteAccessCard() {
   const status = statusQuery.data;
 
   return (
-    <Card className="space-y-3 p-4" data-testid="remote-access">
+    <Card id="remote-access" className="space-y-3 p-4" data-testid="remote-access">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Globe className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Remote access

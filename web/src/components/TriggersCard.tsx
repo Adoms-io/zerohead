@@ -23,6 +23,7 @@ import type {
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
+import { COMPOSIO_SETTINGS_PATH, REMOTE_ACCESS_SETTINGS_PATH } from "../lib/settings";
 import {
   TRIGGER_DEFAULT_PER_DAY,
   TRIGGER_DEFAULT_PER_HOUR,
@@ -87,13 +88,17 @@ export function TriggersCard({
         <p className="text-xs text-[var(--text-secondary)]" data-testid="triggers-off">
           Triggers are off.{" "}
           {status.linked ? (
-            <Link to="/settings" className="underline">
+            <Link to={COMPOSIO_SETTINGS_PATH} className="underline">
               Turn them on in Settings → Composio.
             </Link>
           ) : (
             <>
               They need this computer linked to zerohead Connect, which receives events while it
-              sleeps. Link it in Settings → Remote access first.
+              sleeps.{" "}
+              <Link to={REMOTE_ACCESS_SETTINGS_PATH} className="underline">
+                Link it in Settings → Remote access
+              </Link>{" "}
+              first.
             </>
           )}
         </p>

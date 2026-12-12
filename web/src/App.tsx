@@ -353,7 +353,8 @@ function AuthenticatedShell() {
     hasStandaloneChat(connection.server) &&
     (location.pathname === "/chat" ||
       location.pathname.startsWith("/chat/") ||
-      location.pathname === "/settings/agent-tools");
+      location.pathname === "/settings" ||
+      location.pathname.startsWith("/settings/"));
 
   if (companies && companies.length === 0 && !zeroCompanyShellRoute) {
     return <FirstCompanyPage />;
@@ -537,6 +538,14 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <AgentToolsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "settings/:section",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <SettingsPage />
           </Suspense>
         ),
       },

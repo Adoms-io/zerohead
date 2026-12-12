@@ -45,7 +45,7 @@ export function ConnectorsForAgentsCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="connectors-for-agents-card">
+    <Card id="connectors" className="space-y-3 p-4" data-testid="connectors-for-agents-card">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Plug className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Connectors for agents

@@ -271,7 +271,8 @@ export function AppShell({ companies }: { companies: Company[] }) {
     location.pathname.startsWith("/tasks/") ||
     location.pathname === "/runs" ||
     location.pathname.startsWith("/runs/") ||
-    location.pathname === "/settings/agent-tools" ||
+    location.pathname === "/settings" ||
+    location.pathname.startsWith("/settings/") ||
     location.pathname === "/agents" ||
     location.pathname === "/routines" ||
     location.pathname.startsWith("/routines/") ||

@@ -228,7 +228,16 @@ fn overview(
 ) -> usize {
     let rows = overview_rows(view);
     let mut selected = lines.len();
+    let mut last_group = None;
     for (i, (section, key)) in rows.iter().enumerate() {
+        let group = section.group();
+        if last_group != Some(group) {
+            if last_group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(muted_line(fit(group.title(), width), palette));
+            last_group = Some(group);
+        }
         let detail = match section {
             Section::Device => s
                 .devices
@@ -327,7 +336,11 @@ fn overview(
             selected = lines.len();
         }
         let label = format!("{key}  {:<18} {}", section.title(), detail);
-        lines.push(row(i == s.index, fit(label.trim_end(), width), palette));
+        lines.push(row(
+            i == s.index,
+            fit(label.trim_end(), width.saturating_sub(2)),
+            palette,
+        ));
     }
     if view.api_level < crate::settings::HARNESS_API_LEVEL {
         lines.push(Line::raw(""));

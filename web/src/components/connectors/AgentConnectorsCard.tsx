@@ -4,6 +4,7 @@ import { useApi } from "../../api/provider";
 import { hasAllConnectors, hasConnectorToolControls } from "../../api/serverInfo";
 import type { AgentId } from "../../api/types";
 import { describeScope } from "../../lib/connectors";
+import { CONNECTORS_SETTINGS_PATH } from "../../lib/settings";
 import { ConnectorCalls } from "./ConnectorCalls";
 import { Card } from "../ui";
 
@@ -50,7 +51,7 @@ export function AgentConnectorsCard({ agentId }: { agentId: AgentId }) {
           <p className="text-sm text-[var(--text-secondary)]">
             All enabled connectors and enabled tools are available to this agent.{" "}
             <Link
-              to="/settings"
+              to={CONNECTORS_SETTINGS_PATH}
               className="font-medium text-[var(--accent-text)] underline underline-offset-2"
             >
               Enable granular control in Settings

@@ -206,9 +206,9 @@ describe("Worktrees and sandboxes UI (Plan 34)", () => {
 
   it("renders company workspace and sandbox defaults on SettingsPage", async () => {
     const { calls } = await renderInShell({
-      entry: "/settings",
+      entry: "/settings/company",
       serverApiLevel: WORKTREES_API_LEVEL,
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       handlers: {
         "companies.settings": () => ({
           settings: {

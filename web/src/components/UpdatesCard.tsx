@@ -68,7 +68,7 @@ export function UpdatesCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="updates-card">
+    <Card id="updates" className="space-y-3 p-4" data-testid="updates-card">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Download className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Updates

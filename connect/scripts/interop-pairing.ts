@@ -217,7 +217,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await computerPage.getByRole("button", { name: "Create company" }).click();
     }
     await computerPage.getByRole("link", { name: /Home/ }).first().waitFor({ timeout: 30_000 });
-    await computerPage.goto("/settings");
+    await computerPage.goto("/settings/devices");
     const card = computerPage.getByTestId("pair-device");
 
     let code = "";
@@ -319,7 +319,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await check(`${viewport.name}: the device comes back later with no code, and its Settings say it is paired`, async () => {
       await devicePage.reload();
       await devicePage.getByRole("link", { name: /Home/ }).first().waitFor({ timeout: 60_000 });
-      await devicePage.goto("/settings");
+      await devicePage.goto("/settings/devices");
       await devicePage.getByText(/Paired with a code/).first().waitFor({ timeout: 30_000 });
       await devicePage.getByRole("button", { name: /Forget this device/ }).waitFor();
       await shot(devicePage, "device-settings");

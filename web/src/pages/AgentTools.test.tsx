@@ -14,6 +14,7 @@ afterEach(() => window.localStorage.clear());
 const ROUTES = [
   { index: true, element: <HomePage /> },
   { path: "settings", element: <SettingsPage /> },
+  { path: "settings/:section", element: <SettingsPage /> },
   { path: "settings/agent-tools", element: <AgentToolsPage /> },
   { path: "agents/:agentId", element: <AgentDetailPage /> },
 ];
@@ -246,7 +247,7 @@ describe("Agent tools", () => {
 
   it("Settings has a card that opens the list", async () => {
     const { handlers } = computer(fiveTools());
-    await open("/settings", handlers);
+    await open("/settings/tools", handlers);
     const card = await screen.findByTestId("agent-tools-summary");
     await waitFor(() => expect(card).toHaveTextContent("1 of 5 agent tools are connected"));
     expect(within(card).getByRole("link", { name: "Open the list" })).toHaveAttribute(

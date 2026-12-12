@@ -758,7 +758,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     });
 
     await check(`${viewport.name}: Remote access shows the link, the relay and this device`, async () => {
-      await page.goto("/settings");
+      await page.goto("/settings/devices");
       await page.getByTestId("remote-access").waitFor({ timeout: 30_000 });
       await page.getByTestId("relay-state").waitFor();
       assert((await page.getByTestId("relay-state").textContent()) === "Online", "the relay is not shown online");
@@ -776,7 +776,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       context.on("response", async (response: any) => {
         if (/\/access-pass$/.test(response.url()) && response.status() === 200) lastPass = await response.text().catch(() => null);
       });
-      await page.goto("/settings");
+      await page.goto("/settings/devices");
       await page.getByTestId("relay-state").waitFor({ timeout: 30_000 });
       await until("a pass to have been seen", 10_000, () => lastPass !== null);
       let armed = true;
@@ -810,6 +810,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
     // ---- Notifications -----------------------------------------------------------------
     await check(`${viewport.name}: notifications are turned on, one arrives through the service, and a tap opens the right screen`, async () => {
+      await page.goto("/settings/notifications");
       await page.getByTestId("notifications-state").waitFor();
       await until("the notifications card to settle", 20_000, async () => (await page.getByTestId("notifications-state").getAttribute("data-state")) !== "checking");
       const initial = await page.getByTestId("notifications-state").textContent();
@@ -858,7 +859,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       // A cold start from a tap: the new window opens the path directly.
       await page.goto("/approvals");
       await page.getByRole("heading", { name: "Approvals" }).first().waitFor({ timeout: 30_000 });
-      await page.goto("/settings");
+      await page.goto("/settings/notifications");
       await page.getByRole("button", { name: "Turn off" }).click();
       await page.getByTestId("notifications-state").and(page.locator('[data-state="off"]')).waitFor();
       const left = (await accountApi("GET", "/v1/devices"))["devices"] as Json[];
@@ -892,7 +893,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     });
 
     await check(`${viewport.name}: revoking this device from its own Settings ends the session with the refused screen`, async () => {
-      await page.goto("/settings");
+      await page.goto("/settings/devices");
       const row = page.locator("li").filter({ hasText: `Interop ${viewport.name}` }).filter({ hasText: "This device" }).filter({ hasText: "Paired" });
       await row.getByRole("button", { name: /Revoke/ }).click();
       await row.getByText(/ends your own session/).waitFor();
@@ -966,7 +967,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
     // ---- Sign out ------------------------------------------------------------------------------
     await check(`${viewport.name}: signing out ends the session; the device and its key stay`, async () => {
-      await page.goto("/settings");
+      await page.goto("/settings/devices");
       await page.getByRole("button", { name: "Sign out" }).first().waitFor({ timeout: 30_000 });
       await shot("14-settings-hosted");
       await page.getByRole("button", { name: "Sign out" }).first().click();
@@ -1018,7 +1019,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(before.length === 1, "signing in registered another device");
       assert(before[0]!["public_key"] === (await storedPublicKey()), "the registered device is not this browser's key");
 
-      await page.goto("/settings");
+      await page.goto("/settings/devices");
       await page.getByRole("button", { name: /Forget this device…/ }).click();
       await page.getByRole("button", { name: "Forget this device", exact: true }).click();
       await page.locator("h1", { hasText: "This device" }).waitFor({ timeout: 30_000 });

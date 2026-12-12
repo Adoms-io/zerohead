@@ -11,7 +11,7 @@ export const KEY_VAR = "OPENROUTER_API_KEY";
 const PREFIX = "openrouter/";
 
 /** Where the owner adds the key. */
-export const OPENROUTER_SETTINGS_PATH = "/settings#openrouter";
+export const OPENROUTER_SETTINGS_PATH = "/settings/tools#openrouter";
 
 /** The tools that can run on OpenRouter. */
 export const OPENROUTER_ADAPTERS: readonly AdapterKind[] = ["pi", "opencode"];
