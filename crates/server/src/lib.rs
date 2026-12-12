@@ -1,6 +1,7 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod attachments;
 mod chat;
 mod composio;
 mod composio_cli;
@@ -139,6 +140,8 @@ pub(crate) struct AppState {
     pub harnesses: Arc<harness::Harnesses>,
     /// Updating this program: the daily check, the hold, the `update.*` methods.
     pub updates: Arc<update::Updates>,
+    /// Ephemeral HMAC key for local `/api/attachments/*` session cookies (`plan/44`).
+    pub media_cookie_key: [u8; 32],
 }
 
 pub(crate) struct PairingFailures {
@@ -408,6 +411,7 @@ impl Server {
             )),
             harnesses,
             updates: updates.clone(),
+            media_cookie_key: attachments::new_media_cookie_key(),
         };
         let _ = app_state_slot.set(state.clone());
         let updating = tokio::spawn(update::supervise(updates, on_trial));
@@ -738,7 +742,16 @@ fn local_address(address: SocketAddr) -> SocketAddr {
 fn router(state: AppState, web_dir: Option<&std::path::Path>) -> Router {
     let api = Router::new()
         .route("/api/health", get(http::health))
-        .route("/api/pair", post(http::pair));
+        .route("/api/pair", post(http::pair))
+        .route("/api/attachments/session", post(attachments::post_session))
+        .route(
+            "/api/attachments/company/{company_id}/{attachment_id}",
+            get(attachments::get_company_attachment),
+        )
+        .route(
+            "/api/attachments/chat/{chat_id}/{attachment_id}",
+            get(attachments::get_chat_attachment),
+        );
     #[cfg(feature = "test-composio")]
     let api = api.route("/api/test/composio_hook", post(triggers::test_hook_route));
     let api = api

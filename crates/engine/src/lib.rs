@@ -163,6 +163,8 @@ pub struct RunContext {
     pub run_id: RunId,
     pub agent_id: AgentId,
     pub task_id: Option<TaskId>,
+    /// Resolved working directory of the run (agent home, project path, or per-task worktree).
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 struct ActiveRun {

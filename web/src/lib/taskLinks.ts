@@ -48,6 +48,7 @@ export function taskLinks(input: {
   comments: readonly TaskComment[];
   logs: readonly (readonly RunLogEntry[] | undefined)[];
   answers: readonly { text: string | null; at: number }[];
+  linkAttachments?: readonly { url?: string | null; title?: string; created_at: number }[];
 }): TaskLink[] {
   const found = new Map<string, TaskLink>();
   const scan = (text: string, at: number) => {
@@ -59,6 +60,21 @@ export function taskLinks(input: {
       else if (at > seen.at) seen.at = at;
     }
   };
+  for (const attachment of input.linkAttachments ?? []) {
+    if (!attachment.url) continue;
+    const url = cleanUrl(attachment.url);
+    if (!url) continue;
+    const desc = describe(url);
+    const label =
+      desc.pullRequest || !attachment.title?.trim()
+        ? desc.label
+        : attachment.title.trim().length > 48
+          ? `${attachment.title.trim().slice(0, 47)}…`
+          : attachment.title.trim();
+    const seen = found.get(url);
+    if (!seen) found.set(url, { url, at: attachment.created_at, label, pullRequest: desc.pullRequest });
+    else if (attachment.created_at > seen.at) seen.at = attachment.created_at;
+  }
   for (const comment of input.comments) {
     if (comment.author.startsWith("agent:")) scan(comment.body, comment.created_at);
   }

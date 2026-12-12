@@ -56,7 +56,7 @@ const DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLAUDE_CHAT_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit,MultiEdit,Read,Glob,Grep";
 const PI_CHAT_EXCLUDED_TOOLS: &str = "bash,read,write,edit";
 
-const INDEPENDENT_SYSTEM_PROMPT: &str = "You are in a continuous 1-on-1 chat with the owner. Reply directly and clearly. Do not assume any company, task board, or zerohead agent tools exist.";
+const INDEPENDENT_SYSTEM_PROMPT: &str = "You are in a continuous 1-on-1 chat with the owner. Reply directly and clearly. Do not assume any company, task board, or zerohead agent tools exist. To attach an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) saved in your current working directory or share a notable http(s) link card, end your reply with a fenced ```zerohead-attach block containing one JSON object per line, e.g. {\"kind\":\"link\",\"url\":\"https://example.com\",\"title\":\"Example\"} or {\"kind\":\"image\",\"path\":\"chart.png\",\"title\":\"Chart\"}.";
 
 struct ActiveTurn {
     message_id: StandaloneChatMessageId,
@@ -1177,6 +1177,12 @@ async fn run_turn(
         );
     }
 
+    let (final_content, raw_attach_items) = if status == StandaloneChatMessageStatus::Complete {
+        crate::attachments::extract_standalone_attach_blocks(&final_content)
+    } else {
+        (final_content, Vec::new())
+    };
+
     let store = state.store.clone();
     let cid = chat_id.clone();
     let mid = assistant_message_id.clone();
@@ -1192,6 +1198,23 @@ async fn run_turn(
         tokio::task::spawn_blocking(move || store.finish_standalone_chat_turn(&cid, &mid, finish))
             .await
     {
+        if status == StandaloneChatMessageStatus::Complete && !raw_attach_items.is_empty() {
+            let created = ingest_standalone_attachments(
+                state.store.clone(),
+                chat_id.clone(),
+                assistant_message_id.clone(),
+                raw_attach_items,
+            )
+            .await;
+            for attachment in created {
+                state
+                    .standalone_chat
+                    .emit(InstallEvent::StandaloneChatAttachmentCreated {
+                        chat_id: chat_id.clone(),
+                        attachment: Box::new(attachment),
+                    });
+            }
+        }
         state
             .standalone_chat
             .emit(InstallEvent::StandaloneChatUpdated {
@@ -1199,6 +1222,143 @@ async fn run_turn(
                 message: Some(message),
             });
     }
+}
+
+async fn ingest_standalone_attachments(
+    store: Arc<zerohead_store::Store>,
+    chat_id: StandaloneChatId,
+    message_id: StandaloneChatMessageId,
+    raw_items: Vec<crate::attachments::RawAttachItem>,
+) -> Vec<zerohead_core::Attachment> {
+    tokio::task::spawn_blocking(move || {
+        let Ok(chat_dir) = store.standalone_chat_dir(&chat_id) else {
+            return Vec::new();
+        };
+        let Ok(attachments_dir) = store.standalone_chat_attachments_dir(&chat_id) else {
+            return Vec::new();
+        };
+        let policy = crate::attachments::PathPolicy::Confined {
+            root_dir: &chat_dir,
+        };
+        let mut created = Vec::new();
+        let mut used_bytes: u64 = 0;
+
+        for item in raw_items.into_iter().take(zerohead_core::MAX_ATTACHMENTS_PER_RUN) {
+            let kind = match item.kind.trim().to_ascii_lowercase().as_str() {
+                "image" => zerohead_core::AttachmentKind::Image,
+                "video" => zerohead_core::AttachmentKind::Video,
+                "link" => zerohead_core::AttachmentKind::Link,
+                other => {
+                    tracing::warn!(chat_id = %chat_id, kind = %other, "skipping standalone attachment with unknown kind");
+                    continue;
+                }
+            };
+            let caption = crate::attachments::sanitize_caption(item.caption.as_deref());
+            let (new_row, file_name) = match kind {
+                zerohead_core::AttachmentKind::Link => {
+                    if item.path.is_some() {
+                        tracing::warn!(chat_id = %chat_id, "skipping standalone link attachment that also set path");
+                        continue;
+                    }
+                    let Some(raw_url) = item.url.as_deref() else {
+                        tracing::warn!(chat_id = %chat_id, "skipping standalone link attachment missing url");
+                        continue;
+                    };
+                    let validated_url = match crate::attachments::validate_link_url(raw_url) {
+                        Ok(u) => u,
+                        Err(err) => {
+                            tracing::warn!(chat_id = %chat_id, %err, "skipping invalid standalone link attachment");
+                            continue;
+                        }
+                    };
+                    let default_title = crate::attachments::default_link_title(&validated_url);
+                    let title =
+                        crate::attachments::sanitize_title(item.title.as_deref(), &default_title);
+                    (
+                        zerohead_store::NewStandaloneChatAttachment {
+                            id: zerohead_core::AttachmentId::new(),
+                            chat_id: chat_id.clone(),
+                            message_id: message_id.clone(),
+                            kind,
+                            title,
+                            caption,
+                            mime_type: None,
+                            file_name: None,
+                            bytes: None,
+                            sha256: None,
+                            url: Some(validated_url),
+                        },
+                        None,
+                    )
+                }
+                zerohead_core::AttachmentKind::Image | zerohead_core::AttachmentKind::Video => {
+                    if item.url.is_some() {
+                        tracing::warn!(chat_id = %chat_id, "skipping standalone media attachment that also set url");
+                        continue;
+                    }
+                    let Some(raw_path) = item.path.as_deref() else {
+                        tracing::warn!(chat_id = %chat_id, "skipping standalone media attachment missing path");
+                        continue;
+                    };
+                    let remaining = zerohead_core::MAX_MEDIA_BYTES_PER_RUN.saturating_sub(used_bytes);
+                    let stored_file = match crate::attachments::ingest_media_file(
+                        kind,
+                        raw_path,
+                        &policy,
+                        &attachments_dir,
+                        remaining,
+                    ) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            tracing::warn!(chat_id = %chat_id, %err, "skipping invalid standalone media attachment");
+                            continue;
+                        }
+                    };
+                    used_bytes = used_bytes.saturating_add(stored_file.bytes);
+                    let title = crate::attachments::sanitize_title(
+                        item.title.as_deref(),
+                        &stored_file.default_title,
+                    );
+                    let fname = stored_file.file_name.clone();
+                    (
+                        zerohead_store::NewStandaloneChatAttachment {
+                            id: stored_file.id,
+                            chat_id: chat_id.clone(),
+                            message_id: message_id.clone(),
+                            kind,
+                            title,
+                            caption,
+                            mime_type: Some(stored_file.mime_type),
+                            file_name: Some(stored_file.file_name),
+                            bytes: Some(stored_file.bytes),
+                            sha256: Some(stored_file.sha256),
+                            url: None,
+                        },
+                        Some(fname),
+                    )
+                }
+            };
+
+            match store.insert_standalone_chat_attachment(new_row) {
+                Ok(stored) => {
+                    created.push(crate::attachments::hydrate_attachment(
+                        stored,
+                        &attachments_dir,
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fname) = file_name {
+                        let _ = std::fs::remove_file(attachments_dir.join(fname));
+                    }
+                    tracing::warn!(chat_id = %chat_id, %err, "failed to store standalone chat attachment");
+                }
+            }
+        }
+        created
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn is_stale_session_error(error: Option<&str>) -> bool {

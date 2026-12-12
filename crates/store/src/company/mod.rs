@@ -4,6 +4,7 @@
 mod approvals;
 mod archive;
 mod assistants;
+mod attachments;
 mod budgets;
 mod connectors;
 mod costs;
@@ -32,6 +33,7 @@ use crate::{Result, StoreError};
 
 pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision};
 pub use archive::{Archived, Deleted};
+pub use attachments::{NewCompanyAttachment, RunAttachmentUsage, StoredAttachment};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
     StoredConnector,
@@ -82,6 +84,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
     include_str!("../../migrations/company/0029_task_worktrees.sql"),
     include_str!("../../migrations/company/0030_connector_tool_controls.sql"),
+    include_str!("../../migrations/company/0031_attachments.sql"),
 ];
 
 pub struct CompanyDb {

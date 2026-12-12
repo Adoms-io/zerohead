@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::attachments::*;
 use crate::chat::*;
 use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
@@ -135,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 174] = [
+pub const METHODS: [&str; 178] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -310,6 +311,10 @@ pub const METHODS: [&str; 174] = [
     "standalone_chat.delete",
     "fs.list_dirs",
     "fs.create_dir",
+    "attachments.list",
+    "attachments.read",
+    "attachments.delete",
+    "standalone_chat.attachments",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1771,6 +1776,15 @@ pub struct Methods {
     pub fs_list_dirs: MethodDef<FsListDirsParams, FsListDirsResult>,
     #[ts(rename = "fs.create_dir")]
     pub fs_create_dir: MethodDef<FsCreateDirParams, FsCreateDirResult>,
+    #[ts(rename = "attachments.list")]
+    pub attachments_list: MethodDef<AttachmentsListParams, AttachmentsListResult>,
+    #[ts(rename = "attachments.read")]
+    pub attachments_read: MethodDef<AttachmentsReadParams, AttachmentsReadResult>,
+    #[ts(rename = "attachments.delete")]
+    pub attachments_delete: MethodDef<AttachmentsDeleteParams, AttachmentsDeleteResult>,
+    #[ts(rename = "standalone_chat.attachments")]
+    pub standalone_chat_attachments:
+        MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,
 }
 
 #[cfg(test)]

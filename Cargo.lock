@@ -4824,6 +4824,7 @@ dependencies = [
  "hkdf 0.13.0",
  "http-body",
  "http-body-util",
+ "libc",
  "p256 0.14.0",
  "ring",
  "rusqlite",

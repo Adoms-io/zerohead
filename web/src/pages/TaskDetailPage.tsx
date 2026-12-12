@@ -18,6 +18,7 @@ import {
   useRunLogs,
   useRuns,
   useTask,
+  useTaskAttachments,
   useTaskComments,
   useTaskCosts,
   useTasks,
@@ -29,6 +30,7 @@ import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
@@ -120,6 +122,11 @@ export function TaskDetailPage() {
   const knownAgents = useKnownAgents(activeCompanyId).data;
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
+  const attachmentsQuery = useTaskAttachments(activeCompanyId, taskId ?? null);
+  const taskAttachments = useMemo(
+    () => attachmentsQuery.data ?? [],
+    [attachmentsQuery.data],
+  );
   const runsQuery = useRuns(activeCompanyId, taskId ? { task_id: taskId } : undefined);
   // The card and the state come from the pending approvals (every one of them); the newest 200
   // of all approvals only add the history rows.
@@ -253,9 +260,10 @@ export function TaskDetailPage() {
         comments: commentsQuery.data ?? [],
         logs: logs.map((l) => l.data),
         answers: runs.map((r) => ({ text: r.result_text ?? null, at: r.finished_at ?? r.created_at })),
+        linkAttachments: taskAttachments.filter((a) => a.kind === "link"),
       }),
     // The logs themselves are read through `logStamp`.
-    [commentsQuery.data, runsQuery.data, logStamp],
+    [commentsQuery.data, runsQuery.data, logStamp, taskAttachments],
   );
 
   if (taskQuery.isLoading) {
@@ -738,7 +746,16 @@ export function TaskDetailPage() {
               </section>
             ) : null}
 
-            {shown && (showRequest || (output && outputText) || shown.notes.length > 0) ? (
+            {shown &&
+            (showRequest ||
+              (output && outputText) ||
+              shown.notes.length > 0 ||
+              taskAttachments.some(
+                (a) =>
+                  !a.comment_id &&
+                  ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
+                    (!a.run_id && onNewest)),
+              )) ? (
               <section className="answer" aria-label="Answer">
                 {showRequest ? (
                   <>
@@ -757,6 +774,17 @@ export function TaskDetailPage() {
                     </p>
                     <SafeMarkdown content={outputText} className="answer-md" />
                   </>
+                ) : null}
+                {activeCompanyId ? (
+                  <AttachmentGallery
+                    attachments={taskAttachments.filter(
+                      (a) =>
+                        !a.comment_id &&
+                        ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
+                          (!a.run_id && onNewest)),
+                    )}
+                    scope={{ companyId: activeCompanyId }}
+                  />
                 ) : null}
                 {shown.notes.map((note) => (
                   <p key={note.key} className="home-note">
@@ -919,6 +947,8 @@ export function TaskDetailPage() {
                 <TaskComments
                   comments={commentsQuery.data ?? []}
                   agentsById={agentsById}
+                  companyId={activeCompanyId}
+                  attachments={taskAttachments}
                   loading={commentsQuery.isLoading}
                   listOnly
                 />

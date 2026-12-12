@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod activity;
 pub mod assistants;
+pub mod attachments;
 pub mod auth;
 pub mod browse;
 pub mod client;
@@ -552,6 +553,25 @@ async fn event_loop(
                                     });
                                 }
                             }
+                            EventSideEffect::LoadTaskAttachments {
+                                company_id,
+                                task_id,
+                            } => {
+                                spawn_browse_call(
+                                    &s.client,
+                                    &s.control,
+                                    browse::Call::LoadAttachments(
+                                        zerohead_core::AttachmentsListParams {
+                                            company_id,
+                                            task_id,
+                                            run_id: None,
+                                        },
+                                    ),
+                                    &s.action_tx,
+                                    &s.note_tx,
+                                    s.generation,
+                                );
+                            }
                             EventSideEffect::RefreshCompanySummary => {
                                 request_refresh(
                                     &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
@@ -985,6 +1005,20 @@ pub(crate) fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = c.load_comments(&params).await.map_err(|_| ());
                 let _ = tx.send(ActionResult::Comments {
+                    company_id,
+                    task_id,
+                    result,
+                });
+            });
+        }
+        Call::LoadAttachments(params) => {
+            let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.load_attachments(&params).await.map_err(|_| ());
+                let _ = tx.send(ActionResult::Attachments {
                     company_id,
                     task_id,
                     result,

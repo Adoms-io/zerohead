@@ -70,6 +70,7 @@ id!(
     RunFeedbackId,
     StandaloneChatId,
     StandaloneChatMessageId,
+    AttachmentId,
 );
 
 #[cfg(test)]

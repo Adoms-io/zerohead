@@ -451,6 +451,15 @@ impl RpcClient {
         Ok(result.comments)
     }
 
+    pub async fn load_attachments(
+        &self,
+        params: &zerohead_core::AttachmentsListParams,
+    ) -> Result<Vec<zerohead_core::Attachment>, TuiError> {
+        let result: zerohead_core::AttachmentsListResult =
+            self.call("attachments.list", params).await?;
+        Ok(result.attachments)
+    }
+
     pub async fn mark_seen(&self, params: &RunsMarkSeenParams) -> Result<Run, TuiError> {
         let result: RunResult = self.call("runs.mark_seen", params).await?;
         Ok(result.run)

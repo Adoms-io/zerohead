@@ -435,6 +435,7 @@ pub struct AppState {
     pub api_level: u32,
     pub browse: browse::Browse,
     pub worktrees: crate::worktrees::WorktreeState,
+    pub attachments_overlay: crate::attachments::AttachmentOverlay,
     pub follow: follow::Follow,
     pub team: crate::team::Team,
     pub memory: crate::memory::Memory,
@@ -517,6 +518,11 @@ pub enum ActionResult {
         company_id: CompanyId,
         task_id: TaskId,
         result: Result<Vec<TaskComment>, ()>,
+    },
+    Attachments {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Vec<zerohead_core::Attachment>, ()>,
     },
     CancelRun {
         company_id: CompanyId,
@@ -642,11 +648,15 @@ pub enum ActionPostEffect {
     SwitchComputer(Option<zerohead_core::RemoteId>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventSideEffect {
     None,
     RefreshCompanySummary,
     LoadRunLog,
+    LoadTaskAttachments {
+        company_id: CompanyId,
+        task_id: TaskId,
+    },
     RefreshHarnessModels(zerohead_core::AdapterKind),
     RefreshOpenRouterModels,
 }
@@ -687,6 +697,7 @@ impl Default for AppState {
             api_level: 0,
             browse: browse::Browse::default(),
             worktrees: crate::worktrees::WorktreeState::default(),
+            attachments_overlay: crate::attachments::AttachmentOverlay::default(),
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
             memory: crate::memory::Memory::default(),
@@ -2214,6 +2225,25 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::Attachments {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    browse::attachments_loaded(&mut self.browse, &task_id, result.clone());
+                    if self.assistants.active_thread_id() == Some(&task_id)
+                        && let Ok(list) = result
+                    {
+                        self.assistants.attachments = list;
+                    }
+                    let count = self.active_attachments().len();
+                    if self.attachments_overlay.open {
+                        self.attachments_overlay.clamp_selection(count);
+                    }
+                }
+                ActionPostEffect::None
+            }
             ActionResult::CancelRun { company_id, result } => {
                 if self.same_company(&company_id) {
                     match result {
@@ -2741,7 +2771,9 @@ impl AppState {
             | InstallEvent::ChatChanged { .. }
             | InstallEvent::StandaloneChatUpdated { .. }
             | InstallEvent::StandaloneChatDelta { .. }
-            | InstallEvent::StandaloneChatDeleted { .. } => false,
+            | InstallEvent::StandaloneChatDeleted { .. }
+            | InstallEvent::StandaloneChatAttachmentCreated { .. }
+            | InstallEvent::StandaloneChatAttachmentDeleted { .. } => false,
         }
     }
 
@@ -3008,6 +3040,17 @@ impl AppState {
                 crate::updates::NotesPopupKey::Stay => {}
             }
             return KeyAction::None;
+        }
+
+        if self.attachments_overlay.open {
+            let attachments = self.active_attachments().to_vec();
+            let is_remote = self.computers.is_remote();
+            if self
+                .attachments_overlay
+                .on_key(key, &attachments, is_remote)
+            {
+                return KeyAction::None;
+            }
         }
 
         // Company switcher overlay.
@@ -3513,6 +3556,18 @@ impl AppState {
                 Some(rpc) => KeyAction::Calls(vec![browse::Call::Worktree(rpc)]),
                 None => KeyAction::None,
             });
+        }
+        if self.browse.overlay.is_none()
+            && !self.browse.comment_armed
+            && !self.worktrees.is_open()
+            && key.code == KeyCode::Char('v')
+            && self.browse.open_id.is_some()
+        {
+            let count = self.active_attachments().len();
+            if count > 0 {
+                self.attachments_overlay.toggle(count);
+                return Some(KeyAction::None);
+            }
         }
         if self.browse.overlay.is_none()
             && !self.browse.comment_armed
@@ -4240,6 +4295,15 @@ impl AppState {
 
     fn assistants_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
+        if !self.assistants.is_capturing_text()
+            && self.assistants.active_thread_id().is_some()
+            && key.code == KeyCode::Char('v')
+            && !self.assistants.attachments.is_empty()
+        {
+            self.attachments_overlay
+                .toggle(self.assistants.attachments.len());
+            return Some(KeyAction::None);
+        }
         let effect =
             self.assistants
                 .on_key(key, &company_id, &self.company_data.agents, self.api_level)?;
@@ -4257,6 +4321,31 @@ impl AppState {
         })
     }
 
+    /// Returns the attachment list for whichever detail/chat view is currently active.
+    pub fn active_attachments(&self) -> &[zerohead_core::Attachment] {
+        match self.screen {
+            Screen::Tasks => self
+                .browse
+                .open_id
+                .as_deref()
+                .and_then(|id| self.browse.attachments.get(id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            Screen::Assistants if self.assistants.active_thread_id().is_some() => {
+                &self.assistants.attachments
+            }
+            Screen::StandaloneChat
+                if matches!(
+                    self.standalone_chat.view,
+                    crate::standalone_chat::StandaloneChatView::Chat { .. }
+                ) =>
+            {
+                &self.standalone_chat.attachments
+            }
+            _ => &[],
+        }
+    }
+
     pub fn visible_more_screens(&self) -> Vec<Screen> {
         Screen::MORE
             .iter()
@@ -4269,6 +4358,16 @@ impl AppState {
     }
 
     fn standalone_chat_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        if matches!(
+            self.standalone_chat.view,
+            crate::standalone_chat::StandaloneChatView::Chat { .. }
+        ) && key.code == KeyCode::Char('v')
+            && !self.standalone_chat.attachments.is_empty()
+        {
+            self.attachments_overlay
+                .toggle(self.standalone_chat.attachments.len());
+            return Some(KeyAction::None);
+        }
         let connected = crate::standalone_chat::connected_chat_adapters(self);
         let effect = self.standalone_chat.on_key(
             key,
@@ -4610,6 +4709,40 @@ impl AppState {
                 }
                 EventSideEffect::None
             }
+            Event::AttachmentCreated { attachment } => {
+                let task_id = attachment.task_id.clone();
+                browse::upsert_attachment(&mut self.browse, (**attachment).clone());
+                self.assistants.on_attachment_created(attachment);
+                if !self.computers.is_remote()
+                    && self.api_level >= crate::attachments::ATTACHMENTS_API_LEVEL
+                    && let Some(task_id) = task_id
+                {
+                    let is_open_task = self.browse.open_id.as_deref() == Some(task_id.as_str());
+                    let is_open_assistant = self.assistants.active_thread_id() == Some(&task_id);
+                    if (is_open_task || is_open_assistant)
+                        && let Some(company_id) = self.active_company_id.clone()
+                    {
+                        return EventSideEffect::LoadTaskAttachments {
+                            company_id,
+                            task_id,
+                        };
+                    }
+                }
+                EventSideEffect::None
+            }
+            Event::AttachmentDeleted {
+                attachment_id,
+                task_id,
+            } => {
+                browse::remove_attachment(&mut self.browse, task_id, attachment_id);
+                self.assistants
+                    .on_attachment_deleted(task_id, attachment_id);
+                if self.attachments_overlay.open {
+                    let count = self.active_attachments().len();
+                    self.attachments_overlay.clamp_selection(count);
+                }
+                EventSideEffect::None
+            }
             Event::CommentCreated { comment } => {
                 browse::push_comment(&mut self.browse, comment.clone());
                 self.assistants.on_comment_event(comment);
@@ -4847,6 +4980,30 @@ impl AppState {
             | InstallEvent::StandaloneChatDelta { .. }
             | InstallEvent::StandaloneChatDeleted { .. } => {
                 self.standalone_chat.apply_install_event(&frame.event);
+            }
+            InstallEvent::StandaloneChatAttachmentCreated { chat_id, .. } => {
+                self.standalone_chat.apply_install_event(&frame.event);
+                if !self.computers.is_remote()
+                    && self.api_level >= crate::attachments::ATTACHMENTS_API_LEVEL
+                    && self
+                        .standalone_chat
+                        .active_chat
+                        .as_ref()
+                        .is_some_and(|c| c.id == *chat_id)
+                {
+                    return vec![Call::StandaloneChat(
+                        crate::standalone_chat::StandaloneChatCall::LoadAttachments {
+                            chat_id: chat_id.clone(),
+                        },
+                    )];
+                }
+            }
+            InstallEvent::StandaloneChatAttachmentDeleted { .. } => {
+                self.standalone_chat.apply_install_event(&frame.event);
+                if self.attachments_overlay.open {
+                    let count = self.active_attachments().len();
+                    self.attachments_overlay.clamp_selection(count);
+                }
             }
         }
         Vec::new()

@@ -52,9 +52,22 @@ pub fn render_tasks(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, 
     if app.worktrees.is_open() {
         app.worktrees.render_overlay(frame, area, palette);
     }
+    if app.attachments_overlay.open {
+        crate::attachments::draw_overlay(
+            frame,
+            area,
+            &app.attachments_overlay,
+            app.active_attachments(),
+            app.computers.is_remote(),
+            palette,
+        );
+    }
 }
 
 pub fn tasks_keybar(app: &AppState) -> String {
+    if app.attachments_overlay.open {
+        return "j/k Move  o Open  Esc Close".into();
+    }
     if app.worktrees.is_open() {
         return match &app.worktrees.overlay {
             Some(crate::worktrees::WorktreeOverlay::Diff { .. }) => {
@@ -80,8 +93,13 @@ pub fn tasks_keybar(app: &AppState) -> String {
                     .iter()
                     .find(|t| t.id.as_str() == open_id)
                     .is_some_and(|t| t.worktree.is_some());
-            if has_wt {
+            let has_att = !app.active_attachments().is_empty();
+            if has_wt && has_att {
+                "w Comment  v Attachments  d Diff  M Merge  X Discard  a Approve  g Log  Esc".into()
+            } else if has_wt {
                 "w Comment  d Diff  M Merge  X Discard  a Approve  g Log  Esc".into()
+            } else if has_att {
+                "w Comment  v Attachments  d Details  a Approve  g Log  i Files  s All  Esc".into()
             } else {
                 "w Comment  d Details  a Approve  g Log  i Files  s All  Esc".into()
             }
@@ -344,6 +362,21 @@ fn render_detail(
             ),
         ]));
         lines.push(styled("a Approve    l Look first", muted(palette)));
+    }
+    if let Some(attachments) = app.browse.attachments.get(task_id.as_str())
+        && !attachments.is_empty()
+    {
+        lines.push(Line::raw(""));
+        lines.push(styled(
+            format!("Attachments ({}) — press `v` to open", attachments.len()),
+            text_style(palette).add_modifier(Modifier::BOLD),
+        ));
+        for att in attachments {
+            lines.push(styled(
+                format!("  {}", crate::attachments::format_summary_line(att)),
+                muted(palette),
+            ));
+        }
     }
     lines.push(Line::raw(""));
     lines.push(styled(
