@@ -898,6 +898,7 @@ pub(crate) fn spawn_browse_call(
         }
         Call::Comment { params, reopen } => {
             let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
@@ -920,7 +921,7 @@ pub(crate) fn spawn_browse_call(
                             };
                             Some(c.update_task(&patch).await.map_err(|err| {
                                 format!(
-                                    "Comment saved, but could not reopen the task: {}",
+                                    "Comment saved, but could not reopen the task: {} Press d for Details to reopen it.",
                                     format_tui_error(err)
                                 )
                             }))
@@ -929,6 +930,7 @@ pub(crate) fn spawn_browse_call(
                         };
                         let _ = tx.send(ActionResult::Comment {
                             company_id,
+                            task_id,
                             result: Ok(comment),
                             reopened,
                         });
@@ -936,6 +938,7 @@ pub(crate) fn spawn_browse_call(
                     Err(err) => {
                         let _ = tx.send(ActionResult::Comment {
                             company_id,
+                            task_id,
                             result: Err(format_tui_error(err)),
                             reopened: None,
                         });

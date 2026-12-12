@@ -361,23 +361,32 @@ pub fn push_comment(browse: &mut Browse, comment: TaskComment) {
 
 pub fn comment_finished(
     browse: &mut Browse,
+    task_id: &TaskId,
     result: Result<TaskComment, String>,
     reopen_error: Option<String>,
 ) {
-    browse.comment_submitting = false;
+    let same_task = browse.open_id.as_deref() == Some(task_id.as_str());
+    if same_task {
+        browse.comment_submitting = false;
+    }
     match result {
         Ok(comment) => {
-            browse.comment_draft.clear();
-            browse.comment_error = reopen_error;
-            browse.comment_armed = browse.comment_error.is_some();
+            if same_task {
+                browse.comment_draft.clear();
+                browse.comment_error = reopen_error;
+                browse.comment_armed = false;
+                browse.comment_held = false;
+            }
             push_comment(browse, comment);
         }
         Err(message) => {
-            browse.comment_error = Some(if message.trim().is_empty() {
-                "Could not send that.".into()
-            } else {
-                message
-            });
+            if same_task {
+                browse.comment_error = Some(if message.trim().is_empty() {
+                    "Could not send that.".into()
+                } else {
+                    message
+                });
+            }
         }
     }
 }
@@ -704,6 +713,7 @@ fn detail_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Eff
         KeyCode::Char('w') => {
             browse.comment_armed = true;
             browse.comment_error = None;
+            browse.comment_held = false;
             Some(Effect::Handled)
         }
         KeyCode::Char('d') => {
@@ -848,6 +858,7 @@ fn comment_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Effect {
                 && !key.modifiers.contains(KeyModifiers::ALT)
                 && !ch.is_control() =>
         {
+            browse.comment_error = None;
             browse.comment_draft.push(ch);
             Effect::Handled
         }
@@ -1852,6 +1863,51 @@ mod tests {
     }
 
     #[test]
+    fn comment_finished_reopen_error_disarms_and_ignores_stale_task() {
+        let mut browse = Browse {
+            open_id: Some("t1".into()),
+            comment_armed: true,
+            comment_draft: "follow up".into(),
+            comment_submitting: true,
+            comment_held: true,
+            ..Browse::default()
+        };
+        let saved = TaskComment {
+            id: zerohead_core::CommentId::from("c1"),
+            task_id: TaskId::from("t1"),
+            author: Actor::User,
+            body: "follow up".into(),
+            created_at: 2_000,
+        };
+        // Stale response for another task must not touch t1's composer state.
+        comment_finished(
+            &mut browse,
+            &TaskId::from("t-other"),
+            Err("stale error".into()),
+            None,
+        );
+        assert!(browse.comment_armed);
+        assert!(browse.comment_submitting);
+        assert_eq!(browse.comment_error, None);
+
+        // Partial failure on t1: clears draft, disarms composer & latch so 'd' opens Details, keeps error.
+        comment_finished(
+            &mut browse,
+            &TaskId::from("t1"),
+            Ok(saved),
+            Some("Comment saved, but could not reopen.".into()),
+        );
+        assert!(!browse.comment_armed);
+        assert!(!browse.comment_submitting);
+        assert!(!browse.comment_held);
+        assert!(browse.comment_draft.is_empty());
+        assert_eq!(
+            browse.comment_error.as_deref(),
+            Some("Comment saved, but could not reopen.")
+        );
+    }
+
+    #[test]
     fn a_failed_comment_does_not_send_again_until_another_key() {
         let login = task("t1", 1, "Login redirect", 20);
         let world = world(vec![login], vec![], vec![]);
@@ -1862,7 +1918,12 @@ mod tests {
         press(&mut browse, KeyCode::Char('h'), &view);
         press(&mut browse, KeyCode::Char('i'), &view);
         assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
-        comment_finished(&mut browse, Err("The server refused it.".into()), None);
+        comment_finished(
+            &mut browse,
+            &TaskId::from("t1"),
+            Err("The server refused it.".into()),
+            None,
+        );
         assert_eq!(
             browse.comment_error.as_deref(),
             Some("The server refused it.")

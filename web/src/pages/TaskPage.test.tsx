@@ -812,7 +812,9 @@ describe("One task", () => {
     await user.click(screen.getByRole("button", { name: "Send to Ada" }));
 
     await waitFor(() => expect(box).toHaveValue(""));
-    expect(screen.getByRole("alert")).toHaveTextContent("Comment saved, but could not reopen the task: Reopen denied");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Comment saved, but could not reopen the task: Reopen denied Open Details to reopen it.",
+    );
   });
 
   it("does not silently reopen a Cancelled task and states clearly that sending will not wake the agent", async () => {
@@ -823,15 +825,134 @@ describe("One task", () => {
         comment: { id: "c-note", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
       }),
     });
-    const box = await screen.findByLabelText("Write to Ada about this task");
+    const box = await screen.findByLabelText("Write a comment on this task");
     expect(screen.getByText("This task is cancelled. Sending adds a note without waking Ada.")).toBeInTheDocument();
 
     await user.type(box, "For the record.");
-    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
 
     await waitFor(() => expect(box).toHaveValue(""));
     expect(screen.getByRole("status")).toHaveTextContent("Comment added.");
     expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("shows honest dock hints for paused, archived, deleted, and unassigned Done tasks", async () => {
+    const user = userEvent.setup();
+    // Paused assignee on Done task: still reopens, says paused
+    const pausedAda = { ...ADA, status: "paused" as const };
+    const { calls: pausedCalls } = await page({
+      "agents.list": () => ({ agents: [pausedAda] }),
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-p", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+      "tasks.update": () => ({ task: { ...TASK, status: "todo" } }),
+    });
+    expect(
+      await screen.findByText("Sending this reopens the task. Ada is paused and will run when resumed."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write to Ada about this task"), "Queue this.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Reopened for Ada (paused)."));
+    expect(pausedCalls.filter((c) => c.method === "tasks.update")).toHaveLength(1);
+    cleanup();
+
+    // Archived assignee on Done task: honest hint, does not reopen
+    const archivedAda = { ...ADA, id: "agent-arch", name: "Ada", archived_at: NOW - MIN };
+    const { calls: archCalls } = await page(
+      {
+        "agents.list": (p) => ({ agents: p.archived ? [archivedAda] : [] }),
+        "tasks.get": () => ({ task: { ...TASK, status: "done", assignee_agent_id: archivedAda.id } }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c-a", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      9,
+    );
+    expect(
+      await screen.findByText("Ada is archived. Sending adds a note without waking it."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write a comment on this task"), "Archived note.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(archCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+    cleanup();
+
+    // Deleted assignee on Done task: no duplicate "deleted", does not reopen
+    const deletedBo = { ...ADA, id: "agent-bo", name: "Bo", deleted_at: NOW - MIN };
+    const { calls: delCalls } = await page(
+      {
+        "agents.list": (p) => ({ agents: p.deleted ? [deletedBo] : [] }),
+        "tasks.get": () => ({ task: { ...TASK, status: "done", assignee_agent_id: deletedBo.id } }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c-d", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      9,
+    );
+    expect(
+      await screen.findByText("Bo was deleted. Sending adds a note without waking it."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write a comment on this task"), "Archival note.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(delCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+    cleanup();
+
+    // Team-assigned Done task (no assignee_agent_id): does not silently reopen
+    const { calls: teamCalls } = await page({
+      "tasks.get": () => ({
+        task: { ...TASK, status: "done", assignee_agent_id: null, assignee_team_id: "team-1" },
+      }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-t", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+    });
+    await user.type(await screen.findByLabelText("Write a comment on this task"), "Note for team.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(teamCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("still completes reopening a Done task on the server if the user switches tasks mid-flight", async () => {
+    const user = userEvent.setup();
+    const subtask: Task = { ...TASK, id: "task-15", number: 15, title: "Other task", parent_task_id: TASK.id };
+    const reopenedIds: string[] = [];
+    const { sockets } = await page({
+      "tasks.get": (p) => ({
+        task: p.task_id === "task-15" ? subtask : { ...TASK, status: "done" },
+      }),
+      "tasks.list": () => ({ tasks: [{ ...TASK, status: "done" }, subtask] }),
+      "tasks.comment": () => NEVER_ANSWERED,
+      "tasks.update": (p) => {
+        reopenedIds.push(`${String(p.task_id)}:${String(p.status)}`);
+        return { task: { ...TASK, status: "todo" } };
+      },
+    });
+
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    await user.type(box, "Continue on task 14.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    let commentReqId: string | undefined;
+    await waitFor(() => {
+      const sent = sockets[0]!.sent.find((m) => m.method === "tasks.comment");
+      expect(sent?.id).toBeTruthy();
+      commentReqId = sent!.id;
+    });
+
+    // Switch to task 15 while task 14's comment RPC is still in flight.
+    const mainEl = screen.getByRole("main");
+    await user.click(mainEl.querySelector("details.task-details > summary")!);
+    await user.click(within(mainEl).getByRole("link", { name: /#15 Other task/ }));
+    await screen.findByRole("heading", { level: 1, name: "Other task" });
+
+    // Resolve task 14's comment: task 14 must still reopen on the server without clobbering task 15's box.
+    sockets[0]!.replyOk(commentReqId!, {
+      comment: { id: "c-14", task_id: TASK.id, author: "user", body: "Continue on task 14.", created_at: NOW },
+    });
+    await waitFor(() => expect(reopenedIds).toEqual(["task-14:todo"]));
+    expect(screen.queryByText("Reopened and sent to Ada.")).toBeNull();
   });
 
   it("jumps back to the newest round when sending a comment while viewing an older round", async () => {

@@ -342,8 +342,19 @@ for (const vp of VIEWPORTS) {
       // Post a user comment from the box at the bottom
       await page.getByLabel("Write to Ada about this task").fill("Looks great — verified in browser.");
       await page.getByRole("button", { name: "Send to Ada" }).click();
-      // On a task that is done the comment wakes nobody: it is a round of its own, shown in the middle.
-      await expect(shown.getByText("Looks great — verified in browser.")).toBeVisible();
+      // Continuing a Done task reopens it and wakes Ada to run a second round.
+      await expect(page.getByText("Reopened and sent to Ada.")).toBeVisible();
+      await expect(page.locator(".task-head .meta-row")).toContainText("2 runs", { timeout: 25_000 });
+      await expect(page.locator(".task-head .state-words")).toHaveText("Done", { timeout: 25_000 });
+      await expect(shown.getByText("Done by the fake agent.")).toBeVisible();
+      // The follow-up comment appears in the round history.
+      if (vp.isPhone) {
+        await page.getByRole("button", { name: /History · 2 rounds/ }).click();
+      }
+      await expect(page.locator(".rounds")).toContainText("Looks great — verified in browser.");
+      if (vp.isPhone) {
+        await page.getByRole("button", { name: /History · 2 rounds/ }).click();
+      }
 
       // On phone, verify sticky header and sticky bottom nav stay pinned during scroll
       if (vp.isPhone) {

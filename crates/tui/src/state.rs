@@ -484,6 +484,7 @@ pub enum ActionResult {
     CreateTask(Result<Task, String>),
     Comment {
         company_id: CompanyId,
+        task_id: TaskId,
         result: Result<TaskComment, String>,
         reopened: Option<Result<Task, String>>,
     },
@@ -2142,6 +2143,7 @@ impl AppState {
             }
             ActionResult::Comment {
                 company_id,
+                task_id,
                 result,
                 reopened,
             } => {
@@ -2159,7 +2161,7 @@ impl AppState {
                         Some(Err(message)) => Some(message),
                         None => None,
                     };
-                    browse::comment_finished(&mut self.browse, result, reopen_error);
+                    browse::comment_finished(&mut self.browse, &task_id, result, reopen_error);
                 }
                 ActionPostEffect::None
             }
