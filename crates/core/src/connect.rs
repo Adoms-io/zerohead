@@ -100,7 +100,10 @@ use crate::ids::{DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
 /// `task.worktree_updated`; `plan/34`).
 /// 40: Chat-app bridge (Telegram, Slack, WhatsApp: `chat.*` RPCs and `chat.changed` install
 /// event; `plan/35`).
-/// 41: Reserved for `plan/41`.
+/// 41: Compact connector tools, per-tool enable/disable, and granular access control
+/// (`Connector.disabled_tools`, `ConnectorsUpdateParams.disabled_tools`,
+/// `CompanySettings.granular_connector_access`,
+/// `CompanySettingsUpdateParams.granular_connector_access`; `plan/41`).
 /// 42: Standalone continuous chat (`standalone_chat.*` RPCs and `standalone_chat.{updated,delta,deleted}`
 /// install events; `plan/42`).
 pub const API_LEVEL: u32 = 42;

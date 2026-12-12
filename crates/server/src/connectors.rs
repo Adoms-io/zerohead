@@ -9,6 +9,7 @@
 //! to build a connection. Nothing here puts one in an answer, an event, a log line or a
 //! record.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -267,6 +268,7 @@ fn crate_config(connector: &Connector) -> zc::ConnectorConfig {
         headers: connector.headers.clone(),
         enabled: connector.enabled,
         approval: crate_approval(&connector.approval),
+        disabled_tools: connector.disabled_tools.clone(),
     }
 }
 
@@ -427,6 +429,7 @@ pub(crate) fn create(
                 headers: p.headers.clone().unwrap_or_default(),
                 enabled: true,
                 approval: p.approval.as_ref().map(crate_approval).unwrap_or_default(),
+                disabled_tools: BTreeSet::new(),
             }
         }
     };
@@ -501,6 +504,28 @@ pub(crate) fn update(
     let db = require_company(state, &p.company_id)?;
     let stored = db.get_stored_connector(&p.connector_id)?;
     let current = &stored.connector;
+    let max_tools = state.connectors.gateway.limits().max_tools;
+    let disabled_tools = match &p.disabled_tools {
+        Some(tools) => {
+            if tools.len() > max_tools {
+                return Err(invalid(format!(
+                    "disabled_tools cannot contain more than {max_tools} tools"
+                )));
+            }
+            let mut set = BTreeSet::new();
+            for tool in tools {
+                check_tool_name(tool)?;
+                set.insert(tool.clone());
+            }
+            if set.len() > max_tools {
+                return Err(invalid(format!(
+                    "disabled_tools cannot contain more than {max_tools} tools"
+                )));
+            }
+            Some(set)
+        }
+        None => None,
+    };
     if current.kind == ConnectorKind::Composio {
         if p.url.is_some() || p.auth.is_some() || p.headers.is_some() || credential.is_some() {
             return Err(invalid(
@@ -511,15 +536,20 @@ pub(crate) fn update(
             name: p.name.as_ref().map(|name| name.trim().to_owned()),
             enabled: p.enabled,
             approval: p.approval.clone(),
+            disabled_tools: disabled_tools.clone(),
             ..ConnectorPatch::default()
         };
         let connector = db.update_connector(&p.connector_id, patch)?;
-        log_activity(
-            &db,
-            "connector.updated",
-            &connector.id,
-            json!({"slug": connector.slug, "retired_approvals": false}),
-        );
+        let mut details = json!({"slug": connector.slug, "retired_approvals": false});
+        if p.disabled_tools.is_some()
+            && let Some(map) = details.as_object_mut()
+        {
+            map.insert(
+                "disabled_tools_count".to_owned(),
+                json!(connector.disabled_tools.len()),
+            );
+        }
+        log_activity(&db, "connector.updated", &connector.id, details);
         state.engine.publish(
             &p.company_id,
             Event::ConnectorUpdated {
@@ -552,6 +582,9 @@ pub(crate) fn update(
     }
     if let Some(approval) = &p.approval {
         next.approval = approval.clone();
+    }
+    if let Some(disabled) = &disabled_tools {
+        next.disabled_tools = disabled.clone();
     }
     let retire = next.url != current.url
         || next.auth != current.auth
@@ -598,16 +631,21 @@ pub(crate) fn update(
         headers: p.headers.clone(),
         enabled: p.enabled,
         approval: p.approval.clone(),
+        disabled_tools,
         sealed,
         retire_approvals: retire,
     };
     let connector = db.update_connector(&p.connector_id, patch)?;
-    log_activity(
-        &db,
-        "connector.updated",
-        &connector.id,
-        json!({"slug": connector.slug, "retired_approvals": retire}),
-    );
+    let mut details = json!({"slug": connector.slug, "retired_approvals": retire});
+    if p.disabled_tools.is_some()
+        && let Some(map) = details.as_object_mut()
+    {
+        map.insert(
+            "disabled_tools_count".to_owned(),
+            json!(connector.disabled_tools.len()),
+        );
+    }
+    log_activity(&db, "connector.updated", &connector.id, details);
     state.engine.publish(
         &p.company_id,
         Event::ConnectorUpdated {
@@ -1302,6 +1340,7 @@ const EXPIRED: &str = "That approval expired, so it authorises nothing. Nothing 
     the call is still needed, make it again to ask the owner anew.";
 const CONNECTOR_GONE: &str = "The connector of that approval no longer exists. Nothing was called.";
 const CONNECTOR_OFF: &str = "The connector of that approval is switched off. Nothing was called.";
+const TOOL_DISABLED: &str = "That tool is disabled on its connector. Nothing was called.";
 const GRANT_GONE: &str = "You no longer hold a grant for that tool, so the approved call cannot \
     be made. Nothing was called.";
 
@@ -1430,6 +1469,9 @@ fn check_approval(
     };
     if !connector.config().enabled {
         return Ok(Err(CONNECTOR_OFF));
+    }
+    if !connector.config().is_tool_enabled(&request.tool) {
+        return Ok(Err(TOOL_DISABLED));
     }
     if !access.allows(
         context.agent_id.as_str(),

@@ -26,6 +26,8 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
+    installerReady,
+    macosWindowsReady,
     public: {
       // NUXT_PUBLIC_SITE_URL: the site's own address, for canonical links, the sitemap and social tags.
       siteUrl: 'https://zerohead.app',
@@ -100,7 +102,7 @@ export default defineNuxtConfig({
       failOnError: true,
       // Write /docs/x as docs/x.html, so the address has no trailing slash.
       autoSubfolderIndex: false,
-      routes: ['/', '/sitemap.xml', '/robots.txt', '/search.json']
+      routes: ['/', '/sitemap.xml', '/robots.txt', '/llms.txt', '/search.json']
     }
   },
 

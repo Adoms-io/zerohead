@@ -304,6 +304,7 @@ async fn skills_crud_external_sources_import_and_mcp_learning_loop() {
         .expect("skill_proposal inbox item");
     assert_eq!(proposal_item["kind"], "skill_proposal");
     assert_eq!(proposal_item["source"], "skill_proposal");
+    assert_eq!(proposal_item["title"], "Update skills/new-playbook.md");
     assert!(proposal_item["done_at"].is_null());
 
     // Approving the proposal closes the Inbox item and commits the skill

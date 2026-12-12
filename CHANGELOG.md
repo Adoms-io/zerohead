@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Standalone continuous chat (`/chat`, API level 42): install-owned 1-on-1 AI chat that defaults to **Independent (no company)**, works with zero companies or across company switches, streams replies live over local WebSocket and zerohead Connect, supports per-chat harness/model/effort selection and an optional read-only **Independent / Company** context toggle that clears the harness session on disconnect, across Web UI and TUI (`H` / More → Chat).
+- Connectors: per-tool enable/disable (`Connector.disabled_tools`, fail-closed in `tools/list`, direct calls, and `approval_run`), compact multi-column **Read tools** and **Write tools** sections with toggled descriptions and bulk enable/disable controls in the web app and TUI (`v`/`e`/`E`/`X`), and a company-wide **Granular connector control** switch in Settings (`granular_connector_access`, off by default so all live agents can use all enabled tools; `G` in TUI).
+
+### Changed
+- Instant task dispatch from the bottom dock (`plan/39`): pressing Enter or Send in the bottom task box on an agent's page, Home, or Tasks now creates the task immediately (with a compact inline **Assign task to** selector on Home and Tasks), while **Add details** beside Send opens the full **New task** sheet pre-filled with the draft.
+- Inbox: make cards calmer and more scannable (`plan/40`): tighten `To read` and `Earlier` card density with 1-line (`~120` char) previews and `Needs you` cards with 1–2 line (`~180` char) previews, tuck `RunFeedbackBar` and full Markdown bodies behind **Details** / **Hide details**, suppress duplicate title/body text and boilerplate prefixes (`Summary:`, `Status:`, `TL;DR:`, etc.) in both web and TUI, trim redundant system-generated Inbox drafts (preserving `Approval.details`), and tighten `flag_for_owner` / `report_up` prompt guidance.
+
+### Fixed
+- Task detail page: size the desktop grid rows (`auto 1fr`) so a tall History/Links rail no longer stretches a vertical gap between the header and body, balance the desktop rail width (`252px`), and make the sidebar `Links` list toggleable and collapsed by default.
 
 ## [0.15.2] - 2026-12-12
 

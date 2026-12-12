@@ -23,6 +23,10 @@ slug: string, name: string, url: string, auth: ConnectorAuth,
  */
 headers: { [key in string]: string }, enabled: boolean, approval: ConnectorApproval, 
 /**
+ * Outside tool names disabled by the owner. Empty by default (every tool enabled).
+ */
+disabled_tools?: Array<string>, 
+/**
  * The preset this connector was made from, when it was.
  */
 preset: string | null, 

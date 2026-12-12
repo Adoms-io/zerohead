@@ -5114,6 +5114,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: true,
             composio: None,
@@ -5333,6 +5334,8 @@ mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let press = |c: &mut crate::connectors::Connectors, code: KeyCode| {
             crate::connectors::on_key(c, KeyEvent::new(code, KeyModifiers::NONE), &view)
@@ -5922,7 +5925,8 @@ mod tests {
             "Sign-in expired",
             "Your sign-in for Gmail expired.",
             "i Reconnect",
-            "list_emails  Read-only",
+            "Read tools",
+            "list_emails",
             "Triggers",
             "New email",
             "Reached its limit of 30 tasks today.",

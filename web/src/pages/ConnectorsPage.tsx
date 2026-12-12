@@ -12,7 +12,12 @@ import {
   useImportComposio,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAllConnectors, hasComposio, hasComposioDirect } from "../api/serverInfo";
+import {
+  hasAllConnectors,
+  hasComposio,
+  hasComposioDirect,
+  hasConnectorToolControls,
+} from "../api/serverInfo";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
@@ -60,6 +65,9 @@ export function ConnectorsPage() {
     }
     return byConn;
   }, [grantsQuery.data]);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
+  const settingsPending = supportsToolControls && settingsQuery.isLoading;
+  const granularAccessOn = Boolean(settingsQuery.data?.granular_connector_access);
   const allConnectorsOn =
     hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
   const agents = agentsQuery.data ?? [];
@@ -155,7 +163,14 @@ export function ConnectorsPage() {
           {connectors.map((connector) => {
             const explicitSet = explicitByConnector.get(connector.id);
             const granted = explicitSet?.size ?? 0;
+            const disabledCount = connector.disabled_tools?.length ?? 0;
             const accessText = (() => {
+              if (supportsToolControls && settingsPending) {
+                return connector.enabled ? null : "switched off";
+              }
+              if (supportsToolControls && !granularAccessOn) {
+                return connector.enabled ? "all agents" : "switched off";
+              }
               if (allConnectorsOn && connector.enabled) {
                 const excluded = agents.filter(
                   (a) => a.use_all_connectors === false && !explicitSet?.has(a.id),
@@ -213,6 +228,11 @@ export function ConnectorsPage() {
                       Off
                     </span>
                   ) : null}
+                  {disabledCount > 0 ? (
+                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)] tabular-nums">
+                      {disabledCount} {disabledCount === 1 ? "tool" : "tools"} disabled
+                    </span>
+                  ) : null}
                 </div>
                 <Link
                   to={`/connectors/${connector.id}`}
@@ -228,22 +248,21 @@ export function ConnectorsPage() {
                 ) : (
                   <p className="text-xs break-all text-[var(--text-muted)]">{connector.url}</p>
                 )}
-                <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                  {composio ? (
-                    <>{accessText}</>
-                  ) : (
-                    <>
-                      {describeAuth(connector.auth)}
-                      {connector.auth.type !== "none"
-                        ? connector.credential_set
-                          ? " · credential set"
-                          : " · no credential"
-                        : ""}
-                      {" · "}
-                      {accessText}
-                    </>
-                  )}
-                </p>
+                {composio ? (
+                  accessText ? (
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">{accessText}</p>
+                  ) : null
+                ) : (
+                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                    {describeAuth(connector.auth)}
+                    {connector.auth.type !== "none"
+                      ? connector.credential_set
+                        ? " · credential set"
+                        : " · no credential"
+                      : ""}
+                    {accessText ? ` · ${accessText}` : ""}
+                  </p>
+                )}
               </li>
             );
           })}

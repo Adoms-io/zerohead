@@ -888,11 +888,8 @@ impl Engine {
                     );
                     if reason == FallbackReason::AuthExpired {
                         let title = format!("{name} is signed out");
-                        let body = format!(
-                            "{name} is signed out. Agents with a fallback are using their backup model; others are waiting."
-                        );
-                        if let Ok(item) = db.upsert_adapter_auth_inbox(adapter, &title, &body, now)
-                        {
+                        let body = "Agents with a fallback use their backup; others are waiting.";
+                        if let Ok(item) = db.upsert_adapter_auth_inbox(adapter, &title, body, now) {
                             self.publish(
                                 &company.id,
                                 Event::InboxUpdated {

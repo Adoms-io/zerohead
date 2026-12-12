@@ -683,6 +683,8 @@ pub struct CompanySettingsUpdateParams {
     pub default_workspace_mode: Option<WorkspaceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_trust_requires_sandbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granular_connector_access: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -463,13 +463,75 @@ describe("Home", () => {
     await waitFor(() => expect(calls.some((c) => c.method === "budgets.acknowledge_fault")).toBe(true));
   });
 
-  it("opens the new-task form with the typed title and creates nothing by itself", async () => {
+  it("dispatches directly on Enter (defaulting to the sole active agent) and opens Add details with the draft", async () => {
     const user = userEvent.setup();
-    const { calls } = await home({ "agents.list": () => ({ agents: [ADA] }) });
-    await user.type(await screen.findByLabelText("New task"), "Write the December changelog{Enter}");
+    const { calls } = await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "tasks.create": (p) => ({
+        task: {
+          ...TASK,
+          id: "task-new",
+          number: 25,
+          title: String(p.title ?? ""),
+          assignee_agent_id: (p.assignee_agent_id as string | undefined) ?? null,
+        },
+      }),
+    });
+    const input = await screen.findByLabelText("New task");
+    await user.type(input, "Write the December changelog{Enter}");
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === "tasks.create")).toBe(true);
+    });
+    const createCall = calls.find((c) => c.method === "tasks.create");
+    expect(createCall?.params).toMatchObject({
+      title: "Write the December changelog",
+      assignee_agent_id: ADA.id,
+      status: "todo",
+      priority: "medium",
+    });
+    expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #25 given to Ada.");
+
+    // Add details opens the New task sheet pre-filled without creating anything by itself.
+    await user.type(input, "Detailed task");
+    await user.click(screen.getByRole("button", { name: "Add details" }));
     const dialog = await screen.findByRole("dialog", { name: "New task" });
-    expect(within(dialog).getByLabelText("Title")).toHaveValue("Write the December changelog");
-    expect(calls.some((c) => c.method === "tasks.create")).toBe(false);
+    expect(within(dialog).getByLabelText("Title")).toHaveValue("Detailed task");
+    expect(within(dialog).getByLabelText("Assignee")).toHaveValue(ADA.id);
+    expect(calls.filter((c) => c.method === "tasks.create")).toHaveLength(1);
+  });
+
+  it("defaults Home quick dispatch to Unassigned when 2+ active agents exist", async () => {
+    const user = userEvent.setup();
+    const { calls } = await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "tasks.create": (p) => ({
+        task: {
+          ...TASK,
+          id: "task-multi",
+          number: 26,
+          title: String(p.title ?? ""),
+          assignee_agent_id: (p.assignee_agent_id as string | undefined) ?? null,
+        },
+      }),
+    });
+    const selector = await screen.findByLabelText("Assign task to");
+    expect(selector).toHaveValue("");
+
+    await user.type(screen.getByLabelText("New task"), "Triage backlog{Enter}");
+    await waitFor(() => expect(calls.some((c) => c.method === "tasks.create")).toBe(true));
+    const firstCall = calls.find((c) => c.method === "tasks.create");
+    expect(firstCall?.params).not.toHaveProperty("assignee_agent_id");
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #26 created (unassigned).");
+
+    await user.selectOptions(selector, BO.id);
+    await user.type(screen.getByLabelText("New task"), "Design polish{Enter}");
+    await waitFor(() => expect(calls.filter((c) => c.method === "tasks.create")).toHaveLength(2));
+    expect(calls.filter((c) => c.method === "tasks.create")[1]?.params).toMatchObject({
+      title: "Design polish",
+      assignee_agent_id: BO.id,
+    });
   });
 
   it("leaves failed runs out on a computer older than the seen mark", async () => {

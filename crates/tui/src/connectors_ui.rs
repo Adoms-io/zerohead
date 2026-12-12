@@ -14,9 +14,10 @@ use zerohead_core::connectors::{
 };
 
 use crate::connectors::{
-    AUTH_CHOICES, AddFlow, AddFocus, AddStep, CallLog, ConnOverlay, Connectors, DetailRow,
-    GrantFocus, GrantForm, Masked, ReplaceFocus, ReplaceForm, TestState, call_status_label,
-    cap_outside_text, describe_approval, describe_auth, describe_scope, describe_test_failure,
+    AUTH_CHOICES, AddFlow, AddFocus, AddStep, CONNECTOR_TOOL_CONTROLS_API_LEVEL, CallLog,
+    ConnOverlay, Connectors, DetailRow, GrantFocus, GrantForm, Masked, ReplaceFocus, ReplaceForm,
+    TestState, call_status_label, cap_outside_text, describe_approval, describe_auth,
+    describe_scope, describe_test_failure, partitioned_tools,
 };
 use crate::memory_ui::{
     amber_style, bold, button, centered, clean, field_label, fit, input_value, inset, into_view,
@@ -137,7 +138,23 @@ pub fn keybar(app: &AppState) -> String {
     }) {
         crate::composio_ui::detail_keybar(app, connector)
     } else if c.open.is_some() {
-        "Esc Back  t Test  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
+        let granular = app.api_level < CONNECTOR_TOOL_CONTROLS_API_LEVEL
+            || app.company_data.granular_connector_access_company == Some(true);
+        if app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+            if granular {
+                "Esc Back  t Test  v Descriptions  e Enable/Disable  E All on  X All off  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
+            } else {
+                "Esc Back  t Test  v Descriptions  e Enable/Disable  E All on  X All off  Space Approval  D Remove  L Older calls".into()
+            }
+        } else {
+            "Esc Back  t Test  v Descriptions  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
+        }
+    } else if app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+        if app.company_data.granular_connector_access_company == Some(true) {
+            "j/k Move  Enter Open  n New connector  G Granular off  U Toggle all-agents  x Remove  r Reload".into()
+        } else {
+            "j/k Move  Enter Open  n New connector  G Granular on  x Remove  r Reload".into()
+        }
     } else {
         "j/k Move  Enter Open  n New connector  x Remove  r Reload".into()
     }
@@ -224,6 +241,21 @@ fn list(
             palette,
         ));
     }
+    if app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+        let granular_line = if app.company_data.granular_connector_access_company == Some(true) {
+            let all_agents = match app.company_data.use_all_connectors_company {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "…",
+            };
+            format!(
+                "Granular control: on (every agent: {all_agents})  ·  G off  U toggle all-agents"
+            )
+        } else {
+            "Granular control: off (all agents)  ·  Press G to turn on".into()
+        };
+        head.push(muted_line(fit(&granular_line, width), palette));
+    }
     if let Some(notice) = app.status_notice.as_deref() {
         head.push(text_line(fit(&clean(notice), width), palette));
     }
@@ -253,6 +285,30 @@ fn list(
             selected_at = lines.len();
         }
         let grants = c.grant_count(&connector.id);
+        let default_all_access = app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+            && app.company_data.granular_connector_access_company != Some(true);
+        let access_label = if default_all_access {
+            if connector.enabled {
+                "all agents".to_owned()
+            } else {
+                "switched off".to_owned()
+            }
+        } else {
+            who_may_use(grants)
+        };
+        let disabled_suffix = if !connector.disabled_tools.is_empty() {
+            format!(
+                "  ·  {} tool{} disabled",
+                connector.disabled_tools.len(),
+                if connector.disabled_tools.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        } else {
+            String::new()
+        };
         let composio = connector
             .composio
             .as_ref()
@@ -292,7 +348,7 @@ fn list(
                 ),
                 Span::styled(
                     fit(
-                        &format!("  ·  {}", who_may_use(grants)),
+                        &format!("  ·  {access_label}{disabled_suffix}"),
                         width.saturating_sub(state.chars().count() + 17),
                     ),
                     muted_style(palette),
@@ -314,10 +370,8 @@ fn list(
         lines.push(muted_line(
             fit(
                 &format!(
-                    "    {}  ·  {} agent{} may use it",
+                    "    {}  ·  {access_label}{disabled_suffix}",
                     credential_words(connector),
-                    grants,
-                    if grants == 1 { "" } else { "s" }
                 ),
                 width,
             ),
@@ -469,40 +523,17 @@ fn detail(
                     palette,
                 ));
             }
-            for (i, tool) in result.tools.iter().enumerate() {
-                let selected =
-                    rows.get(c.detail_index) == Some(&DetailRow::Tool(tool.name.clone()));
-                let before = lines.len();
-                // The live rule, not the one the test saw.
-                let needs = connector.approval.needs_approval(&tool.name);
-                lines.push(row_line(
-                    selected,
-                    fit(
-                        &format!(
-                            "{}  {}",
-                            clean(&tool.name),
-                            if needs {
-                                "asks you first"
-                            } else {
-                                "no approval needed"
-                            }
-                        ),
-                        width.saturating_sub(2),
-                    ),
-                    palette,
-                ));
-                let description = cap_outside_text(&clean(&tool.description), 160);
-                if !description.is_empty() {
-                    lines.push(muted_line(
-                        fit(&format!("    {description}"), width),
-                        palette,
-                    ));
-                }
-                if selected {
-                    selected_at = before;
-                    selected_rows = lines.len() - before;
-                }
-                let _ = i;
+            if let Some((at, span)) = tool_lines(
+                &mut lines,
+                app,
+                connector,
+                &result.tools,
+                &rows,
+                width,
+                palette,
+            ) {
+                selected_at = at;
+                selected_rows = span;
             }
             for skipped in &result.skipped {
                 lines.push(muted_line(
@@ -522,7 +553,7 @@ fn detail(
     lines.push(Line::raw(""));
 
     // Grants
-    if let Some(at) = grant_lines(&mut lines, c, connector, agents, &rows, width, palette) {
+    if let Some(at) = grant_lines(&mut lines, app, connector, agents, &rows, width, palette) {
         selected_at = at;
         selected_rows = 1;
     }
@@ -541,18 +572,109 @@ fn detail(
     paint_split(frame, area, head, lines, scroll, palette);
 }
 
+/// Renders a connector's tools grouped under Read tools and Write tools, hiding descriptions
+/// until `v` is toggled on, and showing `[disabled]` tags at API level >= 41.
+pub(crate) fn tool_lines(
+    lines: &mut Vec<Line<'static>>,
+    app: &AppState,
+    connector: &Connector,
+    tools: &[zerohead_core::connectors::ConnectorToolInfo],
+    rows: &[DetailRow],
+    width: usize,
+    palette: &Palette,
+) -> Option<(usize, usize)> {
+    let c = &app.connectors;
+    let supports_controls = app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL;
+    let (read_tools, write_tools) = partitioned_tools(tools);
+    let mut selected_info = None;
+
+    let mut render_group =
+        |title: &str, group: &[&zerohead_core::connectors::ConnectorToolInfo]| {
+            if group.is_empty() {
+                return;
+            }
+            let enabled_in_group = group
+                .iter()
+                .filter(|t| !connector.disabled_tools.contains(&t.name))
+                .count();
+            let heading = if supports_controls {
+                format!("{title} ({enabled_in_group}/{} enabled)", group.len())
+            } else {
+                format!("{title} ({})", group.len())
+            };
+            lines.push(muted_line(heading, palette));
+            for tool in group {
+                let selected =
+                    rows.get(c.detail_index) == Some(&DetailRow::Tool(tool.name.clone()));
+                let before = lines.len();
+                let disabled = supports_controls && connector.disabled_tools.contains(&tool.name);
+                let needs = connector.approval.needs_approval(&tool.name);
+                let status_tag = if disabled { "  [disabled]" } else { "" };
+                let approval_text = if needs {
+                    "asks you first"
+                } else {
+                    "no approval needed"
+                };
+                lines.push(row_line(
+                    selected,
+                    fit(
+                        &format!("{}{status_tag}  {approval_text}", clean(&tool.name)),
+                        width.saturating_sub(2),
+                    ),
+                    palette,
+                ));
+                if c.show_descriptions {
+                    let description = cap_outside_text(&clean(&tool.description), 160);
+                    lines.push(muted_line(
+                        fit(
+                            &format!(
+                                "    {}",
+                                if description.is_empty() {
+                                    "No description."
+                                } else {
+                                    &description
+                                }
+                            ),
+                            width,
+                        ),
+                        palette,
+                    ));
+                }
+                if selected {
+                    selected_info = Some((before, lines.len() - before));
+                }
+            }
+        };
+
+    render_group("Read tools", &read_tools);
+    render_group("Write tools", &write_tools);
+    selected_info
+}
+
 /// "Who may use it": the grants of this connector; the selected one's line, if it is one.
 pub(crate) fn grant_lines(
     lines: &mut Vec<Line<'static>>,
-    c: &Connectors,
+    app: &AppState,
     connector: &Connector,
     agents: &[Agent],
     rows: &[DetailRow],
     width: usize,
     palette: &Palette,
 ) -> Option<usize> {
+    let c = &app.connectors;
     let mut selected_at = None;
     lines.push(bold("Who may use it", palette));
+    if app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+        && app.company_data.granular_connector_access_company != Some(true)
+    {
+        for row in wrap_plain(
+            "All agents can use enabled tools · Press G on Connectors to enable granular control",
+            width,
+        ) {
+            lines.push(muted_line(row, palette));
+        }
+        return None;
+    }
     let grants: Vec<_> = c.grants_of(&connector.id).collect();
     if c.grants.is_none() {
         lines.push(muted_line("Loading access…", palette));

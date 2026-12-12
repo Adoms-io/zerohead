@@ -14,4 +14,8 @@ url?: string,
  * A custom connector's authentication. Changing it to or from `none` needs a matching
  * `credential`.
  */
-auth?: ConnectorAuth, credential?: Credential, headers?: { [key in string]: string }, enabled?: boolean, approval?: ConnectorApproval, };
+auth?: ConnectorAuth, credential?: Credential, headers?: { [key in string]: string }, enabled?: boolean, approval?: ConnectorApproval, 
+/**
+ * Replaces the connector's disabled tool names (`disabled_tools_json`).
+ */
+disabled_tools?: Array<string>, };

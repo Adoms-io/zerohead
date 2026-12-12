@@ -1929,7 +1929,12 @@ export function useUpdateConnector() {
   return useMutation({
     mutationFn: async (params: ConnectorsUpdateParams) =>
       (await client.rpc("connectors.update", params)).connector,
-    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+    onSuccess: (connector, params) => {
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(params.company_id), (prev) =>
+        prev ? prev.map((c) => (c.id === connector.id ? connector : c)) : prev,
+      );
+      return invalidateConnectors(queryClient, params.company_id);
+    },
   });
 }
 
@@ -1949,7 +1954,12 @@ export function useSetToolApproval() {
   return useMutation({
     mutationFn: async (params: ConnectorsSetToolApprovalParams) =>
       (await client.rpc("connectors.set_tool_approval", params)).connector,
-    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+    onSuccess: (connector, params) => {
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(params.company_id), (prev) =>
+        prev ? prev.map((c) => (c.id === connector.id ? connector : c)) : prev,
+      );
+      return invalidateConnectors(queryClient, params.company_id);
+    },
   });
 }
 

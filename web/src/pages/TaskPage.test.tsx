@@ -393,7 +393,8 @@ describe("One task", () => {
     expect(fold().querySelectorAll(":scope > ol.story > li").length).toBeGreaterThan(40);
   });
 
-  it("lists the links the agent wrote under the map, a pull request first, and none of the owner's", async () => {
+  it("lists the links the agent wrote under the map, collapsed by default, a pull request first, and none of the owner's", async () => {
+    const user = userEvent.setup();
     const comments: TaskComment[] = [
       { id: "c1", task_id: TASK.id, author: "user", body: "Like https://example.com/mine", created_at: NOW - 25 * MIN },
       { id: "c2", task_id: TASK.id, author: `agent:${ADA.id}`, body: "Notes: https://zerohead.app/docs.", created_at: NOW - 10 * MIN },
@@ -404,12 +405,69 @@ describe("One task", () => {
       "runs.log": () => ({ entries: entries([{ type: "text", text: "Working on it." }]) }),
     });
     const side = await screen.findByRole("complementary", { name: "Links" });
+    const toggle = within(side).getByRole("button", { name: "Links · 2" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(side).not.toHaveAttribute("data-open");
+    expect(within(side).queryAllByRole("link")).toEqual([]);
+    expect(side.closest(".task-side")).not.toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveAttribute("aria-controls", "task-links-list");
+    expect(side).toHaveAttribute("data-open", "true");
+    expect(side.querySelector("#task-links-list")).not.toBeNull();
     const found = within(side).getAllByRole("link");
     expect(found.map((a) => a.textContent)).toEqual(["Pull request Adoms-io/zerohead #93", "zerohead.app/docs"]);
     expect(found[0]).toHaveAttribute("href", "https://github.com/Adoms-io/zerohead/pull/93");
     expect(found[0]).toHaveAttribute("target", "_blank");
     expect(found[0]).toHaveAttribute("rel", "noopener noreferrer");
-    expect(side.closest(".task-side")).not.toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(side).not.toHaveAttribute("data-open");
+    expect(within(side).queryAllByRole("link")).toEqual([]);
+  });
+
+  it("keeps header, side rail, and centre in DOM order and resets History and Links when switching tasks", async () => {
+    const user = userEvent.setup();
+    const subtask: Task = { ...TASK, id: "task-15", number: 15, title: "Follow-up task", parent_task_id: TASK.id };
+    await page({
+      "tasks.get": (p) => ({ task: p.task_id === "task-15" ? subtask : TASK }),
+      "tasks.list": () => ({ tasks: [TASK, subtask] }),
+      "runs.list": (p) => ({
+        runs: [
+          run(p.task_id === "task-15" ? "run-15" : "run-14", "succeeded", {
+            task_id: p.task_id as string,
+            result_text: "See https://zerohead.app/docs",
+          }),
+        ],
+      }),
+      "runs.log": () => ({ entries: entries([{ type: "text", text: "Done." }]) }),
+    });
+
+    const mainEl = screen.getByRole("main");
+    await screen.findByRole("heading", { level: 1, name: TASK.title });
+    const gridChildren = Array.from(mainEl.querySelectorAll(".task-grid > *")).map((el) => el.className);
+    expect(gridChildren).toEqual(["task-head", "task-side", "task-centre"]);
+
+    const histBtn = await screen.findByRole("button", { name: "History · 1 round" });
+    await user.click(histBtn);
+    expect(histBtn).toHaveAttribute("aria-expanded", "true");
+
+    const side = await screen.findByRole("complementary", { name: "Links" });
+    await user.click(within(side).getByRole("button", { name: "Links · 1" }));
+    expect(within(side).getByRole("button", { name: "Links · 1" })).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(mainEl.querySelector("details.task-details > summary")!);
+    await user.click(within(mainEl).getByRole("link", { name: /#15 Follow-up task/ }));
+
+    await screen.findByRole("heading", { level: 1, name: "Follow-up task" });
+    expect(await screen.findByRole("button", { name: "History · 1 round" })).toHaveAttribute("aria-expanded", "false");
+    const nextSide = await screen.findByRole("complementary", { name: "Links" });
+    expect(within(nextSide).getByRole("button", { name: "Links · 1" })).toHaveAttribute("aria-expanded", "false");
+    expect(within(nextSide).queryAllByRole("link")).toEqual([]);
   });
 
   it("has no Links when the agent wrote none", async () => {

@@ -597,6 +597,10 @@ details[open] > summary > .fold-icon {
 }
 
 /* ---------- one task (plan/24): the answer in the middle, the history as a map ---------- */
+.task-page {
+  --task-rail: 252px;
+  --task-gap: 32px;
+}
 .task-grid {
   max-width: var(--column-width);
   margin: 0 auto;
@@ -714,11 +718,7 @@ details[open] > summary > .fold-icon {
   color: var(--text-muted);
 }
 .task-side .task-links {
-  margin-top: 14px;
-}
-.task-side .task-links ul {
-  flex-direction: column;
-  gap: 2px;
+  margin-top: 10px;
 }
 
 /* Back from an older round. */
@@ -795,14 +795,21 @@ details[open] > summary > .fold-icon {
 @media (min-width: 1100px) {
   .task-grid {
     display: grid;
-    grid-template-columns: minmax(0, var(--column-width)) 300px;
-    column-gap: 40px;
+    grid-template-columns: minmax(0, 1fr) var(--task-rail);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--task-gap);
     align-items: start;
-    max-width: calc(var(--column-width) + 340px);
+    max-width: calc(var(--column-width) + var(--task-rail) + var(--task-gap));
   }
-  .task-head,
+  .task-head {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
   .task-centre {
     grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
   }
   /* Sticky, and never taller than the screen: a long history scrolls inside it. */
   .task-side {
@@ -812,6 +819,18 @@ details[open] > summary > .fold-icon {
     top: 20px;
     max-height: calc(100vh - 40px);
     overflow-y: auto;
+    min-width: 0;
+  }
+  .task-side .task-links {
+    margin-top: 16px;
+  }
+  .task-links-toggle {
+    min-height: 38px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+  .task-links-toggle:focus-visible {
+    outline-offset: -2px;
   }
   .hist-row {
     display: none;
@@ -828,8 +847,8 @@ details[open] > summary > .fold-icon {
   }
   /* The box at the bottom lines up with the middle column. */
   .task-page .home-dock .col {
-    max-width: calc(var(--column-width) + 340px);
-    padding-right: 340px;
+    max-width: calc(var(--column-width) + var(--task-rail) + var(--task-gap));
+    padding-right: calc(var(--task-rail) + var(--task-gap));
   }
 }
 @media (max-width: 599.98px) {
@@ -963,18 +982,55 @@ details[open] > summary > .fold-icon {
 }
 
 /* ---------- links the agents wrote (a pull request first) ---------- */
-.task-links ul {
+.task-links-toggle {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+.task-links-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.task-links-toggle .fold-icon {
+  margin: 0;
+}
+.task-links[data-open] .task-links-toggle {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.task-links[data-open] .task-links-toggle .fold-icon {
+  transform: rotate(180deg);
+}
+.task-links-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 8px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 var(--rounded-card) var(--rounded-card);
 }
 .task-links a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 30px;
   max-width: 100%;
-  font-size: 13.5px;
+  padding: 4px 0;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }

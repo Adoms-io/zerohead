@@ -655,9 +655,11 @@ pub fn keybar(app: &AppState) -> String {
     let (selected_truncated, selected_expanded) = match selected {
         Some(item) if !item.body.trim().is_empty() => {
             let names = entity_names_from_app(app);
+            let display_title = clean_inbox_text(&item.title, &names, true);
             let display_body = clean_inbox_text(&item.body, &names, false);
             let (_, truncated) = body_preview(
                 &display_body,
+                &display_title,
                 item.done_at.is_none() && item.kind.needs_answer(),
             );
             let expanded = truncated && app.inbox.expanded_id.as_ref() == Some(&item.id);
@@ -823,29 +825,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
             let expanded = app.inbox.expanded_id.as_ref() == Some(&item.id);
             let (preview, truncated) = body_preview(
                 &display_body,
+                &display_title,
                 item.done_at.is_none() && item.kind.needs_answer(),
             );
-            if truncated && !expanded {
-                right.push(Line::from(Span::styled(
-                    clean(&preview),
-                    secondary_style(palette),
-                )));
-                right.push(muted_line("Press e to show full update.", palette));
-            } else {
-                for line in display_body.lines() {
+            if !preview.is_empty() || truncated {
+                if truncated && !expanded {
                     right.push(Line::from(Span::styled(
-                        clean(line),
+                        clean(&preview),
                         secondary_style(palette),
                     )));
+                    right.push(muted_line("Press e to show full update.", palette));
+                } else {
+                    for line in display_body.lines() {
+                        right.push(Line::from(Span::styled(
+                            clean(line),
+                            secondary_style(palette),
+                        )));
+                    }
+                    if truncated {
+                        right.push(muted_line(
+                            "Press J/K or PgUp/PgDn to scroll, e to show less.",
+                            palette,
+                        ));
+                    }
                 }
-                if truncated {
-                    right.push(muted_line(
-                        "Press J/K or PgUp/PgDn to scroll, e to show less.",
-                        palette,
-                    ));
-                }
+                right.push(Line::raw(""));
             }
-            right.push(Line::raw(""));
         }
         if !item.options.is_empty() {
             right.push(muted_line("Options:", palette));
@@ -1616,14 +1621,222 @@ fn strip_inline_markdown(line: &str) -> String {
     owned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn boilerplate_label_len(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4 && bytes[..2].eq_ignore_ascii_case(b"tl") {
+        let mut i = 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if bytes
+            .get(i..i + 2)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"dr"))
+        {
+            return Some(i + 2);
+        }
+    }
+    const LABELS: &[&str] = &[
+        "tldr", "summary", "status", "update", "result", "overview", "note", "takeaway", "details",
+    ];
+    LABELS
+        .iter()
+        .find(|lbl| {
+            trimmed
+                .get(..lbl.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(lbl))
+        })
+        .map(|lbl| lbl.len())
+}
+
+fn strip_boilerplate_prefix(plain: &str) -> (&str, bool, bool) {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return ("", false, false);
+    }
+    let Some(len) = boilerplate_label_len(trimmed) else {
+        return (trimmed, false, false);
+    };
+    let after_label = &trimmed[len..];
+    let has_space_before = after_label.starts_with(char::is_whitespace);
+    let rest = after_label.trim_start();
+    if rest.is_empty() {
+        return ("", true, true);
+    }
+    let Some(first_ch) = rest.chars().next() else {
+        return ("", true, true);
+    };
+    let is_sep = first_ch == ':' || (has_space_before && matches!(first_ch, '-' | '–' | '—'));
+    if is_sep {
+        let after = rest[first_ch.len_utf8()..].trim();
+        if after.is_empty() {
+            ("", true, true)
+        } else {
+            (after, true, false)
+        }
+    } else if matches!(first_ch, '-' | '–' | '—') && rest[first_ch.len_utf8()..].trim().is_empty()
+    {
+        ("", true, true)
+    } else {
+        (trimmed, false, false)
+    }
+}
+
+fn normalize_for_compare(text: &str) -> String {
+    let plain = strip_inline_markdown(text);
+    let (without_prefix, _, _) = strip_boilerplate_prefix(&plain);
+    let collapsed: String = without_prefix
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .trim_end_matches(['.', '!', '?', ':', ';', '…', '—', '–', '-'])
+        .trim()
+        .to_lowercase()
+}
+
+fn is_abbreviation_end(chars: &[char], dot_idx: usize) -> bool {
+    let start = dot_idx.saturating_sub(4);
+    let tail: String = chars[start..=dot_idx]
+        .iter()
+        .collect::<String>()
+        .to_lowercase();
+    for abbr in ["e.g.", "i.e.", "etc.", "vs."] {
+        if tail.ends_with(abbr) {
+            let abbr_len = abbr.chars().count();
+            if dot_idx + 1 == abbr_len {
+                return true;
+            }
+            let before = chars[dot_idx + 1 - abbr_len - 1];
+            if !before.is_ascii_alphanumeric() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clip_words(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_owned();
+    }
+    let slice: String = text.chars().take(max_chars).collect();
+    let trimmed_slice = slice.trim_end();
+    let cut = match trimmed_slice.rfind(' ') {
+        Some(pos) if pos > (trimmed_slice.len() * 3) / 5 => &trimmed_slice[..pos],
+        _ => trimmed_slice,
+    };
+    format!(
+        "{}…",
+        cut.trim_end_matches([',', ':', ';', '.', '-', '–', '—'])
+            .trim_end()
+    )
+}
+
+fn first_sentence_or_clip(text: &str, max_chars: usize, max_sentences: usize) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (String::new(), false);
+    }
+    let mut sentences = 0usize;
+    let mut last_end = None;
+    let scan_limit = chars.len().min(max_chars);
+
+    for i in 0..scan_limit {
+        let ch = chars[i];
+        if ch != '.' && ch != '!' && ch != '?' {
+            continue;
+        }
+        if ch == '.' {
+            let prev = if i > 0 { chars[i - 1] } else { '\0' };
+            let next = if i + 1 < chars.len() {
+                chars[i + 1]
+            } else {
+                '\0'
+            };
+            if prev == '.' || next == '.' {
+                continue;
+            }
+            if prev.is_ascii_digit() && next.is_ascii_digit() {
+                continue;
+            }
+            if is_abbreviation_end(&chars, i) {
+                continue;
+            }
+        }
+        if i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            continue;
+        }
+        let end = i + 1;
+        if end >= 20 {
+            sentences += 1;
+        }
+        last_end = Some(end);
+        if end >= 20 && sentences >= max_sentences {
+            let lead: String = chars[..end]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            return (lead, end < chars.len());
+        }
+    }
+
+    if chars.len() <= max_chars {
+        return (text.to_owned(), false);
+    }
+    if let Some(end) = last_end
+        && end >= 20
+    {
+        let lead: String = chars[..end]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        return (lead, true);
+    }
+    (clip_words(text, max_chars), true)
+}
+
+fn strip_lowercase_prefix<'a>(s: &'a str, lower_prefix: &str) -> Option<&'a str> {
+    let mut s_chars = s.char_indices().peekable();
+    let mut p_chars = lower_prefix.chars();
+    while let Some(pc) = p_chars.next() {
+        let (_, sc) = s_chars.next()?;
+        let mut lower = sc.to_lowercase();
+        if lower.next() != Some(pc) {
+            return None;
+        }
+        for extra in lower {
+            if p_chars.next() != Some(extra) {
+                return None;
+            }
+        }
+    }
+    let next_byte = s_chars.peek().map_or(s.len(), |(idx, _)| *idx);
+    Some(&s[next_byte..])
+}
+
 /// Builds a concise opening preview for a long or structured Inbox body in the TUI detail pane.
-fn body_preview(body: &str, needs_answer: bool) -> (String, bool) {
+fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return (String::new(), false);
     }
-    let max_chars = if needs_answer { 320 } else { 220 };
-    let max_lines = if needs_answer { 4 } else { 3 };
+    let max_chars = if needs_answer { 180 } else { 120 };
+    let max_lines = if needs_answer { 2 } else { 1 };
+    let max_sentences = if needs_answer { 2 } else { 1 };
+    let normalized_title = if title.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_for_compare(title)
+    };
 
     let mut fence: Option<(u8, usize)> = None;
     let mut has_fence = false;
@@ -1720,32 +1933,89 @@ fn body_preview(body: &str, needs_answer: bool) -> (String, bool) {
         prev_saw_rule = false;
     }
 
-    if !has_fence
-        && !has_rule
-        && !has_table
-        && !has_indented_code
-        && !has_secondary_heading
-        && trimmed.chars().count() <= max_chars
-        && non_empty_outside_fence <= max_lines
+    let has_structured =
+        has_fence || has_rule || has_table || has_indented_code || has_secondary_heading;
+
+    if !normalized_title.is_empty()
+        && !has_structured
+        && normalize_for_compare(trimmed) == normalized_title
     {
-        return (trimmed.to_owned(), false);
+        return (String::new(), false);
     }
 
     let mut summary = String::new();
     let mut has_body_prose = false;
     let mut last_was_heading = false;
     let mut total_chars = 0usize;
+    let mut checked_leading_title = false;
+    let mut dropped_content = has_structured || non_empty_outside_fence > max_lines;
+    let mut has_formatting_or_link =
+        trimmed.contains("http://") || trimmed.contains("https://") || trimmed.contains("](");
 
-    for entry in prose_lines {
+    for (idx, entry) in prose_lines.iter().enumerate() {
         if (entry.is_heading || entry.after_rule) && has_body_prose {
+            dropped_content = true;
             break;
         }
         if entry.after_blank && has_body_prose && !needs_answer {
+            dropped_content = true;
             break;
         }
-        let plain = strip_inline_markdown(entry.text);
-        if plain.is_empty() {
+        let entry_normalized = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw_plain = strip_inline_markdown(entry.text);
+        if raw_plain != entry_normalized {
+            has_formatting_or_link = true;
+        }
+        let (stripped_plain, stripped, is_only_label) = strip_boilerplate_prefix(&raw_plain);
+        if stripped {
+            dropped_content = true;
+        }
+        if is_only_label || stripped_plain.is_empty() {
             continue;
+        }
+        let mut plain = stripped_plain.to_owned();
+        if !checked_leading_title {
+            checked_leading_title = true;
+            if !normalized_title.is_empty() {
+                let norm_line = normalize_for_compare(&plain);
+                let has_more_lines = idx + 1 < prose_lines.len();
+                if norm_line == normalized_title {
+                    dropped_content = true;
+                    continue;
+                }
+                if let Some(norm_tail) = norm_line.strip_prefix(&normalized_title)
+                    && (norm_tail.starts_with([':', '-', '–', '—', '.', '!', '?'])
+                        || (norm_tail.starts_with(' ')
+                            && norm_tail
+                                .trim_start_matches(' ')
+                                .starts_with(['-', '–', '—'])))
+                {
+                    if entry.is_heading && has_more_lines {
+                        dropped_content = true;
+                        continue;
+                    }
+                    if let Some(after_title) = strip_lowercase_prefix(&plain, &normalized_title) {
+                        let after_trim = after_title.trim_start();
+                        if let Some(sep_ch) = after_trim.chars().next() {
+                            let has_space_before = after_title.starts_with(char::is_whitespace);
+                            let after_sep = &after_trim[sep_ch.len_utf8()..];
+                            let is_sep = matches!(sep_ch, ':' | '.' | '!' | '?')
+                                || (matches!(sep_ch, '-' | '–' | '—')
+                                    && (has_space_before
+                                        || after_sep.is_empty()
+                                        || after_sep.starts_with(char::is_whitespace)));
+                            if is_sep {
+                                let rest = after_sep.trim();
+                                dropped_content = true;
+                                if rest.is_empty() {
+                                    continue;
+                                }
+                                plain = rest.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !summary.is_empty() {
             let sep = if last_was_heading && !summary.ends_with(['.', '?', '!', ':', '—', '–', '-'])
@@ -1764,42 +2034,37 @@ fn body_preview(body: &str, needs_answer: bool) -> (String, bool) {
             has_body_prose = true;
         }
         if total_chars >= max_chars {
+            if idx + 1 < prose_lines.len() {
+                dropped_content = true;
+            }
             break;
         }
     }
 
-    let text = if !summary.is_empty() {
-        summary
-    } else if has_fence {
-        if first_fence_is_diff {
-            "Diff".to_owned()
-        } else {
-            "Code snippet".to_owned()
+    if summary.is_empty() {
+        if has_fence {
+            return (
+                if first_fence_is_diff {
+                    "Diff".to_owned()
+                } else {
+                    "Code snippet".to_owned()
+                },
+                true,
+            );
         }
-    } else if has_table {
-        first_table_row.unwrap_or_else(|| "Table".to_owned())
-    } else if has_indented_code {
-        "Code snippet".to_owned()
-    } else {
-        strip_inline_markdown(trimmed.lines().next().unwrap_or(trimmed))
-    };
-
-    if text.chars().count() <= max_chars {
-        return (text, true);
+        if has_table {
+            return (first_table_row.unwrap_or_else(|| "Table".to_owned()), true);
+        }
+        if has_indented_code {
+            return ("Code snippet".to_owned(), true);
+        }
+        return (String::new(), false);
     }
-    let slice: String = text.chars().take(max_chars).collect();
-    let trimmed_slice = slice.trim_end();
-    let cut = match trimmed_slice.rfind(' ') {
-        Some(pos) if pos > (trimmed_slice.len() * 3) / 5 => &trimmed_slice[..pos],
-        _ => trimmed_slice,
-    };
+
+    let (preview, clipped) = first_sentence_or_clip(&summary, max_chars, max_sentences);
     (
-        format!(
-            "{}…",
-            cut.trim_end_matches([',', ':', ';', '.', '-', '–', '—'])
-                .trim_end()
-        ),
-        true,
+        preview,
+        clipped || dropped_content || has_formatting_or_link,
     )
 }
 
@@ -1940,11 +2205,11 @@ mod tests {
 
     #[test]
     fn body_preview_collapses_verbose_updates_and_e_toggles_expansion() {
-        let short = body_preview("Ready to review.", false);
+        let short = body_preview("Ready to review.", "Task title", false);
         assert_eq!(short, ("Ready to review.".into(), false));
 
         let long = "**Shipped the doc fixes.**\n\n### Details\n- Updated README.\n\n```diff\n+Antigravity\n```";
-        let (preview, truncated) = body_preview(long, false);
+        let (preview, truncated) = body_preview(long, "Doc fixes", false);
         assert!(truncated);
         assert_eq!(preview, "Shipped the doc fixes.");
 
@@ -1976,15 +2241,15 @@ mod tests {
 
     #[test]
     fn body_preview_handles_headings_needs_answer_fences_and_inline_markdown() {
-        // Heading-only body is not truncated.
+        // Heading-only body strips the heading marker and allows expanding.
         assert_eq!(
-            body_preview("### Ready to deploy", false),
-            ("### Ready to deploy".into(), false)
+            body_preview("### Ready to deploy", "", false),
+            ("Ready to deploy".into(), true)
         );
 
         // Needs-answer keeps the question visible past a leading heading and short intro.
         let decision = "### Pricing decision\n\nWe compared two launch tiers.\n\nShould we launch at $29 or $49?\n\n### Background\n- Option A\n- Option B";
-        let (preview, truncated) = body_preview(decision, true);
+        let (preview, truncated) = body_preview(decision, "", true);
         assert!(truncated);
         assert!(preview.contains("Pricing decision"));
         assert!(preview.contains("Should we launch at $29 or $49?"));
@@ -1992,19 +2257,107 @@ mod tests {
 
         // Fence-only bodies summarize cleanly instead of leaking raw fence syntax.
         assert_eq!(
-            body_preview("```json\n{\"ok\":true}\n```", false),
+            body_preview("```json\n{\"ok\":true}\n```", "", false),
             ("Code snippet".into(), true)
         );
         assert_eq!(
-            body_preview("```diff\ndiff --git a/a b/a\n+x\n```", false),
+            body_preview("```diff\ndiff --git a/a b/a\n+x\n```", "", false),
             ("Diff".into(), true)
         );
 
         // Nested emphasis, images, balanced-paren links, and table dividers strip cleanly.
         let md = "***Urgent*** **check *now*** with _notes_, ~~old~~, ![Logo](https://ex.com/a_(1).png), and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).\n\n| Col | Val |\n| --- | --- |\n| a | b |";
-        let (preview, truncated) = body_preview(md, false);
+        let (preview, truncated) = body_preview(md, "", false);
         assert!(truncated);
         assert_eq!(preview, "Urgent check now with notes, old, Logo, and Rust.");
+
+        // Title-body deduplication, boilerplate stripping, and 120/180 char sentence limits.
+        assert_eq!(
+            body_preview("**Check launch post.**", "Check launch post", false),
+            (String::new(), false)
+        );
+        assert_eq!(
+            body_preview(
+                "### Pricing decision\n\nShould we launch at $29 or $49?\n\n### Background\n- Competitor A",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview("TL;DR: Fixed the auth race.", "Auth race", false),
+            ("Fixed the auth race.".into(), true)
+        );
+        assert_eq!(
+            body_preview("TL; DR: Fixed the auth race.", "Auth race", false),
+            ("Fixed the auth race.".into(), true)
+        );
+        for phrase in [
+            "Note-taking app is ready.",
+            "Status-check workflow passed.",
+            "Result-driven plan approved.",
+            "Update-only migration finished.",
+        ] {
+            assert_eq!(
+                body_preview(phrase, "Update", false),
+                (phrase.into(), false)
+            );
+        }
+        // 2-line needs_answer heading dedup without trailing section, spaced dash, and title prefix.
+        assert_eq!(
+            body_preview(
+                "### Pricing decision\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "### Pricing decision — Q4\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Auth fix: Rolled out cleanly.\n\nLogs attached.",
+                "Auth fix",
+                false
+            ),
+            ("Rolled out cleanly.".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Hi! Quick update on launch. More details are attached below for review.",
+                "Launch",
+                false
+            ),
+            ("Hi! Quick update on launch.".into(), true)
+        );
+        // Multi-byte UTF-8 title prefix and clipping safety.
+        assert_eq!(
+            body_preview("Café fix: Déjà vu 🚀 shipped cleanly.", "Café fix", false),
+            ("Déjà vu 🚀 shipped cleanly.".into(), true)
+        );
+        let emojis = vec!["🚀"; 130].join(" ");
+        let (emoji_preview, emoji_trunc) = body_preview(&emojis, "Emojis", false);
+        assert!(emoji_trunc);
+        assert!(emoji_preview.ends_with('…'));
+        assert_eq!(
+            body_preview(
+                "Released v0.15.2 for Linux and macOS. Smoke tests passed.",
+                "Release",
+                false
+            ),
+            ("Released v0.15.2 for Linux and macOS.".into(), true)
+        );
+        let long_lead = vec!["word"; 80].join(" ");
+        let (clipped, clipped_trunc) = body_preview(&long_lead, "Report", false);
+        assert!(clipped_trunc);
+        assert!(clipped.chars().count() <= 121);
+        assert!(clipped.ends_with('…'));
     }
 
     #[test]
@@ -2109,5 +2462,62 @@ mod tests {
             rendered2.contains("Short note."),
             "detail pane clipped:\n{rendered2}"
         );
+    }
+
+    #[test]
+    fn tui_render_omits_duplicate_body_and_shows_stripped_boilerplate_preview() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = AppState {
+            api_level: SKILLS_API_LEVEL,
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        app.inbox.loaded = true;
+
+        let mut dup = item("dup-1", InboxItemKind::InReview, None, None);
+        dup.title = "Launch checklist".into();
+        dup.body = "Launch checklist.".into();
+
+        let mut tldr = item("tldr-1", InboxItemKind::Note, None, None);
+        tldr.title = "Auth race".into();
+        tldr.body = "TL;DR: Fixed the auth race.".into();
+
+        app.inbox.items = vec![dup, tldr];
+        app.inbox.unread_count = 2;
+
+        let palette = Palette::for_state(crate::theme::ColorMode::Plain, None);
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+
+        // Duplicate body is omitted from the detail pane.
+        app.inbox.index = 0;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out0 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out0.push_str(buf[(x, y)].symbol());
+            }
+            out0.push('\n');
+        }
+        assert!(!out0.contains("Launch checklist."));
+
+        // Stripped boilerplate prefix renders the concise preview when collapsed.
+        app.inbox.index = 1;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out1 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out1.push_str(buf[(x, y)].symbol());
+            }
+            out1.push('\n');
+        }
+        assert!(out1.contains("Fixed the auth race."));
+        assert!(!out1.contains("TL;DR:"));
+        assert!(out1.contains("Press e to show full update."));
     }
 }
