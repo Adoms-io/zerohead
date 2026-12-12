@@ -435,8 +435,24 @@ fn render_detail(
 }
 
 fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palette: &Palette) {
-    let known = app.company_data.known_agents();
-    let assignee = agent_of(&known, task.assignee_agent_id.as_ref());
+    let assignee_id = task.assignee_agent_id.as_ref();
+    let live_assignee = assignee_id.and_then(|id| {
+        app.company_data.agents.iter().find(|agent| {
+            &agent.id == id && agent.archived_at.is_none() && agent.deleted_at.is_none()
+        })
+    });
+    let archived_assignee = assignee_id.and_then(|id| {
+        app.company_data
+            .archived_agents
+            .iter()
+            .find(|agent| &agent.id == id)
+    });
+    let deleted_assignee = assignee_id.and_then(|id| {
+        app.company_data
+            .deleted_agents
+            .iter()
+            .find(|agent| &agent.id == id)
+    });
     let mut lines = Vec::new();
     if let Some(error) = app
         .browse
@@ -445,17 +461,60 @@ fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palet
         .filter(|_| app.browse.comment_armed)
     {
         lines.push(styled(format!("▲ {error}"), text_style(palette)));
-    } else if let Some(agent) = assignee {
+    } else if task.status == zerohead_core::TaskStatus::Done
+        && let Some(agent) = live_assignee
+    {
+        let text = if agent.status == zerohead_core::AgentStatus::Paused {
+            format!(
+                "Sending this reopens the task. {} is paused and will run when resumed.",
+                agent.name
+            )
+        } else {
+            format!("Sending this reopens the task and wakes {}.", agent.name)
+        };
+        lines.push(styled(text, text_style(palette)));
+    } else if task.status == zerohead_core::TaskStatus::Cancelled
+        && let Some(agent) = live_assignee
+    {
         lines.push(styled(
-            format!("Sending this wakes {}.", agent.name),
+            format!(
+                "This task is cancelled. Sending adds a note without waking {}.",
+                agent.name
+            ),
             text_style(palette),
         ));
+    } else if let Some(agent) = deleted_assignee {
+        let base_name = agent.name.strip_suffix(", deleted").unwrap_or(&agent.name);
+        lines.push(styled(
+            format!("{base_name} was deleted. Sending adds a note without waking it."),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = archived_assignee {
+        lines.push(styled(
+            format!(
+                "{} is archived. Sending adds a note without waking it.",
+                agent.name
+            ),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = live_assignee {
+        let text = if agent.status == zerohead_core::AgentStatus::Paused {
+            format!(
+                "{} is paused. Sending saves your message until it is resumed.",
+                agent.name
+            )
+        } else {
+            format!("Sending this wakes {}.", agent.name)
+        };
+        lines.push(styled(text, text_style(palette)));
     } else {
         lines.push(Line::raw(""));
     }
-    let placeholder = match assignee {
-        Some(agent) => format!("Write to {} about this task", agent.name),
-        None => "Write a comment on this task".into(),
+    let placeholder = match live_assignee {
+        Some(agent) if task.status != zerohead_core::TaskStatus::Cancelled => {
+            format!("Write to {} about this task", agent.name)
+        }
+        _ => "Write a comment on this task".into(),
     };
     let input = if app.browse.comment_submitting {
         "Sending…".into()

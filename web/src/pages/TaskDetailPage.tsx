@@ -174,13 +174,18 @@ export function TaskDetailPage() {
   const [panel, setPanel] = useState<"files" | "pages" | "written" | null>(null);
   const [stopping, setStopping] = useState<Run | null>(null);
   const [draft, setDraft] = useState("");
+  const [dockPending, setDockPending] = useState(false);
   const [dockError, setDockError] = useState<string | null>(null);
+  const [dockStatus, setDockStatus] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [linksOpen, setLinksOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const sending = useRef(false);
+  const sendSeqRef = useRef(0);
+  const rafIdRef = useRef<number | null>(null);
+  const headRef = useRef<HTMLElement | null>(null);
 
-  // Reset local editor state when navigating to a different task
+  // Reset local editor state when navigating to a different task or unmounting
   useEffect(() => {
     setDirtyText(false);
     setSaveError(null);
@@ -189,9 +194,20 @@ export function TaskDetailPage() {
     setPanel(null);
     setStopping(null);
     setDraft("");
+    setDockPending(false);
     setDockError(null);
+    setDockStatus(null);
     setHistoryOpen(false);
     setLinksOpen(false);
+    sending.current = false;
+    return () => {
+      sendSeqRef.current += 1;
+      sending.current = false;
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
   }, [taskId]);
 
   useEffect(() => {
@@ -321,6 +337,11 @@ export function TaskDetailPage() {
     (t) => t.id !== task.id && !task.blocked_by.includes(t.id),
   );
   const assignee = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
+  const liveAssignee = assignee && !assignee.archived_at && !assignee.deleted_at ? assignee : null;
+  const assigneePaused = liveAssignee?.status === "paused";
+  const isDone = task.status === "done";
+  const isCancelled = task.status === "cancelled";
+  const willReopen = isDone && liveAssignee !== null;
   const handoffPath = `handoffs/task-${task.number}.md`;
   const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);
   const pending = taskApprovals.filter((a) => a.status === "pending");
@@ -414,25 +435,101 @@ export function TaskDetailPage() {
     }
   }
 
-  /** The docked box: a comment on the task, through the same method the comment form used. */
+  /** The docked box: a comment on the task, reopening a Done task when continuing with a live assignee. */
   async function send(e: { preventDefault: () => void }) {
     e.preventDefault();
     // A second send while one is going is refused, even in the same moment.
-    if (sending.current || addComment.isPending || !task) return;
+    if (sending.current || dockPending || !task) return;
     const body = draft.trim();
     if (!body) {
+      setDockStatus(null);
       setDockError("Write something before sending.");
       return;
     }
+    const targetTaskId = task.id;
+    const targetCompanyId = companyId;
+    const shouldReopen = willReopen;
+    const targetAssignee = liveAssignee;
+    const targetPaused = assigneePaused;
+    const wasCancelled = isCancelled;
+    const wasOnNewest = onNewest;
+    const seq = ++sendSeqRef.current;
+    const isCurrent = () => sendSeqRef.current === seq;
+
     setDockError(null);
+    setDockStatus(null);
     sending.current = true;
+    setDockPending(true);
     try {
-      await addComment.mutateAsync({ company_id: companyId, task_id: task.id, body });
-      setDraft("");
+      await addComment.mutateAsync({ company_id: targetCompanyId, task_id: targetTaskId, body });
+      if (isCurrent()) {
+        setDraft("");
+        if (!wasOnNewest) {
+          setSearchParams({}, { replace: false });
+        }
+      }
+      let reopenFailed = false;
+      if (shouldReopen) {
+        try {
+          // Always finish reopening on the server even if the user navigated away mid-flight.
+          await updateTask.mutateAsync({
+            company_id: targetCompanyId,
+            task_id: targetTaskId,
+            status: "todo",
+          });
+          if (isCurrent()) {
+            setDockStatus(
+              targetAssignee
+                ? targetPaused
+                  ? `Reopened for ${targetAssignee.name} (paused).`
+                  : `Reopened and sent to ${targetAssignee.name}.`
+                : "Task reopened.",
+            );
+          }
+        } catch (err) {
+          reopenFailed = true;
+          if (isCurrent()) {
+            const detail = formatErrorMessage(err, "Could not update task status.");
+            setDockError(`Comment saved, but could not reopen the task: ${detail} Open Details to reopen it.`);
+          }
+        }
+      } else if (isCurrent()) {
+        setDockStatus(
+          targetAssignee && !wasCancelled
+            ? targetPaused
+              ? `Saved for ${targetAssignee.name} (paused).`
+              : `Sent to ${targetAssignee.name}.`
+            : "Comment added.",
+        );
+      }
+      if (!reopenFailed && isCurrent() && typeof requestAnimationFrame === "function") {
+        if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafIdRef.current);
+        }
+        rafIdRef.current = requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          if (!isCurrent()) return;
+          const el = headRef.current;
+          if (
+            el &&
+            typeof el.getBoundingClientRect === "function" &&
+            typeof el.scrollIntoView === "function" &&
+            el.getBoundingClientRect().top < 0
+          ) {
+            const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+            el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+          }
+        });
+      }
     } catch (err) {
-      setDockError(formatErrorMessage(err, "Could not send that."));
+      if (isCurrent()) {
+        setDockError(formatErrorMessage(err, "Could not send that."));
+      }
     } finally {
-      sending.current = false;
+      if (isCurrent()) {
+        sending.current = false;
+        setDockPending(false);
+      }
     }
   }
 
@@ -453,7 +550,10 @@ export function TaskDetailPage() {
   const pagesRead = history?.pagesRead ?? [];
   const pagesWritten = history?.pagesWritten ?? [];
   const handoffLink = hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null;
-  const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
+  const writeLabel =
+    liveAssignee && !isCancelled
+      ? `Write to ${liveAssignee.name} about this task`
+      : "Write a comment on this task";
 
   // The rounds, the one shown in the middle (`?round=`, 1 is the oldest; the newest has none), and its runs.
   const allRounds = history?.rounds ?? [];
@@ -512,6 +612,23 @@ export function TaskDetailPage() {
       </button>
     ) : null;
 
+  const retiredName = assignee ? assignee.name.replace(/, deleted$/, "") : "";
+  const dockHint = willReopen
+    ? assigneePaused
+      ? `Sending this reopens the task. ${liveAssignee.name} is paused and will run when resumed.`
+      : `Sending this reopens the task and wakes ${liveAssignee.name}.`
+    : isCancelled && liveAssignee
+      ? `This task is cancelled. Sending adds a note without waking ${liveAssignee.name}.`
+      : assignee && !liveAssignee
+        ? assignee.deleted_at
+          ? `${retiredName} was deleted. Sending adds a note without waking it.`
+          : `${retiredName} is archived. Sending adds a note without waking it.`
+        : liveAssignee
+          ? assigneePaused
+            ? `${liveAssignee.name} is paused. Sending saves your message until it is resumed.`
+            : `Sending this wakes ${liveAssignee.name}.`
+          : null;
+
   /** The box that writes to the agent: in the card when the card is shown, else docked at the bottom. */
   const writeBox = (label: string) => (
     <>
@@ -519,8 +636,12 @@ export function TaskDetailPage() {
         <p className="dock-note" role="alert">
           {dockError}
         </p>
-      ) : assignee ? (
-        <p className="dock-note">Sending this wakes {assignee.name}.</p>
+      ) : dockStatus ? (
+        <p className="dock-note" role="status">
+          {dockStatus}
+        </p>
+      ) : dockHint ? (
+        <p className="dock-note">{dockHint}</p>
       ) : null}
       <form className="write" onSubmit={(e) => void send(e)}>
         <label className="sr-only" htmlFor="task-write">
@@ -532,16 +653,20 @@ export function TaskDetailPage() {
           placeholder={label}
           autoComplete="off"
           value={draft}
-          readOnly={addComment.isPending}
-          aria-busy={addComment.isPending}
-          onChange={(e) => setDraft(e.target.value)}
+          readOnly={dockPending}
+          aria-busy={dockPending}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (dockStatus) setDockStatus(null);
+            if (dockError) setDockError(null);
+          }}
           onKeyDown={onWriteKey}
         />
         <button
           type="submit"
           className="icon-btn"
-          aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
-          disabled={addComment.isPending}
+          aria-label={liveAssignee && !isCancelled ? `Send to ${liveAssignee.name}` : "Send the comment"}
+          disabled={dockPending}
         >
           <CornerDownLeft className="icon" aria-hidden="true" />
         </button>
@@ -553,7 +678,7 @@ export function TaskDetailPage() {
     <div className="home task-page">
       <div className="home-body">
         <div className="task-grid">
-          <header className="task-head">
+          <header className="task-head" ref={headRef}>
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>

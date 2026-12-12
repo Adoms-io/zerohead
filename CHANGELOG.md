@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Task continuation from the task page dock (web & TUI): sending a follow-up message on a `Done` task with a live assignee now saves the comment and reopens the task to `Todo` so the agent wakes with the new context, shows honest dock hints for `Done`, `Cancelled`, and archived/deleted assignees, jumps back from older `?round=` views, shows inline send confirmation, and scrolls the new message/state into view when scrolled down.
+
 ## [0.16.1] - 2026-12-12
 
 ### Changed

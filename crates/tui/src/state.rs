@@ -484,7 +484,9 @@ pub enum ActionResult {
     CreateTask(Result<Task, String>),
     Comment {
         company_id: CompanyId,
+        task_id: TaskId,
         result: Result<TaskComment, String>,
+        reopened: Option<Result<Task, String>>,
     },
     WorktreeDiff {
         company_id: CompanyId,
@@ -2139,9 +2141,27 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
-            ActionResult::Comment { company_id, result } => {
+            ActionResult::Comment {
+                company_id,
+                task_id,
+                result,
+                reopened,
+            } => {
                 if self.same_company(&company_id) {
-                    browse::comment_finished(&mut self.browse, result);
+                    let reopen_error = match reopened {
+                        Some(Ok(task)) => {
+                            upsert_by_id(
+                                &mut self.company_data.tasks,
+                                task,
+                                |task| &task.id,
+                                false,
+                            );
+                            None
+                        }
+                        Some(Err(message)) => Some(message),
+                        None => None,
+                    };
+                    browse::comment_finished(&mut self.browse, &task_id, result, reopen_error);
                 }
                 ActionPostEffect::None
             }

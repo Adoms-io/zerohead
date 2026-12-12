@@ -896,13 +896,54 @@ pub(crate) fn spawn_browse_call(
                 });
             });
         }
-        Call::Comment(params) => {
+        Call::Comment { params, reopen } => {
             let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
-                let result = c.comment_task(&params).await.map_err(format_tui_error);
-                let _ = tx.send(ActionResult::Comment { company_id, result });
+                match c.comment_task(&params).await {
+                    Ok(comment) => {
+                        let reopened = if reopen {
+                            let patch = zerohead_core::rpc::TasksUpdateParams {
+                                company_id: params.company_id.clone(),
+                                task_id: params.task_id.clone(),
+                                title: None,
+                                description: None,
+                                status: Some(zerohead_core::TaskStatus::Todo),
+                                priority: None,
+                                project_id: None,
+                                assignee_agent_id: None,
+                                assignee_team_id: None,
+                                parent_task_id: None,
+                                blocked_by: None,
+                                workspace_mode: None,
+                            };
+                            Some(c.update_task(&patch).await.map_err(|err| {
+                                format!(
+                                    "Comment saved, but could not reopen the task: {} Press d for Details to reopen it.",
+                                    format_tui_error(err)
+                                )
+                            }))
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(ActionResult::Comment {
+                            company_id,
+                            task_id,
+                            result: Ok(comment),
+                            reopened,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(ActionResult::Comment {
+                            company_id,
+                            task_id,
+                            result: Err(format_tui_error(err)),
+                            reopened: None,
+                        });
+                    }
+                }
             });
         }
         Call::Worktree(rpc) => {
