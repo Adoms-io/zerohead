@@ -588,6 +588,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "fallback.cooldowns"
                 | "templates.list"
                 | "chat.status"
+                | "standalone_chat.list"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -611,7 +612,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 165);
+    assert_eq!(METHODS.len(), 172);
     server.stop().await;
 }
 

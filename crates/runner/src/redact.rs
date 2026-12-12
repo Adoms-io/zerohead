@@ -24,7 +24,7 @@ pub(crate) fn for_run(spec: &RunSpec, extra: &[String]) -> Vec<String> {
 /// Longer secrets win when two match at the same place, so a secret that contains a shorter
 /// one is not partially revealed. The replacement is written to the output and is not scanned,
 /// so `[redacted]` is never rewritten. Secrets shorter than 8 characters are ignored.
-pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
+pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut ordered: Vec<&str> = secrets
         .iter()
         .map(String::as_str)

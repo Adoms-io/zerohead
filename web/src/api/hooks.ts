@@ -8,7 +8,12 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { mergeRunLogEntries, queryKeys } from "./events";
+import {
+  applyStandaloneChatDeleted,
+  applyStandaloneChatUpdated,
+  mergeRunLogEntries,
+  queryKeys,
+} from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
 import {
@@ -25,6 +30,7 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSkills,
+  hasStandaloneChat,
   hasTemplates,
   hasTeams, hasTeamTasks,
   hasSeenMark,
@@ -62,6 +68,19 @@ import type {
   ChatPlatformParams,
   ChatSetOptionsParams,
   ChatTestResult,
+  StandaloneChatCancelParams,
+  StandaloneChatCancelResult,
+  StandaloneChatCreateParams,
+  StandaloneChatCreateResult,
+  StandaloneChatDeleteParams,
+  StandaloneChatDeleteResult,
+  StandaloneChatGetResult,
+  StandaloneChatId,
+  StandaloneChatSendParams,
+  StandaloneChatSendResult,
+  StandaloneChatSummary,
+  StandaloneChatUpdateParams,
+  StandaloneChatUpdateResult,
   FallbackClearCooldownParams,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
@@ -3100,5 +3119,105 @@ export function useCheckEnvironment() {
   const { client } = useApi();
   return useMutation<EnvironmentsCheckResult, unknown, EnvironmentsCheckParams>({
     mutationFn: async (params) => await client.rpc("environments.check", params),
+  });
+}
+
+// Standalone continuous chat (`plan/42`, API level 42)
+
+export function useStandaloneChats(includeArchived = false, enabled = true) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<StandaloneChatSummary[]>({
+    queryKey: queryKeys.standaloneChats(includeArchived),
+    queryFn: async () =>
+      (await client.rpc("standalone_chat.list", { include_archived: includeArchived })).chats,
+    enabled: enabled && connected && hasStandaloneChat(connection.server),
+  });
+}
+
+export function useStandaloneChat(chatId: StandaloneChatId | null | undefined, enabled = true) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<StandaloneChatGetResult>({
+    queryKey: chatId ? queryKeys.standaloneChat(chatId) : ["standalone-chat", "none"],
+    queryFn: async () => await client.rpc("standalone_chat.get", { chat_id: chatId!, limit: 100 }),
+    enabled: Boolean(chatId) && enabled && connected && hasStandaloneChat(connection.server),
+  });
+}
+
+export function useCreateStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatCreateResult, unknown, StandaloneChatCreateParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.create", params),
+    onSuccess: (res) => {
+      applyStandaloneChatUpdated(queryClient, res.chat);
+      if (res.user_message) {
+        applyStandaloneChatUpdated(queryClient, res.chat, res.user_message);
+      }
+      if (res.assistant_message) {
+        applyStandaloneChatUpdated(queryClient, res.chat, res.assistant_message);
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useSendStandaloneChatMessage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatSendResult, unknown, StandaloneChatSendParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.send", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<StandaloneChatGetResult>(
+        queryKeys.standaloneChat(params.chat_id),
+        (prev) => {
+          if (!prev) return prev;
+          const messages = [...prev.messages];
+          for (const msg of [res.user_message, res.assistant_message]) {
+            const idx = messages.findIndex((m) => m.id === msg.id);
+            if (idx >= 0) messages[idx] = msg;
+            else messages.push(msg);
+          }
+          return {
+            ...prev,
+            chat: { ...prev.chat, is_running: true, last_message_at: res.assistant_message.created_at },
+            messages,
+          };
+        },
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useCancelStandaloneChat() {
+  const { client } = useApi();
+  return useMutation<StandaloneChatCancelResult, unknown, StandaloneChatCancelParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.cancel", params),
+  });
+}
+
+export function useUpdateStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatUpdateResult, unknown, StandaloneChatUpdateParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.update", params),
+    onSuccess: (res) => {
+      applyStandaloneChatUpdated(queryClient, res.chat);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useDeleteStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatDeleteResult, unknown, StandaloneChatDeleteParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.delete", params),
+    onSuccess: (_res, params) => {
+      applyStandaloneChatDeleted(queryClient, params.chat_id);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
   });
 }

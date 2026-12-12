@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Standalone continuous chat (`/chat`, API level 42): install-owned 1-on-1 AI chat that defaults to **Independent (no company)**, works with zero companies or across company switches, streams replies live over local WebSocket and zerohead Connect, supports per-chat harness/model/effort selection and an optional read-only **Independent / Company** context toggle that clears the harness session on disconnect, across Web UI and TUI (`H` / More → Chat).
+
 ## [0.15.2] - 2026-12-12
 
 ### Changed

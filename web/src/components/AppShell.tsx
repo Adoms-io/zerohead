@@ -7,6 +7,7 @@ import {
   ListChecks,
   Loader2,
   MessageSquare,
+  MessagesSquare,
   Plus,
   RefreshCw,
   Users,
@@ -20,11 +21,12 @@ import {
   useInbox,
   useMemoryPages,
   useProjects,
+  useStandaloneChats,
   useTasks,
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasRemotes } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes, hasStandaloneChat } from "../api/serverInfo";
 import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
 import { formatMoneyE7 } from "../lib/money";
@@ -223,10 +225,19 @@ export function AppShell({ companies }: { companies: Company[] }) {
   // The screens drawn after the mockup (Home, Tasks, one task, Runs, one run) fill the working area themselves,
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
+  const isStandaloneChat =
+    location.pathname === "/chat" || location.pathname.startsWith("/chat/");
   const inboxOn = hasInbox(connection.server);
   const assistantsOn = hasAssistants(connection.server);
+  const standaloneChatOn = hasStandaloneChat(connection.server);
+  const hasCompanies = companies.length > 0;
   const inboxQuery = useInbox(activeCompanyId);
   const inboxUnread = inboxQuery.data?.unread_count ?? 0;
+  const standaloneChatsQuery = useStandaloneChats(false, standaloneChatOn);
+  const standaloneRunningCount = useMemo(
+    () => (standaloneChatsQuery.data ?? []).filter((c) => c.is_running).length,
+    [standaloneChatsQuery.data],
+  );
   const assistantThreadsQuery = useAssistantThreads(activeCompanyId);
   const activeChatsCount = useMemo(() => {
     const threads = assistantThreadsQuery.data ?? [];
@@ -252,6 +263,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const memoryScreen = memoryScreenPath(location.pathname);
   const drawn =
     isHome ||
+    isStandaloneChat ||
     location.pathname === "/inbox" ||
     location.pathname === "/assistants" ||
     location.pathname.startsWith("/assistants/") ||
@@ -296,12 +308,39 @@ export function AppShell({ companies }: { companies: Company[] }) {
     { to: "/memory", label: "Memory", icon: BookOpen, end: false, count: pagesQuery.data?.length ?? null },
   ];
 
-  // On phones, Assistants joins Home/Inbox/Tasks/More (moving Team & Memory under More at level 33; `plan/31` §6).
-  const tabItems = assistantsOn
-    ? navItems.filter((item) => item.to !== "/memory" && item.to !== "/agents")
-    : inboxOn
-      ? navItems.filter((item) => item.to !== "/memory")
-      : navItems;
+  // On phones at API level 42, Chat takes the 3rd slot (Home, Inbox, Chat, Tasks, More) moving Assistants under More (`plan/42` §6).
+  const tabItems = !hasCompanies
+    ? standaloneChatOn
+      ? [{ to: "/chat", label: "Chat", icon: MessagesSquare, end: false, count: standaloneRunningCount > 0 ? standaloneRunningCount : null }]
+      : []
+    : standaloneChatOn
+      ? [
+          { to: "/", label: "Home", icon: House, end: true, count: null as number | null },
+          ...(inboxOn
+            ? [
+                {
+                  to: "/inbox",
+                  label: "Inbox",
+                  icon: Inbox,
+                  end: false,
+                  count: inboxUnread > 0 ? inboxUnread : null,
+                },
+              ]
+            : []),
+          {
+            to: "/chat",
+            label: "Chat",
+            icon: MessagesSquare,
+            end: false,
+            count: standaloneRunningCount > 0 ? standaloneRunningCount : null,
+          },
+          { to: "/tasks", label: "Tasks", icon: ListChecks, end: false, count: openTasks },
+        ]
+      : assistantsOn
+        ? navItems.filter((item) => item.to !== "/memory" && item.to !== "/agents")
+        : inboxOn
+          ? navItems.filter((item) => item.to !== "/memory")
+          : navItems;
 
   return (
     <UnsavedGuardProvider>
@@ -322,25 +361,51 @@ export function AppShell({ companies }: { companies: Company[] }) {
             zerohead
           </Link>
           <ComputerSwitcher onAddComputer={() => setAddComputerOpen(true)} />
-          <CompanySwitcher companies={companies} />
-
-          <nav className="nav" aria-label="Main navigation">
-            {navItems.map(({ to, label, icon: Icon, end, count }) => (
-              <NavLink key={to} to={to} end={end} className="nav-item">
-                <Icon className="icon" aria-hidden="true" />
-                {label}
-                {to === "/" ? (
-                  needsCount > 0 ? (
-                    <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
-                  ) : null
-                ) : count !== null ? (
-                  <NavCount count={count} words={countWords(label, count)} />
+          {standaloneChatOn ? (
+            <nav
+              className="nav pb-2 mb-2 border-b border-[var(--line)]"
+              aria-label="Computer navigation"
+            >
+              <NavLink to="/chat" className="nav-item">
+                <MessagesSquare className="icon" aria-hidden="true" />
+                Chat
+                {standaloneRunningCount > 0 ? (
+                  <span
+                    className="ml-auto inline-flex items-center gap-1.5 text-xs text-[var(--water)]"
+                    data-testid="standalone-chat-running"
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-[var(--water)] animate-pulse"
+                      aria-hidden="true"
+                    />
+                    <span>{standaloneRunningCount}</span>
+                    <span className="sr-only"> replying</span>
+                  </span>
                 ) : null}
               </NavLink>
-            ))}
-          </nav>
+            </nav>
+          ) : null}
+          {hasCompanies ? (
+            <>
+              <CompanySwitcher companies={companies} />
 
-          <div className="side-agents">
+              <nav className="nav" aria-label="Main navigation">
+                {navItems.map(({ to, label, icon: Icon, end, count }) => (
+                  <NavLink key={to} to={to} end={end} className="nav-item">
+                    <Icon className="icon" aria-hidden="true" />
+                    {label}
+                    {to === "/" ? (
+                      needsCount > 0 ? (
+                        <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
+                      ) : null
+                    ) : count !== null ? (
+                      <NavCount count={count} words={countWords(label, count)} />
+                    ) : null}
+                  </NavLink>
+                ))}
+              </nav>
+
+              <div className="side-agents">
             <div className="side-head">
               <p className="side-label" id="side-agents-label">
                 Agents
@@ -390,7 +455,19 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 </div>
               ))}
             </div>
-          </div>
+              </div>
+            </>
+          ) : (
+            <div className="mt-2 px-2">
+              <Link
+                to="/"
+                className="flex items-center gap-2 rounded-[var(--rounded-control)] px-2.5 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)] transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                Create a company
+              </Link>
+            </div>
+          )}
 
           <ul className="strip-agents" aria-label="Agents">
             {orderedRows.map(({ agent, line }) => (
@@ -500,10 +577,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
 
           <main id="content" tabIndex={-1} className="main-area">
             {drawn ? (
-              <Outlet key={activeCompanyId ?? "none"} />
+              <Outlet key={isStandaloneChat ? "standalone-chat" : (activeCompanyId ?? "none")} />
             ) : (
               <div className="page-wrap">
-                <Outlet key={activeCompanyId ?? "none"} />
+                <Outlet key={isStandaloneChat ? "standalone-chat" : (activeCompanyId ?? "none")} />
               </div>
             )}
           </main>

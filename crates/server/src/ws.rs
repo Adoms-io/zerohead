@@ -235,6 +235,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut composio_events = state.composio.subscribe();
     let mut openrouter_events = state.openrouter.subscribe();
     let mut chat_events = state.chat.subscribe();
+    let mut standalone_chat_events = state.standalone_chat.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -465,6 +466,24 @@ pub(crate) async fn serve<T: Transport>(
                         event: InstallEvent::ChatChanged {
                             status: Box::new(status),
                         },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
+            event = standalone_chat_events.recv() => match event {
+                Ok(ev) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: ev,
                     };
                     if send(transport, &frame).await.is_err() {
                         return Stop::Ended(Ended::Gone);
@@ -1093,6 +1112,23 @@ async fn handle(
             .await?;
             let cancel = state.shutdown.child_token();
             crate::chat::dispatch(&state, &method, raw, session.remote, &cancel).await
+        }
+        "standalone_chat.list"
+        | "standalone_chat.get"
+        | "standalone_chat.create"
+        | "standalone_chat.send"
+        | "standalone_chat.cancel"
+        | "standalone_chat.update"
+        | "standalone_chat.delete" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::standalone_chat::dispatch(&state, &method, raw).await
         }
         "composio.status" | "composio.remove_key" => {
             let checked = state.clone();

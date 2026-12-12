@@ -440,3 +440,13 @@ export const CHAT_BRIDGE_API_LEVEL = 40;
 export function hasChatBridge(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports standalone continuous chat (`standalone_chat.*` RPCs and
+ * `standalone_chat.{updated,delta,deleted}` install events; `plan/42`).
+ */
+export const STANDALONE_CHAT_API_LEVEL = 42;
+
+export function hasStandaloneChat(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= STANDALONE_CHAT_API_LEVEL;
+}

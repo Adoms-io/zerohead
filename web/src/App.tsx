@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { Navigate, useLocation, useNavigate, type RouteObject } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
+import { hasStandaloneChat } from "./api/serverInfo";
 import { AppShell } from "./components/AppShell";
 import { RemoteProblemView } from "./components/RemoteProblemView";
 import { Button, ErrorState, LoadingState } from "./components/ui";
@@ -21,6 +22,9 @@ const HomePage = lazy(() =>
 );
 const InboxPage = lazy(() =>
   import("./pages/InboxPage").then((m) => ({ default: m.InboxPage })),
+);
+const StandaloneChatPage = lazy(() =>
+  import("./pages/StandaloneChatPage").then((m) => ({ default: m.StandaloneChatPage })),
 );
 const AssistantsPage = lazy(() =>
   import("./pages/AssistantsPage").then((m) => ({ default: m.AssistantsPage })),
@@ -345,7 +349,13 @@ function AuthenticatedShell() {
     );
   }
 
-  if (companies && companies.length === 0) {
+  const zeroCompanyShellRoute =
+    hasStandaloneChat(connection.server) &&
+    (location.pathname === "/chat" ||
+      location.pathname.startsWith("/chat/") ||
+      location.pathname === "/settings/agent-tools");
+
+  if (companies && companies.length === 0 && !zeroCompanyShellRoute) {
     return <FirstCompanyPage />;
   }
 
@@ -382,6 +392,22 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <InboxPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "chat",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <StandaloneChatPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "chat/:chatId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <StandaloneChatPage />
           </Suspense>
         ),
       },

@@ -276,7 +276,7 @@ pub(crate) fn build_with_managing(
 /// structure. Strips control characters other than newline and tab; blank lines inside the
 /// material remain prefixed. U+2028 and U+2029 count as line breaks, so their parts are quoted
 /// too.
-fn quote_memory(text: &str) -> String {
+pub fn quote_memory(text: &str) -> String {
     let cleaned: String = text
         .replace(['\u{2028}', '\u{2029}'], "\n")
         .chars()

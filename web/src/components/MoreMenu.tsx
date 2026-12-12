@@ -7,6 +7,7 @@ import {
   Ellipsis,
   FolderGit2,
   ListChecks,
+  MessageSquare,
   Monitor,
   Plug,
   Plus,
@@ -17,7 +18,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasRemotes, hasRoutines } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes, hasRoutines, hasStandaloneChat } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -61,11 +62,14 @@ export function MoreMenu({
   const routinesOn = hasRoutines(connection.server);
   const inboxOn = hasInbox(connection.server);
   const assistantsOn = hasAssistants(connection.server);
+  const standaloneChatOn = hasStandaloneChat(connection.server);
   const { confirmLeave } = useUnsavedGuard();
   const memoryInMore = variant === "tab" && inboxOn;
   const teamInMore = variant === "tab" && assistantsOn;
+  const assistantsInMore = variant === "tab" && assistantsOn && standaloneChatOn;
   const current =
     isMorePath(pathname) ||
+    (assistantsInMore && (pathname === "/assistants" || pathname.startsWith("/assistants/"))) ||
     (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/"))) ||
     (teamInMore && (pathname === "/agents" || pathname.startsWith("/agents/")));
 
@@ -106,6 +110,27 @@ export function MoreMenu({
           sideOffset={8}
           collisionPadding={8}
         >
+          {assistantsInMore ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/assistants"
+                className="menu-item"
+                data-current={
+                  pathname === "/assistants" || pathname.startsWith("/assistants/")
+                    ? "true"
+                    : undefined
+                }
+                aria-current={
+                  pathname === "/assistants" || pathname.startsWith("/assistants/")
+                    ? "page"
+                    : undefined
+                }
+              >
+                <MessageSquare className="icon" aria-hidden="true" />
+                Assistants
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
           {teamInMore ? (
             <DropdownMenu.Item asChild>
               <Link

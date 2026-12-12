@@ -29,6 +29,7 @@ pub mod settings;
 pub mod settings_ui;
 pub mod spending;
 pub mod spending_ui;
+pub mod standalone_chat;
 pub mod state;
 pub mod tasks_model;
 pub mod team;
@@ -854,6 +855,14 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::assistants::execute(&c, call).await;
                 let _ = tx.send(ActionResult::Assistants { company_id, result });
+            });
+        }
+        Call::StandaloneChat(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::standalone_chat::execute(&c, call).await;
+                let _ = tx.send(ActionResult::StandaloneChat(Box::new(result)));
             });
         }
         Call::LoadRunLog { company_id, run_id } => {

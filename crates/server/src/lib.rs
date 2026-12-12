@@ -16,6 +16,7 @@ mod openrouter;
 mod push;
 mod rpc;
 mod skills;
+mod standalone_chat;
 mod templates;
 mod triggers;
 pub mod update;
@@ -125,6 +126,8 @@ pub(crate) struct AppState {
     pub openrouter: Arc<openrouter::OpenRouterRuntime>,
     /// Chat-app bridge (`plan/35`, API level 40): Telegram, Slack, WhatsApp.
     pub chat: Arc<chat::ChatRuntime>,
+    /// Standalone continuous chat (`plan/42`, API level 42).
+    pub standalone_chat: Arc<standalone_chat::StandaloneChatRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -331,6 +334,7 @@ impl Server {
                 })
             })
         });
+        let run_timeout = config.engine.run_timeout;
         let engine_config = EngineConfig {
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
             mcp_bridge: Some(mcp_bridge_starter),
@@ -339,6 +343,7 @@ impl Server {
         };
         let engine = Engine::new(store.clone(), engine_config);
         engine.recover()?;
+        store.recover_orphaned_standalone_chats()?;
         let events = engine.subscribe();
         let live_events = engine.subscribe();
         let harnesses = Arc::new(harness::Harnesses::new(
@@ -366,6 +371,7 @@ impl Server {
         let openrouter =
             Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
         let chat = Arc::new(chat::ChatRuntime::new());
+        let standalone_chat = Arc::new(standalone_chat::StandaloneChatRuntime::new(run_timeout));
         let connect_store = store.clone();
         let state = AppState {
             store,
@@ -377,6 +383,7 @@ impl Server {
             composio,
             openrouter,
             chat,
+            standalone_chat,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
@@ -559,6 +566,7 @@ impl Server {
     /// Stops listening, closes client connections, cancels every run and waits for all of it.
     pub async fn shutdown(self) {
         self.state.shutdown.cancel();
+        self.state.standalone_chat.cancel_all();
         let _ = self.serving.await;
         // Closes the relay connection and every Connect session.
         let _ = self.connect.await;
