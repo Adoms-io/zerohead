@@ -7,7 +7,7 @@
 //! A request carries the bearer token minted for one run. It only works while that run is
 //! active, and everything a tool does is done as that run's agent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -20,8 +20,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, AttachmentId, AttachmentKind,
-    CommentId, Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, RpcError, Task, TaskId,
-    TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, now_ms, parse_enum,
+    CommentId, Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, RpcError,
+    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, WorkspaceMode,
+    enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -165,11 +166,11 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 27] = [
+const TOOLS: [Tool; 33] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
-                      or to agents below you.",
+                      or to agents or teams below you.",
         properties: r#"{"task_id": {"type": "string"}}"#,
         required: &["task_id"],
     },
@@ -178,6 +179,13 @@ const TOOLS: [Tool; 27] = [
         description: "List the tasks assigned to you. Without a status, the ones that are not \
                       done or cancelled.",
         properties: r#"{"status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "task_list_below",
+        description: "List tasks assigned to subordinate agents or teams strictly below you. \
+                      Without a status, returns open tasks (not done or cancelled).",
+        properties: r#"{"status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
         required: &[],
     },
     Tool {
@@ -196,10 +204,46 @@ const TOOLS: [Tool; 27] = [
     },
     Tool {
         name: "task_create",
-        description: "Create a task for yourself (the default) or for an agent who reports \
-                      directly to you.",
-        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}}"#,
+        description: "Create a task for yourself (the default), a direct report, or a team below \
+                      you. Optionally set project_id, parent_task_id, blocked_by, priority, or \
+                      workspace_mode.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}}"#,
         required: &["title"],
+    },
+    Tool {
+        name: "task_update",
+        description: "Update a task strictly within your scope (yours, a subordinate's, or a team \
+                      below you). Supports title, description, priority, status, assignee_agent_id, \
+                      assignee_team_id, project_id, parent_task_id, blocked_by, and workspace_mode. \
+                      Reassignments, parents, and blockers must remain within your scope and acyclic.",
+        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}}"#,
+        required: &["task_id"],
+    },
+    Tool {
+        name: "agent_list",
+        description: "List subordinate agents strictly below you in the org tree (operational \
+                      metadata only; never credentials or secrets).",
+        properties: r#"{"team_id": {"type": "string"}, "status": {"type": "string", "enum": ["active", "paused"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "team_list",
+        description: "List teams strictly below you in the org tree, with their subordinate members.",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "project_list",
+        description: "List projects in the company (read-only metadata; never credentials or secrets).",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "run_list_recent",
+        description: "List recent runs strictly for yourself and subordinate agents below you \
+                      (concise metadata only; never credentials, env, or raw secrets).",
+        properties: r#"{"agent_id": {"type": "string"}, "task_id": {"type": "string"}, "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled", "timed_out"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}"#,
+        required: &[],
     },
     Tool {
         name: "memory_search",
@@ -448,9 +492,15 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
+        "task_list_below" => parse(arguments).and_then(|args| caller.task_list_below(args)),
         "task_comment" => parse(arguments).and_then(|args| caller.task_comment(args)),
         "task_set_status" => parse(arguments).and_then(|args| caller.task_set_status(args)),
         "task_create" => parse(arguments).and_then(|args| caller.task_create(args)),
+        "task_update" => parse(arguments).and_then(|args| caller.task_update(args)),
+        "agent_list" => parse(arguments).and_then(|args| caller.agent_list(args)),
+        "team_list" => parse(arguments).and_then(|args| caller.team_list(args)),
+        "project_list" => parse(arguments).and_then(|args| caller.project_list(args)),
+        "run_list_recent" => parse(arguments).and_then(|args| caller.run_list_recent(args)),
         "memory_search" => parse(arguments).and_then(|args| caller.memory_search(args)),
         "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
         "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
@@ -493,6 +543,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
             "task_comment"
                 | "task_set_status"
                 | "task_create"
+                | "task_update"
                 | "approval_request"
                 | "set_my_instructions"
                 | "hire_agent"
@@ -561,8 +612,64 @@ struct TaskCreate {
     title: String,
     description: Option<String>,
     assignee_agent_id: Option<AgentId>,
+    assignee_team_id: Option<TeamId>,
+    project_id: Option<ProjectId>,
     parent_task_id: Option<TaskId>,
     priority: Option<String>,
+    blocked_by: Option<Vec<TaskId>>,
+    workspace_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskListBelowArgs {
+    status: Option<String>,
+    assignee_agent_id: Option<AgentId>,
+    assignee_team_id: Option<TeamId>,
+    project_id: Option<ProjectId>,
+    parent_task_id: Option<TaskId>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TaskUpdateArgs {
+    task_id: TaskId,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "patch")]
+    assignee_agent_id: Option<Option<AgentId>>,
+    #[serde(default, deserialize_with = "patch")]
+    assignee_team_id: Option<Option<TeamId>>,
+    #[serde(default, deserialize_with = "patch")]
+    project_id: Option<Option<ProjectId>>,
+    #[serde(default, deserialize_with = "patch")]
+    parent_task_id: Option<Option<TaskId>>,
+    #[serde(default)]
+    blocked_by: Option<Vec<TaskId>>,
+    #[serde(default, deserialize_with = "patch")]
+    workspace_mode: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+struct AgentListArgs {
+    team_id: Option<TeamId>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+struct RunListRecentArgs {
+    agent_id: Option<AgentId>,
+    task_id: Option<TaskId>,
+    status: Option<String>,
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1284,19 +1391,32 @@ impl Caller<'_> {
         Ok(tree::subtree(&agents, &self.context.agent_id))
     }
 
-    /// A task the caller may read and change: one assigned to it or to an agent below it.
+    /// Teams strictly below the caller in the org tree.
+    fn teams_below_ids(&self) -> Result<HashSet<TeamId>, String> {
+        let teams = self
+            .db
+            .teams_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        Ok(teams.into_iter().map(|t| t.id).collect())
+    }
+
+    /// A task the caller may read and change: one assigned to it, to an agent below it,
+    /// or to a team below it.
     fn task_in_scope(&self, task_id: &TaskId) -> Result<Task, String> {
         let task = self
             .db
             .get_task(task_id)
             .map_err(|error| error.to_string())?;
-        let allowed = match &task.assignee_agent_id {
-            Some(assignee) => self.scope()?.contains(assignee),
-            None => self.asked_about(&task)?,
+        let allowed = match (&task.assignee_agent_id, &task.assignee_team_id) {
+            (Some(assignee), _) => self.scope()?.contains(assignee),
+            (None, Some(team)) => {
+                self.asked_about(&task)? || self.teams_below_ids()?.contains(team)
+            }
+            (None, None) => false,
         };
         if !allowed {
             return Err(format!(
-                "task {task_id} is not assigned to you or to an agent below you"
+                "task {task_id} is not assigned to you or to an agent or team below you"
             ));
         }
         Ok(task)
@@ -1359,12 +1479,13 @@ impl Caller<'_> {
         };
         self.state
             .engine
-            .update_task_for_tool(
+            .update_task_for_tool_named(
                 &self.context.company_id,
                 &self.actor(),
                 &task.id,
                 patch,
                 &self.context.run_id,
+                "task_assign",
             )
             .map_err(|error| error.to_string())?;
         Ok(format!("Task #{} is now {}'s.", task.number, agent.name))
@@ -1404,6 +1525,232 @@ impl Caller<'_> {
             .map(summary)
             .collect();
         Ok(Value::from(tasks).to_string())
+    }
+
+    fn task_list_below(&self, args: TaskListBelowArgs) -> ToolOutcome {
+        if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
+            return Err("pass either assignee_agent_id or assignee_team_id, not both".into());
+        }
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        let below_agents: HashSet<AgentId> = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        let below_teams = self.teams_below_ids()?;
+
+        if let Some(ref agent_id) = args.assignee_agent_id
+            && !below_agents.contains(agent_id)
+        {
+            return Err(format!("agent {agent_id} is not below you"));
+        }
+        if let Some(ref team_id) = args.assignee_team_id
+            && !below_teams.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+        if let Some(ref project_id) = args.project_id {
+            self.db
+                .get_project(project_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(ref parent_id) = args.parent_task_id {
+            self.task_in_scope(parent_id)?;
+        }
+
+        let limit = args.limit.unwrap_or(50).clamp(1, 200) as usize;
+        let filter = TaskFilter {
+            status,
+            assignee_agent_id: args.assignee_agent_id.clone(),
+            project_id: args.project_id.clone(),
+            routine_id: None,
+            kind: None,
+            include_chat: false,
+        };
+        let tasks = self
+            .db
+            .list_tasks(&filter)
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Value> = tasks
+            .iter()
+            .filter(|task| status.is_some() || !task.status.is_closed())
+            .filter(|task| {
+                task.assignee_agent_id
+                    .as_ref()
+                    .is_some_and(|a| below_agents.contains(a))
+                    || task
+                        .assignee_team_id
+                        .as_ref()
+                        .is_some_and(|t| below_teams.contains(t))
+            })
+            .filter(|task| {
+                args.assignee_team_id
+                    .as_ref()
+                    .is_none_or(|tid| task.assignee_team_id.as_ref() == Some(tid))
+            })
+            .filter(|task| {
+                args.parent_task_id
+                    .as_ref()
+                    .is_none_or(|pid| task.parent_task_id.as_ref() == Some(pid))
+            })
+            .take(limit)
+            .map(summary)
+            .collect();
+        Ok(json!({"tasks": filtered}).to_string())
+    }
+
+    fn agent_list(&self, args: AgentListArgs) -> ToolOutcome {
+        let status_filter = args
+            .status
+            .as_deref()
+            .map(|value| {
+                parse_enum::<AgentStatus>(value)
+                    .ok_or_else(|| format!("unknown status `{value}`: use active or paused"))
+            })
+            .transpose()?;
+        if let Some(ref team_id) = args.team_id
+            && !self.teams_below_ids()?.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+        let below = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let agents: Vec<Value> = below
+            .iter()
+            .filter(|agent| {
+                args.team_id
+                    .as_ref()
+                    .is_none_or(|tid| agent.team_id.as_ref() == Some(tid))
+            })
+            .filter(|agent| status_filter.is_none_or(|st| agent.status == st))
+            .map(agent_summary)
+            .collect();
+        Ok(json!({"agents": agents}).to_string())
+    }
+
+    fn team_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let teams = self
+            .db
+            .teams_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let below = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let mut members_by_team: HashMap<TeamId, Vec<AgentId>> = HashMap::new();
+        for agent in below {
+            if let Some(tid) = agent.team_id {
+                members_by_team.entry(tid).or_default().push(agent.id);
+            }
+        }
+        let out: Vec<Value> = teams
+            .into_iter()
+            .map(|team| {
+                let member_agent_ids = members_by_team.remove(&team.id).unwrap_or_default();
+                json!({
+                    "id": team.id,
+                    "name": team.name,
+                    "parent_agent_id": team.parent_agent_id,
+                    "parent_team_id": team.parent_team_id,
+                    "member_agent_ids": member_agent_ids,
+                })
+            })
+            .collect();
+        Ok(json!({"teams": out}).to_string())
+    }
+
+    fn project_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let projects = self.db.list_projects().map_err(|error| error.to_string())?;
+        let out: Vec<Value> = projects
+            .into_iter()
+            .map(|project| {
+                json!({
+                    "id": project.id,
+                    "name": project.name,
+                    "environment": project.environment,
+                    "workspace_mode": project.workspace_mode,
+                    "base_branch": project.base_branch,
+                    "sandbox_mode": project.sandbox_mode,
+                })
+            })
+            .collect();
+        Ok(json!({"projects": out}).to_string())
+    }
+
+    fn run_list_recent(&self, args: RunListRecentArgs) -> ToolOutcome {
+        let scope = self.scope()?;
+        if let Some(ref agent_id) = args.agent_id
+            && !scope.contains(agent_id)
+        {
+            return Err(format!("agent {agent_id} is not you or below you"));
+        }
+        if let Some(ref task_id) = args.task_id {
+            self.task_in_scope(task_id)?;
+        }
+        let status = args
+            .status
+            .as_deref()
+            .map(|value| {
+                parse_enum::<RunStatus>(value)
+                    .ok_or_else(|| format!("unknown run status `{value}`"))
+            })
+            .transpose()?;
+        let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let agent_ids: Vec<AgentId> = match &args.agent_id {
+            Some(id) => vec![id.clone()],
+            None => {
+                let mut ids: Vec<AgentId> = scope.iter().cloned().collect();
+                ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                ids
+            }
+        };
+        let runs = self
+            .db
+            .list_runs_for_agents(&agent_ids, args.task_id.as_ref(), status, limit)
+            .map_err(|error| error.to_string())?;
+        let configs: HashMap<AgentId, Value> = self
+            .db
+            .list_agents()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|a| scope.contains(&a.id))
+            .map(|a| (a.id, a.adapter_config))
+            .collect();
+        let out: Vec<Value> = runs
+            .into_iter()
+            .map(|run| {
+                let redacted_error = run.error.as_deref().map(|raw| {
+                    let per_agent = configs
+                        .get(&run.agent_id)
+                        .map(|cfg| zerohead_engine::agent_config::redact(raw, cfg))
+                        .unwrap_or_else(|| raw.to_owned());
+                    let scrubbed = zerohead_runner::models::scrub_secrets(&per_agent);
+                    clip_error(&scrubbed, 500)
+                });
+                json!({
+                    "id": run.id,
+                    "agent_id": run.agent_id,
+                    "task_id": run.task_id,
+                    "status": run.status,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "exit_code": run.exit_code,
+                    "error": redacted_error,
+                    "input_tokens": run.input_tokens,
+                    "output_tokens": run.output_tokens,
+                    "cost_e7": run.cost_e7,
+                    "effective_adapter": run.effective_adapter,
+                    "effective_model": run.effective_model,
+                    "worktree_branch": run.worktree_branch,
+                    "created_at": run.created_at,
+                })
+            })
+            .collect();
+        Ok(json!({"runs": out}).to_string())
     }
 
     fn task_comment(&self, args: TaskComment) -> ToolOutcome {
@@ -1479,45 +1826,210 @@ impl Caller<'_> {
 
     fn task_create(&self, args: TaskCreate) -> ToolOutcome {
         let me = &self.context.agent_id;
-        let assignee = args.assignee_agent_id.unwrap_or_else(|| me.clone());
-        if assignee != *me {
-            let reports_to_me = self
-                .db
-                .get_agent(&assignee)
-                .map(|agent| agent.reports_to.as_ref() == Some(me))
+        if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
+            return Err("A task goes to an agent or to a team, not both.".into());
+        }
+        let (assignee_agent_id, assignee_team_id) =
+            match (args.assignee_agent_id, args.assignee_team_id) {
+                (None, Some(team_id)) => {
+                    if !self.teams_below_ids()?.contains(&team_id) {
+                        return Err(format!("team {team_id} is not below you"));
+                    }
+                    (None, Some(team_id))
+                }
+                (agent_opt, None) => {
+                    let assignee = agent_opt.unwrap_or_else(|| me.clone());
+                    if assignee != *me {
+                        let reports_to_me = self
+                            .db
+                            .get_agent(&assignee)
+                            .map(|agent| agent.reports_to.as_ref() == Some(me))
+                            .map_err(|error| error.to_string())?;
+                        if !reports_to_me {
+                            return Err(
+                                "you can only assign tasks to yourself or to your direct reports"
+                                    .into(),
+                            );
+                        }
+                    }
+                    (Some(assignee), None)
+                }
+                (Some(_), Some(_)) => unreachable!("checked above"),
+            };
+        if let Some(ref project_id) = args.project_id {
+            self.db
+                .get_project(project_id)
                 .map_err(|error| error.to_string())?;
-            if !reports_to_me {
-                return Err(
-                    "you can only assign tasks to yourself or to your direct reports".into(),
-                );
-            }
         }
         if let Some(parent) = &args.parent_task_id {
             self.task_in_scope(parent)?;
+        }
+        let blocked_by = dedup_task_ids(args.blocked_by.unwrap_or_default());
+        for blocker in &blocked_by {
+            self.task_in_scope(blocker)?;
         }
         let priority = match args.priority.as_deref() {
             Some(name) => parse_enum(name).ok_or(format!("unknown priority `{name}`"))?,
             None => TaskPriority::Medium,
         };
+        let workspace_mode = args
+            .workspace_mode
+            .as_deref()
+            .map(parse_workspace_mode)
+            .transpose()?;
         let new = NewTask {
             title: args.title.trim().to_owned(),
             description: args.description.unwrap_or_default(),
             status: TaskStatus::Todo,
             kind: TaskKind::Work,
             priority,
-            project_id: None,
-            assignee_agent_id: Some(assignee),
-            assignee_team_id: None,
+            project_id: args.project_id,
+            assignee_agent_id,
+            assignee_team_id,
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
-            blocked_by: Vec::new(),
-            workspace_mode: None,
+            blocked_by,
+            workspace_mode,
         };
         let engine = &self.state.engine;
         let task = engine
             .create_task_for_tool(&self.context.company_id, new, &self.context.run_id)
             .map_err(|error| error.to_string())?;
         Ok(summary(&task).to_string())
+    }
+
+    fn task_update(&self, args: TaskUpdateArgs) -> ToolOutcome {
+        let task = self.task_in_scope(&args.task_id)?;
+        if task.kind == TaskKind::Chat {
+            return Err(
+                "This is a chat thread. Reply in your message instead of updating it.".into(),
+            );
+        }
+        if matches!(
+            (&args.assignee_agent_id, &args.assignee_team_id),
+            (Some(Some(_)), Some(Some(_)))
+        ) {
+            return Err("A task goes to an agent or to a team, not both.".into());
+        }
+        let scope = self.scope()?;
+        let below_teams = self.teams_below_ids()?;
+
+        if let Some(Some(ref agent_id)) = args.assignee_agent_id {
+            if !scope.contains(agent_id) {
+                return Err(format!("agent {agent_id} is not you or below you"));
+            }
+            self.db
+                .get_working_agent(agent_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(Some(ref team_id)) = args.assignee_team_id
+            && !below_teams.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+
+        let mut next_agent = task.assignee_agent_id.clone();
+        let mut next_team = task.assignee_team_id.clone();
+        if let Some(ref agent_patch) = args.assignee_agent_id {
+            if agent_patch.is_some() {
+                next_team = None;
+            }
+            next_agent = agent_patch.clone();
+        }
+        if let Some(ref team_patch) = args.assignee_team_id {
+            if team_patch.is_some() {
+                next_agent = None;
+            }
+            next_team = team_patch.clone();
+        }
+        if next_agent.is_none() && next_team.is_none() {
+            return Err(
+                "a task updated by an agent must remain assigned to an agent or team in your scope"
+                    .into(),
+            );
+        }
+
+        if let Some(Some(ref project_id)) = args.project_id {
+            self.db
+                .get_project(project_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(Some(ref parent_id)) = args.parent_task_id {
+            self.task_in_scope(parent_id)?;
+        }
+        let blocked_by = match args.blocked_by {
+            Some(list) => {
+                let deduped = dedup_task_ids(list);
+                for blocker in &deduped {
+                    if blocker == &task.id {
+                        return Err("a task cannot block itself".into());
+                    }
+                    self.task_in_scope(blocker)?;
+                }
+                Some(deduped)
+            }
+            None => None,
+        };
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        if status == Some(TaskStatus::Done) {
+            let effective_blockers = match &blocked_by {
+                Some(ids) => ids
+                    .iter()
+                    .map(|id| self.db.get_task(id).map_err(|error| error.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => self
+                    .db
+                    .blockers_of(&task.id)
+                    .map_err(|error| error.to_string())?,
+            };
+            let open: Vec<String> = effective_blockers
+                .iter()
+                .filter(|blocker| !blocker.status.is_closed())
+                .map(|blocker| format!("#{} {}", blocker.number, blocker.title))
+                .collect();
+            if !open.is_empty() {
+                return Err(format!(
+                    "task #{} cannot be done while it has open blockers: {}",
+                    task.number,
+                    open.join(", ")
+                ));
+            }
+        }
+        let priority = args
+            .priority
+            .as_deref()
+            .map(|name| parse_enum(name).ok_or_else(|| format!("unknown priority `{name}`")))
+            .transpose()?;
+        let workspace_mode = match args.workspace_mode {
+            Some(Some(ref name)) => Some(Some(parse_workspace_mode(name)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let patch = TaskPatch {
+            title: args.title.map(|t| t.trim().to_owned()),
+            description: args.description,
+            status,
+            priority,
+            project_id: args.project_id,
+            assignee_agent_id: args.assignee_agent_id,
+            assignee_team_id: args.assignee_team_id,
+            parent_task_id: args.parent_task_id,
+            blocked_by,
+            workspace_mode,
+        };
+        let updated = self
+            .state
+            .engine
+            .update_task_for_tool_named(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+                "task_update",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(summary(&updated).to_string())
     }
 
     /// The memory this agent's tools use: its own when it works on its own, else the company's
@@ -2003,6 +2515,50 @@ fn parse_status(name: &str) -> Result<TaskStatus, String> {
     parse_enum(name).ok_or(format!("unknown status `{name}`"))
 }
 
+fn parse_workspace_mode(name: &str) -> Result<WorkspaceMode, String> {
+    parse_enum(name)
+        .ok_or_else(|| format!("unknown workspace_mode `{name}`: use in_place or worktree"))
+}
+
+fn dedup_task_ids(ids: Vec<TaskId>) -> Vec<TaskId> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+fn clip_error(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// Safe operational metadata for a subordinate agent — never credentials, env vars, headers, or
+/// raw `adapter_config`.
+fn agent_summary(agent: &Agent) -> Value {
+    let masked = zerohead_engine::agent_config::mask(agent.adapter, &agent.adapter_config);
+    let model = masked.get("model").and_then(Value::as_str);
+    let effort = masked.get("effort").and_then(Value::as_str);
+    json!({
+        "id": agent.id,
+        "name": agent.name,
+        "title": agent.title,
+        "status": agent.status,
+        "trust": agent.trust,
+        "reports_to": agent.reports_to,
+        "team_id": agent.team_id,
+        "adapter": agent.adapter,
+        "model": model,
+        "effort": effort,
+        "heartbeat_interval_s": agent.heartbeat_interval_s,
+        "budget_blocked": agent.budget_blocked,
+        "hold_reason": agent.hold_reason,
+        "workspace_mode": agent.workspace_mode,
+    })
+}
+
 /// The few fields of a task an agent needs in a list.
 fn summary(task: &Task) -> Value {
     json!({
@@ -2011,8 +2567,12 @@ fn summary(task: &Task) -> Value {
         "title": task.title,
         "status": task.status,
         "priority": task.priority,
+        "project_id": task.project_id,
         "assignee_agent_id": task.assignee_agent_id,
+        "assignee_team_id": task.assignee_team_id,
+        "parent_task_id": task.parent_task_id,
         "blocked_by": task.blocked_by,
+        "workspace_mode": task.workspace_mode,
     })
 }
 
@@ -2052,9 +2612,15 @@ mod tests {
             [
                 "task_get",
                 "task_list_mine",
+                "task_list_below",
                 "task_comment",
                 "task_set_status",
                 "task_create",
+                "task_update",
+                "agent_list",
+                "team_list",
+                "project_list",
+                "run_list_recent",
                 "memory_search",
                 "memory_list",
                 "memory_read",
@@ -2076,6 +2642,7 @@ mod tests {
                 "delete_agent",
                 "flag_for_owner",
                 "report_up",
+                "attach_media",
             ]
         );
         for tool in &tools {

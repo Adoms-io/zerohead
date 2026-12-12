@@ -99,6 +99,8 @@ pub enum WakeReason {
     Manual,
     Approval,
     Reopened,
+    Unblocked,
+    ChildrenDone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -646,6 +648,8 @@ mod tests {
             (enum_str(&AgentTrust::Trusted), "trusted"),
             (enum_str(&AgentTrust::Low), "low"),
             (enum_str(&WakeReason::Assignment), "assignment"),
+            (enum_str(&WakeReason::Unblocked), "unblocked"),
+            (enum_str(&WakeReason::ChildrenDone), "children_done"),
         ];
         for (actual, expected) in cases {
             assert_eq!(actual, expected);

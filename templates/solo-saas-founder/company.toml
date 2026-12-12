@@ -60,7 +60,7 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Review open tasks, recent runs, and unresolved blockers. Put today's top three priorities concisely in the routine result. Call `flag_for_owner` only if an owner decision (`kind: "decision"` with 2–4 options) or approval is genuinely needed — never use `flag_for_owner` for routine recaps or status dumps, and never use `kind: "question"` unless asking an explicit question.
+Review open tasks (`task_list_below`), recent runs (`run_list_recent`), and unresolved blockers. Put today's top three priorities concisely in the routine result. Call `flag_for_owner` only if an owner decision (`kind: "decision"` with 2–4 options) or approval is genuinely needed — never use `flag_for_owner` for routine recaps or status dumps, and never use `kind: "question"` unless asking an explicit question.
 """
 
 [[routines]]

@@ -111,7 +111,11 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `standalone_chat.attachments`, `attachment.{created,deleted}`,
 /// `standalone_chat.attachment_{created,deleted}`, `attach_media` MCP tool, and local HTTP
 /// `/api/attachments/*` delivery; `plan/44`).
-pub const API_LEVEL: u32 = 44;
+/// 45: Tree-scoped manager discovery/update MCP tools (`agent_list`, `team_list`,
+/// `task_list_below`, `task_update`, `project_list`, `run_list_recent`), extended `task_create`,
+/// write-time blocker DAG acyclicity, and transactional `WakeReason::Unblocked` /
+/// `WakeReason::ChildrenDone` wakeups.
+pub const API_LEVEL: u32 = 45;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

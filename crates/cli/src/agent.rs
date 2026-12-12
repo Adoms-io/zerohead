@@ -42,10 +42,38 @@ pub(crate) enum AgentAction {
         #[arg(long)]
         status: Option<String>,
     },
-    /// Read, comment on, move or create tasks.
+    /// Read, comment on, move, update or create tasks.
     Task {
         #[command(subcommand)]
         action: TaskAction,
+    },
+    /// List subordinate agents below you (`agent_list`).
+    Agents {
+        /// Only subordinates in this team below you.
+        #[arg(long)]
+        team: Option<String>,
+        /// Only subordinates with this status (`active` or `paused`).
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// List teams below you (`team_list`).
+    Teams,
+    /// List projects in the company (`project_list`).
+    Projects,
+    /// List recent runs for yourself and subordinate agents below you (`run_list_recent`).
+    Runs {
+        /// Only runs by this agent (yourself or below you).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only runs on this in-scope task.
+        #[arg(long)]
+        task: Option<String>,
+        /// Only runs in this status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum runs to return (1–100).
+        #[arg(long)]
+        limit: Option<u32>,
     },
     /// Search, list, read and write memory pages.
     Memory {
@@ -84,13 +112,80 @@ pub(crate) enum TaskAction {
         #[arg(long)]
         description: Option<String>,
         /// The agent to assign it to: yourself (the default) or one who reports to you.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "team")]
         assignee: Option<String>,
+        /// A team below you to assign the task to instead of an agent.
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        /// Project ID this task belongs to.
+        #[arg(long)]
+        project: Option<String>,
         /// The task this one belongs under.
         #[arg(long)]
         parent: Option<String>,
         #[arg(long)]
         priority: Option<String>,
+        /// In-scope task ID that blocks this task (repeatable).
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
+        /// Workspace mode override (`in_place` or `worktree`).
+        #[arg(long = "workspace-mode")]
+        workspace_mode: Option<String>,
+    },
+    /// List tasks assigned to subordinate agents or teams below you (`task_list_below`).
+    Below {
+        /// Only tasks with this status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Only tasks assigned to this subordinate agent.
+        #[arg(long, conflicts_with = "team")]
+        assignee: Option<String>,
+        /// Only tasks assigned to this team below you.
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        /// Only tasks in this project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Only child tasks of this in-scope parent task.
+        #[arg(long)]
+        parent: Option<String>,
+        /// Maximum tasks to return (1–200).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Update fields on an in-scope task (`task_update`).
+    Update {
+        task_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, conflicts_with = "team")]
+        assignee: Option<String>,
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        #[arg(long, conflicts_with = "clear_project")]
+        project: Option<String>,
+        #[arg(long = "clear-project")]
+        clear_project: bool,
+        #[arg(long, conflicts_with = "clear_parent")]
+        parent: Option<String>,
+        #[arg(long = "clear-parent")]
+        clear_parent: bool,
+        /// Replace blockers with these in-scope task IDs (repeatable).
+        #[arg(long = "blocked-by", conflicts_with = "clear_blocked_by")]
+        blocked_by: Vec<String>,
+        /// Clear all blockers on the task.
+        #[arg(long = "clear-blocked-by")]
+        clear_blocked_by: bool,
+        #[arg(long = "workspace-mode", conflicts_with = "clear_workspace_mode")]
+        workspace_mode: Option<String>,
+        #[arg(long = "clear-workspace-mode")]
+        clear_workspace_mode: bool,
     },
 }
 
@@ -215,19 +310,113 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 title,
                 description,
                 assignee,
+                team,
+                project,
                 parent,
                 priority,
-            } => (
-                "task_create".into(),
-                object([
+                blocked_by,
+                workspace_mode,
+            } => {
+                let mut arguments = object([
                     ("title", Some(title)),
                     ("description", description),
                     ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
                     ("parent_task_id", parent),
                     ("priority", priority),
-                ]),
-            ),
+                    ("workspace_mode", workspace_mode),
+                ]);
+                if !blocked_by.is_empty() {
+                    arguments["blocked_by"] = json!(blocked_by);
+                }
+                ("task_create".into(), arguments)
+            }
+            TaskAction::Below {
+                status,
+                assignee,
+                team,
+                project,
+                parent,
+                limit,
+            } => {
+                let mut arguments = object([
+                    ("status", status),
+                    ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
+                    ("parent_task_id", parent),
+                ]);
+                if let Some(limit) = limit {
+                    arguments["limit"] = json!(limit);
+                }
+                ("task_list_below".into(), arguments)
+            }
+            TaskAction::Update {
+                task_id,
+                title,
+                description,
+                priority,
+                status,
+                assignee,
+                team,
+                project,
+                clear_project,
+                parent,
+                clear_parent,
+                blocked_by,
+                clear_blocked_by,
+                workspace_mode,
+                clear_workspace_mode,
+            } => {
+                let mut arguments = object([
+                    ("task_id", Some(task_id)),
+                    ("title", title),
+                    ("description", description),
+                    ("priority", priority),
+                    ("status", status),
+                    ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
+                    ("parent_task_id", parent),
+                    ("workspace_mode", workspace_mode),
+                ]);
+                if clear_project {
+                    arguments["project_id"] = Value::Null;
+                }
+                if clear_parent {
+                    arguments["parent_task_id"] = Value::Null;
+                }
+                if clear_blocked_by {
+                    arguments["blocked_by"] = json!([]);
+                } else if !blocked_by.is_empty() {
+                    arguments["blocked_by"] = json!(blocked_by);
+                }
+                if clear_workspace_mode {
+                    arguments["workspace_mode"] = Value::Null;
+                }
+                ("task_update".into(), arguments)
+            }
         },
+        AgentAction::Agents { team, status } => (
+            "agent_list".into(),
+            object([("team_id", team), ("status", status)]),
+        ),
+        AgentAction::Teams => ("team_list".into(), json!({})),
+        AgentAction::Projects => ("project_list".into(), json!({})),
+        AgentAction::Runs {
+            agent,
+            task,
+            status,
+            limit,
+        } => {
+            let mut arguments =
+                object([("agent_id", agent), ("task_id", task), ("status", status)]);
+            if let Some(limit) = limit {
+                arguments["limit"] = json!(limit);
+            }
+            ("run_list_recent".into(), arguments)
+        }
         AgentAction::Memory { action } => match action {
             MemoryAction::Search { query, limit } => {
                 let mut arguments = json!({"query": query});
