@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import {
   useArchivedAgents,
@@ -26,9 +27,11 @@ import {
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { NewAgentDialog } from "../components/NewAgentDialog";
+import { TeamDelegationFlow } from "../components/team/TeamDelegationFlow";
 import { TeamSheet } from "../components/TeamSheet";
 import { ErrorState, OfflineState } from "../components/ui";
 import { ADAPTER_LABELS } from "../lib/format";
+import { buildOrgFlow, parseTeamView, type TeamView } from "../lib/orgFlow";
 import {
   agentBudget,
   archivedDeletedOn,
@@ -57,13 +60,16 @@ export function AgentsPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
   const location = useLocation();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const view = parseTeamView(searchParams.get("view"));
+  const outlineTabRef = useRef<HTMLButtonElement | null>(null);
+  const flowTabRef = useRef<HTMLButtonElement | null>(null);
   const createAgent = useCreateAgent();
   const tools = useHarnesses();
   const openRouter = useOpenRouterStatus();
   const openRouterModels = useOpenRouterModels();
   const refreshOpenRouterModels = useRefreshOpenRouterModels();
-  const { state, rows } = useAgentLines(companyId);
+  const { state, rows, now, tasks } = useAgentLines(companyId);
   const month = useThisMonth();
   const costs = useCostsSummary(companyId, month, "agent");
   const archived = useArchivedAgents(companyId).data ?? [];
@@ -95,11 +101,53 @@ export function AgentsPage() {
   const outline = useMemo(() => teamOutline(agents, teams), [agents, teams]);
   const own = useMemo(() => onTheirOwn(agents), [agents]);
   const lineOf = useMemo(() => new Map(rows.map((r) => [r.agent.id, r.line])), [rows]);
+  const orgFlow = useMemo(
+    () =>
+      view === "flow"
+        ? buildOrgFlow({
+            agents,
+            teams,
+            tasks: tasks ?? [],
+            linesByAgentId: lineOf,
+            runs: state.runs,
+            approvals: state.approvals,
+            unseenFailed: state.unseenFailed,
+            teamTasks: state.teamTasks,
+            now,
+          })
+        : null,
+    [view, agents, teams, tasks, lineOf, state.runs, state.approvals, state.unseenFailed, state.teamTasks, now],
+  );
   const spent = useMemo(() => spentByAgent(costs.data ?? []), [costs.data]);
   const sentence = loaded ? teamSentence(teamCounts(rows)) : null;
   let sub: string | undefined = sentence?.sub;
   if (!loaded && !offline && !state.failed) sub = "Loading your team.";
   if (offline) sub = "Not connected to zerohead yet, so there is nothing to show.";
+
+  function selectView(next: TeamView) {
+    const updated = new URLSearchParams(searchParams);
+    if (next === "flow") updated.set("view", "flow");
+    else updated.delete("view");
+    setSearchParams(updated, { replace: false });
+  }
+
+  function onViewKeyDown(e: KeyboardEvent<HTMLButtonElement>, current: TeamView) {
+    let target: TeamView | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      target = current === "outline" ? "flow" : "outline";
+    } else if (e.key === "Home") {
+      target = "outline";
+    } else if (e.key === "End") {
+      target = "flow";
+    }
+    if (!target) return;
+    e.preventDefault();
+    selectView(target);
+    if (target === "flow") flowTabRef.current?.focus();
+    else outlineTabRef.current?.focus();
+  }
+
+  const hasTeamContent = loaded && (outline.length > 0 || own.length > 0);
 
   if (!companyId) return null;
 
@@ -136,74 +184,113 @@ export function AgentsPage() {
             </div>
           </header>
 
+          {hasTeamContent ? (
+            <div className="team-views" role="tablist" aria-label="Team view">
+              <button
+                ref={outlineTabRef}
+                id="team-tab-outline"
+                type="button"
+                role="tab"
+                className="filter team-view-tab"
+                aria-selected={view === "outline"}
+                aria-controls="team-panel-outline"
+                tabIndex={view === "outline" ? 0 : -1}
+                onClick={() => selectView("outline")}
+                onKeyDown={(e) => onViewKeyDown(e, "outline")}
+              >
+                Outline
+              </button>
+              <button
+                ref={flowTabRef}
+                id="team-tab-flow"
+                type="button"
+                role="tab"
+                className="filter team-view-tab"
+                aria-selected={view === "flow"}
+                aria-controls="team-panel-flow"
+                tabIndex={view === "flow" ? 0 : -1}
+                onClick={() => selectView("flow")}
+                onKeyDown={(e) => onViewKeyDown(e, "flow")}
+              >
+                Delegation flow
+              </button>
+            </div>
+          ) : null}
+
           {offline ? (
             <OfflineState resource="agents" onReconnect={reconnectNow} />
           ) : state.failed && !loaded ? (
             <ErrorState message="Could not load your team." onRetry={state.retry} />
-          ) : loaded && outline.length > 0 ? (
-            <ul className="tree" aria-label="Your team">
-              <li>
-                <div className="tree-row">
-                  <span className="you-mark">You</span>
-                  <span className="tree-note">The owner. Approvals and budgets end with you.</span>
-                </div>
-              </li>
-              {outline.map((row) =>
-                row.kind === "team" ? (
-                  <li key={`team-${row.team.id}`}>
-                    <button
-                      type="button"
-                      className="tree-row team-row"
-                      data-depth={Math.min(row.depth + 1, 4)}
-                      aria-label={`Team ${row.team.name}: ${teamRowWords(row.members, row.underAgent, row.insideTeam)}`}
-                      onClick={() => setTeamSheet(row.team)}
-                    >
-                      <span className="team-mark" aria-hidden="true">
-                        {row.team.name.charAt(0).toUpperCase()}
-                      </span>
-                      <span className="tree-main">
-                        <b>{row.team.name}</b>
-                        <span className="role">{teamRowWords(row.members, row.underAgent, row.insideTeam)}</span>
-                      </span>
-                    </button>
+          ) : hasTeamContent && view === "flow" && orgFlow ? (
+            <TeamDelegationFlow model={orgFlow} onSelectTeam={setTeamSheet} />
+          ) : hasTeamContent ? (
+            <div id="team-panel-outline" role="tabpanel" aria-labelledby="team-tab-outline">
+              {outline.length > 0 ? (
+                <ul className="tree" aria-label="Your team">
+                  <li>
+                    <div className="tree-row">
+                      <span className="you-mark">You</span>
+                      <span className="tree-note">The owner. Approvals and budgets end with you.</span>
+                    </div>
                   </li>
-                ) : (
-                  <li key={row.agent.id}>
-                    <AgentRow
-                      agent={row.agent}
-                      depth={row.depth + 1}
-                      role={roleWords(
-                        row.agent.title,
-                        row.manager ? `Reports to ${row.manager.name}.` : null,
-                        leadsWords(row.reports),
-                      )}
-                      line={lineOf.get(row.agent.id)}
-                      spend={spendWords(spent.get(row.agent.id), agentBudget(row.agent.id, state.budgets.budgets))}
-                    />
-                  </li>
-                ),
-              )}
-            </ul>
-          ) : null}
+                  {outline.map((row) =>
+                    row.kind === "team" ? (
+                      <li key={`team-${row.team.id}`}>
+                        <button
+                          type="button"
+                          className="tree-row team-row"
+                          data-depth={Math.min(row.depth + 1, 4)}
+                          aria-label={`Team ${row.team.name}: ${teamRowWords(row.members, row.underAgent, row.insideTeam)}`}
+                          onClick={() => setTeamSheet(row.team)}
+                        >
+                          <span className="team-mark" aria-hidden="true">
+                            {row.team.name.charAt(0).toUpperCase()}
+                          </span>
+                          <span className="tree-main">
+                            <b>{row.team.name}</b>
+                            <span className="role">{teamRowWords(row.members, row.underAgent, row.insideTeam)}</span>
+                          </span>
+                        </button>
+                      </li>
+                    ) : (
+                      <li key={row.agent.id}>
+                        <AgentRow
+                          agent={row.agent}
+                          depth={row.depth + 1}
+                          role={roleWords(
+                            row.agent.title,
+                            row.manager ? `Reports to ${row.manager.name}.` : null,
+                            leadsWords(row.reports),
+                          )}
+                          line={lineOf.get(row.agent.id)}
+                          spend={spendWords(spent.get(row.agent.id), agentBudget(row.agent.id, state.budgets.budgets))}
+                        />
+                      </li>
+                    ),
+                  )}
+                </ul>
+              ) : null}
 
-          {loaded && own.length > 0 ? (
-            <section aria-labelledby="own-title" data-testid="on-their-own">
-              <h2 className="label" id="own-title">
-                On their own
-              </h2>
-              <ul className="tree" aria-labelledby="own-title">
-                {own.map((agent) => (
-                  <li key={agent.id}>
-                    <AgentRow
-                      agent={agent}
-                      role={roleWords(agent.title, "Works for you, with its own memory.", null)}
-                      line={lineOf.get(agent.id)}
-                      spend={spendWords(spent.get(agent.id), agentBudget(agent.id, state.budgets.budgets))}
-                    />
-                  </li>
-                ))}
-              </ul>
-            </section>
+              {own.length > 0 ? (
+                <section aria-labelledby="own-title" data-testid="on-their-own">
+                  <h2 className="label" id="own-title">
+                    On their own
+                  </h2>
+                  <ul className="tree" aria-labelledby="own-title">
+                    {own.map((agent) => (
+                      <li key={agent.id}>
+                        <AgentRow
+                          agent={agent}
+                          role={roleWords(agent.title, "Works for you, with its own memory.", null)}
+                          line={lineOf.get(agent.id)}
+                          spend={spendWords(spent.get(agent.id), agentBudget(agent.id, state.budgets.budgets))}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+            </div>
           ) : null}
 
           {archived.length > 0 ? (
