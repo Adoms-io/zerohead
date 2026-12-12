@@ -721,6 +721,28 @@ describe("One task", () => {
       expect(within(card).getByLabelText("Reply to Ada")).toBeInTheDocument();
       expect(meta()).toHaveTextContent("Blocked, waiting on you");
     });
+
+    it("does not say waiting on you when the blocked parent has open subtasks", async () => {
+      const childTask = {
+        ...TASK,
+        id: "t-child",
+        number: 2,
+        title: "Build binary",
+        status: "in_progress" as const,
+        parent_task_id: TASK.id,
+      };
+      await page({
+        "tasks.get": () => ({ task: { ...TASK, status: "blocked" } }),
+        "tasks.list": () => ({ tasks: [{ ...TASK, status: "blocked" }, childTask] }),
+        "runs.list": () => ({
+          runs: [run("run-1", "succeeded", { result_text: "Delegated to Bo; waiting on child task." })],
+        }),
+      });
+      await screen.findByRole("heading", { level: 1, name: "Fix the login redirect" });
+      await waitFor(() => expect(answer()).toHaveTextContent("Delegated to Bo"));
+      expect(meta()).not.toHaveTextContent("Blocked, waiting on you");
+      expect(screen.queryByRole("region", { name: "What Ada needs from you" })).toBeNull();
+    });
   });
 
   it("does not call a failed run not yet opened when the computer has no seen mark", async () => {

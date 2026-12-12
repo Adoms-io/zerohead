@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use zerohead_core::{
     Actor, AdapterKind, AgentHold, AgentId, AgentStatus, Approval, ApprovalDecision, ApprovalId,
     ApprovalStatus, ChatPlatform, CompanyId, DELETE_AGENT_KIND, Event, InboxItem, InboxItemId,
-    InboxItemKind, RoutineNotify, RunStatus, TaskId, TaskKind, TaskPriority, TaskStatus, now_ms,
+    InboxItemKind, RoutineNotify, RunStatus, TaskId, TaskKind, TaskPriority, TaskStatus,
+    inbox_body_preview_with_limits, now_ms,
 };
 use zerohead_store::{
     CHAT_CALLBACK_RETENTION_MS, ConsumeCallbackOutcome, NewChatCallback, NewChatDelivery, NewTask,
@@ -21,7 +22,7 @@ use zerohead_store::{
 use crate::AppState;
 use crate::chat::telegram::InlineButton;
 
-const BODY_CLIP_CHARS: usize = 800;
+const BODY_CLIP_CHARS: usize = 280;
 const TITLE_CLIP_CHARS: usize = 120;
 
 /// Inbound text message normalized across Telegram, Slack, and WhatsApp.
@@ -178,8 +179,12 @@ pub(crate) fn format_inbox_outbound(
     let mut text = format!("{prefix}{}{header_who}: {title}", kind_label(item.kind));
 
     if !bridge.config.titles_only && !item.body.trim().is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&clip(&item.body, BODY_CLIP_CHARS));
+        let (preview, _) =
+            inbox_body_preview_with_limits(&item.body, &item.title, true, BODY_CLIP_CHARS, 3, 3);
+        if !preview.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&preview);
+        }
     }
 
     let expires_at = now_ms().saturating_add(CHAT_CALLBACK_RETENTION_MS);
@@ -1223,11 +1228,27 @@ fn build_inbox_summary(state: &AppState, bridge: &StoredChatBridge) -> Result<St
         .iter()
         .enumerate()
         .map(|(i, item)| {
+            let title = clip(&item.title, 80);
+            let opts_suffix = if item.kind == InboxItemKind::Decision && !item.options.is_empty() {
+                let labels: Vec<String> = item
+                    .options
+                    .iter()
+                    .take(4)
+                    .map(|opt| clip(&db.clean_inbox_label(opt), 24))
+                    .filter(|opt| !opt.is_empty())
+                    .collect();
+                if labels.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", labels.join(" / "))
+                }
+            } else {
+                String::new()
+            };
             format!(
-                "{}. [{}] {}",
+                "{}. [{}] {title}{opts_suffix}",
                 i + 1,
                 kind_label(item.kind),
-                clip(&item.title, 80)
             )
         })
         .collect();
@@ -1520,4 +1541,60 @@ fn computer_name() -> String {
 
 pub(crate) fn config_allows_remote_read_only() -> &'static str {
     "Do this on the computer itself."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerohead_core::{ChatBridgeConfig, InboxItemSource};
+    use zerohead_store::Store;
+
+    #[test]
+    fn kind_labels_never_mislabel_non_questions_as_question() {
+        assert_eq!(kind_label(InboxItemKind::Question), "Question");
+        for kind in [
+            InboxItemKind::Decision,
+            InboxItemKind::Review,
+            InboxItemKind::Note,
+            InboxItemKind::Approval,
+            InboxItemKind::TeamTask,
+            InboxItemKind::InReview,
+            InboxItemKind::FailedRun,
+            InboxItemKind::RoutineResult,
+            InboxItemKind::RoutinePaused,
+            InboxItemKind::ExpiredAccount,
+            InboxItemKind::SkillProposal,
+        ] {
+            assert_ne!(kind_label(kind), "Question", "{kind:?} mislabeled");
+        }
+    }
+
+    #[test]
+    fn chat_bridge_preview_strips_boilerplate_and_title_duplication() {
+        let (preview, _) = inbox_body_preview_with_limits(
+            "### Pricing tier\n\nSummary: Pick Starter ($29) or Pro ($49).\n\n### Background\n- Long appendix that should not flood chat.",
+            "Pricing tier",
+            true,
+            BODY_CLIP_CHARS,
+            3,
+            3,
+        );
+        assert_eq!(preview, "Pick Starter ($29) or Pro ($49).");
+        assert!(!preview.contains("Summary:"));
+        assert!(!preview.contains("Long appendix"));
+
+        let (dup, _) = inbox_body_preview_with_limits(
+            "Release checklist.",
+            "Release checklist",
+            true,
+            BODY_CLIP_CHARS,
+            3,
+            3,
+        );
+        assert!(dup.is_empty());
+
+        let _ = (ChatBridgeConfig::default(), InboxItemSource::Agent);
+        let dir = tempfile::tempdir().unwrap();
+        let _store = Store::open(dir.path()).unwrap();
+    }
 }

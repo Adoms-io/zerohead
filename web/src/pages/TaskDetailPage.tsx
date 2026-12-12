@@ -363,9 +363,11 @@ export function TaskDetailPage() {
   /** The run going on now: Stop is offered only while there is one. */
   const going = runs.find((r) => r.status === "running") ?? null;
   const lead = history?.lead ?? null;
-  // Blocked by its agent, not by another task: the agent waits for the owner's answer.
+  // Blocked by its agent, not by another task or open subtasks: the agent waits for the owner's answer.
+  const hasOpenSubtasks = subtasks.some(isOpenTask);
   const blockedOnYou =
     task.status === "blocked" &&
+    !hasOpenSubtasks &&
     !task.blocked_by.some((id) => {
       const blocker = tasksById.get(id);
       return !blocker || isOpenTask(blocker);

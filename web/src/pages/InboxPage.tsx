@@ -108,6 +108,7 @@ export function InboxPage() {
   const companyId = activeCompanyId;
   const { needsYou, toRead, earlier } = partitionInbox(inbox.data.items);
   const unreadCount = inbox.data.unread_count;
+  const firstSkillProposalId = needsYou.find((i) => i.kind === "skill_proposal" && i.proposal_id)?.id;
 
   async function onMarkAllRead() {
     if (busyAll.current || unreadCount === 0) return;
@@ -304,7 +305,7 @@ export function InboxPage() {
           <div className="inbox-options" role="group" aria-label={`Review ${displayTitle}`}>
             <button
               type="button"
-              className="btn btn-main"
+              className={item.id === firstSkillProposalId ? "btn btn-main" : "btn"}
               disabled={approveProposal.isPending || rejectProposal.isPending}
               onClick={async () => {
                 if (!activeCompanyId || !item.proposal_id) return;
@@ -409,7 +410,7 @@ export function InboxPage() {
               <h2 className="label" id="inbox-needs-heading">
                 Needs you
               </h2>
-              <ul className="inbox-list" data-testid="inbox-needs-list">
+              <ul className="inbox-list" data-kind="needs" data-testid="inbox-needs-list">
                 {needsYou.map((item) => renderItem(item, "needs"))}
               </ul>
             </section>
@@ -420,7 +421,7 @@ export function InboxPage() {
               <h2 className="label" id="inbox-toread-heading">
                 To read
               </h2>
-              <ul className="inbox-list" data-testid="inbox-toread-list">
+              <ul className="inbox-list" data-kind="rows" data-testid="inbox-toread-list">
                 {toRead.map((item) => renderItem(item, "to_read"))}
               </ul>
             </section>
@@ -435,7 +436,7 @@ export function InboxPage() {
           {earlier.length > 0 ? (
             <details className="inbox-earlier" data-testid="inbox-earlier">
               <summary>Earlier ({earlier.length})</summary>
-              <ul className="inbox-list">
+              <ul className="inbox-list" data-kind="rows">
                 {earlier.map((item) => renderItem(item, "earlier"))}
               </ul>
             </details>
