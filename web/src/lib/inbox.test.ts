@@ -103,14 +103,14 @@ describe("cleanInboxText", () => {
 });
 
 describe("inboxBodyPreview", () => {
-  it("keeps short plain bodies and heading-only bodies expanded without truncation", () => {
+  it("keeps short plain bodies expanded and strips Markdown headings in previews", () => {
     expect(inboxBodyPreview("Ready to publish.")).toEqual({
       preview: "Ready to publish.",
       truncated: false,
     });
     expect(inboxBodyPreview("### Ready to deploy")).toEqual({
-      preview: "### Ready to deploy",
-      truncated: false,
+      preview: "Ready to deploy",
+      truncated: true,
     });
   });
 
@@ -192,7 +192,152 @@ describe("inboxBodyPreview", () => {
     const longLead = "word ".repeat(80).trim();
     const result = inboxBodyPreview(longLead);
     expect(result.truncated).toBe(true);
-    expect(result.preview.length).toBeLessThanOrEqual(221);
+    expect(result.preview.length).toBeLessThanOrEqual(121);
     expect(result.preview.endsWith("…")).toBe(true);
+  });
+
+  it("suppresses duplicate title bodies and strips leading title headings", () => {
+    expect(
+      inboxBodyPreview("**Check launch post.**", { title: "Check launch post" }),
+    ).toEqual({
+      preview: "",
+      truncated: false,
+    });
+
+    const withHeading = [
+      "### Pricing decision",
+      "",
+      "Should we launch at $29 or $49?",
+      "",
+      "### Background",
+      "- Competitor A charges $39.",
+    ].join("\n");
+    const result = inboxBodyPreview(withHeading, {
+      needsAnswer: true,
+      title: "Pricing decision",
+    });
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toBe("Should we launch at $29 or $49?");
+  });
+
+  it("strips boilerplate prefixes and standalone label headings without corrupting hyphenated words", () => {
+    expect(inboxBodyPreview("TL;DR: Fixed the auth race.")).toEqual({
+      preview: "Fixed the auth race.",
+      truncated: true,
+    });
+    expect(inboxBodyPreview("TL; DR: Fixed the auth race.")).toEqual({
+      preview: "Fixed the auth race.",
+      truncated: true,
+    });
+    expect(
+      inboxBodyPreview("### Summary\n\n**Status:** Deployed v0.15.2 cleanly."),
+    ).toEqual({
+      preview: "Deployed v0.15.2 cleanly.",
+      truncated: true,
+    });
+    for (const phrase of [
+      "Note-taking app is ready.",
+      "Status-check workflow passed.",
+      "Result-driven plan approved.",
+      "Update-only migration finished.",
+    ]) {
+      expect(inboxBodyPreview(phrase)).toEqual({
+        preview: phrase,
+        truncated: false,
+      });
+    }
+  });
+
+  it("handles 2-line needsAnswer dedup, title prefixes, short Markdown/links, abbreviations, and short openers", () => {
+    expect(
+      inboxBodyPreview("### Pricing decision\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+        title: "Pricing decision",
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("### Summary\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("### Pricing decision — Q4\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+        title: "Pricing decision",
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Auth fix: Rolled out cleanly.\n\nLogs attached.", {
+        title: "Auth fix",
+      }),
+    ).toEqual({
+      preview: "Rolled out cleanly.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Check [PR #42](https://example.com/42) and **deploy** with qa\\_bot."),
+    ).toEqual({
+      preview: "Check PR #42 and deploy with qa_bot.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview(
+        "Supports e.g. GitHub, i.e. PRs, vs. manual runs, etc. in CI. Full details are in the report below for your review over the weekend.",
+      ),
+    ).toEqual({
+      preview: "Supports e.g. GitHub, i.e. PRs, vs. manual runs, etc. in CI.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview(
+        "See https://example.com/v1.0/report. Check the metrics when you have a moment.",
+      ),
+    ).toEqual({
+      preview: "See https://example.com/v1.0/report.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Hi! Quick update on launch. More details are attached below for review."),
+    ).toEqual({
+      preview: "Hi! Quick update on launch.",
+      truncated: true,
+    });
+  });
+
+  it("prefers the first crisp sentence with version/decimal guards and 120/180 char caps", () => {
+    const twoSentences =
+      "Authentication check passed. Full audit logs and timings are attached in the artifact below for review over the weekend.";
+    expect(inboxBodyPreview(twoSentences)).toEqual({
+      preview: "Authentication check passed.",
+      truncated: true,
+    });
+
+    const versioned = "Released v0.15.2 for Linux and macOS. Smoke tests passed.";
+    expect(inboxBodyPreview(versioned)).toEqual({
+      preview: "Released v0.15.2 for Linux and macOS.",
+      truncated: true,
+    });
+
+    const longNeeds = `${"decision ".repeat(30).trim()}.`;
+    const needsResult = inboxBodyPreview(longNeeds, { needsAnswer: true });
+    expect(needsResult.truncated).toBe(true);
+    expect(needsResult.preview.length).toBeLessThanOrEqual(181);
+    expect(needsResult.preview.endsWith("…")).toBe(true);
   });
 });
