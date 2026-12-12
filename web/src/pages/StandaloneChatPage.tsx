@@ -978,19 +978,24 @@ export function StandaloneChatPage() {
                   const prevUser =
                     idx > 0 && messages[idx - 1]?.role === "user" ? messages[idx - 1] : null;
                   const activity = liveActivity[msg.id];
+                  const msgAttachments = activeChat
+                    ? chatAttachments.filter((a) => a.message_id === msg.id)
+                    : [];
 
                   return (
                     <div key={msg.id} className="space-y-1.5">
-                      <div className="text-sm leading-relaxed text-[var(--text)]">
-                        {msg.content ? (
-                          <SafeMarkdown content={msg.content} />
-                        ) : msg.status === "running" ? null : (
-                          <p className="text-xs text-[var(--text-muted)] italic">No reply text.</p>
-                        )}
-                      </div>
-                      {activeChat ? (
+                      {(msg.content || (msg.status !== "running" && msgAttachments.length === 0)) && (
+                        <div className="text-sm leading-relaxed text-[var(--text)]">
+                          {msg.content ? (
+                            <SafeMarkdown content={msg.content} />
+                          ) : (
+                            <p className="text-xs text-[var(--text-muted)] italic">No reply text.</p>
+                          )}
+                        </div>
+                      )}
+                      {activeChat && msgAttachments.length > 0 ? (
                         <AttachmentGallery
-                          attachments={chatAttachments.filter((a) => a.message_id === msg.id)}
+                          attachments={msgAttachments}
                           scope={{ chatId: activeChat.id }}
                         />
                       ) : null}

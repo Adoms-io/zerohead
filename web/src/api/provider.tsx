@@ -379,6 +379,7 @@ export function ApiProvider({
   // Disconnect any open remote client when ApiProvider unmounts.
   useEffect(() => {
     return () => {
+      clearAttachmentMediaCache();
       if (remoteClientRef.current) {
         remoteClientRef.current.disconnect("disconnected");
         remoteClientRef.current = null;

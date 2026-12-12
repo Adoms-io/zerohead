@@ -432,8 +432,21 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         context,
         db: &db,
     };
-    let task_id = arguments["task_id"].as_str().map(str::to_owned);
-    let memory_path = arguments["path"].as_str().map(str::to_owned);
+    let task_id = arguments["task_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            if name == "attach_media" {
+                context.task_id.as_ref().map(|id| id.as_str().to_owned())
+            } else {
+                None
+            }
+        });
+    let memory_path = if name == "attach_media" {
+        None
+    } else {
+        arguments["path"].as_str().map(str::to_owned)
+    };
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
@@ -839,7 +852,15 @@ impl Caller<'_> {
                 ];
                 if let Ok(projects) = self.db.list_projects() {
                     for project in projects {
-                        allowed_in_data_dir.push(std::path::PathBuf::from(&project.path));
+                        let trimmed = project.path.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let path = std::path::PathBuf::from(trimmed);
+                        if !path.is_absolute() {
+                            continue;
+                        }
+                        allowed_in_data_dir.push(path);
                     }
                 }
                 let policy = crate::attachments::PathPolicy::Company {
@@ -880,7 +901,11 @@ impl Caller<'_> {
             }
         };
 
-        let inserted = match self.db.insert_attachment(new_row) {
+        let inserted = match self.db.insert_attachment_within_limits(
+            new_row,
+            MAX_ATTACHMENTS_PER_RUN,
+            MAX_MEDIA_BYTES_PER_RUN,
+        ) {
             Ok(row) => row,
             Err(err) => {
                 if let Some(file_name) = stored_file_name {

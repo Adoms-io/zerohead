@@ -145,6 +145,8 @@ pub struct Browse {
     pub comments: HashMap<String, Vec<TaskComment>>,
     pub comments_asked: HashSet<String>,
     pub comments_failed: HashSet<String>,
+    pub attachments: HashMap<String, Vec<zerohead_core::Attachment>>,
+    pub attachments_asked: HashSet<String>,
     pub logs_asked: HashSet<String>,
     pub seen_settled: HashSet<String>,
     pub seen_inflight: HashSet<String>,
@@ -213,6 +215,7 @@ pub enum Call {
     RunNow(AgentsRunNowParams),
     MarkSeen(RunsMarkSeenParams),
     LoadComments(TasksCommentsParams),
+    LoadAttachments(zerohead_core::AttachmentsListParams),
     LoadRunLog {
         company_id: CompanyId,
         run_id: RunId,
@@ -393,6 +396,38 @@ pub fn comments_loaded(
         Err(()) => {
             browse.comments_failed.insert(id);
         }
+    }
+}
+
+pub fn attachments_loaded(
+    browse: &mut Browse,
+    task_id: &TaskId,
+    result: Result<Vec<zerohead_core::Attachment>, ()>,
+) {
+    if let Ok(incoming) = result {
+        browse.attachments.insert(task_id.to_string(), incoming);
+    }
+}
+
+pub fn upsert_attachment(browse: &mut Browse, attachment: zerohead_core::Attachment) {
+    let Some(task_id) = attachment.task_id.as_ref() else {
+        return;
+    };
+    let list = browse.attachments.entry(task_id.to_string()).or_default();
+    if let Some(existing) = list.iter_mut().find(|a| a.id == attachment.id) {
+        *existing = attachment;
+    } else {
+        list.push(attachment);
+    }
+}
+
+pub fn remove_attachment(
+    browse: &mut Browse,
+    task_id: &TaskId,
+    attachment_id: &zerohead_core::AttachmentId,
+) {
+    if let Some(list) = browse.attachments.get_mut(task_id.as_str()) {
+        list.retain(|a| &a.id != attachment_id);
     }
 }
 
@@ -720,11 +755,22 @@ fn look_at_approval(browse: &Browse, view: &View<'_>) -> Effect {
 fn loads_for_open(browse: &mut Browse, view: &View<'_>, task_id: &TaskId) -> Vec<Call> {
     let mut calls = Vec::new();
     let id = task_id.to_string();
-    if browse.comments_asked.insert(id) {
+    if browse.comments_asked.insert(id.clone()) {
         calls.push(Call::LoadComments(TasksCommentsParams {
             company_id: view.company_id.clone(),
             task_id: task_id.clone(),
         }));
+    }
+    if view.api_level >= crate::attachments::ATTACHMENTS_API_LEVEL
+        && browse.attachments_asked.insert(id)
+    {
+        calls.push(Call::LoadAttachments(
+            zerohead_core::AttachmentsListParams {
+                company_id: view.company_id.clone(),
+                task_id: task_id.clone(),
+                run_id: None,
+            },
+        ));
     }
     let mut runs: Vec<&Run> = view
         .runs

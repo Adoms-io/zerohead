@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, RANGE, REFERRER_POLICY,
+    CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERRER_POLICY,
     SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -22,6 +22,8 @@ use axum::response::{IntoResponse, Response};
 use ct_codecs::{Base64, Base64UrlSafeNoPadding, Decoder, Encoder};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio_util::io::ReaderStream;
 use zerohead_core::{
     Attachment, AttachmentId, AttachmentKind, AttachmentsDeleteParams, AttachmentsDeleteResult,
     AttachmentsListParams, AttachmentsListResult, AttachmentsReadParams, AttachmentsReadResult,
@@ -189,6 +191,19 @@ fn looks_like_svg(header: &[u8]) -> bool {
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
 }
 
+/// Returns true for Unicode BiDi override, isolate, and directional mark characters that can
+/// spoof file names, URLs, or titles.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
 /// Validates an `http://` or `https://` URL without performing any network request.
 pub fn validate_link_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -200,7 +215,7 @@ pub fn validate_link_url(raw: &str) -> Result<String, String> {
             "url exceeds maximum length of {MAX_ATTACHMENT_URL_BYTES} bytes"
         ));
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) || trimmed.chars().any(is_bidi_control) {
         return Err("url must not contain control characters".to_owned());
     }
     let parsed = url::Url::parse(trimmed).map_err(|_| "url is not valid".to_owned())?;
@@ -237,11 +252,12 @@ pub fn default_link_title(url: &str) -> String {
     sanitize_title(Some(url), "Link")
 }
 
-/// Sanitizes a single-line attachment title (max 200 chars, no control chars).
+/// Sanitizes a single-line attachment title (max 200 chars, no control or BiDi chars).
 pub fn sanitize_title(raw: Option<&str>, fallback: &str) -> String {
     let clean = |input: &str| -> String {
         input
             .chars()
+            .filter(|&c| !is_bidi_control(c))
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect::<String>()
             .split_whitespace()
@@ -265,12 +281,12 @@ pub fn sanitize_title(raw: Option<&str>, fallback: &str) -> String {
     }
 }
 
-/// Sanitizes an optional caption (newlines and tabs allowed, other control chars stripped, max 1000 chars).
+/// Sanitizes an optional caption (newlines and tabs allowed, other control and BiDi chars stripped, max 1000 chars).
 pub fn sanitize_caption(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let cleaned: String = raw
         .chars()
-        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .filter(|&c| !is_bidi_control(c) && (!c.is_control() || c == '\n' || c == '\t'))
         .collect::<String>()
         .trim()
         .chars()
@@ -485,8 +501,10 @@ fn resolve_and_check_path(raw_path: &str, policy: &PathPolicy<'_>) -> Result<Pat
                 std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
             if canonical_parent.starts_with(&canon_data_dir) {
                 let allowed = allowed_in_data_dir.iter().any(|dir| {
-                    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-                    canonical_parent.starts_with(&canon)
+                    !dir.as_os_str().is_empty()
+                        && std::fs::canonicalize(dir).ok().is_some_and(|canon| {
+                            !canon.as_os_str().is_empty() && canonical_parent.starts_with(&canon)
+                        })
                 });
                 if !allowed {
                     return Err("reading internal zerohead data files is not allowed".to_owned());
@@ -508,12 +526,16 @@ fn sensitive_denied_dirs() -> Vec<PathBuf> {
         PathBuf::from("/sys"),
         PathBuf::from("/dev"),
     ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(home.join(".ssh"));
-        dirs.push(home.join(".gnupg"));
-        dirs.push(home.join(".aws"));
-        dirs.push(home.join(".config").join("gcloud"));
-        dirs.push(home.join(".config").join("gh"));
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var).map(PathBuf::from)
+            && !home.as_os_str().is_empty()
+        {
+            dirs.push(home.join(".ssh"));
+            dirs.push(home.join(".gnupg"));
+            dirs.push(home.join(".aws"));
+            dirs.push(home.join(".config").join("gcloud"));
+            dirs.push(home.join(".config").join("gh"));
+        }
     }
     dirs
 }
@@ -526,8 +548,27 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    opts.open(path)
-        .map_err(|e| format!("could not open file: {e}"))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the reparse point itself rather than following it.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("could not open file: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("could not inspect file: {e}"))?;
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x0400) rejects symlinks and junctions on Windows.
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err("symlinks cannot be attached".to_owned());
+        }
+    }
+    Ok(file)
 }
 
 fn create_private_file(path: &Path) -> Result<File, String> {
@@ -662,9 +703,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn mint_media_cookie(key: &[u8; 32], device_id: &DeviceId, now_secs: i64) -> String {
@@ -739,13 +780,33 @@ pub(crate) async fn post_session(State(state): State<AppState>, headers: HeaderM
 
     let now_secs = now_ms() / 1000;
     let cookie_val = mint_media_cookie(&state.media_cookie_key, &device.id, now_secs);
+    let is_https = headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| {
+            o.len() >= 8
+                && o.get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        })
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| {
+                p.split(',')
+                    .next()
+                    .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+            });
+    let secure_attr = if is_https { "; Secure" } else { "" };
     let set_cookie = format!(
-        "{MEDIA_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Strict; Path=/api/attachments/; Max-Age={MEDIA_COOKIE_MAX_AGE_SECS}"
+        "{MEDIA_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Strict{secure_attr}; Path=/api/attachments/; Max-Age={MEDIA_COOKIE_MAX_AGE_SECS}"
     );
     let mut response = StatusCode::NO_CONTENT.into_response();
     if let Ok(val) = HeaderValue::from_str(&set_cookie) {
         response.headers_mut().insert(SET_COOKIE, val);
     }
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -877,42 +938,17 @@ async fn serve_stored_media(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let read_result = tokio::task::spawn_blocking(move || -> Result<ServedBytes, StatusCode> {
-        let mut file = File::open(&file_path).map_err(|_| StatusCode::NOT_FOUND)?;
-        let total = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?.len();
-        if total == 0 {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        if let Some(range_str) = range_header {
-            let Some((start, end)) = parse_single_byte_range(&range_str, total) else {
-                return Ok(ServedBytes::RangeNotSatisfiable { total });
-            };
-            let len = (end - start + 1) as usize;
-            file.seek(SeekFrom::Start(start))
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let mut buf = vec![0u8; len];
-            file.read_exact(&mut buf)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(ServedBytes::Partial {
-                data: buf,
-                start,
-                end,
-                total,
-            })
-        } else {
-            let mut buf = Vec::with_capacity(total as usize);
-            file.read_to_end(&mut buf)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(ServedBytes::Full { data: buf, total })
-        }
-    })
-    .await;
-
-    let served = match read_result {
-        Ok(Ok(served)) => served,
-        Ok(Err(status)) => return status.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let mut file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
+    let total = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if total == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     let disposition_name = build_download_filename(&stored.attachment.title, &file_name);
     let disposition = if force_download {
@@ -921,38 +957,44 @@ async fn serve_stored_media(
         format!("inline; filename=\"{disposition_name}\"")
     };
 
-    let mut resp = match served {
-        ServedBytes::RangeNotSatisfiable { total } => {
+    let mut resp = if let Some(range_str) = range_header {
+        let Some((start, end)) = parse_single_byte_range(&range_str, total) else {
             let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
                 r.headers_mut().insert(CONTENT_RANGE, v);
             }
+            r.headers_mut().insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            r.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
             return r;
+        };
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        ServedBytes::Full { data, total } => {
-            let mut r = Response::new(Body::from(data));
-            *r.status_mut() = StatusCode::OK;
-            if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
-                r.headers_mut().insert(CONTENT_LENGTH, v);
-            }
-            r
+        let len = end - start + 1;
+        let stream = ReaderStream::new(file.take(len));
+        let mut r = Response::new(Body::from_stream(stream));
+        *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+            r.headers_mut().insert(CONTENT_LENGTH, v);
         }
-        ServedBytes::Partial {
-            data,
-            start,
-            end,
-            total,
-        } => {
-            let mut r = Response::new(Body::from(data));
-            *r.status_mut() = StatusCode::PARTIAL_CONTENT;
-            if let Ok(v) = HeaderValue::from_str(&(end - start + 1).to_string()) {
-                r.headers_mut().insert(CONTENT_LENGTH, v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-                r.headers_mut().insert(CONTENT_RANGE, v);
-            }
-            r
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            r.headers_mut().insert(CONTENT_RANGE, v);
         }
+        r
+    } else {
+        let stream = ReaderStream::new(file);
+        let mut r = Response::new(Body::from_stream(stream));
+        *r.status_mut() = StatusCode::OK;
+        if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+            r.headers_mut().insert(CONTENT_LENGTH, v);
+        }
+        r
     };
 
     let h = resp.headers_mut();
@@ -983,28 +1025,20 @@ async fn serve_stored_media(
     resp
 }
 
-enum ServedBytes {
-    Full {
-        data: Vec<u8>,
-        total: u64,
-    },
-    Partial {
-        data: Vec<u8>,
-        start: u64,
-        end: u64,
-        total: u64,
-    },
-    RangeNotSatisfiable {
-        total: u64,
-    },
-}
-
 /// Parses a single HTTP `Range: bytes=start-end` header against `total` bytes.
 fn parse_single_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    let spec = header.trim().strip_prefix("bytes=")?;
+    let trimmed = header.trim();
+    if trimmed.len() < 6
+        || !trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+    {
+        return None;
+    }
+    let spec = &trimmed[6..];
     if spec.contains(',') {
         return None;
     }
@@ -1041,8 +1075,20 @@ fn build_download_filename(title: &str, stored_file_name: &str) -> String {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("bin");
-    let stem: String = title
+    let trimmed_title = title.trim();
+    let suffix = format!(".{ext}");
+    let stripped = if trimmed_title.len() > suffix.len()
+        && trimmed_title
+            .get(trimmed_title.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix))
+    {
+        &trimmed_title[..trimmed_title.len() - suffix.len()]
+    } else {
+        trimmed_title
+    };
+    let stem: String = stripped
         .chars()
+        .filter(|&c| !is_bidi_control(c))
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
                 c
@@ -1060,11 +1106,7 @@ fn build_download_filename(title: &str, stored_file_name: &str) -> String {
     } else {
         stem
     };
-    if stem.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
-        stem
-    } else {
-        format!("{stem}.{ext}")
-    }
+    format!("{stem}.{ext}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,6 +1414,31 @@ mod tests {
         assert!(validate_link_url("file:///etc/passwd").is_err());
         assert!(validate_link_url("https://user:pass@example.com").is_err());
         assert!(validate_link_url("https://example.com/\nfoo").is_err());
+        assert!(validate_link_url("https://example.com/\u{202E}evil").is_err());
+    }
+
+    #[test]
+    fn sanitizers_strip_bidi_controls_and_filename_avoids_doubled_ext() {
+        assert_eq!(
+            sanitize_title(Some("chart\u{202E}gnp.exe"), "fallback"),
+            "chartgnp.exe"
+        );
+        assert_eq!(
+            sanitize_caption(Some("hello\u{2066}world\u{2069}\u{200F}")),
+            Some("helloworld".to_owned())
+        );
+        assert_eq!(
+            build_download_filename("chart.png", "id123.png"),
+            "chart.png"
+        );
+        assert_eq!(
+            build_download_filename("CHART.PNG", "id123.png"),
+            "CHART.png"
+        );
+        assert_eq!(
+            build_download_filename("Q4 Revenue", "id123.png"),
+            "Q4 Revenue.png"
+        );
     }
 
     #[test]
@@ -1389,6 +1456,7 @@ mod tests {
     #[test]
     fn byte_range_parser_handles_standard_and_invalid_ranges() {
         assert_eq!(parse_single_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_single_byte_range("BYTES=0-9", 100), Some((0, 9)));
         assert_eq!(parse_single_byte_range("bytes=50-", 100), Some((50, 99)));
         assert_eq!(parse_single_byte_range("bytes=-10", 100), Some((90, 99)));
         assert_eq!(parse_single_byte_range("bytes=0-500", 100), Some((0, 99)));

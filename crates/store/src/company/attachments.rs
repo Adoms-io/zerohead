@@ -1,7 +1,7 @@
 //! Company-scoped media attachments (`plan/44`, API level 44): covers both Tasks and
 //! Personal Assistants (`TaskKind::Chat`).
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     AgentId, Attachment, AttachmentId, AttachmentKind, CommentId, RunId, TaskId, enum_str, now_ms,
 };
@@ -86,39 +86,50 @@ impl CompanyDb {
             .map(|b| i64::try_from(b).map_err(|_| StoreError::Invalid("file too large".into())))
             .transpose()?;
         let conn = self.conn();
-        conn.execute(
-            "INSERT INTO attachments (
-                id, task_id, run_id, comment_id, agent_id, kind, title, caption,
-                mime_type, file_name, bytes, sha256, url, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                input.id.as_str(),
-                input.task_id.as_str(),
-                input.run_id.as_ref().map(RunId::as_str),
-                input.comment_id.as_ref().map(CommentId::as_str),
-                input.agent_id.as_ref().map(AgentId::as_str),
-                kind_str,
-                input.title,
-                input.caption,
-                input.mime_type,
-                input.file_name,
-                bytes_i64,
-                input.sha256,
-                input.url,
-                now,
-            ],
-        )?;
-        let stored = conn
-            .query_row(
-                "SELECT id, task_id, run_id, comment_id, agent_id, kind, title, caption,
-                        mime_type, file_name, bytes, sha256, url, created_at
+        insert_attachment_row(&conn, &input, &kind_str, bytes_i64, now)
+    }
+
+    /// Atomically verifies per-run attachment count and media byte limits inside an `IMMEDIATE`
+    /// transaction before inserting the new attachment row. Prevents TOCTOU races when an agent
+    /// issues concurrent `attach_media` calls in the same run.
+    pub fn insert_attachment_within_limits(
+        &self,
+        input: NewCompanyAttachment,
+        max_count: usize,
+        max_media_bytes: u64,
+    ) -> Result<StoredAttachment> {
+        let now = now_ms();
+        let kind_str = enum_str(&input.kind);
+        let bytes_i64 = input
+            .bytes
+            .map(|b| i64::try_from(b).map_err(|_| StoreError::Invalid("file too large".into())))
+            .transpose()?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(ref run_id) = input.run_id {
+            let (count, media_bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(bytes, 0)), 0)
                  FROM attachments
-                 WHERE id = ?1",
-                params![input.id.as_str()],
-                read_stored_attachment,
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("attachment {}", input.id)))?;
+                 WHERE run_id = ?1",
+                params![run_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let count = count.max(0) as usize;
+            let media_bytes = media_bytes.max(0) as u64;
+            if count >= max_count {
+                return Err(StoreError::Invalid(format!(
+                    "per-run attachment limit reached (max {max_count} attachments per run)"
+                )));
+            }
+            let incoming_bytes = input.bytes.unwrap_or(0);
+            if media_bytes.saturating_add(incoming_bytes) > max_media_bytes {
+                return Err(StoreError::Invalid(
+                    "attachment would exceed the per-run 100 MiB media limit".into(),
+                ));
+            }
+        }
+        let stored = insert_attachment_row(&tx, &input, &kind_str, bytes_i64, now)?;
+        tx.commit()?;
         Ok(stored)
     }
 
@@ -198,6 +209,49 @@ impl CompanyDb {
         }
         Ok(existing)
     }
+}
+
+fn insert_attachment_row(
+    conn: &rusqlite::Connection,
+    input: &NewCompanyAttachment,
+    kind_str: &str,
+    bytes_i64: Option<i64>,
+    now: i64,
+) -> Result<StoredAttachment> {
+    conn.execute(
+        "INSERT INTO attachments (
+            id, task_id, run_id, comment_id, agent_id, kind, title, caption,
+            mime_type, file_name, bytes, sha256, url, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            input.id.as_str(),
+            input.task_id.as_str(),
+            input.run_id.as_ref().map(RunId::as_str),
+            input.comment_id.as_ref().map(CommentId::as_str),
+            input.agent_id.as_ref().map(AgentId::as_str),
+            kind_str,
+            input.title,
+            input.caption,
+            input.mime_type,
+            input.file_name,
+            bytes_i64,
+            input.sha256,
+            input.url,
+            now,
+        ],
+    )?;
+    let stored = conn
+        .query_row(
+            "SELECT id, task_id, run_id, comment_id, agent_id, kind, title, caption,
+                    mime_type, file_name, bytes, sha256, url, created_at
+             FROM attachments
+             WHERE id = ?1",
+            params![input.id.as_str()],
+            read_stored_attachment,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("attachment {}", input.id)))?;
+    Ok(stored)
 }
 
 fn read_stored_attachment(row: &Row<'_>) -> rusqlite::Result<StoredAttachment> {
@@ -337,5 +391,172 @@ mod tests {
         let deleted = db.delete_attachment(&img.attachment.id).unwrap();
         assert!(deleted.is_some());
         assert_eq!(db.list_attachments(&task.id, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_attachment_within_limits_enforces_count_and_byte_caps_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(crate::NewAgent {
+                name: "Ada".into(),
+                title: "Analyst".into(),
+                adapter: zerohead_core::AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                reports_to: None,
+                independent: false,
+                trust: zerohead_core::AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                paused: false,
+            })
+            .unwrap();
+        let task = db
+            .create_task(NewTask {
+                title: "Cap test".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                priority: TaskPriority::Medium,
+                kind: TaskKind::Work,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_wakeup(
+            &agent.id,
+            Some(&task.id),
+            zerohead_core::WakeReason::Assignment,
+        )
+        .unwrap();
+        let w1 = db
+            .pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.task_id.as_ref() == Some(&task.id))
+            .unwrap();
+        let run1 = db.claim_wakeup(&w1).unwrap().unwrap();
+
+        // Insert 10 link attachments -> all succeed; 11th fails.
+        for i in 0..10 {
+            db.insert_attachment_within_limits(
+                NewCompanyAttachment {
+                    id: AttachmentId::new(),
+                    task_id: task.id.clone(),
+                    run_id: Some(run1.id.clone()),
+                    comment_id: None,
+                    agent_id: Some(agent.id.clone()),
+                    kind: AttachmentKind::Link,
+                    title: format!("Link {i}"),
+                    caption: None,
+                    mime_type: None,
+                    file_name: None,
+                    bytes: None,
+                    sha256: None,
+                    url: Some(format!("https://example.com/{i}")),
+                },
+                10,
+                100 * 1024 * 1024,
+            )
+            .unwrap();
+        }
+        let eleventh = db.insert_attachment_within_limits(
+            NewCompanyAttachment {
+                id: AttachmentId::new(),
+                task_id: task.id.clone(),
+                run_id: Some(run1.id.clone()),
+                comment_id: None,
+                agent_id: Some(agent.id.clone()),
+                kind: AttachmentKind::Link,
+                title: "Link 11".into(),
+                caption: None,
+                mime_type: None,
+                file_name: None,
+                bytes: None,
+                sha256: None,
+                url: Some("https://example.com/11".into()),
+            },
+            10,
+            100 * 1024 * 1024,
+        );
+        assert!(eleventh.is_err());
+
+        // Separate run tests 100 MiB cap atomically.
+        let task2 = db
+            .create_task(NewTask {
+                title: "Cap test 2".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                priority: TaskPriority::Medium,
+                kind: TaskKind::Work,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_wakeup(
+            &agent.id,
+            Some(&task2.id),
+            zerohead_core::WakeReason::Assignment,
+        )
+        .unwrap();
+        let w2 = db
+            .pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.task_id.as_ref() == Some(&task2.id))
+            .unwrap();
+        let run2 = db.claim_wakeup(&w2).unwrap().unwrap();
+        let sixty_mib = 60 * 1024 * 1024;
+        db.insert_attachment_within_limits(
+            NewCompanyAttachment {
+                id: AttachmentId::new(),
+                task_id: task.id.clone(),
+                run_id: Some(run2.id.clone()),
+                comment_id: None,
+                agent_id: Some(agent.id.clone()),
+                kind: AttachmentKind::Video,
+                title: "Vid 1".into(),
+                caption: None,
+                mime_type: Some("video/mp4".into()),
+                file_name: Some("v1.mp4".into()),
+                bytes: Some(sixty_mib),
+                sha256: Some("aaa".into()),
+                url: None,
+            },
+            10,
+            100 * 1024 * 1024,
+        )
+        .unwrap();
+        let over_cap = db.insert_attachment_within_limits(
+            NewCompanyAttachment {
+                id: AttachmentId::new(),
+                task_id: task.id.clone(),
+                run_id: Some(run2.id.clone()),
+                comment_id: None,
+                agent_id: Some(agent.id.clone()),
+                kind: AttachmentKind::Video,
+                title: "Vid 2".into(),
+                caption: None,
+                mime_type: Some("video/mp4".into()),
+                file_name: Some("v2.mp4".into()),
+                bytes: Some(sixty_mib),
+                sha256: Some("bbb".into()),
+                url: None,
+            },
+            10,
+            100 * 1024 * 1024,
+        );
+        assert!(over_cap.is_err());
     }
 }

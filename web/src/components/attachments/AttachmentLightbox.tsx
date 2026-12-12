@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
 import type { Attachment } from "../../api/types";
 import {
@@ -15,6 +16,9 @@ export interface AttachmentLightboxProps {
   onClose: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function AttachmentLightbox({
   images,
   index,
@@ -22,9 +26,11 @@ export function AttachmentLightbox({
   onIndexChange,
   onClose,
 }: AttachmentLightboxProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const current = images[index];
   const hasMultiple = images.length > 1;
+  const [imgFailed, setImgFailed] = useState(false);
 
   const media = useAttachmentMedia(
     current ?? images[0]!,
@@ -33,13 +39,30 @@ export function AttachmentLightbox({
   );
 
   useEffect(() => {
+    setImgFailed(false);
+  }, [current?.id, media.url]);
+
+  // Close cleanly if the active image was deleted live while the lightbox was open.
+  useEffect(() => {
+    if (images.length === 0 || index >= images.length) {
+      onClose();
+    }
+  }, [images.length, index, onClose]);
+
+  // Focus close button on mount and restore focus to the triggering element on close.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
     closeButtonRef.current?.focus();
+    return () => {
+      previouslyFocused?.focus?.();
+    };
   }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       } else if (event.key === "ArrowLeft" && hasMultiple) {
         event.preventDefault();
@@ -47,18 +70,38 @@ export function AttachmentLightbox({
       } else if (event.key === "ArrowRight" && hasMultiple) {
         event.preventDefault();
         onIndexChange((index + 1) % images.length);
+      } else if (event.key === "Tab") {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [hasMultiple, images.length, index, onClose, onIndexChange]);
 
   if (!current) return null;
 
   const sizeLabel = formatAttachmentBytes(current.bytes);
 
-  return (
+  return createPortal(
     <div
+      ref={dialogRef}
       className="attachment-lightbox-backdrop"
       role="dialog"
       aria-modal="true"
@@ -83,6 +126,7 @@ export function AttachmentLightbox({
               href={media.downloadUrl}
               download={current.title}
               className="attachment-btn"
+              onClick={media.onDownloadClick}
             >
               <Download size={15} aria-hidden="true" />
               <span>Download</span>
@@ -118,16 +162,28 @@ export function AttachmentLightbox({
           </button>
         )}
 
-        {media.url ? (
+        {media.url && !imgFailed ? (
           <img
             src={media.url}
             alt={current.title}
             className="attachment-lightbox-img"
+            onError={() => {
+              if (!media.handleMediaError()) {
+                setImgFailed(true);
+              }
+            }}
           />
-        ) : media.error ? (
+        ) : media.error || imgFailed ? (
           <div className="attachment-error">
             <span>Could not load image</span>
-            <button type="button" className="attachment-btn" onClick={media.retry}>
+            <button
+              type="button"
+              className="attachment-btn"
+              onClick={() => {
+                setImgFailed(false);
+                media.retry();
+              }}
+            >
               Retry
             </button>
           </div>
@@ -150,6 +206,7 @@ export function AttachmentLightbox({
       {current.caption && (
         <div className="attachment-lightbox-footer">{current.caption}</div>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 }

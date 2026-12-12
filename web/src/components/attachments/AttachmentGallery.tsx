@@ -61,6 +61,10 @@ function ImageAttachmentTile({
   });
   const [imgFailed, setImgFailed] = useState(false);
 
+  useEffect(() => {
+    setImgFailed(false);
+  }, [media.url]);
+
   return (
     <div ref={containerRef} className="attachment-image-card">
       {media.url && !imgFailed ? (
@@ -74,7 +78,11 @@ function ImageAttachmentTile({
             src={media.url}
             alt={attachment.title}
             className="attachment-image-img"
-            onError={() => setImgFailed(true)}
+            onError={() => {
+              if (!media.handleMediaError()) {
+                setImgFailed(true);
+              }
+            }}
           />
         </button>
       ) : media.error || imgFailed ? (
@@ -121,7 +129,12 @@ function VideoAttachmentCard({
     enabled: inView,
     autoLoad: false,
   });
+  const [videoFailed, setVideoFailed] = useState(false);
   const sizeLabel = formatAttachmentBytes(attachment.bytes);
+
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [media.url]);
 
   useEffect(() => {
     if (inView && !media.isRemoteDelivery && !media.url && !media.loading && !media.error) {
@@ -136,7 +149,7 @@ function VideoAttachmentCard({
 
   return (
     <div ref={containerRef} className="attachment-video-card">
-      {media.url ? (
+      {media.url && !videoFailed ? (
         <video
           src={media.url}
           controls
@@ -144,6 +157,11 @@ function VideoAttachmentCard({
           playsInline
           className="attachment-video-player"
           aria-label={attachment.title}
+          onError={() => {
+            if (!media.handleMediaError()) {
+              setVideoFailed(true);
+            }
+          }}
         />
       ) : media.tooLargeForRelay ? (
         <div className="attachment-video-poster">
@@ -170,10 +188,17 @@ function VideoAttachmentCard({
             <span>Cancel</span>
           </button>
         </div>
-      ) : media.error ? (
+      ) : media.error || videoFailed ? (
         <div className="attachment-error">
           <span>Could not load video</span>
-          <button type="button" className="attachment-btn" onClick={media.retry}>
+          <button
+            type="button"
+            className="attachment-btn"
+            onClick={() => {
+              setVideoFailed(false);
+              media.retry();
+            }}
+          >
             Retry
           </button>
         </div>
@@ -199,6 +224,7 @@ function VideoAttachmentCard({
             href={media.downloadUrl}
             download={attachment.title}
             className="attachment-btn"
+            onClick={media.onDownloadClick}
           >
             <Download size={14} aria-hidden="true" />
             <span>Download</span>

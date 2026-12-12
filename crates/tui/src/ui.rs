@@ -1514,7 +1514,11 @@ fn render_keybar(
         parts.join("  ")
     } else if app.screen == Screen::Tasks {
         let bar = crate::screens::tasks_keybar(app);
-        if app.browse.overlay.is_some() || app.browse.comment_armed || app.worktrees.is_open() {
+        if app.browse.overlay.is_some()
+            || app.browse.comment_armed
+            || app.worktrees.is_open()
+            || app.attachments_overlay.open
+        {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")

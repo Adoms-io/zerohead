@@ -76,6 +76,8 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
   "standalone_chat.list": { chats: [] },
+  "attachments.list": { attachments: [] },
+  "standalone_chat.attachments": { attachments: [] },
   "fallback.cooldowns": { cooldowns: [] },
   "fallback.clear_cooldown": { cooldowns: [] },
   "skills.list": { skills: [] },

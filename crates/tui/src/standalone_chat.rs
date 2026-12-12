@@ -111,6 +111,9 @@ pub enum StandaloneChatCall {
     Delete {
         chat_id: StandaloneChatId,
     },
+    LoadAttachments {
+        chat_id: StandaloneChatId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +130,10 @@ pub enum StandaloneChatResult {
     Deleted {
         chat_id: StandaloneChatId,
         result: Result<StandaloneChatDeleteResult, String>,
+    },
+    LoadedAttachments {
+        chat_id: StandaloneChatId,
+        result: Result<Vec<zerohead_core::Attachment>, String>,
     },
 }
 
@@ -210,6 +217,20 @@ pub async fn execute(client: &RpcClient, call: StandaloneChatCall) -> Standalone
                 chat_id,
                 result: res,
             }
+        }
+        StandaloneChatCall::LoadAttachments { chat_id } => {
+            let result = client
+                .call::<_, zerohead_core::StandaloneChatAttachmentsResult>(
+                    "standalone_chat.attachments",
+                    &zerohead_core::StandaloneChatAttachmentsParams {
+                        chat_id: chat_id.clone(),
+                        message_id: None,
+                    },
+                )
+                .await
+                .map(|r| r.attachments)
+                .map_err(|e| e.to_string());
+            StandaloneChatResult::LoadedAttachments { chat_id, result }
         }
     }
 }
@@ -478,6 +499,13 @@ impl StandaloneChatState {
                     self.error = Some(err);
                 }
             },
+            StandaloneChatResult::LoadedAttachments { chat_id, result } => {
+                if self.active_chat.as_ref().is_some_and(|c| c.id == chat_id)
+                    && let Ok(list) = result
+                {
+                    self.attachments = list;
+                }
+            }
         }
         Vec::new()
     }
@@ -616,6 +644,7 @@ impl StandaloneChatState {
                     let chat_id = chat.id.clone();
                     self.active_chat = Some(chat);
                     self.messages.clear();
+                    self.attachments.clear();
                     self.has_more = false;
                     self.notice = None;
                     self.view = StandaloneChatView::Chat {
@@ -623,10 +652,14 @@ impl StandaloneChatState {
                         scroll: 0,
                         follow_tail: true,
                     };
-                    Some(StandaloneChatEffect::Calls(vec![StandaloneChatCall::Get {
-                        chat_id,
+                    let mut calls = vec![StandaloneChatCall::Get {
+                        chat_id: chat_id.clone(),
                         before_message_id: None,
-                    }]))
+                    }];
+                    if api_level >= crate::attachments::ATTACHMENTS_API_LEVEL {
+                        calls.push(StandaloneChatCall::LoadAttachments { chat_id });
+                    }
+                    Some(StandaloneChatEffect::Calls(calls))
                 }
                 KeyCode::Char('n') => {
                     let adapter = connected_adapters
@@ -786,10 +819,14 @@ impl StandaloneChatState {
                         StandaloneChatCall::Cancel { chat_id },
                     ])),
                     KeyCode::Char('r') => {
-                        Some(StandaloneChatEffect::Calls(vec![StandaloneChatCall::Get {
-                            chat_id,
+                        let mut calls = vec![StandaloneChatCall::Get {
+                            chat_id: chat_id.clone(),
                             before_message_id: None,
-                        }]))
+                        }];
+                        if api_level >= crate::attachments::ATTACHMENTS_API_LEVEL {
+                            calls.push(StandaloneChatCall::LoadAttachments { chat_id });
+                        }
+                        Some(StandaloneChatEffect::Calls(calls))
                     }
                     _ => None,
                 }
@@ -1087,10 +1124,17 @@ pub fn connected_chat_adapters(app: &AppState) -> Vec<AdapterKind> {
 }
 
 pub fn keybar(app: &AppState) -> &'static str {
+    if app.attachments_overlay.open {
+        return "j/k Move  o Open  Esc Close";
+    }
     match app.standalone_chat.view {
         StandaloneChatView::List => "j/k Move  Enter Open  n New  a Archived  d Delete  r Refresh",
         StandaloneChatView::Chat { .. } => {
-            "j/k Scroll  m Msg  g Company  s Tool  o Model  e Effort  p Older  x Stop  Esc Back"
+            if !app.standalone_chat.attachments.is_empty() {
+                "j/k Scroll  m Msg  v Attachments  g Company  s Tool  o Model  e Effort  p Older  x Stop  Esc Back"
+            } else {
+                "j/k Scroll  m Msg  g Company  s Tool  o Model  e Effort  p Older  x Stop  Esc Back"
+            }
         }
         StandaloneChatView::Compose { .. } => "Enter Send  Esc Cancel",
         StandaloneChatView::PickCompany { .. }
@@ -1391,6 +1435,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
 
     let body = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(body, chunks[1]);
+    if app.attachments_overlay.open {
+        crate::attachments::draw_overlay(
+            frame,
+            area,
+            &app.attachments_overlay,
+            &app.standalone_chat.attachments,
+            app.computers.is_remote(),
+            palette,
+        );
+    }
 }
 
 #[cfg(test)]

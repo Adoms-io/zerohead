@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type React from "react";
 import { useApi } from "../api/provider";
 import type { Attachment, CompanyId, StandaloneChatId } from "../api/types";
 
@@ -15,56 +16,101 @@ const MAX_CACHE_BYTES = 64 * 1024 * 1024;
 interface CacheEntry {
   url: string;
   bytes: number;
+  refs: number;
+  evicted: boolean;
 }
 
 const blobCache = new Map<string, CacheEntry>();
+const retiredEntries = new Set<CacheEntry>();
 let blobCacheBytes = 0;
 
-function cacheKey(scope: AttachmentScope, attachmentId: string): string {
-  return "companyId" in scope
-    ? `c:${scope.companyId}:${attachmentId}`
-    : `s:${scope.chatId}:${attachmentId}`;
+function cacheKeyFromPrimitives(
+  companyId: CompanyId | null,
+  chatId: StandaloneChatId | null,
+  attachmentId: string,
+): string {
+  return companyId !== null ? `c:${companyId}:${attachmentId}` : `s:${chatId ?? ""}:${attachmentId}`;
 }
 
-function getCachedBlobUrl(key: string): string | null {
+function getCachedEntry(key: string): CacheEntry | null {
   const entry = blobCache.get(key);
   if (!entry) return null;
   // Refresh LRU order.
   blobCache.delete(key);
   blobCache.set(key, entry);
-  return entry.url;
+  return entry;
 }
 
-function putCachedBlobUrl(key: string, url: string, bytes: number): void {
+function acquireEntry(entry: CacheEntry): void {
+  entry.refs += 1;
+}
+
+function releaseEntry(entry: CacheEntry | null): void {
+  if (!entry) return;
+  entry.refs = Math.max(0, entry.refs - 1);
+  if (entry.refs === 0 && entry.evicted) {
+    URL.revokeObjectURL(entry.url);
+    retiredEntries.delete(entry);
+  }
+}
+
+function retireEntry(entry: CacheEntry): void {
+  entry.evicted = true;
+  if (entry.refs <= 0) {
+    URL.revokeObjectURL(entry.url);
+    retiredEntries.delete(entry);
+  } else {
+    retiredEntries.add(entry);
+  }
+}
+
+function putCachedBlobUrl(key: string, url: string, bytes: number): CacheEntry {
   const existing = blobCache.get(key);
   if (existing) {
     blobCacheBytes = Math.max(0, blobCacheBytes - existing.bytes);
-    if (existing.url !== url) {
-      URL.revokeObjectURL(existing.url);
-    }
     blobCache.delete(key);
+    if (existing.url !== url) {
+      retireEntry(existing);
+    }
   }
-  blobCache.set(key, { url, bytes });
+  const entry: CacheEntry = { url, bytes, refs: 0, evicted: false };
+  blobCache.set(key, entry);
   blobCacheBytes += bytes;
 
+  // Evict oldest unreferenced entries first; never revoke an actively referenced entry.
   while (blobCache.size > MAX_CACHE_ENTRIES || blobCacheBytes > MAX_CACHE_BYTES) {
-    const oldestKey = blobCache.keys().next().value;
-    if (oldestKey === undefined || oldestKey === key) break;
-    const evicted = blobCache.get(oldestKey);
-    if (evicted) {
-      URL.revokeObjectURL(evicted.url);
-      blobCacheBytes = Math.max(0, blobCacheBytes - evicted.bytes);
+    let victimKey: string | undefined;
+    for (const [candidateKey, candidate] of blobCache.entries()) {
+      if (candidateKey === key) continue;
+      if (candidate.refs === 0) {
+        victimKey = candidateKey;
+        break;
+      }
     }
-    blobCache.delete(oldestKey);
+    if (victimKey === undefined) break;
+    const evicted = blobCache.get(victimKey);
+    if (evicted) {
+      blobCacheBytes = Math.max(0, blobCacheBytes - evicted.bytes);
+      retireEntry(evicted);
+    }
+    blobCache.delete(victimKey);
   }
+  return entry;
 }
 
 /** Revokes every cached `blob:` URL (called on computer switch, sign-out, and test teardown). */
 export function clearAttachmentMediaCache(): void {
   for (const entry of blobCache.values()) {
+    entry.evicted = true;
+    entry.refs = 0;
     URL.revokeObjectURL(entry.url);
   }
   blobCache.clear();
+  for (const entry of retiredEntries) {
+    entry.refs = 0;
+    URL.revokeObjectURL(entry.url);
+  }
+  retiredEntries.clear();
   blobCacheBytes = 0;
   localSessionToken = null;
   localSessionExpiresAt = 0;
@@ -75,6 +121,11 @@ let localSessionToken: string | null = null;
 let localSessionExpiresAt = 0;
 let localSessionPromise: Promise<boolean> | null = null;
 
+function isLocalSessionFresh(token: string | null): boolean {
+  if (!token) return false;
+  return localSessionToken === token && localSessionExpiresAt - Date.now() > 60_000;
+}
+
 /**
  * Ensures the `HttpOnly` `zh_media` session cookie is active for local `/api/attachments/*`
  * requests without ever exposing the long-lived device token in query strings.
@@ -84,12 +135,7 @@ export async function ensureLocalMediaSession(
   forceRefresh = false,
 ): Promise<boolean> {
   if (!token) return false;
-  const now = Date.now();
-  if (
-    !forceRefresh &&
-    localSessionToken === token &&
-    localSessionExpiresAt - now > 60_000
-  ) {
+  if (!forceRefresh && isLocalSessionFresh(token)) {
     return true;
   }
   if (!forceRefresh && localSessionPromise && localSessionToken === token) {
@@ -129,6 +175,19 @@ export function localAttachmentUrl(
     "companyId" in scope
       ? `/api/attachments/company/${encodeURIComponent(scope.companyId)}/${encodeURIComponent(attachmentId)}`
       : `/api/attachments/chat/${encodeURIComponent(scope.chatId)}/${encodeURIComponent(attachmentId)}`;
+  return download ? `${base}?download=1` : base;
+}
+
+function localAttachmentUrlFromPrimitives(
+  companyId: CompanyId | null,
+  chatId: StandaloneChatId | null,
+  attachmentId: string,
+  download = false,
+): string {
+  const base =
+    companyId !== null
+      ? `/api/attachments/company/${encodeURIComponent(companyId)}/${encodeURIComponent(attachmentId)}`
+      : `/api/attachments/chat/${encodeURIComponent(chatId ?? "")}/${encodeURIComponent(attachmentId)}`;
   return download ? `${base}?download=1` : base;
 }
 
@@ -184,6 +243,16 @@ export interface AttachmentMediaState {
   load: () => void;
   cancel: () => void;
   retry: () => void;
+  /**
+   * Call from `<img onError>` / `<video onError>`. For local media, transparently refreshes the
+   * `zh_media` session cookie once per attachment and returns `true` when retrying.
+   */
+  handleMediaError: () => boolean;
+  /**
+   * Call from local Download `<a onClick>` so an expired 15-minute `zh_media` cookie is refreshed
+   * before navigating to `?download=1`.
+   */
+  onDownloadClick: (event: React.MouseEvent<HTMLAnchorElement>) => void;
 }
 
 export function useAttachmentMedia(
@@ -194,33 +263,71 @@ export function useAttachmentMedia(
   const { enabled = true, autoLoad = true } = options;
   const { client, hosted, isRemote, token } = useApi();
   const isRemoteDelivery = hosted || isRemote;
-  const key = cacheKey(scope, attachment.id);
+  // Destructure primitive scope IDs so parent re-renders with new scope object literals
+  // never invalidate callbacks or abort in-flight downloads.
+  const scopeCompanyId = "companyId" in scope ? scope.companyId : null;
+  const scopeChatId = "chatId" in scope ? scope.chatId : null;
+  const key = cacheKeyFromPrimitives(scopeCompanyId, scopeChatId, attachment.id);
   const totalBytesNum = Number(attachment.bytes ?? 0);
   const tooLargeForRelay =
     isRemoteDelivery &&
     attachment.kind === "video" &&
     totalBytesNum > MAX_REMOTE_VIDEO_BYTES;
 
+  const heldEntryRef = useRef<CacheEntry | null>(null);
+  const swapHeldEntry = useCallback((next: CacheEntry | null) => {
+    if (heldEntryRef.current === next) return;
+    if (next) acquireEntry(next);
+    releaseEntry(heldEntryRef.current);
+    heldEntryRef.current = next;
+  }, []);
+
   const [url, setUrl] = useState<string | null>(() => {
     if (attachment.kind === "link") return null;
-    if (isRemoteDelivery) return getCachedBlobUrl(key);
+    if (isRemoteDelivery) return getCachedEntry(key)?.url ?? null;
     return null;
   });
   const [loading, setLoading] = useState(false);
   const [loadedBytes, setLoadedBytes] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const retriedMediaErrorRef = useRef(false);
+  const prevKeyRef = useRef(key);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
+      swapHeldEntry(null);
     };
-  }, []);
+  }, [swapHeldEntry]);
+
+  // Reset media state immediately when the attachment/scope key changes (e.g., lightbox navigation)
+  // so a previous image URL is never displayed under the next image's title.
+  useEffect(() => {
+    if (prevKeyRef.current === key) return;
+    prevKeyRef.current = key;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    retriedMediaErrorRef.current = false;
+    setError(null);
+    setLoadedBytes(0);
+    setLoading(false);
+    if (attachment.kind === "link") {
+      swapHeldEntry(null);
+      setUrl(null);
+    } else if (isRemoteDelivery) {
+      const cached = getCachedEntry(key);
+      swapHeldEntry(cached);
+      setUrl(cached?.url ?? null);
+    } else {
+      swapHeldEntry(null);
+      setUrl(null);
+    }
+  }, [attachment.kind, isRemoteDelivery, key, swapHeldEntry]);
 
   const cancel = useCallback(() => {
     abortRef.current?.abort();
@@ -247,16 +354,22 @@ export function useAttachmentMedia(
           setLoading(false);
           return;
         }
-        const directUrl = localAttachmentUrl(scope, attachment.id, false);
+        const directUrl = localAttachmentUrlFromPrimitives(
+          scopeCompanyId,
+          scopeChatId,
+          attachment.id,
+          false,
+        );
         setUrl(forceRefresh ? `${directUrl}?r=${Date.now()}` : directUrl);
         setLoading(false);
         return;
       }
 
       if (!forceRefresh) {
-        const cached = getCachedBlobUrl(key);
+        const cached = getCachedEntry(key);
         if (cached) {
-          setUrl(cached);
+          swapHeldEntry(cached);
+          setUrl(cached.url);
           setError(null);
           setLoading(false);
           return;
@@ -276,9 +389,9 @@ export function useAttachmentMedia(
         while (true) {
           if (controller.signal.aborted) return;
           const res = await client.rpc("attachments.read", {
-            ...("companyId" in scope
-              ? { company_id: scope.companyId }
-              : { chat_id: scope.chatId }),
+            ...(scopeCompanyId !== null
+              ? { company_id: scopeCompanyId }
+              : { chat_id: scopeChatId! }),
             attachment_id: attachment.id,
             offset,
             limit: CHUNK_BYTES,
@@ -286,12 +399,19 @@ export function useAttachmentMedia(
           if (controller.signal.aborted || !mountedRef.current) return;
           mimeType = res.mime_type || mimeType;
           total = Number(res.total_bytes);
+          const chunkLen = Number(res.bytes_read);
+          if (
+            attachment.kind === "video" &&
+            (total > MAX_REMOTE_VIDEO_BYTES || offset + chunkLen > MAX_REMOTE_VIDEO_BYTES)
+          ) {
+            throw new Error("Video exceeds the 25 MB remote preview limit");
+          }
           if (res.data_base64) {
             chunks.push(decodeBase64ToBytes(res.data_base64));
           }
-          offset += Number(res.bytes_read);
+          offset += chunkLen;
           setLoadedBytes(offset);
-          if (res.done || Number(res.bytes_read) === 0) {
+          if (res.done || chunkLen === 0) {
             break;
           }
         }
@@ -299,7 +419,8 @@ export function useAttachmentMedia(
         if (controller.signal.aborted || !mountedRef.current) return;
         const blob = new Blob(chunks, { type: mimeType });
         const objectUrl = URL.createObjectURL(blob);
-        putCachedBlobUrl(key, objectUrl, total || blob.size);
+        const entry = putCachedBlobUrl(key, objectUrl, total || blob.size);
+        swapHeldEntry(entry);
         setUrl(objectUrl);
         setLoading(false);
       } catch (err) {
@@ -315,7 +436,9 @@ export function useAttachmentMedia(
       client,
       isRemoteDelivery,
       key,
-      scope,
+      scopeChatId,
+      scopeCompanyId,
+      swapHeldEntry,
       token,
       tooLargeForRelay,
       totalBytesNum,
@@ -326,28 +449,72 @@ export function useAttachmentMedia(
     if (!enabled || !autoLoad || attachment.kind === "link" || tooLargeForRelay) {
       return;
     }
-    if (isRemoteDelivery && getCachedBlobUrl(key)) {
-      setUrl(getCachedBlobUrl(key));
-      return;
+    if (isRemoteDelivery) {
+      const cached = getCachedEntry(key);
+      if (cached) {
+        swapHeldEntry(cached);
+        setUrl(cached.url);
+        return;
+      }
     }
-    void startLoad(refreshTick > 0);
-  }, [enabled, autoLoad, attachment.kind, tooLargeForRelay, isRemoteDelivery, key, startLoad, refreshTick]);
+    void startLoad(false);
+  }, [
+    enabled,
+    autoLoad,
+    attachment.kind,
+    tooLargeForRelay,
+    isRemoteDelivery,
+    key,
+    startLoad,
+    swapHeldEntry,
+  ]);
 
   const load = useCallback(() => {
     void startLoad(false);
   }, [startLoad]);
 
   const retry = useCallback(() => {
-    setRefreshTick((t) => t + 1);
+    retriedMediaErrorRef.current = false;
     void startLoad(true);
   }, [startLoad]);
+
+  const handleMediaError = useCallback((): boolean => {
+    if (!isRemoteDelivery && !retriedMediaErrorRef.current) {
+      retriedMediaErrorRef.current = true;
+      void startLoad(true);
+      return true;
+    }
+    return false;
+  }, [isRemoteDelivery, startLoad]);
 
   const downloadUrl =
     attachment.kind === "link"
       ? null
       : isRemoteDelivery
         ? url
-        : localAttachmentUrl(scope, attachment.id, true);
+        : localAttachmentUrlFromPrimitives(scopeCompanyId, scopeChatId, attachment.id, true);
+
+  const onDownloadClick = useCallback(
+    (event: React.MouseEvent<HTMLAnchorElement>) => {
+      if (isRemoteDelivery || !downloadUrl || isLocalSessionFresh(token)) {
+        return;
+      }
+      event.preventDefault();
+      const targetUrl = downloadUrl;
+      const fileName = attachment.title || "attachment";
+      void ensureLocalMediaSession(token, true).then((ok) => {
+        if (!ok) return;
+        const a = document.createElement("a");
+        a.href = targetUrl;
+        a.download = fileName;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      });
+    },
+    [attachment.title, downloadUrl, isRemoteDelivery, token],
+  );
 
   return {
     url,
@@ -361,5 +528,7 @@ export function useAttachmentMedia(
     load,
     cancel,
     retry,
+    handleMediaError,
+    onDownloadClick,
   };
 }

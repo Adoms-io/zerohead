@@ -260,9 +260,10 @@ export function TaskDetailPage() {
         comments: commentsQuery.data ?? [],
         logs: logs.map((l) => l.data),
         answers: runs.map((r) => ({ text: r.result_text ?? null, at: r.finished_at ?? r.created_at })),
+        linkAttachments: taskAttachments.filter((a) => a.kind === "link"),
       }),
     // The logs themselves are read through `logStamp`.
-    [commentsQuery.data, runsQuery.data, logStamp],
+    [commentsQuery.data, runsQuery.data, logStamp, taskAttachments],
   );
 
   if (taskQuery.isLoading) {

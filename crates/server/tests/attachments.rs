@@ -306,7 +306,33 @@ async fn mcp_attach_media_http_range_cookie_auth_and_chunked_rpc() {
         assert!(set_cookie.contains("zh_media="));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
+        assert_eq!(
+            sess.headers()
+                .get("cache-control")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
         let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+        // HTTPS via X-Forwarded-Proto adds Secure attribute
+        let sess_https = agent
+            .post(&format!("{base_url}/api/attachments/session"))
+            .header("Authorization", &format!("Bearer {token_c}"))
+            .header("X-Forwarded-Proto", "https")
+            .send_empty()
+            .unwrap();
+        assert_eq!(sess_https.status().as_u16(), 204);
+        assert!(
+            sess_https
+                .headers()
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
 
         // Full GET -> 200 + strict security headers
         let mut full = agent
@@ -374,7 +400,7 @@ async fn mcp_attach_media_http_range_cookie_auth_and_chunked_rpc() {
         let partial_body = partial.body_mut().read_to_vec().unwrap();
         assert_eq!(partial_body, &mp4_bytes_c[0..32]);
 
-        // Out-of-bounds range -> 416
+        // Out-of-bounds range -> 416 with nosniff + CORP headers
         let oob = agent
             .get(&format!(
                 "{base_url}/api/attachments/company/{cid}/{vid_id_c}"
@@ -384,6 +410,22 @@ async fn mcp_attach_media_http_range_cookie_auth_and_chunked_rpc() {
             .call()
             .unwrap();
         assert_eq!(oob.status().as_u16(), 416);
+        assert_eq!(
+            oob.headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            oob.headers()
+                .get("cross-origin-resource-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "same-origin"
+        );
 
         // Link attachment -> 404
         let link_resp = agent
@@ -436,6 +478,447 @@ async fn mcp_attach_media_http_range_cookie_auth_and_chunked_rpc() {
     })
     .await
     .unwrap();
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn empty_project_path_does_not_bypass_data_dir_isolation_caps_and_idor() {
+    let calls_slot: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    struct DynamicMcpAttachAdapter {
+        calls: Arc<std::sync::Mutex<Vec<Value>>>,
+        results: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for DynamicMcpAttachAdapter {
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::Process
+        }
+
+        async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+            let (tx, rx) = mpsc::channel(16);
+            let cancel = CancelHandle::new();
+            let calls = self.calls.lock().unwrap().clone();
+            let results = self.results.clone();
+            let mcp = spec.mcp.expect("company run must have MCP");
+            tokio::spawn(async move {
+                let url = mcp.url.clone();
+                let token = mcp.token.clone();
+                let call_results = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::new();
+                    for (i, args) in calls.iter().enumerate() {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": i + 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "attach_media",
+                                "arguments": args
+                            }
+                        });
+                        let mut resp = ureq::post(&url)
+                            .header("Authorization", &format!("Bearer {token}"))
+                            .header("Content-Type", "application/json")
+                            .send(body.to_string().as_bytes())
+                            .expect("MCP call failed");
+                        let text = resp.body_mut().read_to_string().unwrap();
+                        let val: Value = serde_json::from_str(&text).unwrap();
+                        out.push(val);
+                    }
+                    out
+                })
+                .await
+                .unwrap();
+                *results.lock().unwrap() = call_results;
+                let _ = tx
+                    .send(RunEvent::Finished {
+                        outcome: RunOutcome::Succeeded,
+                        result_text: Some("Done.".to_owned()),
+                        error: None,
+                        exit_code: Some(0),
+                    })
+                    .await;
+            });
+            Ok(RunHandle { cancel, events: rx })
+        }
+    }
+
+    let adapter = Arc::new(DynamicMcpAttachAdapter {
+        calls: calls_slot.clone(),
+        results: results.clone(),
+    });
+    let server = TestServer::start_with(|config| {
+        let adapter = adapter.clone();
+        config.engine.adapters = Arc::new(move |_| Ok(adapter.clone()));
+    })
+    .await;
+
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    client.ok("auth.login", json!({"token": token})).await;
+
+    let comp_a = client
+        .ok("companies.create", json!({"name": "Alpha"}))
+        .await;
+    let comp_a_id = comp_a["company"]["id"].as_str().unwrap().to_owned();
+    let comp_b = client.ok("companies.create", json!({"name": "Beta"})).await;
+    let comp_b_id = comp_b["company"]["id"].as_str().unwrap().to_owned();
+
+    // Create an unbound project with empty path in Company A (the exact template pattern
+    // written directly to company.sqlite on template import).
+    server
+        .server
+        .store()
+        .company(&zerohead_core::CompanyId::from(comp_a_id.clone()))
+        .unwrap()
+        .create_project("Unbound", "")
+        .unwrap();
+
+    // Put a valid PNG directly inside `<zerohead data dir>` (outside agent/worktree/project).
+    let secret_png = server.dir.path().join("data").join("secret.png");
+    std::fs::write(&secret_png, sample_png()).unwrap();
+
+    // Also put a valid PNG outside the data dir so we have one stored media attachment for IDOR checks.
+    let ext_dir = tempfile::tempdir().unwrap();
+    let valid_png = ext_dir.path().join("ok.png");
+    std::fs::write(&valid_png, sample_png()).unwrap();
+
+    // Create a task in Company B for out-of-scope task_id rejection.
+    let task_b = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": comp_b_id,
+                "title": "Other company task"
+            }),
+        )
+        .await;
+    let task_b_id = task_b["task"]["id"].as_str().unwrap().to_owned();
+
+    // Build MCP calls:
+    // 0: secret.png inside <data dir> -> MUST be rejected even with empty project.path
+    // 1: /etc/passwd -> MUST be rejected by sensitive deny-list
+    // 2: cross-company task_id -> MUST be rejected by task_in_scope
+    // 3: valid_png -> succeeds (1/10)
+    // 4..12: 9 valid links -> succeed (2..10/10)
+    // 13: 11th attachment -> MUST be rejected by per-run 10-item cap
+    let mut calls = vec![
+        json!({
+            "kind": "image",
+            "path": secret_png.to_str().unwrap(),
+            "title": "Data dir secret"
+        }),
+        json!({
+            "kind": "image",
+            "path": "/etc/passwd",
+            "title": "Sensitive file"
+        }),
+        json!({
+            "kind": "link",
+            "task_id": task_b_id,
+            "url": "https://example.com/cross-company",
+            "title": "Cross company"
+        }),
+        json!({
+            "kind": "image",
+            "path": valid_png.to_str().unwrap(),
+            "title": "Valid chart"
+        }),
+    ];
+    for i in 0..10 {
+        calls.push(json!({
+            "kind": "link",
+            "url": format!("https://example.com/item-{i}"),
+            "title": format!("Link {i}")
+        }));
+    }
+    *calls_slot.lock().unwrap() = calls;
+
+    client
+        .ok("events.subscribe", json!({"company_id": comp_a_id}))
+        .await;
+
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": comp_a_id,
+                "name": "Ada",
+                "title": "Analyst",
+                "adapter": "process",
+                "adapter_config": {"command": "true"}
+            }),
+        )
+        .await;
+    let agent_id = agent["agent"]["id"].as_str().unwrap().to_owned();
+
+    let task_a = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": comp_a_id,
+                "title": "Security check",
+                "assignee_agent_id": agent_id
+            }),
+        )
+        .await;
+    let task_a_id = task_a["task"]["id"].as_str().unwrap().to_owned();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, client.frame())
+            .await
+            .expect("timed out waiting for run.finished")
+            .expect("socket closed");
+        if frame["event"] == "run.finished" {
+            break;
+        }
+    }
+
+    let mcp_results = results.lock().unwrap().clone();
+    assert_eq!(
+        mcp_results[0]["result"]["isError"], true,
+        "data dir file must be rejected"
+    );
+    assert_eq!(
+        mcp_results[1]["result"]["isError"], true,
+        "/etc/passwd must be rejected"
+    );
+    assert_eq!(
+        mcp_results[2]["result"]["isError"], true,
+        "cross-company task_id must be rejected"
+    );
+    for (idx, res) in mcp_results.iter().enumerate().take(13).skip(3) {
+        assert_eq!(
+            res["result"]["isError"], false,
+            "attachment call {idx} should succeed"
+        );
+    }
+    assert_eq!(
+        mcp_results[13]["result"]["isError"], true,
+        "11th attachment must be rejected"
+    );
+
+    let listed = client
+        .ok(
+            "attachments.list",
+            json!({"company_id": comp_a_id, "task_id": task_a_id}),
+        )
+        .await;
+    let items = listed["attachments"].as_array().unwrap();
+    assert_eq!(items.len(), 10);
+    let att_id = items[0]["id"].as_str().unwrap().to_owned();
+
+    // Cross-company IDOR checks: Company B cannot read or delete Company A's attachment.
+    let err_read = client
+        .call(
+            "attachments.read",
+            json!({"company_id": comp_b_id, "attachment_id": att_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_read.code, zerohead_core::ErrorCode::NotFound);
+
+    let del_other = client
+        .ok(
+            "attachments.delete",
+            json!({"company_id": comp_b_id, "attachment_id": att_id}),
+        )
+        .await;
+    assert_eq!(del_other["deleted"], false);
+
+    // HTTP cross-company IDOR check returns 404.
+    let base_url = format!("http://{}", server.server.address());
+    let comp_b_c = comp_b_id.clone();
+    let att_id_c = att_id.clone();
+    let token_c = token.clone();
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let sess = agent
+            .post(&format!("{base_url}/api/attachments/session"))
+            .header("Authorization", &format!("Bearer {token_c}"))
+            .send_empty()
+            .unwrap();
+        let cookie_pair = sess
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let resp = agent
+            .get(&format!(
+                "{base_url}/api/attachments/company/{comp_b_c}/{att_id_c}"
+            ))
+            .header("Cookie", &cookie_pair)
+            .call()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+    })
+    .await
+    .unwrap();
+
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_chat_attach_blocks_enforce_confinement_and_no_mcp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::start_unconnected().await;
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_png = outside_dir.path().join("outside.png");
+    std::fs::write(&outside_png, sample_png()).unwrap();
+    let dump_path = server.dir.path().join("standalone-attach-env.txt");
+
+    let reply = format!(
+        "Here is your chart.\n\n```zerohead-attach\n[\
+         {{\"kind\":\"image\",\"path\":\"chart.png\",\"title\":\"Workspace Chart\"}},\
+         {{\"kind\":\"link\",\"url\":\"https://example.com/report\",\"title\":\"Report\"}},\
+         {{\"kind\":\"image\",\"path\":\"../outside.png\",\"title\":\"Traversal\"}},\
+         {{\"kind\":\"image\",\"path\":\"escape.png\",\"title\":\"Symlink Escape\"}},\
+         {{\"kind\":\"image\",\"path\":\"{}\",\"title\":\"Absolute Outside\"}}\
+         ]\n```",
+        outside_png.display()
+    );
+    let assistant_line = json!({
+        "type": "assistant",
+        "message": { "content": [{ "type": "text", "text": reply }] }
+    })
+    .to_string();
+    let result_line = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": reply,
+        "session_id": "sess-attach-1"
+    })
+    .to_string();
+    let assistant_file = server.dir.path().join("assistant.jsonl");
+    let result_file = server.dir.path().join("result.jsonl");
+    std::fs::write(&assistant_file, format!("{assistant_line}\n")).unwrap();
+    std::fs::write(&result_file, format!("{result_line}\n")).unwrap();
+
+    let script_path = server.dir.path().join("fake-claude-attach.sh");
+    let script_body = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "claude 1.0.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo '{{"loggedIn":true}}'
+  exit 0
+fi
+{{
+  echo "ZEROHEAD_MCP_URL=${{ZEROHEAD_MCP_URL:-UNSET}}"
+  echo "ZEROHEAD_MCP_TOKEN=${{ZEROHEAD_MCP_TOKEN:-UNSET}}"
+}} > "{dump}"
+cp "{outside}" "./chart.png"
+ln -sf "{outside}" "./escape.png"
+cat >/dev/null
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-attach-1"}}'
+cat "{assistant}"
+cat "{result}"
+"#,
+        dump = dump_path.display(),
+        outside = outside_png.display(),
+        assistant = assistant_file.display(),
+        result = result_file.display(),
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    server
+        .server
+        .harnesses()
+        .connect(AdapterKind::ClaudeCode, script_path.to_str())
+        .await
+        .unwrap();
+
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    client.ok("auth.login", json!({"token": token})).await;
+
+    let created = client
+        .ok(
+            "standalone_chat.create",
+            json!({
+                "adapter": "claude_code",
+                "initial_message": "Plot something"
+            }),
+        )
+        .await;
+    let chat_id = created["chat"]["id"].as_str().unwrap().to_owned();
+
+    // Wait for standalone chat turn to finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let final_content = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, client.frame())
+            .await
+            .expect("timed out waiting for standalone_chat.updated")
+            .expect("socket closed");
+        if frame["event"] == "standalone_chat.updated"
+            && frame["data"]["chat"]["id"] == chat_id
+            && let Some(msg) = frame["data"].get("message")
+            && msg["role"] == "assistant"
+            && msg["status"] != "running"
+        {
+            break msg["content"].as_str().unwrap_or("").to_owned();
+        }
+    };
+    assert_eq!(final_content, "Here is your chart.");
+
+    // Standalone Chat must NEVER grant MCP access.
+    let dump = std::fs::read_to_string(&dump_path).unwrap();
+    assert!(dump.contains("ZEROHEAD_MCP_URL=UNSET"), "{dump}");
+    assert!(dump.contains("ZEROHEAD_MCP_TOKEN=UNSET"), "{dump}");
+
+    let listed = client
+        .ok("standalone_chat.attachments", json!({"chat_id": chat_id}))
+        .await;
+    let items = listed["attachments"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        2,
+        "only confined chart.png and valid link must be stored"
+    );
+    assert_eq!(items[0]["title"], "Workspace Chart");
+    assert_eq!(items[0]["mime_type"], "image/png");
+    assert_eq!(items[1]["title"], "Report");
+    assert_eq!(items[1]["url"], "https://example.com/report");
+
+    // Cross-chat IDOR check: another chat cannot read or delete this attachment.
+    let att_id = items[0]["id"].as_str().unwrap().to_owned();
+    let other_chat = client
+        .ok(
+            "standalone_chat.create",
+            json!({ "adapter": "claude_code" }),
+        )
+        .await;
+    let other_chat_id = other_chat["chat"]["id"].as_str().unwrap().to_owned();
+    let err_read = client
+        .call(
+            "attachments.read",
+            json!({"chat_id": other_chat_id, "attachment_id": att_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_read.code, zerohead_core::ErrorCode::NotFound);
 
     server.stop().await;
 }
