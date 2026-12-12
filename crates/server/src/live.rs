@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use zerohead_core::{
-    Agent, AgentHold, AgentStatus, ApprovalStatus, BudgetScope, CompanyId, Connector,
+    Agent, AgentHold, AgentStatus, Approval, ApprovalStatus, BudgetScope, CompanyId, Connector,
     ConnectorKind, Event, InboxItem, InboxItemKind, InboxItemSource, RoutineNotify, Run, RunEvent,
-    RunId, RunStatus, Task, TaskId, TaskStatus, TriggerRule, enum_str, now_ms,
+    RunId, RunStatus, Task, TaskId, TaskStatus, TriggerRule, enum_str, inbox_body_preview, now_ms,
+    text_contains_question,
 };
 use zerohead_engine::Published;
 use zerohead_engine::openrouter::needs_install_key;
@@ -656,22 +657,38 @@ fn load(
         .list_inbox_items(false, now_ms())
         .map(|list| list.items)
         .unwrap_or_default();
-    let (inbox_alerts, agent_flagged_tasks, extra_questions, to_read) =
-        inbox_summary(&db, &agents, &inbox_items);
-    let questions = questions_of(&db, &agents, &tasks, &recent, &agent_flagged_tasks);
+    let summary = inbox_summary(&db, &agents, &inbox_items);
+    let questions = questions_of(
+        &db,
+        &agents,
+        &tasks,
+        &recent,
+        &pending,
+        &inbox_items,
+        &summary.flagged_tasks,
+    );
     let working = workers_of(state, company, &agents, &running, steps);
 
     Ok(compose(
         spend_fault || company_budget,
         needs,
         questions,
-        extra_questions,
-        to_read,
+        summary.extra_questions,
+        summary.decisions,
+        summary.to_read,
         working,
         team_tasks,
         accounts,
-        inbox_alerts,
+        summary.alerts,
     ))
+}
+
+struct InboxSummary {
+    alerts: Vec<Alert>,
+    flagged_tasks: HashSet<TaskId>,
+    extra_questions: usize,
+    decisions: usize,
+    to_read: usize,
 }
 
 /// Derives push alerts (agent question/decision/review flags, routine completion/paused per
@@ -680,10 +697,11 @@ fn inbox_summary(
     db: &zerohead_store::CompanyDb,
     agents: &[Agent],
     items: &[InboxItem],
-) -> (Vec<Alert>, HashSet<TaskId>, usize, usize) {
+) -> InboxSummary {
     let mut alerts = Vec::new();
     let mut flagged_tasks = HashSet::new();
     let mut extra_questions = 0usize;
+    let mut decisions = 0usize;
     let mut to_read = 0usize;
 
     let routines_by_id: HashMap<_, _> = db
@@ -725,20 +743,40 @@ fn inbox_summary(
                 });
             }
             (InboxItemSource::Agent, InboxItemKind::Decision) => {
-                extra_questions += 1;
+                decisions += 1;
                 if let Some(tid) = &item.task_id {
                     flagged_tasks.insert(tid.clone());
                 }
+                let headline = one_line(&item.title);
+                let body = if item.options.is_empty() {
+                    format!("{agent_name}: {headline}")
+                } else {
+                    let opts: Vec<String> = item
+                        .options
+                        .iter()
+                        .take(4)
+                        .map(|opt| one_line(&db.clean_inbox_label(opt)))
+                        .filter(|opt| !opt.is_empty())
+                        .collect();
+                    if opts.is_empty() {
+                        format!("{agent_name}: {headline}")
+                    } else {
+                        format!("{agent_name}: {headline} ({})", opts.join(" / "))
+                    }
+                };
                 alerts.push(Alert {
                     id: format!("inbox:{}", item.id),
                     notice: Notice {
                         title: "Decision needed".into(),
-                        body: clip(&format!("{agent_name}: {}", one_line(&item.title)), 200),
+                        body: clip(&body, 200),
                         navigate: "/inbox".into(),
                     },
                 });
             }
             (InboxItemSource::Agent, InboxItemKind::Review) => {
+                if let Some(tid) = &item.task_id {
+                    flagged_tasks.insert(tid.clone());
+                }
                 if item.read_at.is_none() {
                     to_read += 1;
                 }
@@ -757,7 +795,15 @@ fn inbox_summary(
                 });
             }
             (InboxItemSource::Agent, InboxItemKind::Note) => {
+                if let Some(tid) = &item.task_id {
+                    flagged_tasks.insert(tid.clone());
+                }
                 // Notes never send a push (`plan/29` §4, §6); counted in the live summary only.
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+            }
+            (_, InboxItemKind::Note) => {
                 if item.read_at.is_none() {
                     to_read += 1;
                 }
@@ -773,14 +819,11 @@ fn inbox_summary(
                     .map(|r| r.notify)
                     .unwrap_or(RoutineNotify::EachTime);
                 if notify == RoutineNotify::EachTime {
-                    let first = item
-                        .body
-                        .lines()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty());
-                    let body = match first {
-                        Some(line) => format!("{} · {}", one_line(&item.title), one_line(line)),
-                        None => one_line(&item.title),
+                    let (preview, _) = inbox_body_preview(&item.body, &item.title, false);
+                    let body = if preview.is_empty() {
+                        one_line(&item.title)
+                    } else {
+                        format!("{} · {preview}", one_line(&item.title))
                     };
                     let nav = item
                         .task_id
@@ -813,14 +856,17 @@ fn inbox_summary(
                         .as_ref()
                         .map(|rid| format!("/routines/{rid}"))
                         .unwrap_or_else(|| "/inbox".into());
+                    let (preview, _) = inbox_body_preview(&item.body, &item.title, false);
+                    let body = if preview.is_empty() {
+                        one_line(&item.title)
+                    } else {
+                        format!("{}: {preview}", one_line(&item.title))
+                    };
                     alerts.push(Alert {
                         id: format!("routine_paused:{}", item.id),
                         notice: Notice {
                             title: "Routine paused".into(),
-                            body: clip(
-                                &format!("{}: {}", one_line(&item.title), one_line(&item.body)),
-                                200,
-                            ),
+                            body: clip(&body, 200),
                             navigate: nav,
                         },
                     });
@@ -833,21 +879,51 @@ fn inbox_summary(
         }
     }
 
-    (alerts, flagged_tasks, extra_questions, to_read)
+    InboxSummary {
+        alerts,
+        flagged_tasks,
+        extra_questions,
+        decisions,
+        to_read,
+    }
 }
 
+/// Emits `"Question"` push alerts strictly for open system blocked-task `Question` Inbox items
+/// whose task is still blocked without pending approvals, open blockers, open child tasks,
+/// open agent flags, or a manager report wait, and whose text contains an actual question.
 fn questions_of(
     db: &zerohead_store::CompanyDb,
     agents: &[Agent],
     tasks: &[Task],
     recent: &[Run],
+    pending_approvals: &[Approval],
+    inbox_items: &[InboxItem],
     agent_flagged_tasks: &HashSet<TaskId>,
 ) -> Vec<Alert> {
     let mut out = Vec::new();
-    for task in tasks {
+    let mut seen_tasks = HashSet::new();
+    for item in inbox_items {
+        if item.done_at.is_some()
+            || item.source != InboxItemSource::System
+            || item.kind != InboxItemKind::Question
+        {
+            continue;
+        }
+        let Some(task_id) = &item.task_id else {
+            continue;
+        };
+        if !seen_tasks.insert(task_id.clone()) {
+            continue;
+        }
+        let Some(task) = tasks.iter().find(|t| t.id == *task_id) else {
+            continue;
+        };
         if task.status != TaskStatus::Blocked
             || task_busy(task, recent)
             || agent_flagged_tasks.contains(&task.id)
+            || pending_approvals
+                .iter()
+                .any(|a| a.task_id.as_ref() == Some(&task.id))
             || db.task_waiting_on_manager(&task.id).unwrap_or(false)
         {
             continue;
@@ -861,28 +937,38 @@ fn questions_of(
         if blocked_by_open {
             continue;
         }
-        let name = task
-            .assignee_agent_id
+        let has_open_children = tasks.iter().any(|other| {
+            other.parent_task_id.as_ref() == Some(&task.id) && !other.status.is_closed()
+        });
+        if has_open_children {
+            continue;
+        }
+        let has_question = if !item.body.trim().is_empty() {
+            text_contains_question(&item.body)
+        } else {
+            text_contains_question(&item.title)
+        };
+        if !has_question {
+            continue;
+        }
+        let name = item
+            .agent_id
             .as_ref()
+            .or(task.assignee_agent_id.as_ref())
             .and_then(|id| agents.iter().find(|agent| agent.id == *id))
             .map(|agent| agent.name.as_str())
             .unwrap_or("An agent");
-        let asked = db
-            .last_run_with_result(&task.id)
-            .ok()
-            .flatten()
-            .and_then(|run| run.result_text)
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| task.title.clone());
-        let line = asked
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("a question");
+        let (preview, _) = inbox_body_preview(&item.body, &item.title, true);
+        let snippet = if !preview.is_empty() {
+            preview
+        } else {
+            one_line(&item.title)
+        };
         out.push(Alert {
             id: task.id.to_string(),
             notice: Notice {
                 title: "Question".into(),
-                body: clip(&format!("{name} asks: {}", one_line(line)), 200),
+                body: clip(&format!("{name} asks: {snippet}"), 200),
                 navigate: format!("/tasks/{}", task.id),
             },
         });
@@ -942,6 +1028,7 @@ fn compose(
     needs: Vec<Need>,
     questions: Vec<Alert>,
     extra_questions: usize,
+    decisions: usize,
     to_read: usize,
     working: Vec<Worker>,
     team_tasks: Vec<Alert>,
@@ -959,8 +1046,8 @@ fn compose(
     };
     let total_questions = questions.len() + extra_questions;
     let title = title_of(phase, needs.len(), working.len()).unwrap_or_default();
-    let body = body_of(&needs, total_questions, to_read, &working);
-    let navigate = navigate_of(&needs, &working, total_questions);
+    let body = body_of(&needs, decisions, total_questions, to_read, &working);
+    let navigate = navigate_of(&needs, &working, decisions, total_questions);
     let mut need_keys: BTreeSet<String> = needs.iter().map(|need| need.key.clone()).collect();
     for question in &questions {
         need_keys.insert(format!("question:{}", question.id));
@@ -1013,7 +1100,13 @@ fn title_of(phase: Phase, needs: usize, working: usize) -> Option<String> {
     }
 }
 
-fn body_of(needs: &[Need], questions: usize, to_read: usize, working: &[Worker]) -> String {
+fn body_of(
+    needs: &[Need],
+    decisions: usize,
+    questions: usize,
+    to_read: usize,
+    working: &[Worker],
+) -> String {
     let mut lines = Vec::new();
     if needs.iter().any(|need| need.kind == NeedKind::SpendFault) {
         lines.push("Spend could not be recorded.".into());
@@ -1023,7 +1116,7 @@ fn body_of(needs: &[Need], questions: usize, to_read: usize, working: &[Worker])
     {
         lines.push("The company's budget is spent.".into());
     }
-    if let Some(counts) = count_line(needs, questions, to_read) {
+    if let Some(counts) = count_line(needs, decisions, questions, to_read) {
         lines.push(counts);
     }
     for worker in working {
@@ -1040,7 +1133,12 @@ fn body_of(needs: &[Need], questions: usize, to_read: usize, working: &[Worker])
     lines.join("\n")
 }
 
-fn count_line(needs: &[Need], questions: usize, to_read: usize) -> Option<String> {
+fn count_line(
+    needs: &[Need],
+    decisions: usize,
+    questions: usize,
+    to_read: usize,
+) -> Option<String> {
     let mut parts = Vec::new();
     let push = |parts: &mut Vec<String>, n: usize, one: &str, many: &str| {
         if n > 0 {
@@ -1053,6 +1151,7 @@ fn count_line(needs: &[Need], questions: usize, to_read: usize) -> Option<String
         "approval",
         "approvals",
     );
+    push(&mut parts, decisions, "decision", "decisions");
     push(&mut parts, questions, "question", "questions");
     push(
         &mut parts,
@@ -1123,15 +1222,17 @@ fn count(needs: &[Need], kind: NeedKind) -> usize {
     needs.iter().filter(|need| need.kind == kind).count()
 }
 
-fn navigate_of(needs: &[Need], working: &[Worker], questions: usize) -> String {
-    if questions == 0
+fn navigate_of(needs: &[Need], working: &[Worker], decisions: usize, questions: usize) -> String {
+    if decisions == 0
+        && questions == 0
         && needs.is_empty()
         && working.len() == 1
         && let Some(task) = &working[0].task_id
     {
         return format!("/tasks/{task}");
     }
-    if questions == 0
+    if decisions == 0
+        && questions == 0
         && working.is_empty()
         && needs.len() == 1
         && let Some(task) = &needs[0].task_id
@@ -1310,7 +1411,7 @@ mod tests {
                 task_id: None,
             },
         ];
-        let body = body_of(&needs, 1, 0, &working);
+        let body = body_of(&needs, 0, 1, 0, &working);
         let lines: Vec<_> = body.lines().collect();
         assert_eq!(lines[0], "1 approval, 1 question waiting");
         assert_eq!(lines[1], "Ada · Editing landing.md");
@@ -1326,14 +1427,15 @@ mod tests {
             step: "Working".into(),
             task_id: Some(TaskId::from("task-1")),
         }];
-        assert_eq!(navigate_of(&[], &working, 0), "/tasks/task-1");
-        assert_eq!(navigate_of(&[], &working, 1), "/");
+        assert_eq!(navigate_of(&[], &working, 0, 0), "/tasks/task-1");
+        assert_eq!(navigate_of(&[], &working, 0, 1), "/");
+        assert_eq!(navigate_of(&[], &working, 1, 0), "/");
         let needs = vec![Need {
             key: "team_task:task-2".into(),
             kind: NeedKind::TeamTask,
             task_id: Some(TaskId::from("task-2")),
         }];
-        assert_eq!(navigate_of(&needs, &[], 0), "/tasks/task-2");
+        assert_eq!(navigate_of(&needs, &[], 0, 0), "/tasks/task-2");
     }
 
     #[test]
@@ -1469,5 +1571,222 @@ mod tests {
             Some("landing.md")
         );
         assert_eq!(step_text(&RunEvent::Started { pid: 1 }), None);
+    }
+
+    #[test]
+    fn decisions_count_separately_from_questions_and_never_lump_under_questions() {
+        assert_eq!(
+            count_line(&[], 1, 0, 0).as_deref(),
+            Some("1 decision waiting")
+        );
+        assert_eq!(
+            count_line(&[], 2, 0, 0).as_deref(),
+            Some("2 decisions waiting")
+        );
+        assert_eq!(
+            count_line(&[], 2, 1, 3).as_deref(),
+            Some("2 decisions, 1 question, 3 to read")
+        );
+        let needs = vec![Need {
+            key: "approval:1".into(),
+            kind: NeedKind::Approval,
+            task_id: None,
+        }];
+        let body = body_of(&needs, 1, 0, 0, &[]);
+        assert_eq!(body, "1 approval, 1 decision waiting");
+        assert!(!body.contains("question"));
+    }
+
+    #[test]
+    fn inbox_summary_and_questions_of_never_mislabel_decisions_or_non_question_blocked_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zerohead_store::Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let ada = db
+            .create_agent(zerohead_store::NewAgent {
+                name: "Ada".into(),
+                title: "Lead".into(),
+                reports_to: None,
+                adapter: zerohead_core::AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: zerohead_core::AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let agent_actor = zerohead_core::Actor::Agent(ada.id.clone());
+
+        // 1. Decision flag counts as `decisions`, NOT `extra_questions`, and shows options concisely.
+        let t_dec = db
+            .create_task(zerohead_store::NewTask {
+                title: "Pricing".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: zerohead_core::TaskKind::Work,
+                priority: zerohead_core::TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(ada.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.flag_for_owner(
+            zerohead_store::AgentNoticeParams {
+                agent_id: ada.id.clone(),
+                run_id: None,
+                kind: zerohead_core::AgentFlagKind::Decision,
+                title: "Starting price".into(),
+                body: "Pick a launch price.".into(),
+                task_id: Some(t_dec.id.clone()),
+                options: vec!["$29".into(), "$49".into()],
+                wait: true,
+            },
+            now_ms(),
+        )
+        .unwrap();
+
+        // 2. Non-question blocked task emits NO Question alert.
+        let t_note = db
+            .create_task(zerohead_store::NewTask {
+                title: "External sync".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: zerohead_core::TaskKind::Work,
+                priority: zerohead_core::TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(ada.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(&t_note.id, &agent_actor, "Blocked on upstream 503 outage.")
+            .unwrap();
+        db.update_task_with_side_effects(
+            &t_note.id,
+            zerohead_store::TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..Default::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+
+        // 3. Blocked task with pending approval emits NO Question alert.
+        let t_ap = db
+            .create_task_with_side_effects(zerohead_store::NewTask {
+                title: "Delete prod table".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: zerohead_core::TaskKind::Work,
+                priority: zerohead_core::TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(ada.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        let wakeup = db
+            .pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.task_id.as_ref() == Some(&t_ap.id))
+            .unwrap();
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.request_approval(&zerohead_store::ApprovalRequest {
+            kind: "action".into(),
+            title: "Drop staging table".into(),
+            details: "Confirm drop?".into(),
+            agent_id: ada.id.clone(),
+            run_id: run.id.clone(),
+            task_id: Some(t_ap.id.clone()),
+            actor: agent_actor.to_string(),
+        })
+        .unwrap();
+        db.finish_run(
+            &run.id,
+            zerohead_store::RunFinish {
+                status: RunStatus::Succeeded,
+                exit_code: Some(0),
+                error: None,
+                result_text: Some("Waiting on approval?".into()),
+            },
+        )
+        .unwrap();
+
+        // 4. Blocked task with actual question DOES emit a Question alert.
+        let t_q = db
+            .create_task(zerohead_store::NewTask {
+                title: "Refund policy".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: zerohead_core::TaskKind::Work,
+                priority: zerohead_core::TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(ada.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(
+            &t_q.id,
+            &agent_actor,
+            "Summary: Should we refund annual plans?",
+        )
+        .unwrap();
+        db.update_task_with_side_effects(
+            &t_q.id,
+            zerohead_store::TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..Default::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+
+        let agents = db.list_agents().unwrap();
+        let tasks = db.list_tasks(&TaskFilter::default()).unwrap();
+        let pending = db
+            .list_approvals(Some(ApprovalStatus::Pending), LIST_LIMIT)
+            .unwrap();
+        let inbox_items = db.list_inbox_items(false, now_ms()).unwrap().items;
+        let summary = inbox_summary(&db, &agents, &inbox_items);
+        assert_eq!(summary.decisions, 1);
+        assert_eq!(summary.extra_questions, 0);
+        assert!(summary.alerts.iter().any(|a| {
+            a.notice.title == "Decision needed"
+                && a.notice.body == "Ada: Starting price ($29 / $49)"
+        }));
+
+        let questions = questions_of(
+            &db,
+            &agents,
+            &tasks,
+            &[],
+            &pending,
+            &inbox_items,
+            &summary.flagged_tasks,
+        );
+        assert_eq!(questions.len(), 1, "only the real question task alerts");
+        assert_eq!(questions[0].id, t_q.id.as_str());
+        assert_eq!(questions[0].notice.title, "Question");
+        assert_eq!(
+            questions[0].notice.body,
+            "Ada asks: Should we refund annual plans?"
+        );
     }
 }
