@@ -440,3 +440,13 @@ export const CHAT_BRIDGE_API_LEVEL = 40;
 export function hasChatBridge(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports host directory browsing and folder creation
+ * (`fs.list_dirs`, `fs.create_dir`; `plan/43`). Local-only: refused on remote sessions.
+ */
+export const FOLDER_PICKER_API_LEVEL = 43;
+
+export function hasFolderPicker(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= FOLDER_PICKER_API_LEVEL;
+}

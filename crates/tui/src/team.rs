@@ -12,7 +12,8 @@ use zerohead_core::rpc::{
     ProjectsCreateParams, ProjectsUpdateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, CompanyId, Project, ProjectId, Task,
+    AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, CompanyId, FsCreateDirParams,
+    FsCreateDirResult, FsDirEntry, FsListDirsParams, FsListDirsResult, Project, ProjectId, Task,
 };
 
 use crate::browse::Call;
@@ -41,6 +42,8 @@ pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 pub const ALL_CONNECTORS_API_LEVEL: u32 = 26;
 /// Antigravity (`agy`) agent harness (`plan/38`).
 pub const ANTIGRAVITY_API_LEVEL: u32 = 37;
+/// Host folder picker (`plan/43`).
+pub const FOLDER_PICKER_API_LEVEL: u32 = 43;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -1599,6 +1602,7 @@ pub struct PauseConfirm {
 pub enum ProjectFormFocus {
     Name,
     Path,
+    Browse,
     Save,
     Cancel,
 }
@@ -1610,20 +1614,34 @@ impl WritesOnPress for ProjectFormFocus {
 }
 
 impl ProjectFormFocus {
-    fn next(self) -> Self {
+    fn next(self, can_browse: bool) -> Self {
         match self {
             Self::Name => Self::Path,
-            Self::Path => Self::Save,
+            Self::Path => {
+                if can_browse {
+                    Self::Browse
+                } else {
+                    Self::Save
+                }
+            }
+            Self::Browse => Self::Save,
             Self::Save => Self::Cancel,
             Self::Cancel => Self::Name,
         }
     }
 
-    fn prev(self) -> Self {
+    fn prev(self, can_browse: bool) -> Self {
         match self {
             Self::Name => Self::Cancel,
             Self::Path => Self::Name,
-            Self::Save => Self::Path,
+            Self::Browse => Self::Path,
+            Self::Save => {
+                if can_browse {
+                    Self::Browse
+                } else {
+                    Self::Path
+                }
+            }
             Self::Cancel => Self::Save,
         }
     }
@@ -1636,6 +1654,7 @@ pub struct ProjectFormDialog {
     pub editing_name: Option<String>,
     pub name: String,
     pub path: String,
+    pub can_browse: bool,
     pub focus: ProjectFormFocus,
     pub error: Option<String>,
     pub submitting: bool,
@@ -1650,6 +1669,7 @@ impl ProjectFormDialog {
             editing_name: None,
             name: String::new(),
             path: String::new(),
+            can_browse: false,
             focus: ProjectFormFocus::Name,
             error: None,
             submitting: false,
@@ -1664,11 +1684,17 @@ impl ProjectFormDialog {
             editing_name: Some(project.name.clone()),
             name: project.name.clone(),
             path: project.path.clone(),
+            can_browse: false,
             focus: ProjectFormFocus::Name,
             error: None,
             submitting: false,
             held: false,
         }
+    }
+
+    pub fn with_browse(mut self, can_browse: bool) -> Self {
+        self.can_browse = can_browse;
+        self
     }
 
     pub fn fail(&mut self, message: String) {
@@ -1681,6 +1707,76 @@ impl ProjectFormDialog {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FolderPickerDialog {
+    pub return_to: ProjectFormDialog,
+    pub current: String,
+    pub parent: Option<String>,
+    pub home: String,
+    pub roots: Vec<String>,
+    pub current_is_git_repo: bool,
+    pub entries: Vec<FsDirEntry>,
+    pub truncated: bool,
+    pub cursor: usize,
+    pub show_hidden: bool,
+    pub root_cycle: usize,
+    pub loading: bool,
+    pub attempted_initial_fallback: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub creating_dir: Option<String>,
+    pub creating_submitting: bool,
+}
+
+impl FolderPickerDialog {
+    pub fn new(return_to: ProjectFormDialog) -> (Self, FsListDirsParams) {
+        let initial = return_to.path.trim();
+        let use_initial = !initial.is_empty() && looks_absolute_path(initial);
+        let params = FsListDirsParams {
+            path: if use_initial {
+                Some(initial.to_owned())
+            } else {
+                None
+            },
+            show_hidden: false,
+            query: None,
+        };
+        let dialog = Self {
+            return_to,
+            current: String::new(),
+            parent: None,
+            home: String::new(),
+            roots: Vec::new(),
+            current_is_git_repo: false,
+            entries: Vec::new(),
+            truncated: false,
+            cursor: 0,
+            show_hidden: false,
+            root_cycle: 0,
+            loading: true,
+            attempted_initial_fallback: use_initial,
+            error: None,
+            notice: None,
+            creating_dir: None,
+            creating_submitting: false,
+        };
+        (dialog, params)
+    }
+
+    fn places(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.home.is_empty() {
+            out.push(self.home.clone());
+        }
+        for r in &self.roots {
+            if !out.iter().any(|existing| existing == r) {
+                out.push(r.clone());
+            }
+        }
+        out
+    }
+}
+
 // ---- Overlay & Team/Projects state -----------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1690,6 +1786,7 @@ pub enum TeamOverlay {
     RunNow(AgentRunNowConfirm),
     Pause(PauseConfirm),
     ProjectForm(ProjectFormDialog),
+    FolderPicker(Box<FolderPickerDialog>),
     /// Archive, Restore or Delete now, through the shared confirmation that starts on Go back.
     Lifecycle(Confirm<LifecycleAsk>),
     /// `m`: move the agent into a team or out of one (plan/22).
@@ -1734,6 +1831,8 @@ pub struct TeamView<'a> {
     pub zone: Option<&'a TimeZone>,
     /// Model catalogs (`MODEL_CATALOG_API_LEVEL`). `None` falls back to built-in catalogs.
     pub model_catalogs: Option<&'a crate::models::ModelCatalogs>,
+    /// True when viewing a remote computer through Connect / remembered computers.
+    pub is_remote: bool,
 }
 
 impl TeamView<'_> {
@@ -1798,17 +1897,19 @@ pub fn on_projects_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> O
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('n') => {
-            team.overlay = Some(TeamOverlay::ProjectForm(ProjectFormDialog::new_create(
-                view.company_id.clone(),
-            )));
+            let can_browse = !view.is_remote && view.api_level >= FOLDER_PICKER_API_LEVEL;
+            team.overlay = Some(TeamOverlay::ProjectForm(
+                ProjectFormDialog::new_create(view.company_id.clone()).with_browse(can_browse),
+            ));
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('e') | KeyCode::Enter => {
             if let Some(project) = view.projects.get(team.project_index) {
-                team.overlay = Some(TeamOverlay::ProjectForm(ProjectFormDialog::new_edit(
-                    view.company_id.clone(),
-                    project,
-                )));
+                let can_browse = !view.is_remote && view.api_level >= FOLDER_PICKER_API_LEVEL;
+                team.overlay = Some(TeamOverlay::ProjectForm(
+                    ProjectFormDialog::new_edit(view.company_id.clone(), project)
+                        .with_browse(can_browse),
+                ));
             }
             Some(TeamEffect::Handled)
         }
@@ -2203,6 +2304,7 @@ fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffec
         TeamOverlay::RunNow(confirm) => run_now_key(team, confirm, key, view),
         TeamOverlay::Pause(confirm) => pause_key(team, confirm, key, view),
         TeamOverlay::ProjectForm(form) => project_form_key(team, form, key),
+        TeamOverlay::FolderPicker(picker) => folder_picker_key(team, *picker, key),
         TeamOverlay::Lifecycle(confirm) => lifecycle_key(team, confirm, key, view),
         TeamOverlay::Move(mut dialog) => {
             match crate::teams::move_key(&mut dialog, key, view.company_id) {
@@ -3236,6 +3338,47 @@ fn pause_key(
     }
 }
 
+fn looks_absolute_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with('/') || s.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn folder_basename(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 3 && bytes.get(1) == Some(&b':') {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 2 {
+            return String::new();
+        }
+        return (*parts.last().unwrap_or(&"")).to_owned();
+    }
+    trimmed
+        .split(['/', '\\'])
+        .rfind(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn open_folder_picker(team: &mut Team, form: ProjectFormDialog) -> TeamEffect {
+    let (picker, params) = FolderPickerDialog::new(form);
+    team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+    TeamEffect::Calls(vec![Call::ListDirs(params)])
+}
+
 fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent) -> TeamEffect {
     if form.submitting || held_confirm(&mut form.held, key.code) {
         team.overlay = Some(TeamOverlay::ProjectForm(form));
@@ -3246,12 +3389,12 @@ fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent)
     }
     match key.code {
         KeyCode::Tab | KeyCode::Down => {
-            form.focus = form.focus.next();
+            form.focus = form.focus.next(form.can_browse);
             team.overlay = Some(TeamOverlay::ProjectForm(form));
             return TeamEffect::Handled;
         }
         KeyCode::BackTab | KeyCode::Up => {
-            form.focus = form.focus.prev();
+            form.focus = form.focus.prev(form.can_browse);
             team.overlay = Some(TeamOverlay::ProjectForm(form));
             return TeamEffect::Handled;
         }
@@ -3261,17 +3404,27 @@ fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent)
     match form.focus {
         ProjectFormFocus::Name => {
             if key.code == KeyCode::Enter {
-                form.focus = enter_next(form.focus, form.focus.next());
+                form.focus = enter_next(form.focus, form.focus.next(form.can_browse));
             } else if edit_line(&mut form.name, key, 100) {
                 form.error = None;
             }
         }
         ProjectFormFocus::Path => {
-            if key.code == KeyCode::Enter {
+            if form.can_browse
+                && key.code == KeyCode::Char('b')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                return open_folder_picker(team, form);
+            } else if key.code == KeyCode::Enter {
                 // Enter never lands on Save: Tab goes there, so a held Enter cannot save.
-                form.focus = enter_next(form.focus, form.focus.next());
+                form.focus = enter_next(form.focus, ProjectFormFocus::Save);
             } else if edit_line(&mut form.path, key, 1024) {
                 form.error = None;
+            }
+        }
+        ProjectFormFocus::Browse => {
+            if form.can_browse && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return open_folder_picker(team, form);
             }
         }
         ProjectFormFocus::Save => {
@@ -3325,6 +3478,157 @@ fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent)
     }
 
     team.overlay = Some(TeamOverlay::ProjectForm(form));
+    TeamEffect::Handled
+}
+
+fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEvent) -> TeamEffect {
+    if picker.creating_submitting {
+        team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+        return TeamEffect::Handled;
+    }
+
+    if let Some(mut name) = picker.creating_dir.take() {
+        match key.code {
+            KeyCode::Esc => {
+                picker.error = None;
+            }
+            KeyCode::Enter => {
+                let trimmed = name.trim().to_owned();
+                if trimmed.is_empty() {
+                    picker.creating_dir = Some(name);
+                    picker.error = Some("Folder name is required.".into());
+                } else if picker.current.is_empty() {
+                    picker.creating_dir = Some(name);
+                    picker.error = Some("Wait for the current folder to load.".into());
+                } else {
+                    picker.creating_dir = Some(name);
+                    picker.creating_submitting = true;
+                    picker.error = None;
+                    let parent = picker.current.clone();
+                    team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+                    return TeamEffect::Calls(vec![Call::CreateDir(FsCreateDirParams {
+                        parent,
+                        name: trimmed,
+                    })]);
+                }
+            }
+            _ => {
+                if edit_line(&mut name, key, 120) {
+                    picker.error = None;
+                }
+                picker.creating_dir = Some(name);
+            }
+        }
+        team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+        return TeamEffect::Handled;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            team.overlay = Some(TeamOverlay::ProjectForm(picker.return_to));
+            return TeamEffect::Handled;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            picker.cursor = picker.cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if picker.cursor + 1 < picker.entries.len() {
+                picker.cursor += 1;
+            }
+        }
+        KeyCode::Enter | KeyCode::Right => {
+            if !picker.loading
+                && let Some(entry) = picker.entries.get(picker.cursor)
+            {
+                let next_path = entry.path.clone();
+                picker.loading = true;
+                picker.attempted_initial_fallback = false;
+                picker.notice = None;
+                picker.error = None;
+                let show_hidden = picker.show_hidden;
+                team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
+                    path: Some(next_path),
+                    show_hidden,
+                    query: None,
+                })]);
+            }
+        }
+        KeyCode::Backspace | KeyCode::Left => {
+            if !picker.loading
+                && let Some(parent) = picker.parent.clone()
+            {
+                picker.loading = true;
+                picker.attempted_initial_fallback = false;
+                picker.notice = None;
+                picker.error = None;
+                let show_hidden = picker.show_hidden;
+                team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
+                    path: Some(parent),
+                    show_hidden,
+                    query: None,
+                })]);
+            }
+        }
+        KeyCode::Char('h') => {
+            if !picker.loading {
+                picker.show_hidden = !picker.show_hidden;
+                picker.loading = true;
+                picker.notice = None;
+                picker.error = None;
+                let show_hidden = picker.show_hidden;
+                let path = (!picker.current.is_empty()).then(|| picker.current.clone());
+                team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
+                    path,
+                    show_hidden,
+                    query: None,
+                })]);
+            }
+        }
+        KeyCode::Char('r') => {
+            let places = picker.places();
+            if !picker.loading && !places.is_empty() {
+                let next_idx = (picker.root_cycle + 1) % places.len();
+                picker.root_cycle = next_idx;
+                let target = places[next_idx].clone();
+                picker.loading = true;
+                picker.attempted_initial_fallback = false;
+                picker.notice = None;
+                picker.error = None;
+                let show_hidden = picker.show_hidden;
+                team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
+                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
+                    path: Some(target),
+                    show_hidden,
+                    query: None,
+                })]);
+            }
+        }
+        KeyCode::Char('n') => {
+            if !picker.current.is_empty() && !picker.loading {
+                picker.creating_dir = Some(String::new());
+                picker.error = None;
+            }
+        }
+        KeyCode::Char('s') if !picker.current.is_empty() => {
+            let mut form = picker.return_to;
+            form.path = picker.current.clone();
+            if form.editing_id.is_none() && form.name.trim().is_empty() {
+                let base = folder_basename(&picker.current);
+                if !base.is_empty() {
+                    form.name = base;
+                }
+            }
+            form.error = None;
+            team.overlay = Some(TeamOverlay::ProjectForm(form));
+            return TeamEffect::Handled;
+        }
+        _ => {}
+    }
+
+    team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
     TeamEffect::Handled
 }
 
@@ -3446,6 +3750,82 @@ pub fn project_saved(
             if let Some(TeamOverlay::ProjectForm(form)) = team.overlay.as_mut() {
                 form.fail(message);
             }
+            None
+        }
+    }
+}
+
+pub fn folder_picker_loaded(
+    team: &mut Team,
+    result: Result<FsListDirsResult, String>,
+) -> Option<Call> {
+    let Some(TeamOverlay::FolderPicker(picker)) = team.overlay.as_mut() else {
+        return None;
+    };
+    match result {
+        Ok(res) => {
+            picker.loading = false;
+            picker.attempted_initial_fallback = false;
+            picker.error = None;
+            picker.current = res.current;
+            picker.parent = res.parent;
+            picker.home = res.home;
+            picker.roots = res.roots;
+            picker.current_is_git_repo = res.current_is_git_repo;
+            picker.entries = res.entries;
+            picker.truncated = res.truncated;
+            picker.cursor = 0;
+            None
+        }
+        Err(message) => {
+            if picker.attempted_initial_fallback {
+                picker.attempted_initial_fallback = false;
+                picker.loading = true;
+                picker.error = None;
+                picker.notice = Some("Could not open that folder — showing Home instead.".into());
+                return Some(Call::ListDirs(FsListDirsParams {
+                    path: None,
+                    show_hidden: picker.show_hidden,
+                    query: None,
+                }));
+            }
+            picker.loading = false;
+            picker.error = Some(if message.trim().is_empty() {
+                "Could not list folders.".into()
+            } else {
+                message
+            });
+            None
+        }
+    }
+}
+
+pub fn folder_picker_created(
+    team: &mut Team,
+    result: Result<FsCreateDirResult, String>,
+) -> Option<Call> {
+    let Some(TeamOverlay::FolderPicker(picker)) = team.overlay.as_mut() else {
+        return None;
+    };
+    picker.creating_submitting = false;
+    match result {
+        Ok(res) => {
+            picker.creating_dir = None;
+            picker.error = None;
+            picker.notice = None;
+            picker.loading = true;
+            Some(Call::ListDirs(FsListDirsParams {
+                path: Some(res.entry.path),
+                show_hidden: picker.show_hidden,
+                query: None,
+            }))
+        }
+        Err(message) => {
+            picker.error = Some(if message.trim().is_empty() {
+                "Could not create folder.".into()
+            } else {
+                message
+            });
             None
         }
     }
@@ -3640,6 +4020,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team::default();
         // Press n -> opens step-by-step onboard at API level 6
@@ -3711,6 +4092,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team::default();
         on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -3744,6 +4126,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team::default();
         let blocked = on_team_key(&mut team, key(KeyCode::Char('R')), &view_unconnected);
@@ -3773,6 +4156,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
         assert!(matches!(
@@ -3829,6 +4213,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -3907,6 +4292,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                is_remote: false,
             };
             let mut team = Team {
                 open_agent: Some("a1".into()),
@@ -4026,6 +4412,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some(ada.id.as_str().into()),
@@ -4098,6 +4485,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -4212,6 +4600,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
 
         // Pause starts on Go back, confirms once
@@ -4286,6 +4675,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -4361,6 +4751,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             overlay: Some(TeamOverlay::Onboard(Box::new(AgentOnboardDialog::new(
@@ -4435,6 +4826,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                is_remote: false,
             };
             let mut team = Team::default();
             on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -4487,6 +4879,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team::default();
         let mut sends = 0;
@@ -4529,6 +4922,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
 
         // Projects: Enter opens Edit, two Tabs reach Save, one Enter sends.
@@ -4611,6 +5005,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -4673,6 +5068,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
 
         for creating in [true, false] {
@@ -4839,6 +5235,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team::default();
         for _ in 0..5 {
@@ -4878,6 +5275,7 @@ mod tests {
             tasks: &tasks,
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("bo".into()),
@@ -4939,6 +5337,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("ada".into()),
@@ -4964,6 +5363,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("dee".into()),
@@ -5136,6 +5536,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: Some(&catalogs),
+            is_remote: false,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -5285,6 +5686,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                is_remote: false,
             };
             let mut seen = Vec::new();
             for _ in 0..AVAILABLE_KINDS.len() + 1 {
@@ -5323,5 +5725,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn project_folder_picker_gates_browse_navigates_and_fills_name() {
+        let company = CompanyId::from("c1");
+        let view_for = |api_level, is_remote| TeamView {
+            company_id: &company,
+            api_level,
+            agents: &[],
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: None,
+            is_remote,
+        };
+
+        // Hidden when remote or below API level 43
+        for (level, remote) in [
+            (FOLDER_PICKER_API_LEVEL - 1, false),
+            (FOLDER_PICKER_API_LEVEL, true),
+        ] {
+            let mut team = Team::default();
+            on_projects_key(&mut team, key(KeyCode::Char('n')), &view_for(level, remote));
+            let Some(TeamOverlay::ProjectForm(ref form)) = team.overlay else {
+                panic!("expected ProjectForm");
+            };
+            assert!(!form.can_browse);
+            on_projects_key(&mut team, key(KeyCode::Tab), &view_for(level, remote));
+            on_projects_key(&mut team, key(KeyCode::Tab), &view_for(level, remote));
+            let Some(TeamOverlay::ProjectForm(ref form)) = team.overlay else {
+                panic!("expected ProjectForm");
+            };
+            assert_eq!(form.focus, ProjectFormFocus::Save);
+        }
+
+        // Enabled locally at API level 43
+        let view = view_for(FOLDER_PICKER_API_LEVEL, false);
+        let mut team = Team::default();
+        on_projects_key(&mut team, key(KeyCode::Char('n')), &view);
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        let eff = on_projects_key(
+            &mut team,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            &view,
+        );
+        assert!(matches!(
+            eff,
+            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(_)])
+        ));
+        assert!(matches!(team.overlay, Some(TeamOverlay::FolderPicker(_))));
+
+        // Populate directory listing, move cursor, open child, select folder -> auto-fills name
+        folder_picker_loaded(
+            &mut team,
+            Ok(FsListDirsResult {
+                current: "/home/user".into(),
+                parent: Some("/home".into()),
+                home: "/home/user".into(),
+                roots: vec!["/".into()],
+                current_is_git_repo: false,
+                entries: vec![
+                    FsDirEntry {
+                        name: "docs".into(),
+                        path: "/home/user/docs".into(),
+                        is_git_repo: false,
+                        has_children: false,
+                        hidden: false,
+                    },
+                    FsDirEntry {
+                        name: "my-app".into(),
+                        path: "/home/user/my-app".into(),
+                        is_git_repo: true,
+                        has_children: true,
+                        hidden: false,
+                    },
+                ],
+                truncated: false,
+            }),
+        );
+
+        on_projects_key(&mut team, key(KeyCode::Down), &view);
+        let eff = on_projects_key(&mut team, key(KeyCode::Enter), &view);
+        assert!(matches!(
+            eff,
+            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(p)] if p.path.as_deref() == Some("/home/user/my-app"))
+        ));
+
+        folder_picker_loaded(
+            &mut team,
+            Ok(FsListDirsResult {
+                current: "/home/user/my-app".into(),
+                parent: Some("/home/user".into()),
+                home: "/home/user".into(),
+                roots: vec!["/".into()],
+                current_is_git_repo: true,
+                entries: vec![],
+                truncated: false,
+            }),
+        );
+
+        // Press 's' to select current folder
+        on_projects_key(&mut team, key(KeyCode::Char('s')), &view);
+        let Some(TeamOverlay::ProjectForm(ref form)) = team.overlay else {
+            panic!("expected return to ProjectForm");
+        };
+        assert_eq!(form.path, "/home/user/my-app");
+        assert_eq!(form.name, "my-app");
+
+        // Edit preserves existing name and handles initial fallback on stale path
+        let proj = make_project("p1", "Custom", "/does/not/exist");
+        on_projects_key(&mut team, key(KeyCode::Esc), &view);
+        let mut edit_team = Team::default();
+        let edit_view = TeamView {
+            projects: std::slice::from_ref(&proj),
+            ..view
+        };
+        on_projects_key(&mut edit_team, key(KeyCode::Char('e')), &edit_view);
+        on_projects_key(&mut edit_team, key(KeyCode::Tab), &edit_view);
+        on_projects_key(&mut edit_team, key(KeyCode::Tab), &edit_view);
+        // Browse button is focused
+        let eff = on_projects_key(&mut edit_team, key(KeyCode::Enter), &edit_view);
+        assert!(matches!(
+            eff,
+            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(p)] if p.path.as_deref() == Some("/does/not/exist"))
+        ));
+        let fallback =
+            folder_picker_loaded(&mut edit_team, Err("That folder does not exist.".into()));
+        assert!(matches!(fallback, Some(Call::ListDirs(p)) if p.path.is_none()));
     }
 }

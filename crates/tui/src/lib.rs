@@ -1054,6 +1054,22 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::UpdateProject { company_id, result });
             });
         }
+        Call::ListDirs(params) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.list_dirs(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::ListDirs { result });
+            });
+        }
+        Call::CreateDir(params) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.create_dir(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::CreateDir { result });
+            });
+        }
         Call::ReadMemoryPage(params) => {
             let company_id = params.company_id.clone();
             let path = params.path.clone();

@@ -227,6 +227,8 @@ pub enum Call {
     },
     CreateProject(ProjectsCreateParams),
     UpdateProject(ProjectsUpdateParams),
+    ListDirs(zerohead_core::FsListDirsParams),
+    CreateDir(zerohead_core::FsCreateDirParams),
     ReadMemoryPage(MemoryReadParams),
     WriteMemoryPage(MemoryWriteParams),
     DeleteMemoryPage(MemoryDeleteParams),

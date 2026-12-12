@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { FormEvent } from "react";
-import { FolderGit2, Pencil, Plus } from "lucide-react";
+import { FolderGit2, FolderOpen, Pencil, Plus } from "lucide-react";
 import {
   useCheckEnvironment,
   useCompanySettings,
@@ -10,8 +10,9 @@ import {
   useUpdateProject,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasWorktrees } from "../api/serverInfo";
+import { hasFolderPicker, hasWorktrees } from "../api/serverInfo";
 import type { JsonValue, Project, SandboxMode, WorkspaceMode } from "../api/types";
+import { FolderPickerSheet } from "../components/FolderPickerSheet";
 import { Sheet } from "../components/Sheet";
 import {
   Button,
@@ -26,6 +27,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
+import { pathBasename, pathParent } from "../lib/paths";
 
 const SANDBOX_LABELS: Record<SandboxMode, string> = {
   local: "This computer",
@@ -39,9 +41,10 @@ const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
 };
 
 export function ProjectsPage() {
-  const { activeCompanyId, connection, reconnectNow } = useApi();
+  const { activeCompanyId, connection, hosted, isRemote, reconnectNow } = useApi();
   const worktreesSupported = hasWorktrees(connection.server);
-  const isRemoteSession = typeof __ZEROHEAD_HOSTED__ !== "undefined" && __ZEROHEAD_HOSTED__;
+  const localOnlyBlocked = hosted || isRemote;
+  const pickerSupported = hasFolderPicker(connection.server) && !localOnlyBlocked;
   const projectsQuery = useProjects(activeCompanyId);
   const companySettingsQuery = useCompanySettings(activeCompanyId);
   const defaultWorkspaceMode: WorkspaceMode =
@@ -52,6 +55,7 @@ export function ProjectsPage() {
   const checkEnvironment = useCheckEnvironment();
 
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
@@ -68,6 +72,18 @@ export function ProjectsPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const projects = projectsQuery.data ?? [];
+  const recentPaths = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of projects) {
+      const parent = pathParent(p.path);
+      if (!parent || seen.has(parent)) continue;
+      seen.add(parent);
+      out.push(parent);
+      if (out.length >= 4) break;
+    }
+    return out;
+  }, [projects]);
   const isOfflineUnloaded =
     projectsQuery.data === undefined &&
     !projectsQuery.isError &&
@@ -141,9 +157,9 @@ export function ProjectsPage() {
     return undefined;
   }
 
-  async function handleInspectFolder() {
-    const trimmed = path.trim();
-    if (!trimmed || !worktreesSupported || isRemoteSession) return;
+  async function handleInspectFolder(targetPath = path) {
+    const trimmed = targetPath.trim();
+    if (!trimmed || !worktreesSupported || localOnlyBlocked) return;
     setGitHint(null);
     try {
       const info = await inspectGit.mutateAsync({ path: trimmed });
@@ -168,6 +184,15 @@ export function ProjectsPage() {
     } catch (err) {
       setGitHint(formatErrorMessage(err, "Could not inspect folder."));
     }
+  }
+
+  function handlePickedFolder(selectedPath: string) {
+    setPath(selectedPath);
+    if (!editing && !name.trim()) {
+      const base = pathBasename(selectedPath);
+      if (base) setName(base);
+    }
+    void handleInspectFolder(selectedPath);
   }
 
   async function handleCheckEnvironment() {
@@ -342,23 +367,41 @@ export function ProjectsPage() {
           <Field
             label="Working folder"
             htmlFor="project-path"
-            hint="Must be an absolute path on the machine running zerohead (e.g. /home/you/projects/app or C:\\dev\\app)."
+            hint={
+              localOnlyBlocked
+                ? "Type an absolute path on that computer (folder browsing is only available on the computer itself)."
+                : "Must be an absolute path on the machine running zerohead (e.g. /home/you/projects/app or C:\\dev\\app)."
+            }
           >
-            <div className="flex gap-2">
+            <div className="flex flex-wrap sm:flex-nowrap gap-2">
               <Input
                 id="project-path"
                 placeholder="/home/user/projects/my-app"
-                className="font-mono"
+                className="min-w-44 flex-1 font-mono"
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
                 onBlur={() => void handleInspectFolder()}
                 disabled={submitting}
               />
-              {worktreesSupported && !isRemoteSession ? (
+              {pickerSupported ? (
                 <Button
                   type="button"
-                  size="sm"
+                  size="md"
                   variant="secondary"
+                  className="min-h-11 shrink-0"
+                  disabled={submitting}
+                  onClick={() => setPickerOpen(true)}
+                >
+                  <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                  <span>Browse…</span>
+                </Button>
+              ) : null}
+              {worktreesSupported && !localOnlyBlocked ? (
+                <Button
+                  type="button"
+                  size="md"
+                  variant="secondary"
+                  className="min-h-11 shrink-0"
                   disabled={inspectGit.isPending || !path.trim()}
                   onClick={() => void handleInspectFolder()}
                 >
@@ -485,7 +528,7 @@ export function ProjectsPage() {
                 </div>
               ) : null}
 
-              {sandboxMode !== "local" && !isRemoteSession ? (
+              {sandboxMode !== "local" && !localOnlyBlocked ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
@@ -524,6 +567,15 @@ export function ProjectsPage() {
           </div>
         </form>
       </Sheet>
+
+      <FolderPickerSheet
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        initialPath={path}
+        title="Choose working folder"
+        recentPaths={recentPaths}
+        onSelect={handlePickedFolder}
+      />
     </div>
   );
 }

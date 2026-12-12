@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { SKILLS_API_LEVEL } from "../api/serverInfo";
+import { FOLDER_PICKER_API_LEVEL, SKILLS_API_LEVEL } from "../api/serverInfo";
 import { MemoryLayout } from "../components/memory/MemoryLayout";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
@@ -239,5 +239,46 @@ describe("Company Skills UI (Plan 33)", () => {
     fireEvent.click(toggle);
     await waitFor(() => expect(settingsCalls.length).toBe(1));
     expect(settingsCalls[0]?.company_skills_need_approval).toBe(true);
+  });
+
+  it("lets the owner browse for a local skill folder and derives sourceName for Windows and POSIX paths", async () => {
+    await renderInShell({
+      entry: "/memory/skills",
+      serverApiLevel: FOLDER_PICKER_API_LEVEL,
+      routes: [
+        {
+          path: "memory",
+          element: <MemoryLayout />,
+          children: [{ path: "skills", element: <SkillsPage /> }],
+        },
+      ],
+      handlers: {
+        "companies.list": () => ({ companies: [COMPANY] }),
+        "skills.list": () => ({ skills: [] }),
+        "skills.sources.list": () => ({ sources: [] }),
+        "projects.list": () => ({ projects: [] }),
+        "fs.list_dirs": () => ({
+          current: "C:\\repos\\acme\\.agents\\skills",
+          parent: "C:\\repos\\acme\\.agents",
+          home: "C:\\Users\\jawad",
+          roots: ["C:\\"],
+          current_is_git_repo: false,
+          entries: [],
+          truncated: false,
+        }),
+      },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Import \/ Link folder/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Browse/i }));
+    await screen.findByTitle("C:\\repos\\acme\\.agents\\skills");
+    fireEvent.click(screen.getByRole("button", { name: "Select this folder" }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Local folder path")).toHaveValue(
+        "C:\\repos\\acme\\.agents\\skills",
+      );
+    });
+    expect(screen.getByLabelText("Name (when linking)")).toHaveValue(".agents skills");
   });
 });

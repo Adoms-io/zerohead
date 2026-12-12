@@ -8,6 +8,7 @@ use crate::chat::*;
 use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
+use crate::fs::*;
 use crate::governance::*;
 use crate::harness::{
     HarnessInfo, HarnessModelsParams, HarnessModelsResult, OpenRouterModelsParams,
@@ -133,7 +134,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 165] = [
+pub const METHODS: [&str; 167] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -299,6 +300,8 @@ pub const METHODS: [&str; 165] = [
     "chat.unpair",
     "chat.set_options",
     "chat.test",
+    "fs.list_dirs",
+    "fs.create_dir",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1740,6 +1743,10 @@ pub struct Methods {
     pub chat_set_options: MethodDef<ChatSetOptionsParams, ChatBridgeStatus>,
     #[ts(rename = "chat.test")]
     pub chat_test: MethodDef<ChatPlatformParams, ChatTestResult>,
+    #[ts(rename = "fs.list_dirs")]
+    pub fs_list_dirs: MethodDef<FsListDirsParams, FsListDirsResult>,
+    #[ts(rename = "fs.create_dir")]
+    pub fs_create_dir: MethodDef<FsCreateDirParams, FsCreateDirResult>,
 }
 
 #[cfg(test)]

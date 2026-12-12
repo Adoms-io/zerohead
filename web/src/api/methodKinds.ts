@@ -117,6 +117,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "chat.unpair",
   "chat.set_options",
   "chat.test",
+  "fs.create_dir",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -197,6 +198,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "tasks.worktree_file_diff",
   "environments.check",
   "chat.status",
+  "fs.list_dirs",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

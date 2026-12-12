@@ -18,6 +18,7 @@ import {
   hasComposio,
   hasComposioCli,
   hasFallbackModels,
+  hasFolderPicker,
   hasHarnesses,
   hasInbox,
   hasModelCatalog,
@@ -78,6 +79,10 @@ import type {
   ChatThreadSummary,
   EnvironmentsCheckParams,
   EnvironmentsCheckResult,
+  FsCreateDirParams,
+  FsCreateDirResult,
+  FsListDirsParams,
+  FsListDirsResult,
   ProjectsInspectGitParams,
   ProjectsInspectGitResult,
   TasksWorktreeDiffResult,
@@ -3100,5 +3105,29 @@ export function useCheckEnvironment() {
   const { client } = useApi();
   return useMutation<EnvironmentsCheckResult, unknown, EnvironmentsCheckParams>({
     mutationFn: async (params) => await client.rpc("environments.check", params),
+  });
+}
+
+// Host folder picker (`plan/43`, API level 43)
+
+export function useListDirs(params: FsListDirsParams, enabled: boolean) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<FsListDirsResult>({
+    queryKey: queryKeys.fsListDirs(params.path, params.show_hidden ?? false, params.query),
+    queryFn: async () => await client.rpc("fs.list_dirs", params),
+    enabled: connected && hasFolderPicker(connection.server) && enabled,
+    retry: false,
+  });
+}
+
+export function useCreateDir() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<FsCreateDirResult, unknown, FsCreateDirParams>({
+    mutationFn: async (params) => await client.rpc("fs.create_dir", params),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.fsListDirsAll() });
+    },
   });
 }

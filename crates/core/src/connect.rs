@@ -100,7 +100,8 @@ use crate::ids::{DeviceId, RemoteId};
 /// `task.worktree_updated`; `plan/34`).
 /// 40: Chat-app bridge (Telegram, Slack, WhatsApp: `chat.*` RPCs and `chat.changed` install
 /// event; `plan/35`).
-pub const API_LEVEL: u32 = 40;
+/// 43: Project folder picker (`fs.list_dirs`, `fs.create_dir`; `plan/43`).
+pub const API_LEVEL: u32 = 43;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

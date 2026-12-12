@@ -41,10 +41,11 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::{
     AdapterKind, Agent, AgentStatus, CompaniesExportParams, CompaniesExportResult,
-    CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, ImportResult,
-    InstallEventFrame, MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus,
-    OpenRouterWaitingParams, OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run,
-    RunId, RunLogEntry, RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
+    CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, FsCreateDirParams,
+    FsCreateDirResult, FsListDirsParams, FsListDirsResult, ImportResult, InstallEventFrame,
+    MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
+    OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry,
+    RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
 };
 
 use crate::TuiError;
@@ -505,6 +506,17 @@ impl RpcClient {
     pub async fn update_project(&self, params: &ProjectsUpdateParams) -> Result<Project, TuiError> {
         let result: ProjectResult = self.call("projects.update", params).await?;
         Ok(result.project)
+    }
+
+    pub async fn list_dirs(&self, params: &FsListDirsParams) -> Result<FsListDirsResult, TuiError> {
+        self.call("fs.list_dirs", params).await
+    }
+
+    pub async fn create_dir(
+        &self,
+        params: &FsCreateDirParams,
+    ) -> Result<FsCreateDirResult, TuiError> {
+        self.call("fs.create_dir", params).await
     }
 
     pub async fn read_memory_page(

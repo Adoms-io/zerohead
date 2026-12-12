@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Project folder picker: browse local host directories and create subfolders directly inside **More → Projects** and **Memory → Skills** in the web app (`FolderPickerSheet`) and terminal UI (`Ctrl+B` / **Browse…**), backed by local-only `fs.list_dirs` and `fs.create_dir` RPCs (`API_LEVEL = 43`, refused on remote Connect sessions).
+
 ## [0.15.2] - 2026-12-12
 
 ### Changed

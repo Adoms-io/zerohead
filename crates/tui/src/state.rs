@@ -539,6 +539,12 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: Result<Project, String>,
     },
+    ListDirs {
+        result: Result<zerohead_core::FsListDirsResult, String>,
+    },
+    CreateDir {
+        result: Result<zerohead_core::FsCreateDirResult, String>,
+    },
     MemoryPageRead {
         company_id: CompanyId,
         path: String,
@@ -2329,6 +2335,20 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::ListDirs { result } => {
+                if let Some(call) = crate::team::folder_picker_loaded(&mut self.team, result) {
+                    ActionPostEffect::Calls(vec![call])
+                } else {
+                    ActionPostEffect::None
+                }
+            }
+            ActionResult::CreateDir { result } => {
+                if let Some(call) = crate::team::folder_picker_created(&mut self.team, result) {
+                    ActionPostEffect::Calls(vec![call])
+                } else {
+                    ActionPostEffect::None
+                }
+            }
             ActionResult::MemoryPageRead {
                 company_id,
                 path,
@@ -3793,7 +3813,10 @@ impl AppState {
         if screen != Screen::Projects
             && matches!(
                 self.team.overlay,
-                Some(crate::team::TeamOverlay::ProjectForm(_))
+                Some(
+                    crate::team::TeamOverlay::ProjectForm(_)
+                        | crate::team::TeamOverlay::FolderPicker(_)
+                )
             )
         {
             self.team.close_overlay();
@@ -3918,6 +3941,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                is_remote: self.computers.is_remote(),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
         };
@@ -3943,6 +3967,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                is_remote: self.computers.is_remote(),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
         };
