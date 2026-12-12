@@ -43,7 +43,7 @@ async function giveTaskFromHome(page: Page, size: Size, title: string) {
   await box.fill(title);
   await box.press("Enter");
   await expect(page.getByRole("dialog", { name: "New task" })).toBeHidden();
-  await expect(page.getByRole("status")).toContainText("given to Ada.");
+  await expect(page.locator(".home-dock").getByRole("status")).toContainText("given to Ada.");
 }
 
 /** Light, then dark, screenshots of what is on screen, with the layout checked in each. */

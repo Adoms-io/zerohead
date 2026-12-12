@@ -1,6 +1,6 @@
 # 39. Instant task dispatch from the bottom dock
 
-Status: Draft (web-only UX improvement). Zero SQLite migrations, zero `API_LEVEL` bump, and zero backend/protocol changes (`tasks.create` already supports every required field and wakes an active assignee automatically).
+Status: Built (web-only UX improvement). Zero SQLite migrations, zero `API_LEVEL` bump, and zero backend/protocol changes (`tasks.create` already supports every required field and wakes an active assignee automatically).
 
 ---
 

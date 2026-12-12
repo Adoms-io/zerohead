@@ -220,6 +220,51 @@ describe("One agent", () => {
     expect(within(dialog).getByLabelText("Assignee")).toHaveValue(ADA.id);
   });
 
+  it("submits and cancels the New task for Ada sheet, and clears dock state when switching agents", async () => {
+    const user = userEvent.setup();
+    const { router } = await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.get": (p) => ({ agent: p.agent_id === BO.id ? BO : ADA }),
+        "tasks.list": () => ({ tasks: [] }),
+        "tasks.create": (p) => ({
+          task: task(77, {
+            id: "task-77",
+            title: String(p.title ?? ""),
+            assignee_agent_id: (p.assignee_agent_id as string | undefined) ?? null,
+          }),
+        }),
+      },
+    });
+
+    const input = await screen.findByLabelText("Give Ada a task");
+    await user.type(input, "Hand off design");
+    await user.click(screen.getByRole("button", { name: "Add details" }));
+
+    // Cancelling closes the sheet and keeps the draft.
+    const firstDialog = await screen.findByRole("dialog", { name: "New task for Ada" });
+    await user.click(within(firstDialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "New task for Ada" })).toBeNull();
+    expect(input).toHaveValue("Hand off design");
+
+    // Re-opening, reassigning to Bo, and submitting shows "Task #77 given to Bo." and clears draft.
+    await user.click(screen.getByRole("button", { name: "Add details" }));
+    const secondDialog = await screen.findByRole("dialog", { name: "New task for Ada" });
+    await user.selectOptions(within(secondDialog).getByLabelText("Assignee"), BO.id);
+    await user.click(within(secondDialog).getByRole("button", { name: "Create task" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #77 given to Bo.");
+    expect(input).toHaveValue("");
+
+    // Typing a draft, then switching to Bo's page clears both draft and notice.
+    await user.type(input, "Stale draft");
+    await router.navigate("/agents/agent-2");
+    const boInput = await screen.findByLabelText("Give Bo a task");
+    expect(boInput).toHaveValue("");
+    expect(document.querySelector(".home-dock [role='status']")).toBeNull();
+  });
+
   it("puts its runs first, above its settings, the newest five with a link to the rest", async () => {
     const many = Array.from({ length: 7 }, (_, i) => ({ ...RUNNING, id: `run-${i}` }));
     await renderInShell({

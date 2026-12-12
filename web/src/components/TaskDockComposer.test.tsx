@@ -1,13 +1,27 @@
 import { useState } from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
-import type { Agent, Task, TasksCreateParams } from "../api/types";
+import type { Agent, Task, TasksCreateParams, Team } from "../api/types";
 import { ADA } from "../test/harness";
 import { TaskDockComposer, type TaskDockComposerProps } from "./TaskDockComposer";
 
 const BO: Agent = { ...ADA, id: "agent-2", name: "Bo", title: "Designer" };
+const PAUSED_ADA: Agent = { ...ADA, status: "paused" };
+const PARENT_TEAM: Team = {
+  id: "team-1",
+  name: "Product",
+  created_at: 1,
+  updated_at: 1,
+};
+const CHILD_TEAM: Team = {
+  id: "team-2",
+  name: "Design",
+  parent_team_id: "team-1",
+  created_at: 1,
+  updated_at: 1,
+};
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -66,6 +80,7 @@ function Harness(
         {...(props.agents ? { agents: props.agents } : {})}
         {...(props.teams ? { teams: props.teams } : {})}
         {...(props.preferredAssignee !== undefined ? { preferredAssignee: props.preferredAssignee } : {})}
+        {...(props.createdTask !== undefined ? { createdTask: props.createdTask } : {})}
       />
     </MemoryRouter>
   );
@@ -202,5 +217,124 @@ describe("TaskDockComposer", () => {
     await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(2));
     expect(onCreateTask.mock.calls[1]![0]).toMatchObject({ assignee_agent_id: BO.id });
     expect(await screen.findByRole("status")).toHaveTextContent("Task #12 given to Bo.");
+  });
+
+  it("dispatches to a team with teamPath status and passes team:<id> to Add details", async () => {
+    const user = userEvent.setup();
+    const onOpenDetails = vi.fn();
+    const onCreateTask = vi.fn(async (params: TasksCreateParams) =>
+      makeTask({
+        number: 21,
+        title: params.title,
+        assignee_agent_id: null,
+        ...(params.assignee_team_id ? { assignee_team_id: params.assignee_team_id } : {}),
+      }),
+    );
+
+    render(
+      <Harness
+        agents={[ADA, BO]}
+        teams={[PARENT_TEAM, CHILD_TEAM]}
+        onCreateTask={onCreateTask}
+        onOpenDetails={onOpenDetails}
+      />,
+    );
+
+    const selector = screen.getByLabelText("Assign task to");
+    await user.selectOptions(selector, "team:team-2");
+    await user.type(screen.getByLabelText("New task"), "Design review");
+    await user.click(screen.getByRole("button", { name: "Add details" }));
+    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Design review", assigneeId: "team:team-2" });
+
+    await user.click(screen.getByRole("button", { name: "Send task" }));
+    await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
+    expect(onCreateTask.mock.calls[0]![0]).toMatchObject({ assignee_team_id: "team-2" });
+    expect(onCreateTask.mock.calls[0]![0]).not.toHaveProperty("assignee_agent_id");
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #21 given to Product › Design.");
+  });
+
+  it("replaces an error notice when createdTask arrives externally", async () => {
+    const user = userEvent.setup();
+    const onCreateTask = vi.fn(async () => {
+      throw new Error("Temporary failure");
+    });
+
+    const { rerender } = render(
+      <Harness fixedAssignee={{ agentId: ADA.id, name: ADA.name }} onCreateTask={onCreateTask} createdTask={null} />,
+    );
+
+    await user.type(screen.getByLabelText("New task"), "Try dock{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Temporary failure");
+
+    rerender(
+      <Harness
+        fixedAssignee={{ agentId: ADA.id, name: ADA.name }}
+        onCreateTask={onCreateTask}
+        createdTask={makeTask({ id: "task-ext", number: 55, title: "Via sheet", assignee_agent_id: ADA.id })}
+      />,
+    );
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #55 given to Ada.");
+  });
+
+  it("honors preferredAssignee when valid and defaults to Unassigned when only paused agents exist", () => {
+    const { rerender } = render(<Harness agents={[ADA, BO]} preferredAssignee={BO.id} />);
+    expect(screen.getByLabelText("Assign task to")).toHaveValue(BO.id);
+
+    rerender(<Harness agents={[PAUSED_ADA]} />);
+    expect(screen.getByLabelText("Assign task to")).toHaveValue("");
+  });
+
+  it("clears manualTarget when removed and does not resurrect it if the target returns", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<Harness agents={[ADA, BO]} />);
+    const selector = screen.getByLabelText("Assign task to");
+
+    await user.selectOptions(selector, BO.id);
+    expect(selector).toHaveValue(BO.id);
+
+    // Bo is removed (e.g., archived/deleted): falls back to sole active Ada and clears manualTarget.
+    rerender(<Harness agents={[ADA]} />);
+    await waitFor(() => expect(selector).toHaveValue(ADA.id));
+
+    // Bo returns: manualTarget was cleared, so selection does not resurrect Bo.
+    rerender(<Harness agents={[ADA, BO]} />);
+    expect(selector).toHaveValue("");
+  });
+
+  it("ignores synchronous double-submit before re-render", async () => {
+    let resolveCreate!: (task: Task) => void;
+    const onCreateTask = vi.fn(
+      () =>
+        new Promise<Task>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    render(
+      <MemoryRouter>
+        <TaskDockComposer
+          companyId="company-1"
+          inputId="test-new-task"
+          label="New task"
+          placeholder="Write a task for your company"
+          draft="Double submit"
+          onDraftChange={vi.fn()}
+          fixedAssignee={{ agentId: ADA.id, name: ADA.name }}
+          isPending={false}
+          onCreateTask={onCreateTask}
+          onOpenDetails={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    const form = screen.getByLabelText("New task").closest("form")!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(onCreateTask).toHaveBeenCalledTimes(1);
+
+    resolveCreate(makeTask({ id: "task-1", number: 1 }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Task #1 given to Ada."));
   });
 });

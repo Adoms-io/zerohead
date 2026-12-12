@@ -94,7 +94,7 @@ for (const size of SIZES) {
       await page.getByLabel("New task").fill("Ship the thing");
       await page.getByLabel("New task").press("Enter");
       await expect(page.getByRole("dialog", { name: "New task" })).toBeHidden();
-      await expect(page.getByRole("status")).toContainText("given to Ada.");
+      await expect(page.locator(".home-dock").getByRole("status")).toContainText("given to Ada.");
       await page.waitForTimeout(2_500);
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("One thing needs you.");
       await expect(page.getByRole("region", { name: "Running now" })).toHaveCount(0);

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle } from "lucide-react";
 import {
@@ -96,7 +96,7 @@ import { agentTaskList } from "../lib/tasks";
  * instructions and its settings, each a line that is changed in place (`plan/16`; a secret is only
  * ever "set"), what it spends and its recent runs.
  * Every other control of the old page (assigned tasks, direct reports, connectors) is under
- * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
+ * Details. The dock at the bottom sends a task straight to this agent, or opens the full new-task form.
  */
 /** Whether the instructions and settings were left open, in this browser. */
 const SETTINGS_OPEN_KEY = "zerohead.agent_settings_open";
@@ -190,6 +190,12 @@ export function AgentDetailPage() {
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft("");
+    setTaskTitle(null);
+    setCreatedTask(null);
+  }, [agentId]);
 
   const agents = agentsQuery.data ?? [];
   const allTasks = allTasksQuery.data ?? [];
@@ -857,6 +863,7 @@ export function AgentDetailPage() {
 
       {retired ? null : (
         <TaskDockComposer
+          key={agent.id}
           companyId={activeCompanyId}
           inputId="agent-new-task"
           label={`Give ${agent.name} a task`}
@@ -864,6 +871,8 @@ export function AgentDetailPage() {
           draft={draft}
           onDraftChange={setDraft}
           fixedAssignee={{ agentId: agent.id, name: agent.name }}
+          agents={agents}
+          teams={teamsQuery.enabled ? teamsQuery.data : undefined}
           createdTask={createdTask}
           isPending={createTask.isPending}
           onCreateTask={(params) => createTask.mutateAsync(params)}

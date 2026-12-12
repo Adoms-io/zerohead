@@ -842,7 +842,7 @@
   color: var(--text-muted);
   cursor: pointer;
 }
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   color: var(--text);
   background: var(--hover);
 }
@@ -867,7 +867,7 @@
   min-height: 30px;
   max-width: 100%;
   padding: 2px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: var(--rounded-control);
   background: var(--raised);
   color: var(--text-secondary);
@@ -1011,6 +1011,7 @@
   }
   .dock-target {
     min-height: 44px;
+    font-size: 16px;
   }
   .tabs {
     display: grid;

@@ -77,10 +77,34 @@ export function TaskDockComposer({
   onCreateTask,
   onOpenDetails,
 }: TaskDockComposerProps) {
+  const mountedRef = useRef(true);
+  const contextGenRef = useRef(0);
   const submittingRef = useRef(false);
   const lastExternalIdRef = useRef<string | null>(createdTask?.id ?? null);
   const [manualTarget, setManualTarget] = useState<string | null>(null);
   const [notice, setNotice] = useState<DockNotice | null>(null);
+  const fixedAgentId = fixedAssignee?.agentId ?? null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    contextGenRef.current += 1;
+    submittingRef.current = false;
+    setManualTarget(null);
+    setNotice(null);
+    lastExternalIdRef.current = createdTask?.id ?? null;
+  }, [companyId, fixedAgentId]);
+
+  useEffect(() => {
+    if (manualTarget !== null && !targetExists(manualTarget, agents, teams)) {
+      setManualTarget(null);
+    }
+  }, [manualTarget, agents, teams]);
 
   useEffect(() => {
     if (!createdTask) return;
@@ -119,6 +143,7 @@ export function TaskDockComposer({
     if (!trimmed) return;
     if (submittingRef.current || isPending) return;
 
+    const gen = contextGenRef.current;
     submittingRef.current = true;
     try {
       const params: TasksCreateParams = {
@@ -135,6 +160,7 @@ export function TaskDockComposer({
             : {}),
       };
       const task = await onCreateTask(params);
+      if (!mountedRef.current || contextGenRef.current !== gen) return;
       onDraftChange("");
       setNotice({
         kind: "status",
@@ -142,12 +168,15 @@ export function TaskDockComposer({
         targetName: resolveTargetName(task, fixedAssignee, agents, teams),
       });
     } catch (err) {
+      if (!mountedRef.current || contextGenRef.current !== gen) return;
       setNotice({
         kind: "error",
         message: formatErrorMessage(err, "Could not create task."),
       });
     } finally {
-      submittingRef.current = false;
+      if (mountedRef.current && contextGenRef.current === gen) {
+        submittingRef.current = false;
+      }
     }
   }
 
@@ -162,7 +191,10 @@ export function TaskDockComposer({
                 aria-label="Assign task to"
                 value={selectedTarget}
                 disabled={isPending}
-                onChange={(e) => setManualTarget(e.target.value)}
+                onChange={(e) => {
+                  if (notice) setNotice(null);
+                  setManualTarget(e.target.value);
+                }}
               >
                 <option value="">Unassigned</option>
                 <AssigneeOptions agents={agents} teams={teams} />
@@ -176,7 +208,9 @@ export function TaskDockComposer({
               <p className="dock-note" role="status">
                 {notice.targetName
                   ? `Task #${notice.task.number} given to ${notice.targetName}. `
-                  : `Task #${notice.task.number} created (unassigned). `}
+                  : !notice.task.assignee_agent_id && !notice.task.assignee_team_id
+                    ? `Task #${notice.task.number} created (unassigned). `
+                    : `Task #${notice.task.number} created. `}
                 <Link to={`/tasks/${notice.task.id}`}>Open</Link>
               </p>
             ) : null}
@@ -206,7 +240,10 @@ export function TaskDockComposer({
             aria-label="Add details"
             title="Add details"
             disabled={isPending}
-            onClick={() => onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget })}
+            onClick={() => {
+              if (submittingRef.current) return;
+              onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget });
+            }}
           >
             <SlidersHorizontal className="icon" aria-hidden="true" />
             <span className="dock-details-label">Add details</span>

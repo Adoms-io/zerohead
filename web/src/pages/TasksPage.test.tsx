@@ -382,6 +382,13 @@ describe("Tasks", () => {
     const input = screen.getByLabelText("New task");
     await user.type(input, "Quick footer check{Enter}");
     await waitFor(() => expect(calls.some((c) => c.method === "tasks.create")).toBe(true));
+    expect(calls.find((c) => c.method === "tasks.create")?.params).toMatchObject({
+      title: "Quick footer check",
+      description: "",
+      status: "todo",
+      priority: "medium",
+      kind: "work",
+    });
     expect(screen.queryByRole("dialog", { name: "New task" })).toBeNull();
     expect(await screen.findByRole("status")).toHaveTextContent("Task #31");
 
@@ -389,5 +396,10 @@ describe("Tasks", () => {
     await user.click(screen.getByRole("button", { name: "Add details" }));
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     expect(within(dialog).getByLabelText("Title")).toHaveValue("Check the footer");
+  });
+
+  it("pre-selects the dock target when ?agent=<id> is in the URL", async () => {
+    await tasks(FULL, `/tasks?agent=${BO.id}`);
+    await waitFor(() => expect(screen.getByLabelText("Assign task to")).toHaveValue(BO.id));
   });
 });
