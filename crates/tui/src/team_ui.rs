@@ -23,9 +23,9 @@ use crate::state::{
 };
 use crate::team::{
     self, AdapterChangeConfirm, AgentFormDialog, AgentFormField, AgentOnboardDialog,
-    AgentRunNowConfirm, OnboardFocus, OnboardStep, PauseConfirm, ProjectFormDialog,
-    ProjectFormFocus, SecretEditField, SettingInputKind, TeamOverlay, adapter_label,
-    connect_first_notice, format_heartbeat, is_short_secret, spec_for, tool_line,
+    AgentRunNowConfirm, FolderPickerDialog, OnboardFocus, OnboardStep, PauseConfirm,
+    ProjectFormDialog, ProjectFormFocus, SecretEditField, SettingInputKind, TeamOverlay,
+    adapter_label, connect_first_notice, format_heartbeat, is_short_secret, spec_for, tool_line,
 };
 use crate::theme::Palette;
 
@@ -76,7 +76,16 @@ pub fn keybar(app: &AppState) -> String {
             TeamOverlay::RunNow(_) | TeamOverlay::Pause(_) => {
                 "Tab Move  Enter Confirm  Esc Go back".into()
             }
+            TeamOverlay::ProjectForm(f) if f.can_browse => {
+                "Tab Move  Ctrl+B Browse  Enter Next/Press  Esc Cancel".into()
+            }
             TeamOverlay::ProjectForm(_) => "Tab to Save  Enter Next field  Esc Cancel".into(),
+            TeamOverlay::FolderPicker(p) if p.creating_dir.is_some() => {
+                "Enter Create folder  Esc Cancel".into()
+            }
+            TeamOverlay::FolderPicker(_) => {
+                "↑/↓ Move  Enter Open  ← Up  h Hidden  r Root  n New  s Select  Esc Back".into()
+            }
             TeamOverlay::Lifecycle(_) => "Tab Move  Enter Confirm  Esc Go back".into(),
             TeamOverlay::Move(d) if d.confirm.is_some() => {
                 "Tab Move  Enter Confirm  Esc Go back".into()
@@ -936,6 +945,7 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &TeamOverlay, pale
         TeamOverlay::RunNow(c) => render_run_now(frame, c, palette),
         TeamOverlay::Pause(c) => render_pause(frame, c, palette),
         TeamOverlay::ProjectForm(f) => render_project_form(frame, f, palette),
+        TeamOverlay::FolderPicker(p) => render_folder_picker(frame, p, palette),
         TeamOverlay::Lifecycle(c) => crate::confirm::render(frame, c, palette),
         TeamOverlay::Move(d) => render_move(frame, d, palette),
         TeamOverlay::Fallback(d) => render_fallback_dialog(frame, d, palette),
@@ -1974,7 +1984,7 @@ fn render_pause(frame: &mut Frame, confirm: &PauseConfirm, palette: &Palette) {
 fn render_project_form(frame: &mut Frame, form: &ProjectFormDialog, palette: &Palette) {
     let area = frame.area();
     let w = area.width.saturating_sub(4).min(68);
-    let h = 14.min(area.height);
+    let h = (if form.can_browse { 16 } else { 14 }).min(area.height);
     let popup = centered(w, h, area);
     frame.render_widget(Clear, popup);
     let title = match form.editing_name.as_deref() {
@@ -2018,6 +2028,13 @@ fn render_project_form(frame: &mut Frame, form: &ProjectFormDialog, palette: &Pa
             palette,
         ),
     ];
+    if form.can_browse {
+        lines.push(Line::from(vec![
+            button("Browse…", form.focus == ProjectFormFocus::Browse, palette),
+            Span::raw("  "),
+            Span::styled("(Ctrl+B from Working folder)", muted_style(palette)),
+        ]));
+    }
     if let Some(err) = form.error.as_deref() {
         lines.push(text_line(format!("▲ {err}"), palette));
     } else if form.submitting {
@@ -2036,6 +2053,133 @@ fn render_project_form(frame: &mut Frame, form: &ProjectFormDialog, palette: &Pa
         Span::raw("  "),
         button("Cancel", form.focus == ProjectFormFocus::Cancel, palette),
     ]));
+    paint_on(frame, inner, lines, 0, palette.raised_bg);
+}
+
+fn clean_picker_text(raw: &str) -> String {
+    let stripped = crate::updates::strip_ansi_sequences(raw);
+    crate::memory_ui::clean(&stripped.replace(['\n', '\r'], " "))
+}
+
+fn render_folder_picker(frame: &mut Frame, picker: &FolderPickerDialog, palette: &Palette) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(4).min(78);
+    let h = area.height.saturating_sub(4).clamp(14, 24);
+    let popup = centered(w, h, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Choose a folder ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut header_spans = vec![Span::styled(
+        if picker.current.is_empty() {
+            "Loading…".to_owned()
+        } else {
+            clean_picker_text(&picker.current)
+        },
+        text_style(palette).add_modifier(Modifier::BOLD),
+    )];
+    if picker.current_is_git_repo {
+        header_spans.push(Span::raw("  "));
+        header_spans.push(Span::styled("[Git]", secondary_style(palette)));
+    }
+    if picker.show_hidden {
+        header_spans.push(Span::raw("  "));
+        header_spans.push(Span::styled("(hidden shown)", muted_style(palette)));
+    }
+
+    let mut lines = vec![Line::from(header_spans)];
+    if let Some(notice) = picker.notice.as_deref() {
+        lines.push(Line::styled(
+            clean_picker_text(notice),
+            secondary_style(palette),
+        ));
+    }
+    if let Some(err) = picker.error.as_deref() {
+        lines.push(text_line(format!("▲ {}", clean_picker_text(err)), palette));
+    }
+    if let Some(new_name) = picker.creating_dir.as_deref() {
+        lines.push(Line::raw(""));
+        lines.push(field_label("New subfolder name", true, palette));
+        lines.push(input_value(new_name, "my-project", true, palette));
+        if picker.creating_submitting {
+            lines.push(muted_line("Creating…", palette));
+        }
+    }
+    lines.push(Line::raw(""));
+
+    let mut footer_lines = Vec::new();
+    if picker.truncated {
+        footer_lines.push(muted_line("Showing first 500 folders.", palette));
+    }
+    footer_lines.push(muted_line(
+        if picker.creating_dir.is_some() {
+            "Enter Create  Esc Cancel"
+        } else {
+            "s Select this folder  Enter Open  ← Up  h Hidden  r Root  n New  Esc Back"
+        },
+        palette,
+    ));
+
+    let header_rows = crate::screens::wrapped_line_count(&lines, inner.width);
+    let footer_rows = crate::screens::wrapped_line_count(&footer_lines, inner.width);
+    let list_budget = usize::from(inner.height).saturating_sub(header_rows + footer_rows);
+
+    if list_budget > 0 {
+        if picker.loading && picker.entries.is_empty() {
+            lines.push(muted_line("Loading folders…", palette));
+        } else if picker.entries.is_empty() {
+            lines.push(muted_line("No subfolders here.", palette));
+        } else {
+            let total = picker.entries.len();
+            let cursor = picker.cursor.min(total.saturating_sub(1));
+            let start = if cursor >= list_budget {
+                (cursor + 1).saturating_sub(list_budget)
+            } else {
+                0
+            };
+            let end = (start + list_budget).min(total);
+            for (idx, entry) in picker.entries[start..end].iter().enumerate() {
+                let abs_idx = start + idx;
+                let selected = abs_idx == cursor;
+                let marker = if selected { "▸ " } else { "  " };
+                let style = if selected {
+                    Style::default()
+                        .bg(palette.current_bg)
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD)
+                } else if entry.hidden {
+                    muted_style(palette)
+                } else {
+                    text_style(palette)
+                };
+                let clean_name = clean_picker_text(&entry.name);
+                let suffix_w = (if entry.is_git_repo { 7 } else { 0 })
+                    + (if entry.has_children { 3 } else { 0 });
+                let max_name_w = usize::from(inner.width).saturating_sub(2 + suffix_w).max(1);
+                let shown_name = crate::memory_ui::fit(&clean_name, max_name_w);
+                let mut spans = vec![Span::styled(format!("{marker}{shown_name}"), style)];
+                if entry.is_git_repo {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled("[Git]", secondary_style(palette)));
+                }
+                if entry.has_children {
+                    spans.push(Span::styled("  ›", muted_style(palette)));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+
+    lines.extend(footer_lines);
+
     paint_on(frame, inner, lines, 0, palette.raised_bg);
 }
 
@@ -2202,4 +2346,69 @@ fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u1
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(p, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::team::ProjectFormDialog;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use zerohead_core::FsDirEntry;
+
+    #[test]
+    fn clean_picker_text_strips_ansi_control_and_bidi_chars() {
+        assert_eq!(
+            clean_picker_text("\x1b[31mred\x1b[0m\x1b]0;evil\x07folder\u{202e}name\nline2"),
+            "redfoldername line2"
+        );
+        assert_eq!(
+            clean_picker_text("\x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+    }
+
+    #[test]
+    fn render_folder_picker_sanitizes_fields_and_keeps_keybar_on_long_wrapped_paths() {
+        let (mut picker, _) = FolderPickerDialog::new(ProjectFormDialog::new_create(
+            zerohead_core::CompanyId::new(),
+        ));
+        picker.loading = false;
+        picker.current = format!("/srv/\x1b[31m{}\x1b[0m", "very-long-segment-".repeat(6));
+        picker.notice = Some("Notice\x1b]0;bad\x07 text".into());
+        picker.error = Some(format!("Err\u{202e}: {}", "detail ".repeat(16)));
+        picker.entries = (0..20)
+            .map(|i| FsDirEntry {
+                name: format!("dir-{i:02}-\x1b[32msafe\x1b[0m\x07"),
+                path: format!("/srv/dir-{i:02}"),
+                is_git_repo: false,
+                has_children: false,
+                hidden: false,
+            })
+            .collect();
+
+        let backend = TestBackend::new(60, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let palette = crate::theme::Palette::for_state(crate::theme::ColorMode::Plain, None);
+        terminal
+            .draw(|frame| {
+                render_folder_picker(frame, &picker, &palette);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut all_text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                all_text.push_str(buf[(x, y)].symbol());
+            }
+            all_text.push('\n');
+        }
+        assert!(!all_text.contains('\x1b'));
+        assert!(!all_text.contains("[31m"));
+        assert!(!all_text.contains("[32m"));
+        assert!(!all_text.contains('\u{202e}'));
+        assert!(all_text.contains("dir-00-safe"));
+        assert!(all_text.contains("Esc Back"));
+    }
 }

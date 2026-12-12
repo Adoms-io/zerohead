@@ -6,6 +6,7 @@ mod composio;
 mod composio_cli;
 mod connect;
 mod connectors;
+mod fs;
 mod governance;
 pub mod harness;
 mod http;

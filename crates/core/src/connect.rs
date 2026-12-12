@@ -106,7 +106,8 @@ use crate::ids::{DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
 /// `CompanySettingsUpdateParams.granular_connector_access`; `plan/41`).
 /// 42: Standalone continuous chat (`standalone_chat.*` RPCs and `standalone_chat.{updated,delta,deleted}`
 /// install events; `plan/42`).
-pub const API_LEVEL: u32 = 42;
+/// 43: Project folder picker (`fs.list_dirs`, `fs.create_dir`; `plan/43`).
+pub const API_LEVEL: u32 = 43;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

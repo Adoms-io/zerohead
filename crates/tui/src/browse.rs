@@ -228,6 +228,14 @@ pub enum Call {
     },
     CreateProject(ProjectsCreateParams),
     UpdateProject(ProjectsUpdateParams),
+    ListDirs {
+        request_id: u64,
+        params: zerohead_core::FsListDirsParams,
+    },
+    CreateDir {
+        request_id: u64,
+        params: zerohead_core::FsCreateDirParams,
+    },
     ReadMemoryPage(MemoryReadParams),
     WriteMemoryPage(MemoryWriteParams),
     DeleteMemoryPage(MemoryDeleteParams),

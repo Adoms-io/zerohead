@@ -40,6 +40,7 @@ tokio-util.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 ct-codecs = "1"
+etcetera.workspace = true
 getrandom.workspace = true
 sad-web-push = { version = "=0.11.1", default-features = false }
 p256 = { version = "0.14", features = ["ecdh"], default-features = false }

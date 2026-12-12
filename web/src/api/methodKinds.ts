@@ -122,6 +122,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "standalone_chat.cancel",
   "standalone_chat.update",
   "standalone_chat.delete",
+  "fs.create_dir",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -204,6 +205,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "chat.status",
   "standalone_chat.list",
   "standalone_chat.get",
+  "fs.list_dirs",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

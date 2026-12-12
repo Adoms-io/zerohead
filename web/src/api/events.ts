@@ -191,6 +191,9 @@ export const queryKeys = {
   skillSources: (companyId: CompanyId) => ["skill-sources", companyId] as const,
   skillRunContext: (companyId: CompanyId, runId: string) =>
     ["skill-run-context", companyId, runId] as const,
+  fsListDirsAll: () => ["fs-list-dirs"] as const,
+  fsListDirs: (path: string | undefined, showHidden: boolean, query: string | undefined) =>
+    ["fs-list-dirs", path ?? null, showHidden, query ?? ""] as const,
 };
 
 /**

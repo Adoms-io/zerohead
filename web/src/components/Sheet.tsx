@@ -1,12 +1,14 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ComponentPropsWithoutRef, ReactNode } from "react";
 
 export interface SheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
   description?: string;
+  size?: "md" | "lg";
+  onEscapeKeyDown?: ComponentPropsWithoutRef<typeof Dialog.Content>["onEscapeKeyDown"];
   children: ReactNode;
 }
 
@@ -19,13 +21,19 @@ export function Sheet({
   onOpenChange,
   title,
   description,
+  size = "md",
+  onEscapeKeyDown,
   children,
 }: SheetProps) {
+  const maxWidthClass = size === "lg" ? "sm:max-w-xl" : "sm:max-w-lg";
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-[var(--overlay)] backdrop-blur-[1px]" />
-        <Dialog.Content className="fixed inset-x-0 bottom-0 z-50 flex max-h-[90dvh] flex-col rounded-t-2xl border-t border-[var(--border)] bg-[var(--surface)] shadow-2xl sm:inset-auto sm:top-1/2 sm:left-1/2 sm:w-full sm:max-w-lg sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border">
+        <Dialog.Content
+          onEscapeKeyDown={onEscapeKeyDown}
+          className={`fixed inset-x-0 bottom-0 z-50 flex max-h-[90dvh] flex-col rounded-t-2xl border-t border-[var(--border)] bg-[var(--surface)] shadow-2xl sm:inset-auto sm:top-1/2 sm:left-1/2 sm:w-full ${maxWidthClass} sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border`}
+        >
           <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-[var(--border-strong)] sm:hidden" />
           <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3.5 sm:px-5">
             <div className="min-w-0">

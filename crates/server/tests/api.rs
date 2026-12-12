@@ -589,6 +589,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "templates.list"
                 | "chat.status"
                 | "standalone_chat.list"
+                | "fs.list_dirs"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -612,7 +613,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 172);
+    assert_eq!(METHODS.len(), 174);
     server.stop().await;
 }
 
@@ -2570,6 +2571,35 @@ async fn approving_a_stale_proposal_over_ws_is_a_conflict_and_the_proposal_stays
         .await["proposals"]
         .clone();
     assert_eq!(names(&listed, "id"), [stale.id.as_str()]);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fs_picker_lists_and_creates_directories_over_ws() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("alpha")).unwrap();
+
+    let listed = client
+        .ok(
+            "fs.list_dirs",
+            json!({"path": root.to_string_lossy(), "show_hidden": false}),
+        )
+        .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["name"], "alpha");
+
+    let created = client
+        .ok(
+            "fs.create_dir",
+            json!({"parent": root.to_string_lossy(), "name": "beta"}),
+        )
+        .await;
+    assert_eq!(created["entry"]["name"], "beta");
+    assert!(root.join("beta").is_dir());
 
     server.stop().await;
 }

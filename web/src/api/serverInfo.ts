@@ -461,3 +461,13 @@ export const STANDALONE_CHAT_API_LEVEL = 42;
 export function hasStandaloneChat(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= STANDALONE_CHAT_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports host directory browsing and folder creation
+ * (`fs.list_dirs`, `fs.create_dir`; `plan/43`). Local-only: refused on remote sessions.
+ */
+export const FOLDER_PICKER_API_LEVEL = 43;
+
+export function hasFolderPicker(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= FOLDER_PICKER_API_LEVEL;
+}

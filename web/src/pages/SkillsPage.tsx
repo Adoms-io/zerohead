@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
-import { FolderPlus, Plus, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
+import { FolderOpen, FolderPlus, Plus, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
 import {
   useAddSkillSource,
   useImportSkills,
@@ -14,13 +14,23 @@ import {
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasSkills } from "../api/serverInfo";
+import { hasFolderPicker, hasSkills } from "../api/serverInfo";
 import type { SkillScanEntry, SkillSummary } from "../api/types";
+import { FolderPickerSheet } from "../components/FolderPickerSheet";
 import { Button, Card, ErrorState, InlineAlert, LoadingState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { useMemoryScope } from "../lib/memoryScope";
+import { joinChildPath, pathBasename } from "../lib/paths";
 
 type ScopeFilter = "all" | "company" | "team" | "external";
+
+function deriveSourceLabel(folderPath: string): string {
+  const trimmed = folderPath.trim();
+  const withoutDrive = trimmed.replace(/^[A-Za-z]:/, "");
+  const parts = withoutDrive.split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 2) return parts.slice(-2).join(" ");
+  return pathBasename(trimmed) || "Linked skills";
+}
 
 function slugify(input: string): string {
   return (
@@ -54,6 +64,7 @@ export function SkillsPage() {
   const scope = useMemoryScope();
   const supported = hasSkills(connection.server);
   const localOnlyBlocked = hosted || isRemote;
+  const pickerSupported = hasFolderPicker(connection.server) && !localOnlyBlocked;
 
   const skillsQuery = useSkills(companyId, {
     agent_id: scope.agentId,
@@ -88,6 +99,7 @@ export function SkillsPage() {
 
   // Import / Link folder state
   const [folderPath, setFolderPath] = useState("");
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [sourceName, setSourceName] = useState("");
   const [importTeamId, setImportTeamId] = useState("");
   const [overwrite, setOverwrite] = useState(false);
@@ -102,9 +114,28 @@ export function SkillsPage() {
   const suggestedFolders = useMemo(() => {
     const out: Array<{ label: string; path: string; projectId: string }> = [];
     for (const p of projectsQuery.data ?? []) {
-      const base = p.path.replace(/\/+$/, "");
-      out.push({ label: `${p.name} (.agents/skills)`, path: `${base}/.agents/skills`, projectId: p.id });
-      out.push({ label: `${p.name} (.claude/skills)`, path: `${base}/.claude/skills`, projectId: p.id });
+      out.push({
+        label: `${p.name} (.agents/skills)`,
+        path: joinChildPath(joinChildPath(p.path, ".agents"), "skills"),
+        projectId: p.id,
+      });
+      out.push({
+        label: `${p.name} (.claude/skills)`,
+        path: joinChildPath(joinChildPath(p.path, ".claude"), "skills"),
+        projectId: p.id,
+      });
+    }
+    return out;
+  }, [projectsQuery.data]);
+
+  const recentSkillPickerPaths = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of projectsQuery.data ?? []) {
+      if (!p.path || seen.has(p.path)) continue;
+      seen.add(p.path);
+      out.push(p.path);
+      if (out.length >= 4) break;
     }
     return out;
   }, [projectsQuery.data]);
@@ -243,15 +274,7 @@ export function SkillsPage() {
     if (!companyId || !folderPath.trim() || addSource.isPending) return;
     setError(null);
     setNotice(null);
-    const label =
-      sourceName.trim() ||
-      folderPath
-        .trim()
-        .split("/")
-        .filter(Boolean)
-        .slice(-2)
-        .join(" ") ||
-      "Linked skills";
+    const label = sourceName.trim() || deriveSourceLabel(folderPath);
     try {
       const res = await addSource.mutateAsync({
         company_id: companyId,
@@ -520,16 +543,33 @@ export function SkillsPage() {
             </div>
           ) : null}
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="space-y-1 text-xs text-[var(--text-secondary)]">
-              <span>Local folder path</span>
-              <input
-                type="text"
-                value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
-                placeholder="/path/to/repo/.agents/skills"
-                className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-sm text-[var(--text)]"
-              />
-            </label>
+            <div className="space-y-1 text-xs text-[var(--text-secondary)]">
+              <label htmlFor="skills-local-folder-path" className="block">
+                Local folder path
+              </label>
+              <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                <input
+                  id="skills-local-folder-path"
+                  type="text"
+                  value={folderPath}
+                  onChange={(e) => setFolderPath(e.target.value)}
+                  placeholder="/path/to/repo/.agents/skills"
+                  className="min-w-40 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-sm text-[var(--text)]"
+                />
+                {pickerSupported ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => setFolderPickerOpen(true)}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Browse…</span>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
             <label className="space-y-1 text-xs text-[var(--text-secondary)]">
               <span>Name (when linking)</span>
               <input
@@ -775,6 +815,22 @@ export function SkillsPage() {
           ) : null}
         </div>
       )}
+
+      <FolderPickerSheet
+        open={folderPickerOpen}
+        onOpenChange={setFolderPickerOpen}
+        initialPath={folderPath}
+        title="Choose skill folder"
+        recentPaths={recentSkillPickerPaths}
+        onSelect={(selectedPath) => {
+          setFolderPath(selectedPath);
+          setScannedEntries(null);
+          setSelectedSlugs(new Set());
+          if (!sourceName.trim()) {
+            setSourceName(deriveSourceLabel(selectedPath));
+          }
+        }}
+      />
     </div>
   );
 }
