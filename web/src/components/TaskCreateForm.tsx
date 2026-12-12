@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import type {
   Agent,
-  AgentId,
   CompanyId,
   Project,
   Task,
@@ -35,7 +34,8 @@ export interface TaskCreateFormProps {
   projects: Project[];
   tasks: Task[];
   defaultParentTaskId?: TaskId;
-  defaultAssigneeId?: AgentId;
+  /** An agent id or `team:<id>` value from the dock's quick-assignee selector. */
+  defaultAssigneeId?: string;
   /** A title the owner already typed (Home's write box). */
   defaultTitle?: string;
   submitting?: boolean;

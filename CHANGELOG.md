@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Instant task dispatch from the bottom dock (`plan/39`): pressing Enter or Send in the bottom task box on an agent's page, Home, or Tasks now creates the task immediately (with a compact inline **Assign task to** selector on Home and Tasks), while **Add details** beside Send opens the full **New task** sheet pre-filled with the draft.
 - Inbox: make cards calmer and more scannable (`plan/40`): tighten `To read` and `Earlier` card density with 1-line (`~120` char) previews and `Needs you` cards with 1–2 line (`~180` char) previews, tuck `RunFeedbackBar` and full Markdown bodies behind **Details** / **Hide details**, suppress duplicate title/body text and boilerplate prefixes (`Summary:`, `Status:`, `TL;DR:`, etc.) in both web and TUI, trim redundant system-generated Inbox drafts (preserving `Approval.details`), and tighten `flag_for_owner` / `report_up` prompt guidance.
 
 ## [0.15.2] - 2026-12-12

@@ -23,8 +23,8 @@ const editUrl = computed(() =>
 )
 
 useSeoMeta({
-  title: () => `${page.value!.title} · zerohead docs`,
-  ogTitle: () => `${page.value!.title} · zerohead docs`,
+  title: () => page.value!.seo?.title ?? `${page.value!.title} · zerohead docs`,
+  ogTitle: () => page.value!.seo?.title ?? `${page.value!.title} · zerohead docs`,
   description: () => page.value!.description,
   ogDescription: () => page.value!.description
 })

@@ -16,29 +16,32 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 
 ## Agents it can drive
 
-| Agent | How |
-|---|---|
-| Claude Code | its command-line tool, with your sign-in |
-| Codex | its command-line tool, with your sign-in |
-| OpenCode | its command-line tool |
-| Cursor | its command-line tool, with your sign-in |
-| Pi | its command-line tool, with API keys |
-| Any script or program | started as a process; the prompt arrives on its input |
-| Any HTTP service | called at an address you give |
+| Agent | How | Status |
+|---|---|---|
+| Claude Code | its command-line tool, with your sign-in | Actively tested |
+| Antigravity | its command-line tool (`agy`), with your Google sign-in | Actively tested |
+| Codex | its command-line tool, with your sign-in | Built in (less tested) |
+| OpenCode | its command-line tool | Built in (less tested) |
+| Cursor | its command-line tool, with your sign-in | Built in (less tested) |
+| Pi | its command-line tool, with API keys | Built in (less tested) |
+| Any script or program | started as a process; the prompt arrives on its input | Built in |
+| Any HTTP service | called at an address you give | Built in |
 
 ## Install
 
-On Linux (x86_64) or macOS (Apple Silicon), in a terminal:
+On Linux (x86_64) or macOS (Apple Silicon — Intel Macs are not supported), in a terminal:
 
 ```sh
 curl -fsSL https://zerohead.app/install.sh | sh
 ```
 
-On Windows (x64), in PowerShell:
+On Windows 10/11 (x64), in PowerShell:
 
 ```powershell
 irm https://zerohead.app/install.ps1 | iex
 ```
+
+On Windows, install Git for Windows (needed for company memory and Claude Code). By default, zerohead adds no OS sandbox around agent runs on any platform (Claude Code has no built-in sandbox on Windows); see [Worktrees and sandboxes](https://zerohead.app/docs/using-zerohead/worktrees) for optional Docker or SSH project isolation.
 
 It installs the `zerohead` program for your user, starts it in the background as your own service (a `systemd --user` unit on Linux, a LaunchAgent on macOS, a task that starts when you log on on Windows), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update, or let it update itself (below). To remove it (your data is kept), add `-s -- --uninstall` after `sh` on Linux or macOS; on Windows, see the docs.
 
@@ -46,7 +49,7 @@ Every release is signed and published at `zerohead.app`.
 
 **Updating itself.** A zerohead built with the updater (every release after 0.1.4) asks `zerohead.app` once a day for a newer release, checks that it is signed by zerohead, and installs it between runs: no run is cut short, new runs wait, and the old version comes back if the new one does not start. The check is a plain GET of the release file (and of its signed statement when a newer version is listed) and sends nothing about you. `zerohead update --mode notify` makes it tell you instead and `--mode off` stops the daily check (also Settings → Updates); `zerohead update` updates now. 0.1.4 and older have no updater, so run the install command once more to get it; from then on it updates itself.
 
-You also need git, which company memory uses, and at least one agent's command-line tool, installed and signed in. The docs: [Install](https://zerohead.app/docs/get-started/install).
+You also need git (Git for Windows on Windows), which company memory uses, and at least one supported agent's command-line tool, installed and signed in. The docs: [Install](https://zerohead.app/docs/get-started/install).
 
 ## How it guards your money
 
