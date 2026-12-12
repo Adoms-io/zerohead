@@ -466,25 +466,121 @@ function clipWords(text: string, maxChars: number): string {
   return `${cut.replace(/[,:;.\-–—]+$/, "").trimEnd()}…`;
 }
 
+const BOILERPLATE_ONLY_RE =
+  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)\s*[:\-–—]?$/i;
+const BOILERPLATE_PREFIX_RE =
+  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)\s*[:\-–—]\s*(.+)$/i;
+
+function stripBoilerplatePrefix(plain: string): {
+  text: string;
+  stripped: boolean;
+  isOnlyLabel: boolean;
+} {
+  const trimmed = plain.trim();
+  if (!trimmed) return { text: "", stripped: false, isOnlyLabel: false };
+  if (BOILERPLATE_ONLY_RE.test(trimmed)) {
+    return { text: "", stripped: true, isOnlyLabel: true };
+  }
+  const match = BOILERPLATE_PREFIX_RE.exec(trimmed);
+  if (match) {
+    return { text: match[1]!.trim(), stripped: true, isOnlyLabel: false };
+  }
+  return { text: trimmed, stripped: false, isOnlyLabel: false };
+}
+
+function normalizeForCompare(text: string): string {
+  const plain = stripInlineMarkdown(text);
+  const { text: withoutPrefix } = stripBoilerplatePrefix(plain);
+  return withoutPrefix
+    .replace(/[.!?:;…—–-]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isAbbreviationEnd(chars: readonly string[], dotIdx: number): boolean {
+  const start = Math.max(0, dotIdx - 4);
+  const tail = chars.slice(start, dotIdx + 1).join("").toLowerCase();
+  const abbrevs = ["e.g.", "i.e.", "etc.", "vs."];
+  for (const abbr of abbrevs) {
+    if (tail.endsWith(abbr)) {
+      const beforeIdx = dotIdx + 1 - abbr.length - 1;
+      if (beforeIdx < 0 || !/[0-9a-zA-Z]/.test(chars[beforeIdx]!)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function firstSentenceOrClip(
+  text: string,
+  maxChars: number,
+  maxSentences: number,
+): { preview: string; clipped: boolean } {
+  const chars = Array.from(text);
+  if (chars.length === 0) return { preview: "", clipped: false };
+
+  let sentences = 0;
+  let lastEnd = -1;
+  const scanLimit = Math.min(chars.length, maxChars);
+
+  for (let i = 0; i < scanLimit; i += 1) {
+    const ch = chars[i]!;
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    if (ch === ".") {
+      const prev = i > 0 ? chars[i - 1]! : "";
+      const next = i + 1 < chars.length ? chars[i + 1]! : "";
+      // Guard ellipses and decimal/version numbers like v0.15.2 or $29.99.
+      if (prev === "." || next === ".") continue;
+      if (/[0-9]/.test(prev) && /[0-9]/.test(next)) continue;
+      if (isAbbreviationEnd(chars, i)) continue;
+    }
+    const after = i + 1 < chars.length ? chars[i + 1]! : "";
+    if (after !== "" && !/\s/.test(after)) continue;
+
+    sentences += 1;
+    lastEnd = i + 1;
+    if (lastEnd >= 12 && sentences >= maxSentences) {
+      const lead = chars.slice(0, lastEnd).join("").trimEnd();
+      return { preview: lead, clipped: lastEnd < chars.length };
+    }
+  }
+
+  if (chars.length <= maxChars) {
+    return { preview: text, clipped: false };
+  }
+  if (lastEnd >= 12) {
+    const lead = chars.slice(0, lastEnd).join("").trimEnd();
+    return { preview: lead, clipped: true };
+  }
+  return { preview: clipWords(text, maxChars), clipped: true };
+}
+
 export interface InboxBodyPreview {
   /** Concise plain-text summary shown when collapsed, or the full text if short. */
   preview: string;
-  /** True when the body is long or structured and should start collapsed with "Show more". */
+  /** True when the body is long, structured, or had content omitted from the preview. */
   truncated: boolean;
 }
 
 /**
- * Builds a concise, scannable preview for an Inbox item body. Short plain items stay expanded
- * inline; long reports, multi-section updates, or diff/code dumps collapse to their opening
- * takeaway (~220 chars, or ~320 chars for open questions/decisions).
+ * Builds a concise, scannable preview for an Inbox item body. Deduplicates against `title`,
+ * strips boilerplate prefixes (`Summary:`, `TL;DR:`, etc.), and extracts the opening 1–2 crisp
+ * sentences (~120 chars informational, ~180 chars when `needsAnswer` is true).
  */
-export function inboxBodyPreview(body: string, opts?: { needsAnswer?: boolean }): InboxBodyPreview {
+export function inboxBodyPreview(
+  body: string,
+  opts?: { needsAnswer?: boolean; title?: string },
+): InboxBodyPreview {
   const trimmed = body.trim();
   if (!trimmed) return { preview: "", truncated: false };
 
   const isNeeds = Boolean(opts?.needsAnswer);
-  const maxChars = isNeeds ? 320 : 220;
-  const maxLines = isNeeds ? 4 : 3;
+  const maxChars = isNeeds ? 180 : 120;
+  const maxLines = isNeeds ? 2 : 1;
+  const maxSentences = isNeeds ? 2 : 1;
+  const normalizedTitle = opts?.title ? normalizeForCompare(opts.title) : "";
 
   const lines = trimmed.split("\n");
   const fence: { current: FenceState | null } = { current: null };
@@ -579,33 +675,72 @@ export function inboxBodyPreview(body: string, opts?: { needsAnswer?: boolean })
     prevSawRule = false;
   }
 
+  const hasStructured = hasFence || hasRule || hasTable || hasIndentedCode || hasSecondaryHeading;
+
+  if (normalizedTitle && !hasStructured && normalizeForCompare(trimmed) === normalizedTitle) {
+    return { preview: "", truncated: false };
+  }
+
   const charCount = Array.from(trimmed).length;
-  if (
-    !hasFence &&
-    !hasRule &&
-    !hasTable &&
-    !hasIndentedCode &&
-    !hasSecondaryHeading &&
-    charCount <= maxChars &&
-    nonEmptyOutsideFence <= maxLines
-  ) {
-    return { preview: trimmed, truncated: false };
+  if (!hasStructured && charCount <= maxChars && nonEmptyOutsideFence <= maxLines) {
+    const singlePlain = stripInlineMarkdown(trimmed);
+    const { text: unprefixed, stripped, isOnlyLabel } = stripBoilerplatePrefix(singlePlain);
+    if (isOnlyLabel) {
+      return { preview: "", truncated: false };
+    }
+    if (stripped) {
+      if (normalizedTitle && normalizeForCompare(unprefixed) === normalizedTitle) {
+        return { preview: "", truncated: false };
+      }
+      const { preview, clipped } = firstSentenceOrClip(unprefixed, maxChars, maxSentences);
+      return { preview, truncated: clipped };
+    }
+    const { clipped } = firstSentenceOrClip(singlePlain, maxChars, maxSentences);
+    if (!clipped) {
+      return { preview: trimmed, truncated: false };
+    }
+    const { preview } = firstSentenceOrClip(singlePlain, maxChars, maxSentences);
+    return { preview, truncated: true };
   }
 
   const summaryParts: string[] = [];
   let hasBodyProse = false;
   let lastWasHeading = false;
   let totalChars = 0;
+  let checkedLeadingTitle = false;
+  let droppedContent = hasStructured || nonEmptyOutsideFence > maxLines;
 
-  for (const entry of proseLines) {
+  for (let idx = 0; idx < proseLines.length; idx += 1) {
+    const entry = proseLines[idx]!;
     if ((entry.isHeading || entry.afterRule) && hasBodyProse) {
+      droppedContent = true;
       break;
     }
     if (entry.afterBlank && hasBodyProse && !isNeeds) {
+      droppedContent = true;
       break;
     }
-    const plain = stripInlineMarkdown(entry.text);
-    if (!plain) continue;
+    const rawPlain = stripInlineMarkdown(entry.text);
+    const { text: plain, stripped, isOnlyLabel } = stripBoilerplatePrefix(rawPlain);
+    if (stripped) droppedContent = true;
+    if (isOnlyLabel || !plain) continue;
+
+    if (!checkedLeadingTitle) {
+      checkedLeadingTitle = true;
+      if (normalizedTitle) {
+        const normLine = normalizeForCompare(plain);
+        const hasMoreLines = idx + 1 < proseLines.length;
+        if (
+          normLine === normalizedTitle ||
+          (hasMoreLines &&
+            normLine.startsWith(normalizedTitle) &&
+            /^[:\-–—.!?]/.test(normLine.slice(normalizedTitle.length)))
+        ) {
+          droppedContent = true;
+          continue;
+        }
+      }
+    }
 
     if (summaryParts.length > 0) {
       const prev = summaryParts[summaryParts.length - 1]!;
@@ -618,24 +753,29 @@ export function inboxBodyPreview(body: string, opts?: { needsAnswer?: boolean })
     }
     lastWasHeading = entry.isHeading;
     if (!entry.isHeading) hasBodyProse = true;
-    if (totalChars >= maxChars) break;
+    if (totalChars >= maxChars) {
+      if (idx + 1 < proseLines.length) droppedContent = true;
+      break;
+    }
   }
 
   const joined = summaryParts.join(" ").replace(/\s+/g, " ").trim();
-  let fallback = joined;
-  if (!fallback) {
+  if (!joined) {
     if (hasFence) {
-      fallback = firstFenceIsDiff ? "Diff" : "Code snippet";
-    } else if (hasTable) {
-      fallback = firstTableRow ?? "Table";
-    } else if (hasIndentedCode) {
-      fallback = "Code snippet";
-    } else {
-      fallback = stripInlineMarkdown(trimmed.split("\n").find((l) => l.trim().length > 0) ?? trimmed);
+      return { preview: firstFenceIsDiff ? "Diff" : "Code snippet", truncated: true };
     }
+    if (hasTable) {
+      return { preview: firstTableRow ?? "Table", truncated: true };
+    }
+    if (hasIndentedCode) {
+      return { preview: "Code snippet", truncated: true };
+    }
+    return { preview: "", truncated: false };
   }
+
+  const { preview, clipped } = firstSentenceOrClip(joined, maxChars, maxSentences);
   return {
-    preview: clipWords(fallback, maxChars),
-    truncated: true,
+    preview,
+    truncated: clipped || droppedContent,
   };
 }

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InboxItem, Routine } from "../api/types";
-import { INBOX_API_LEVEL } from "../api/serverInfo";
+import { INBOX_API_LEVEL, SKILLS_API_LEVEL } from "../api/serverInfo";
 import { ADA, renderInShell } from "../test/harness";
 import { InboxPage } from "./InboxPage";
 import { RoutineDetailPage } from "./RoutineDetailPage";
@@ -91,7 +91,7 @@ describe("Inbox screen and routine Tell me", () => {
     await renderInShell({
       entry: "/inbox",
       routes: [{ path: "inbox", element: <InboxPage /> }],
-      serverApiLevel: INBOX_API_LEVEL,
+      serverApiLevel: SKILLS_API_LEVEL,
       handlers: {
         "agents.list": () => ({ agents: [ADA] }),
         "inbox.list": () => ({
@@ -157,7 +157,7 @@ describe("Inbox screen and routine Tell me", () => {
     await renderInShell({
       entry: "/inbox",
       routes: [{ path: "inbox", element: <InboxPage /> }],
-      serverApiLevel: INBOX_API_LEVEL,
+      serverApiLevel: SKILLS_API_LEVEL,
       handlers: {
         "agents.list": () => ({ agents: [adaWithUuid] }),
         "inbox.list": () => ({
@@ -184,13 +184,82 @@ describe("Inbox screen and routine Tell me", () => {
     expect(list.textContent).not.toContain(teamUuid);
     expect(list.textContent).not.toContain("Full patch line");
 
-    await user.click(within(list).getByRole("button", { name: "Show more" }));
+    await user.click(within(list).getByRole("button", { name: "Details" }));
     expect(within(list).getByText(/Full patch line/)).toBeInTheDocument();
     expect(within(list).getByText(`Assigned directly to ${ADA.name}.`)).toBeInTheDocument();
     expect(list.textContent).not.toContain(uuid);
 
-    await user.click(within(list).getByRole("button", { name: "Show less" }));
+    await user.click(within(list).getByRole("button", { name: "Hide details" }));
     expect(list.textContent).not.toContain("Full patch line");
+  });
+
+  it("tucks RunFeedbackBar and duplicate body inside Details on To read and Needs you cards", async () => {
+    const user = userEvent.setup();
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: SKILLS_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "skills.run_context": () => ({ used: [], recent_feedback: [] }),
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "dup-run",
+              kind: "in_review",
+              source: "system",
+              run_id: "run-1",
+              title: "Launch checklist",
+              body: "Launch checklist",
+            }),
+            inboxItem({
+              id: "short-run",
+              kind: "note",
+              source: "agent",
+              run_id: "run-2",
+              title: "DNS updated",
+              body: "Propagation finished cleanly.",
+            }),
+            inboxItem({
+              id: "needs-dec",
+              kind: "decision",
+              source: "agent",
+              run_id: "run-3",
+              title: "Pick a tier",
+              body: "Starter or Pro?",
+              options: ["Starter", "Pro"],
+            }),
+          ],
+          unread_count: 3,
+          needs_count: 1,
+        }),
+      },
+    });
+
+    const toRead = await screen.findByTestId("inbox-toread-list");
+    const needs = await screen.findByTestId("inbox-needs-list");
+
+    // Collapsed cards never render RunFeedbackBar inline.
+    expect(within(toRead).queryByTestId("run-feedback-bar")).toBeNull();
+    expect(within(needs).queryByTestId("run-feedback-bar")).toBeNull();
+
+    // Duplicate body is omitted when it repeats the title.
+    expect(within(toRead).getAllByText("Launch checklist")).toHaveLength(1);
+
+    // Inline decision buttons stay visible without expanding.
+    expect(within(needs).getByRole("button", { name: "Starter" })).toBeInTheDocument();
+    expect(within(needs).getByRole("button", { name: "Pro" })).toBeInTheDocument();
+
+    // Even a short item with a run_id exposes Details to access RunFeedbackBar.
+    const detailButtons = within(toRead).getAllByRole("button", { name: "Details" });
+    expect(detailButtons).toHaveLength(2);
+    await user.click(detailButtons[0]!);
+    expect(await within(toRead).findByTestId("run-feedback-bar")).toBeInTheDocument();
+    expect(within(toRead).getByRole("button", { name: "Thumbs up" })).toBeInTheDocument();
+
+    await user.click(within(toRead).getByRole("button", { name: "Hide details" }));
+    expect(within(toRead).queryByTestId("run-feedback-bar")).toBeNull();
   });
 
   it("cleans UUIDs from displayed decision option buttons while submitting the raw choice", async () => {
@@ -203,7 +272,7 @@ describe("Inbox screen and routine Tell me", () => {
     await renderInShell({
       entry: "/inbox",
       routes: [{ path: "inbox", element: <InboxPage /> }],
-      serverApiLevel: INBOX_API_LEVEL,
+      serverApiLevel: SKILLS_API_LEVEL,
       handlers: {
         "agents.list": () => ({ agents: [adaWithUuid] }),
         "inbox.list": () => ({

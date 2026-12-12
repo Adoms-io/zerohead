@@ -721,6 +721,27 @@ fn validate_agent_notice(params: &AgentNoticeParams) -> Result<(String, String, 
     Ok((title.to_owned(), body.to_owned(), cleaned_options))
 }
 
+fn normalize_inbox_compare(text: &str) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .trim_end_matches(['.', '!', '?', ':', ';', '…', '—', '–', '-'])
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn adapter_label(adapter: zerohead_core::AdapterKind) -> &'static str {
+    match adapter {
+        zerohead_core::AdapterKind::ClaudeCode => "Claude Code",
+        zerohead_core::AdapterKind::Codex => "Codex",
+        zerohead_core::AdapterKind::Opencode => "OpenCode",
+        zerohead_core::AdapterKind::Cursor => "Cursor",
+        zerohead_core::AdapterKind::Pi => "Pi",
+        zerohead_core::AdapterKind::Antigravity => "Antigravity",
+        zerohead_core::AdapterKind::Http => "HTTP",
+        zerohead_core::AdapterKind::Process => "Process",
+    }
+}
+
 /// Inserts or updates a system Inbox item by its `cause_key` inside the caller's transaction.
 /// If an item with that `cause_key` was previously closed, it is reopened unread.
 pub(super) fn upsert_system_item(
@@ -729,7 +750,10 @@ pub(super) fn upsert_system_item(
     now: i64,
 ) -> Result<InboxItem> {
     let title = clip_chars(draft.title.trim(), INBOX_TITLE_CHARS);
-    let body = clip_chars(draft.body.trim(), INBOX_BODY_CHARS);
+    let mut body = clip_chars(draft.body.trim(), INBOX_BODY_CHARS);
+    if !body.is_empty() && normalize_inbox_compare(&body) == normalize_inbox_compare(&title) {
+        body.clear();
+    }
     let existing: Option<(String, Option<i64>)> = tx
         .query_row(
             "SELECT id, done_at FROM inbox_items WHERE cause_key = ?1",
@@ -1088,7 +1112,7 @@ pub(super) fn sync_task_inbox(
         {
             let body = last_agent_comment_for_task(tx, &after.id)?
                 .or(last_run_result_for_task(tx, &after.id)?)
-                .unwrap_or_else(|| after.title.clone());
+                .unwrap_or_default();
             upsert_system_item(
                 tx,
                 SystemInboxDraft {
@@ -1127,7 +1151,7 @@ pub(super) fn sync_task_inbox(
         if let Some((routine_id, routine_title)) = routine_info {
             let body = last_run_result_for_task(tx, &after.id)?
                 .or(last_agent_comment_for_task(tx, &after.id)?)
-                .unwrap_or_else(|| after.title.clone());
+                .unwrap_or_default();
             upsert_system_item(
                 tx,
                 SystemInboxDraft {
@@ -1189,7 +1213,7 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
         .filter(|text| !text.trim().is_empty())
         .map(str::to_owned)
         .or(last_agent_comment_for_task(tx, task_id)?)
-        .unwrap_or_else(|| task.title.clone());
+        .unwrap_or_default();
     upsert_system_item(
         tx,
         SystemInboxDraft {
@@ -1228,7 +1252,7 @@ pub(super) fn record_failed_run_inbox(
         .error
         .as_deref()
         .and_then(first_non_empty_line)
-        .unwrap_or("The run did not finish.")
+        .unwrap_or("")
         .to_owned();
     let item = upsert_system_item(
         tx,
@@ -1264,13 +1288,45 @@ pub(super) fn record_approval_inbox(
     approval: &Approval,
     now: i64,
 ) -> Result<InboxItem> {
+    let body = if let Some(ext) = &approval.external {
+        let summary = ext.arguments_summary.trim();
+        if summary.is_empty() || summary == "{}" {
+            String::new()
+        } else {
+            summary.to_owned()
+        }
+    } else if let Some(hire) = &approval.hire {
+        let role = hire.title.trim();
+        let role = if role.is_empty() {
+            hire.name.trim()
+        } else {
+            role
+        };
+        let tool = match hire
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(model) => format!("{} ({model})", adapter_label(hire.adapter)),
+            None => adapter_label(hire.adapter).to_owned(),
+        };
+        let reason = hire.reason.trim();
+        if reason.is_empty() {
+            format!("{role} on {tool}")
+        } else {
+            format!("{role} on {tool} — {reason}")
+        }
+    } else {
+        approval.details.clone()
+    };
     upsert_system_item(
         tx,
         SystemInboxDraft {
             cause_key: format!("approval:{}", approval.id),
             kind: InboxItemKind::Approval,
             title: approval.title.clone(),
-            body: approval.details.clone(),
+            body,
             agent_id: Some(approval.agent_id.clone()),
             task_id: approval.task_id.clone(),
             run_id: Some(approval.run_id.clone()),
@@ -1340,7 +1396,7 @@ pub(super) fn record_expired_account_inbox(
             cause_key: format!("expired_account:{connector_id}"),
             kind: InboxItemKind::ExpiredAccount,
             title: format!("{connector_name} expired"),
-            body: format!("Reconnect {connector_name} so agents can keep using it."),
+            body: "Reconnect to restore agent access.".to_owned(),
             agent_id: None,
             task_id: None,
             run_id: None,
@@ -2543,5 +2599,135 @@ mod tests {
         // Display cleaner strips UUIDs from options cleanly.
         assert_eq!(db.clean_inbox_label(&raw_opt), "Assign to Ada");
         assert_eq!(db.clean_inbox_label(&proj_opt), "Use Website");
+    }
+
+    #[test]
+    fn concise_system_items_avoid_title_body_duplication_and_verbose_preambles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Eng".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+
+        // 1. upsert_system_item clears body when it normalizes to title.
+        let conn = db.conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let dedup = upsert_system_item(
+            &tx,
+            SystemInboxDraft {
+                cause_key: "test:dedup".into(),
+                kind: InboxItemKind::Note,
+                title: "Check launch post".into(),
+                body: "check launch post.".into(),
+                agent_id: None,
+                task_id: None,
+                run_id: None,
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(dedup.body, "");
+
+        // 2. record_expired_account_inbox does not repeat connector name in body.
+        let cid = ConnectorId::new();
+        let expired = record_expired_account_inbox(&tx, &cid, "GitHub", 101).unwrap();
+        assert_eq!(expired.title, "GitHub expired");
+        assert_eq!(expired.body, "Reconnect to restore agent access.");
+
+        // 3. record_approval_inbox stores concise external/hire summaries without mutating Approval.details.
+        let run_id = RunId::new();
+        let ext_approval = Approval {
+            id: ApprovalId::new(),
+            kind: "external_action".into(),
+            title: "Send Slack message".into(),
+            details: "Tool: SLACK_SEND\nConnector: Slack\n\nThe arguments, as the agent gave them:\n{\"channel\":\"#eng\"}".into(),
+            agent_id: agent.id.clone(),
+            run_id: run_id.clone(),
+            task_id: None,
+            blocked_task: false,
+            status: zerohead_core::governance::ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: Some(zerohead_core::connectors::ExternalAction {
+                connector_id: cid.clone(),
+                connector_name: "Slack".into(),
+                tool: "SLACK_SEND".into(),
+                exposed_name: "slack_send".into(),
+                arguments_summary: "channel: #eng, text: Shipped".into(),
+                arguments_digest: "abc".into(),
+                used_at: None,
+                expires_at: None,
+            }),
+            hire: None,
+            delete: None,
+            created_at: 102,
+            updated_at: 102,
+        };
+        let ext_inbox = record_approval_inbox(&tx, &ext_approval, 102).unwrap();
+        assert_eq!(ext_inbox.body, "channel: #eng, text: Shipped");
+        assert!(
+            ext_approval
+                .details
+                .contains("The arguments, as the agent gave them")
+        );
+
+        let hire_approval = Approval {
+            id: ApprovalId::new(),
+            kind: "hire_agent".into(),
+            title: "Hire Sam".into(),
+            details: "Name: Sam\nRole: QA Engineer\nTool: Claude Code\n...".into(),
+            agent_id: agent.id.clone(),
+            run_id,
+            task_id: None,
+            blocked_task: false,
+            status: zerohead_core::governance::ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            hire: Some(zerohead_core::governance::HireRequest {
+                name: "Sam".into(),
+                title: "QA Engineer".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("sonnet".into()),
+                adapter_config: None,
+                heartbeat_interval_s: None,
+                trust: None,
+                can_edit_own_instructions: None,
+                use_all_connectors: None,
+                team_id: None,
+                team_name: None,
+                instructions: "Test things.".into(),
+                reason: "Need release coverage.".into(),
+                agent_id: None,
+            }),
+            delete: None,
+            created_at: 103,
+            updated_at: 103,
+        };
+        let hire_inbox = record_approval_inbox(&tx, &hire_approval, 103).unwrap();
+        assert_eq!(
+            hire_inbox.body,
+            "QA Engineer on Claude Code (sonnet) — Need release coverage."
+        );
+        tx.commit().unwrap();
     }
 }

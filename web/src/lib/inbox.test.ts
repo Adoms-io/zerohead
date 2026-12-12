@@ -192,7 +192,65 @@ describe("inboxBodyPreview", () => {
     const longLead = "word ".repeat(80).trim();
     const result = inboxBodyPreview(longLead);
     expect(result.truncated).toBe(true);
-    expect(result.preview.length).toBeLessThanOrEqual(221);
+    expect(result.preview.length).toBeLessThanOrEqual(121);
     expect(result.preview.endsWith("…")).toBe(true);
+  });
+
+  it("suppresses duplicate title bodies and strips leading title headings", () => {
+    expect(
+      inboxBodyPreview("**Check launch post.**", { title: "Check launch post" }),
+    ).toEqual({
+      preview: "",
+      truncated: false,
+    });
+
+    const withHeading = [
+      "### Pricing decision",
+      "",
+      "Should we launch at $29 or $49?",
+      "",
+      "### Background",
+      "- Competitor A charges $39.",
+    ].join("\n");
+    const result = inboxBodyPreview(withHeading, {
+      needsAnswer: true,
+      title: "Pricing decision",
+    });
+    expect(result.truncated).toBe(true);
+    expect(result.preview).toBe("Should we launch at $29 or $49?");
+  });
+
+  it("strips boilerplate prefixes and standalone label headings", () => {
+    expect(inboxBodyPreview("TL;DR: Fixed the auth race.")).toEqual({
+      preview: "Fixed the auth race.",
+      truncated: false,
+    });
+    expect(
+      inboxBodyPreview("### Summary\n\n**Status:** Deployed v0.15.2 cleanly."),
+    ).toEqual({
+      preview: "Deployed v0.15.2 cleanly.",
+      truncated: true,
+    });
+  });
+
+  it("prefers the first crisp sentence with version/decimal guards and 120/180 char caps", () => {
+    const twoSentences =
+      "Auth check passed. Full audit logs and timings are attached in the artifact below for review over the weekend.";
+    expect(inboxBodyPreview(twoSentences)).toEqual({
+      preview: "Auth check passed.",
+      truncated: true,
+    });
+
+    const versioned = "Released v0.15.2 for Linux and macOS. Smoke tests passed.";
+    expect(inboxBodyPreview(versioned)).toEqual({
+      preview: "Released v0.15.2 for Linux and macOS.",
+      truncated: true,
+    });
+
+    const longNeeds = `${"decision ".repeat(30).trim()}.`;
+    const needsResult = inboxBodyPreview(longNeeds, { needsAnswer: true });
+    expect(needsResult.truncated).toBe(true);
+    expect(needsResult.preview.length).toBeLessThanOrEqual(181);
+    expect(needsResult.preview.endsWith("…")).toBe(true);
   });
 });
