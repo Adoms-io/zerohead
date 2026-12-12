@@ -174,11 +174,16 @@ export function TaskDetailPage() {
   const [panel, setPanel] = useState<"files" | "pages" | "written" | null>(null);
   const [stopping, setStopping] = useState<Run | null>(null);
   const [draft, setDraft] = useState("");
+  const [dockPending, setDockPending] = useState(false);
   const [dockError, setDockError] = useState<string | null>(null);
+  const [dockStatus, setDockStatus] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [linksOpen, setLinksOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const sending = useRef(false);
+  const activeTaskIdRef = useRef(taskId);
+  const headRef = useRef<HTMLElement | null>(null);
+  activeTaskIdRef.current = taskId;
 
   // Reset local editor state when navigating to a different task
   useEffect(() => {
@@ -189,9 +194,12 @@ export function TaskDetailPage() {
     setPanel(null);
     setStopping(null);
     setDraft("");
+    setDockPending(false);
     setDockError(null);
+    setDockStatus(null);
     setHistoryOpen(false);
     setLinksOpen(false);
+    sending.current = false;
   }, [taskId]);
 
   useEffect(() => {
@@ -321,6 +329,10 @@ export function TaskDetailPage() {
     (t) => t.id !== task.id && !task.blocked_by.includes(t.id),
   );
   const assignee = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
+  const liveAssignee = assignee && !assignee.archived_at && !assignee.deleted_at ? assignee : null;
+  const isDone = task.status === "done";
+  const isCancelled = task.status === "cancelled";
+  const willReopen = isDone && liveAssignee !== null;
   const handoffPath = `handoffs/task-${task.number}.md`;
   const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);
   const pending = taskApprovals.filter((a) => a.status === "pending");
@@ -414,25 +426,77 @@ export function TaskDetailPage() {
     }
   }
 
-  /** The docked box: a comment on the task, through the same method the comment form used. */
+  /** The docked box: a comment on the task, reopening a Done task when continuing with a live assignee. */
   async function send(e: { preventDefault: () => void }) {
     e.preventDefault();
     // A second send while one is going is refused, even in the same moment.
-    if (sending.current || addComment.isPending || !task) return;
+    if (sending.current || dockPending || addComment.isPending || !task) return;
     const body = draft.trim();
     if (!body) {
+      setDockStatus(null);
       setDockError("Write something before sending.");
       return;
     }
+    const targetTaskId = task.id;
+    const targetCompanyId = companyId;
+    const shouldReopen = willReopen;
+    const targetAssignee = liveAssignee;
+    const wasCancelled = isCancelled;
+    const wasOnNewest = onNewest;
+
     setDockError(null);
+    setDockStatus(null);
     sending.current = true;
+    setDockPending(true);
     try {
-      await addComment.mutateAsync({ company_id: companyId, task_id: task.id, body });
+      await addComment.mutateAsync({ company_id: targetCompanyId, task_id: targetTaskId, body });
+      if (activeTaskIdRef.current !== targetTaskId) return;
       setDraft("");
+      if (!wasOnNewest) {
+        setSearchParams({}, { replace: false });
+      }
+      if (shouldReopen) {
+        try {
+          await updateTask.mutateAsync({
+            company_id: targetCompanyId,
+            task_id: targetTaskId,
+            status: "todo",
+          });
+          if (activeTaskIdRef.current !== targetTaskId) return;
+          setDockStatus(
+            targetAssignee ? `Reopened and sent to ${targetAssignee.name}.` : "Task reopened.",
+          );
+        } catch (err) {
+          if (activeTaskIdRef.current !== targetTaskId) return;
+          setDockError(
+            `Comment saved, but could not reopen the task: ${formatErrorMessage(err, "Try reopening it in Details.")}`,
+          );
+        }
+      } else {
+        setDockStatus(
+          targetAssignee && !wasCancelled ? `Sent to ${targetAssignee.name}.` : "Comment added.",
+        );
+      }
+      requestAnimationFrame(() => {
+        if (activeTaskIdRef.current !== targetTaskId) return;
+        const el = headRef.current;
+        if (
+          el &&
+          typeof el.getBoundingClientRect === "function" &&
+          typeof el.scrollIntoView === "function" &&
+          el.getBoundingClientRect().top < 0
+        ) {
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
     } catch (err) {
+      if (activeTaskIdRef.current !== targetTaskId) return;
       setDockError(formatErrorMessage(err, "Could not send that."));
     } finally {
-      sending.current = false;
+      if (activeTaskIdRef.current === targetTaskId) {
+        sending.current = false;
+        setDockPending(false);
+      }
     }
   }
 
@@ -512,6 +576,16 @@ export function TaskDetailPage() {
       </button>
     ) : null;
 
+  const dockHint = willReopen
+    ? `Sending this reopens the task and wakes ${liveAssignee.name}.`
+    : isCancelled && liveAssignee
+      ? `This task is cancelled. Sending adds a note without waking ${liveAssignee.name}.`
+      : assignee && !liveAssignee
+        ? `${assignee.name} is ${assignee.deleted_at ? "deleted" : "archived"}. Sending adds a note without waking it.`
+        : liveAssignee
+          ? `Sending this wakes ${liveAssignee.name}.`
+          : null;
+
   /** The box that writes to the agent: in the card when the card is shown, else docked at the bottom. */
   const writeBox = (label: string) => (
     <>
@@ -519,8 +593,12 @@ export function TaskDetailPage() {
         <p className="dock-note" role="alert">
           {dockError}
         </p>
-      ) : assignee ? (
-        <p className="dock-note">Sending this wakes {assignee.name}.</p>
+      ) : dockStatus ? (
+        <p className="dock-note" role="status">
+          {dockStatus}
+        </p>
+      ) : dockHint ? (
+        <p className="dock-note">{dockHint}</p>
       ) : null}
       <form className="write" onSubmit={(e) => void send(e)}>
         <label className="sr-only" htmlFor="task-write">
@@ -532,16 +610,20 @@ export function TaskDetailPage() {
           placeholder={label}
           autoComplete="off"
           value={draft}
-          readOnly={addComment.isPending}
-          aria-busy={addComment.isPending}
-          onChange={(e) => setDraft(e.target.value)}
+          readOnly={dockPending}
+          aria-busy={dockPending}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (dockStatus) setDockStatus(null);
+            if (dockError) setDockError(null);
+          }}
           onKeyDown={onWriteKey}
         />
         <button
           type="submit"
           className="icon-btn"
           aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
-          disabled={addComment.isPending}
+          disabled={dockPending}
         >
           <CornerDownLeft className="icon" aria-hidden="true" />
         </button>
@@ -553,7 +635,7 @@ export function TaskDetailPage() {
     <div className="home task-page">
       <div className="home-body">
         <div className="task-grid">
-          <header className="task-head">
+          <header className="task-head" ref={headRef}>
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>

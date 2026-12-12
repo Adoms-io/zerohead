@@ -762,7 +762,105 @@ describe("One task", () => {
     await user.click(screen.getByRole("button", { name: "Send to Ada" }));
     await waitFor(() => expect(sent).toEqual([expect.objectContaining({ task_id: "task-14", body: "Please add a test." })]));
     await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Sent to Ada.");
     expect(calls.filter((c) => c.method === "agents.run_now")).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("reopens a Done task after saving the comment when continuing with a live assignee", async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    const { calls } = await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Fixed." })] }),
+      "tasks.comment": (p) => {
+        order.push(`comment:${String(p.body)}`);
+        return {
+          comment: { id: "c-follow", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        };
+      },
+      "tasks.update": (p) => {
+        order.push(`update:${String(p.status)}`);
+        return { task: { ...TASK, status: String(p.status) as Task["status"] } };
+      },
+    });
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    expect(screen.getByText("Sending this reopens the task and wakes Ada.")).toBeInTheDocument();
+
+    await user.type(box, "Please also wire up the second account.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    await waitFor(() => expect(order).toEqual(["comment:Please also wire up the second account.", "update:todo"]));
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Reopened and sent to Ada.");
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(1);
+  });
+
+  it("clears the draft and shows a clear error when comment succeeds but reopening a Done task fails", async () => {
+    const user = userEvent.setup();
+    await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-follow", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+      "tasks.update": () => {
+        throw new Error("Reopen denied");
+      },
+    });
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    await user.type(box, "Continue please.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("alert")).toHaveTextContent("Comment saved, but could not reopen the task: Reopen denied");
+  });
+
+  it("does not silently reopen a Cancelled task and states clearly that sending will not wake the agent", async () => {
+    const user = userEvent.setup();
+    const { calls } = await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "cancelled" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-note", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+    });
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    expect(screen.getByText("This task is cancelled. Sending adds a note without waking Ada.")).toBeInTheDocument();
+
+    await user.type(box, "For the record.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Comment added.");
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("jumps back to the newest round when sending a comment while viewing an older round", async () => {
+    const user = userEvent.setup();
+    const t1 = NOW - 40 * MIN;
+    const t2 = NOW - 15 * MIN;
+    await page(
+      {
+        "tasks.comments": () => ({
+          comments: [{ id: "c1", task_id: TASK.id, author: "user", body: "Second round request.", created_at: t2 }],
+        }),
+        "runs.list": () => ({
+          runs: [
+            run("run-2", "succeeded", { created_at: t2 + 10_000, started_at: t2 + 10_000, finished_at: t2 + 60_000, result_text: "Second answer." }),
+            run("run-1", "succeeded", { created_at: t1, started_at: t1, finished_at: t1 + 60_000, result_text: "First answer." }),
+          ],
+        }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c2", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      undefined,
+      "/tasks/task-14?round=1",
+    );
+    expect(await screen.findByText("Round 1 of 2")).toBeInTheDocument();
+    const box = screen.getByLabelText("Write to Ada about this task");
+    await user.type(box, "Keep going.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+    await waitFor(() => expect(screen.queryByText("Round 1 of 2")).toBeNull());
   });
 
   describe("the box that writes to the agent", () => {

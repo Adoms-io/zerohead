@@ -437,6 +437,8 @@ fn render_detail(
 fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palette: &Palette) {
     let known = app.company_data.known_agents();
     let assignee = agent_of(&known, task.assignee_agent_id.as_ref());
+    let live_assignee =
+        assignee.filter(|agent| agent.archived_at.is_none() && agent.deleted_at.is_none());
     let mut lines = Vec::new();
     if let Some(error) = app
         .browse
@@ -445,7 +447,39 @@ fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palet
         .filter(|_| app.browse.comment_armed)
     {
         lines.push(styled(format!("▲ {error}"), text_style(palette)));
-    } else if let Some(agent) = assignee {
+    } else if task.status == zerohead_core::TaskStatus::Done
+        && let Some(agent) = live_assignee
+    {
+        lines.push(styled(
+            format!("Sending this reopens the task and wakes {}.", agent.name),
+            text_style(palette),
+        ));
+    } else if task.status == zerohead_core::TaskStatus::Cancelled
+        && let Some(agent) = live_assignee
+    {
+        lines.push(styled(
+            format!(
+                "This task is cancelled. Sending adds a note without waking {}.",
+                agent.name
+            ),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = assignee
+        && live_assignee.is_none()
+    {
+        let state = if agent.deleted_at.is_some() {
+            "deleted"
+        } else {
+            "archived"
+        };
+        lines.push(styled(
+            format!(
+                "{} is {state}. Sending adds a note without waking it.",
+                agent.name
+            ),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = live_assignee {
         lines.push(styled(
             format!("Sending this wakes {}.", agent.name),
             text_style(palette),
