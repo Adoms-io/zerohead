@@ -61,7 +61,7 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Gather relevant market, competitor, and community discussions, summarize top insights, and report notable opportunities to Ada via `report_up`.
+Gather relevant market, competitor, and community discussions and summarize the top insights concisely in the routine result. Call `report_up` to Ada only when a concrete opportunity requires a decision or action — never for routine summaries.
 """
 
 [[routines]]
@@ -73,7 +73,7 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Review the content queue in your team's memory folder (`channels.md`) and `knowledge/icp-and-positioning.md`, draft the next scheduled post following `skills/editorial-voice.md`, and send it to Ada via `report_up`.
+Review the content queue in your team's memory folder (`channels.md`) and `knowledge/icp-and-positioning.md`, draft the next scheduled post following `skills/editorial-voice.md`, and send the finished draft to Ada for review via `report_up` (`kind: "review"`, concise headline + 1-sentence summary).
 """
 
 [[budgets]]

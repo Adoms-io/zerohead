@@ -188,8 +188,10 @@ const TOOLS: [Tool; 27] = [
     },
     Tool {
         name: "task_set_status",
-        description: "Change a task's status. A task with open blockers cannot be set to done.",
-        properties: r#"{"task_id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        description: "Change a task's status. A task with open blockers cannot be set to done. \
+                      Open child tasks already keep a parent task open while delegated work runs — \
+                      do not mark a parent task blocked just because child tasks are open.",
+        properties: r#"{"task_id": {"type": "string", "description": "ID of the task to update."}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"], "description": "New status. Do not set a parent task to blocked while waiting on open child tasks; open child tasks already keep it open."}}"#,
         required: &["task_id", "status"],
     },
     Tool {
@@ -354,35 +356,31 @@ const TOOLS: [Tool; 27] = [
     },
     Tool {
         name: "flag_for_owner",
-        description: "Put an item in the owner's Inbox. Use it only when the owner's eyes change \
-                      what happens next: a question only the owner can answer, a choice that costs \
-                      money or cannot be undone (decision, with 2 to 4 options), work about to \
-                      leave the company (review), or something they would be upset to learn late \
-                      (note, never sends a push). Do not use it for progress, for work done as \
-                      asked, or for what your result already says. Pass wait: true on a question \
-                      or decision to block your current task until they answer. Keep title <= ~60 \
-                      chars (short headline, no agent/status prefix) and body to 1 short sentence \
-                      (leave body empty when the title says everything; never repeat the title or \
-                      start with Summary:/Status:/TL;DR:), and refer to agents, teams, and tasks \
-                      by name or #number — never include internal UUIDs. At most 5 unread items per \
-                      agent; a new flag on the same task replaces the older unread one.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        description: "Put a concise item in the owner's Inbox ONLY when owner input or a decision \
+                      genuinely changes what happens next. Never use for status dumps, routine \
+                      briefs, progress updates, work done as asked, or routine FYIs. Pick the \
+                      exact kind: `decision` (2 to 4 concrete options), `review` (deliverable to \
+                      check), `note` (rare critical FYI, never pushes), or `question` ONLY when \
+                      an explicit question requiring an answer is inside. Keep title <= ~60 chars \
+                      and body to 1 short sentence or empty; never repeat the title, start with \
+                      Summary:/Status:/TL;DR:, or include internal UUIDs. At most 5 unread items \
+                      per agent; a new flag on the same task replaces the older unread one.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"], "description": "Exact item type: `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs (never pushes), or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question` or `decision`): set true to block the task until the owner answers."}}"#,
         required: &["kind", "title"],
     },
     Tool {
         name: "report_up",
-        description: "Report a question, decision (2 to 4 options), review or note to your \
-                      manager. Prefer this over flag_for_owner whenever your manager can decide. \
-                      If you report to another agent, zerohead creates one task for that manager \
-                      and wakes it once (not the owner's Inbox); if wait: true, your task waits \
-                      blocked until the manager comments. If you report directly to the owner or \
-                      work on your own, it goes to the owner's Inbox. Keep title <= ~60 chars (short \
-                      headline, no agent/status prefix) and body to 1 short sentence (leave body \
-                      empty when the title says everything; never repeat the title or start with \
-                      Summary:/Status:/TL;DR:), and refer to agents, teams, and tasks by name or \
-                      #number — never include internal UUIDs. Never skips a layer; use task_create \
-                      for people below you.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        description: "Escalate a concise decision (2 to 4 options), review, explicit question, or \
+                      rare critical note to your manager. Prefer this over flag_for_owner whenever \
+                      your manager can decide. Never use for status dumps, routine recaps, or \
+                      normal progress (put those in task comments); never use `question` unless \
+                      an explicit question requiring an answer is inside. If you report to another \
+                      agent, zerohead creates one task for that manager and wakes it once (not the \
+                      owner's Inbox); if wait: true, your task waits blocked until the manager \
+                      comments. If you report directly to the owner or work on your own, it goes \
+                      to the owner's Inbox. Never skips a layer; use task_create for people below \
+                      you.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"], "description": "Exact item type: `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs, or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question` or `decision`): set true to block your task until the manager (or owner) answers."}}"#,
         required: &["kind", "title"],
     },
     Tool {
@@ -2114,5 +2112,45 @@ mod tests {
         assert!(is_handoffs_path("HANDOFFS/sub/task-1.md"));
         assert!(!is_handoffs_path("decisions/handoffs.md"));
         assert!(!is_handoffs_path("knowledge/handoffs/note.md"));
+    }
+
+    #[test]
+    fn inbox_and_status_tool_schemas_include_concise_decision_only_guidance() {
+        let tools = tool_list();
+        for tool_name in ["flag_for_owner", "report_up"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .expect(tool_name);
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                desc.contains("Never use for status dumps"),
+                "{tool_name} description missing anti-noise guidance: {desc}"
+            );
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            for field in ["kind", "title", "body", "task_id", "options", "wait"] {
+                let field_desc = props[field]["description"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{tool_name}.{field} missing description"));
+                assert!(!field_desc.trim().is_empty());
+            }
+            assert!(
+                props["kind"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ONLY when an explicit question"),
+                "{tool_name}.kind missing strict question guidance"
+            );
+        }
+        let status_tool = tools
+            .iter()
+            .find(|t| t["name"] == "task_set_status")
+            .expect("task_set_status");
+        assert!(
+            status_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("do not mark a parent task blocked just because child tasks are open")
+        );
     }
 }
