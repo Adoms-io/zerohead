@@ -112,7 +112,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
 
   if (isRemote) {
     return (
-      <Card className="space-y-3 p-4">
+      <Card id="notifications" className="space-y-3 p-4">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
           <BellOff className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
           Notifications on this device
@@ -145,7 +145,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
   const canAct = state.kind === "off" || state.kind === "on";
 
   return (
-    <Card className="space-y-3 p-4">
+    <Card id="notifications" className="space-y-3 p-4">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         {state.kind === "on" ? (
           <BellRing className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />

@@ -84,7 +84,7 @@ export function NewsByEmailCard() {
     });
 
   return (
-    <Card className="space-y-3 p-4" data-testid="news-by-email">
+    <Card id="news-by-email" className="space-y-3 p-4" data-testid="news-by-email">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Mail className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         News by email

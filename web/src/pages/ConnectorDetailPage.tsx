@@ -48,6 +48,7 @@ import {
   hasConnectorToolControls,
   hasTriggers,
 } from "../api/serverInfo";
+import { CONNECTORS_SETTINGS_PATH } from "../lib/settings";
 import {
   Button,
   Card,
@@ -1003,7 +1004,7 @@ function AccessCard({
         <p className="text-xs text-[var(--text-secondary)]">
           All agents can use enabled tools ·{" "}
           <Link
-            to="/settings"
+            to={CONNECTORS_SETTINGS_PATH}
             className="font-medium text-[var(--accent-text)] underline underline-offset-2"
           >
             Enable granular control in Settings

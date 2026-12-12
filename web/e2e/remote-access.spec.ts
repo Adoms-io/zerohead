@@ -21,7 +21,7 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Create company" }).click();
       await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
-      await page.goto(`${server.baseUrl}/settings`);
+      await page.goto(`${server.baseUrl}/settings/devices`);
       const card = page.getByTestId("remote-access");
       await expect(card).toBeVisible();
       await expect(card).toContainText("not linked to zerohead Connect");

@@ -56,6 +56,6 @@ describe("which agents use OpenRouter (the engine's rules, crates/engine/src/ope
       agent: "build",
       model: "openrouter/anthropic/x",
     });
-    expect(OPENROUTER_SETTINGS_PATH).toBe("/settings#openrouter");
+    expect(OPENROUTER_SETTINGS_PATH).toBe("/settings/tools#openrouter");
   });
 });

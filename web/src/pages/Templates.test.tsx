@@ -96,9 +96,9 @@ describe("Company templates and portable export/import", () => {
   it("hides template tabs and export card below TEMPLATES_API_LEVEL", async () => {
     const user = userEvent.setup();
     const { calls } = await renderInShell({
-      entry: "/settings",
+      entry: "/settings/company",
       serverApiLevel: TEMPLATES_API_LEVEL - 1,
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
       },
@@ -118,9 +118,9 @@ describe("Company templates and portable export/import", () => {
   it("creates a company from a starter template with harness remapping", async () => {
     const user = userEvent.setup();
     const { calls } = await renderInShell({
-      entry: "/settings",
+      entry: "/settings/company",
       serverApiLevel: TEMPLATES_API_LEVEL,
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "templates.list": () => ({ templates: [SOLO_TEMPLATE] }),
@@ -184,9 +184,9 @@ describe("Company templates and portable export/import", () => {
   it("uploads a .zerohead.tar.gz bundle in Import tab and rejects oversized archives client-side", async () => {
     const user = userEvent.setup();
     const { calls } = await renderInShell({
-      entry: "/settings",
+      entry: "/settings/company",
       serverApiLevel: TEMPLATES_API_LEVEL,
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "companies.import_preview": () => makePreviewResult(),
@@ -251,9 +251,9 @@ describe("Company templates and portable export/import", () => {
     };
 
     const { calls } = await renderInShell({
-      entry: "/settings",
+      entry: "/settings/company",
       serverApiLevel: TEMPLATES_API_LEVEL,
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),
         "companies.export": (params): CompaniesExportResult => {

@@ -41,7 +41,7 @@ function DefaultFallbackCardInner({ companyId }: { companyId: CompanyId }) {
   }
 
   return (
-    <Card className="space-y-3 p-4">
+    <Card id="fallback-models" className="space-y-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
           <Repeat className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />

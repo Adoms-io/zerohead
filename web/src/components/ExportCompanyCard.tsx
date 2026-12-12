@@ -86,7 +86,7 @@ export function ExportCompanyCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="export-company-card">
+    <Card id="company-bundle" className="space-y-3 p-4" data-testid="export-company-card">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
           <PackageOpen className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />

@@ -10,6 +10,7 @@
 @import "./dialog.css";
 @import "./inbox.css";
 @import "./assistants.css";
+@import "./settings.css";
 
 * {
   box-sizing: border-box;

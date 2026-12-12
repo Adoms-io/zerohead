@@ -156,7 +156,7 @@ export function ComposioCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="composio-card">
+    <Card id="composio" className="space-y-3 p-4" data-testid="composio-card">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
           <Plug className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />

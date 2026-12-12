@@ -691,7 +691,7 @@ describe("NewAgentDialog: what the steps keep from the small sheet", () => {
     );
     expect(
       within(dialog).getByRole("link", { name: "Add your OpenRouter key in Settings" }),
-    ).toHaveAttribute("href", "/settings#openrouter");
+    ).toHaveAttribute("href", "/settings/tools#openrouter");
     expect(
       within(dialog).getByText(
         "It waits for your OpenRouter key. Then it reads your company's memory and writes its own instructions.",

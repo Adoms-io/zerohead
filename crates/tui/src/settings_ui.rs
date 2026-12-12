@@ -228,7 +228,16 @@ fn overview(
 ) -> usize {
     let rows = overview_rows(view);
     let mut selected = lines.len();
+    let mut last_group = None;
     for (i, (section, key)) in rows.iter().enumerate() {
+        let group = section.group();
+        if last_group != Some(group) {
+            if last_group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(muted_line(group.title(), palette));
+            last_group = Some(group);
+        }
         let detail = match section {
             Section::Device => s
                 .devices

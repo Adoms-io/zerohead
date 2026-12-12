@@ -369,7 +369,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
 
   it("hides switcher and OtherComputersCard and never calls remotes.* or sends remote_id below API level 7", async () => {
     window.localStorage.setItem("zerohead.active_computer", HOME_REMOTE.id);
-    const view = mountSwitcherApp({ entry: "/settings", localApiLevel: 6, remotes: [HOME_REMOTE] });
+    const view = mountSwitcherApp({ entry: "/settings/devices", localApiLevel: 6, remotes: [HOME_REMOTE] });
     await view.openLocal();
     await screen.findByText("Settings");
 
@@ -382,7 +382,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
 
   it("hides OtherComputersCard in hosted mode", async () => {
     const { SettingsPage } = await import("../pages/SettingsPage");
-    const view = mountHosted(<SettingsPage />);
+    const view = mountHosted(<SettingsPage section="devices" />);
     await view.open();
     expect(await screen.findByText("Settings")).toBeInTheDocument();
     expect(screen.queryByTestId("other-computers")).toBeNull();
@@ -431,7 +431,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
   it("guards PairDeviceCard and NotificationsCard (and skips /api/health) when viewing a remote", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const user = userEvent.setup();
-    const view = mountSwitcherApp({ entry: "/settings", remotes: [HOME_REMOTE] });
+    const view = mountSwitcherApp({ entry: "/settings/devices", remotes: [HOME_REMOTE] });
     await view.openLocal();
 
     // Local Settings shows Pair a device and Other computers
@@ -443,15 +443,18 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
     await user.click(screen.getByRole("button", { name: "Switch computer" }));
     await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
 
-    // Remote Settings: Pair a device is hidden, Notifications controls are hidden, remote version shown
+    // Remote Settings: Pair a device is hidden, remote version shown, Sign out locally hidden
     expect(await screen.findByText("v0.9.9-remote")).toBeInTheDocument();
     expect(screen.queryByTestId("pair-device")).toBeNull();
-    const notif = screen.getByTestId("notifications-state");
+    expect(screen.queryByRole("button", { name: /Sign out locally/ })).toBeNull();
+
+    // Switch to Notifications & bridge section: Notifications controls stay guarded on remote
+    await user.click(screen.getByRole("link", { name: /Notifications & bridge/i }));
+    const notif = await screen.findByTestId("notifications-state");
     expect(notif).toHaveAttribute("data-state", "remote");
     expect(notif).toHaveTextContent(/not available|directly on that computer/i);
     expect(screen.queryByRole("button", { name: /Turn on notifications/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Send a test/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Sign out locally/ })).toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(view.state.remoteCalls.some((c) => c.method.startsWith("push."))).toBe(false);
     expect(view.state.remoteCalls.some((c) => c.method.startsWith("remotes."))).toBe(false);
@@ -599,7 +602,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
 
   it("Settings OtherComputersCard: add by pairing code, rename, and remove with confirmation each send exactly one call", async () => {
     const user = userEvent.setup();
-    const view = mountSwitcherApp({ entry: "/settings", remotes: [] });
+    const view = mountSwitcherApp({ entry: "/settings/devices", remotes: [] });
     await view.openLocal();
 
     const card = await screen.findByTestId("other-computers");
@@ -748,7 +751,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
 
   it("removing the currently viewed remote clears its stored company and switches back to This computer", async () => {
     const user = userEvent.setup();
-    const view = mountSwitcherApp({ entry: "/settings", remotes: [HOME_REMOTE] });
+    const view = mountSwitcherApp({ entry: "/settings/devices", remotes: [HOME_REMOTE] });
     await view.openLocal();
 
     await user.click(await screen.findByRole("button", { name: "Switch computer" }));
@@ -807,7 +810,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
     const user = userEvent.setup();
     let heldAdd: { frame: SentFrame; ws: FakeWebSocket } | null = null;
     const view = mountSwitcherApp({
-      entry: "/settings",
+      entry: "/settings/devices",
       remotes: [],
       onLocalCall: (frame, ws) => {
         if (frame.method === "remotes.add_by_code") {
@@ -864,7 +867,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
     let heldRename: { frame: SentFrame; ws: FakeWebSocket } | null = null;
     let heldRemove: { frame: SentFrame; ws: FakeWebSocket } | null = null;
     const view = mountSwitcherApp({
-      entry: "/settings",
+      entry: "/settings/devices",
       remotes: [HOME_REMOTE],
       onLocalCall: (frame, ws) => {
         if (frame.method === "remotes.rename") {
