@@ -11,6 +11,8 @@ import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   applyEventToQueryCache,
+  applyStandaloneChatAttachmentCreated,
+  applyStandaloneChatAttachmentDeleted,
   applyStandaloneChatDeleted,
   applyStandaloneChatDelta,
   applyStandaloneChatUpdated,
@@ -18,6 +20,7 @@ import {
   queryKeys,
 } from "./events";
 import { pairDevice } from "./http";
+import { clearAttachmentMediaCache } from "../lib/useAttachmentMedia";
 import { hasRemotes } from "./serverInfo";
 import {
   clearStoredActiveComputer,
@@ -195,6 +198,7 @@ export function ApiProvider({
       if (nextRemoteId !== null && !hasRemotes(localConnectionRef.current.server)) {
         return;
       }
+      clearAttachmentMediaCache();
 
       switchGenRef.current += 1;
 
@@ -438,6 +442,20 @@ export function ApiProvider({
       if (frame.event === "standalone_chat.deleted") {
         applyStandaloneChatDeleted(queryClient, frame.data.chat_id);
       }
+      if (frame.event === "standalone_chat.attachment_created") {
+        applyStandaloneChatAttachmentCreated(
+          queryClient,
+          frame.data.chat_id,
+          frame.data.attachment,
+        );
+      }
+      if (frame.event === "standalone_chat.attachment_deleted") {
+        applyStandaloneChatAttachmentDeleted(
+          queryClient,
+          frame.data.chat_id,
+          frame.data.attachment_id,
+        );
+      }
     });
 
     const offReconnect = client.onReconnect(() => {
@@ -524,6 +542,7 @@ export function ApiProvider({
 
   const unpairLocal = useCallback(() => {
     switchGenRef.current += 1;
+    clearAttachmentMediaCache();
     if (remoteClientRef.current) {
       remoteClientRef.current.disconnect("unpaired");
       remoteClientRef.current = null;

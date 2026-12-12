@@ -51,6 +51,9 @@ sha2.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 zerohead-server = { path = ".", features = ["test-composio", "test-openrouter", "test-chat"] }
 zerohead-connectors = { workspace = true, features = ["test-support"] }

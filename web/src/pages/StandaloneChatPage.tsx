@@ -31,6 +31,7 @@ import {
   useOpenRouterModels,
   useSendStandaloneChatMessage,
   useStandaloneChat,
+  useStandaloneChatAttachments,
   useStandaloneChats,
   useUpdateStandaloneChat,
 } from "../api/hooks";
@@ -46,6 +47,7 @@ import type {
 } from "../api/types";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { Button, InlineAlert, Textarea } from "../components/ui";
 import { agoWords } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
@@ -128,6 +130,11 @@ export function StandaloneChatPage() {
   const chatsQuery = useStandaloneChats(false, supported);
   const archivedChatsQuery = useStandaloneChats(true, supported && showArchived);
   const activeChatQuery = useStandaloneChat(chatId ?? null, supported && Boolean(chatId));
+  const chatAttachmentsQuery = useStandaloneChatAttachments(supported ? (chatId ?? null) : null);
+  const chatAttachments = useMemo(
+    () => chatAttachmentsQuery.data ?? [],
+    [chatAttachmentsQuery.data],
+  );
   const companiesQuery = useCompanies();
   const harnessesQuery = useHarnesses();
 
@@ -981,6 +988,12 @@ export function StandaloneChatPage() {
                           <p className="text-xs text-[var(--text-muted)] italic">No reply text.</p>
                         )}
                       </div>
+                      {activeChat ? (
+                        <AttachmentGallery
+                          attachments={chatAttachments.filter((a) => a.message_id === msg.id)}
+                          scope={{ chatId: activeChat.id }}
+                        />
+                      ) : null}
 
                       {msg.status === "running" ? (
                         <div

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::ids::{DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
+use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
 
 /// The server's API level. Raise it by one whenever the server gains something an app may
 /// depend on (a method, a field, an event, a form of message), so an app that needs it can tell
@@ -107,7 +107,11 @@ use crate::ids::{DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
 /// 42: Standalone continuous chat (`standalone_chat.*` RPCs and `standalone_chat.{updated,delta,deleted}`
 /// install events; `plan/42`).
 /// 43: Project folder picker (`fs.list_dirs`, `fs.create_dir`; `plan/43`).
-pub const API_LEVEL: u32 = 43;
+/// 44: Agent media attachments (`attachments.list`, `attachments.read`, `attachments.delete`,
+/// `standalone_chat.attachments`, `attachment.{created,deleted}`,
+/// `standalone_chat.attachment_{created,deleted}`, `attach_media` MCP tool, and local HTTP
+/// `/api/attachments/*` delivery; `plan/44`).
+pub const API_LEVEL: u32 = 44;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -322,6 +326,18 @@ pub enum InstallEvent {
     /// A standalone chat was deleted (`plan/42`, API level 42).
     #[serde(rename = "standalone_chat.deleted")]
     StandaloneChatDeleted { chat_id: StandaloneChatId },
+    /// An attachment was added to a standalone chat (`plan/44`, API level 44).
+    #[serde(rename = "standalone_chat.attachment_created")]
+    StandaloneChatAttachmentCreated {
+        chat_id: StandaloneChatId,
+        attachment: Box<crate::attachments::Attachment>,
+    },
+    /// An attachment was deleted from a standalone chat (`plan/44`, API level 44).
+    #[serde(rename = "standalone_chat.attachment_deleted")]
+    StandaloneChatAttachmentDeleted {
+        chat_id: StandaloneChatId,
+        attachment_id: AttachmentId,
+    },
 }
 
 /// An install event as sent to a client. `seq` is the connection's event counter, shared with

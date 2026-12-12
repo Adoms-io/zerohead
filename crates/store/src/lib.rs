@@ -3,6 +3,7 @@
 //!
 //! Every call is synchronous. Async callers run them on blocking threads.
 
+mod attachments;
 mod chat;
 mod company;
 mod composio;
@@ -19,6 +20,7 @@ mod standalone_chat;
 mod update;
 mod usage;
 
+pub use attachments::NewStandaloneChatAttachment;
 pub use chat::{
     CHAT_CALLBACK_RETENTION_MS, CHAT_DELIVERY_RETENTION_MS, CHAT_PAIR_CODE_LIFETIME_MS,
     CHAT_RATE_LIMIT_WINDOW_MS, ConsumeCallbackOutcome, NewChatCallback, NewChatDelivery,
@@ -28,12 +30,12 @@ pub use chat::{
 pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb,
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
-    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewComposioConnector,
-    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine, NewRunFeedback,
-    NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
-    ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch, RunFilter,
-    RunFinish, RunTargetInfo, StoredConnector, TaskFilter, TaskPatch, TeamsChanged,
-    UpsertTaskWorktree,
+    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewCompanyAttachment,
+    NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine,
+    NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
+    ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch,
+    RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment, StoredConnector,
+    TaskFilter, TaskPatch, TeamsChanged, UpsertTaskWorktree,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

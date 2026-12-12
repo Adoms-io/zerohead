@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod activity;
 pub mod assistants;
+pub mod attachments;
 pub mod auth;
 pub mod browse;
 pub mod client;

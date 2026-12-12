@@ -19,7 +19,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, Event, RpcError, Task, TaskId,
+    Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, AttachmentId, AttachmentKind,
+    CommentId, Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, RpcError, Task, TaskId,
     TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
@@ -29,7 +30,8 @@ use zerohead_engine::memory::{
 use zerohead_engine::{EngineError, RunContext, tree};
 use zerohead_memory::MemoryRepo;
 use zerohead_store::{
-    AgentNoticeParams, CompanyDb, NewTask, ReportUpOutcome, TaskFilter, TaskPatch,
+    AgentNoticeParams, CompanyDb, NewCompanyAttachment, NewTask, ReportUpOutcome, TaskFilter,
+    TaskPatch,
 };
 
 use crate::AppState;
@@ -163,7 +165,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 26] = [
+const TOOLS: [Tool; 27] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -383,6 +385,15 @@ const TOOLS: [Tool; 26] = [
         properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
         required: &["kind", "title"],
     },
+    Tool {
+        name: "attach_media",
+        description: "Attach an image (PNG, JPEG, WebP, GIF <= 10 MiB), video (MP4, WebM, MOV <= 50 MiB), \
+                      or http(s) link directly to a task or assistant chat turn so the owner sees it inline. \
+                      SVG is disallowed; rasterize SVG to PNG/WebP before attaching. Max 10 attachments and \
+                      100 MiB total media per run.",
+        properties: r#"{"kind": {"type": "string", "enum": ["image", "video", "link"]}, "path": {"type": "string", "description": "Local file path for image or video."}, "url": {"type": "string", "description": "http:// or https:// URL for link."}, "title": {"type": "string", "description": "Short display title (max 200 chars)."}, "caption": {"type": "string", "description": "Optional caption (max 1000 chars)."}, "task_id": {"type": "string", "description": "Optional; defaults to the current run's task."}, "comment_id": {"type": "string", "description": "Optional comment on task_id to bind the attachment to."}}"#,
+        required: &["kind"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -449,6 +460,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "delete_agent" => parse(arguments).and_then(|args| caller.delete_agent(args)),
         "flag_for_owner" => parse(arguments).and_then(|args| caller.flag_for_owner(args)),
         "report_up" => parse(arguments).and_then(|args| caller.report_up(args)),
+        "attach_media" => parse(arguments).and_then(|args| caller.attach_media(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -704,6 +716,17 @@ struct SetMyInstructionsArgs {
     title: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct AttachMediaArgs {
+    kind: AttachmentKind,
+    path: Option<String>,
+    url: Option<String>,
+    title: Option<String>,
+    caption: Option<String>,
+    task_id: Option<TaskId>,
+    comment_id: Option<CommentId>,
+}
+
 const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 
 fn has_disallowed_control_chars(text: &str) -> bool {
@@ -727,6 +750,162 @@ struct Caller<'a> {
 impl Caller<'_> {
     fn actor(&self) -> Actor {
         Actor::Agent(self.context.agent_id.clone())
+    }
+
+    fn attach_media(&self, args: AttachMediaArgs) -> ToolOutcome {
+        let task_id = args
+            .task_id
+            .or_else(|| self.context.task_id.clone())
+            .ok_or_else(|| "task_id is required when no task woke this run".to_owned())?;
+        self.task_in_scope(&task_id)?;
+
+        if let Some(ref comment_id) = args.comment_id {
+            let belongs = self
+                .db
+                .comment_belongs_to_task(comment_id, &task_id)
+                .map_err(|e| e.to_string())?;
+            if !belongs {
+                return Err("comment_id does not belong to task_id".to_owned());
+            }
+        }
+
+        let usage = self
+            .db
+            .run_attachment_usage(&self.context.run_id)
+            .map_err(|e| e.to_string())?;
+        if usage.count >= MAX_ATTACHMENTS_PER_RUN {
+            return Err(format!(
+                "per-run attachment limit reached (max {MAX_ATTACHMENTS_PER_RUN} attachments per run)"
+            ));
+        }
+
+        let caption = crate::attachments::sanitize_caption(args.caption.as_deref());
+        let attachments_dir = self
+            .state
+            .store
+            .company_attachments_dir(&self.context.company_id);
+
+        let (new_row, stored_file_name) = match args.kind {
+            AttachmentKind::Link => {
+                if args.path.is_some() {
+                    return Err("link attachments do not accept `path`".to_owned());
+                }
+                let raw_url = args
+                    .url
+                    .as_deref()
+                    .ok_or_else(|| "url is required for link attachments".to_owned())?;
+                let validated_url = crate::attachments::validate_link_url(raw_url)?;
+                let default_title = crate::attachments::default_link_title(&validated_url);
+                let title =
+                    crate::attachments::sanitize_title(args.title.as_deref(), &default_title);
+                (
+                    NewCompanyAttachment {
+                        id: AttachmentId::new(),
+                        task_id: task_id.clone(),
+                        run_id: Some(self.context.run_id.clone()),
+                        comment_id: args.comment_id,
+                        agent_id: Some(self.context.agent_id.clone()),
+                        kind: AttachmentKind::Link,
+                        title,
+                        caption,
+                        mime_type: None,
+                        file_name: None,
+                        bytes: None,
+                        sha256: None,
+                        url: Some(validated_url),
+                    },
+                    None,
+                )
+            }
+            AttachmentKind::Image | AttachmentKind::Video => {
+                if args.url.is_some() {
+                    return Err("image and video attachments do not accept `url`".to_owned());
+                }
+                let raw_path = args
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| "path is required for image and video attachments".to_owned())?;
+                let remaining_bytes = MAX_MEDIA_BYTES_PER_RUN.saturating_sub(usage.media_bytes);
+                if remaining_bytes == 0 {
+                    return Err("per-run 100 MiB media byte limit reached for this run".to_owned());
+                }
+
+                let company_dir = self.state.store.company_dir(&self.context.company_id);
+                let mut allowed_in_data_dir = vec![
+                    company_dir
+                        .join("agents")
+                        .join(self.context.agent_id.as_str()),
+                    company_dir.join("worktrees").join(task_id.as_str()),
+                ];
+                if let Ok(projects) = self.db.list_projects() {
+                    for project in projects {
+                        allowed_in_data_dir.push(std::path::PathBuf::from(&project.path));
+                    }
+                }
+                let policy = crate::attachments::PathPolicy::Company {
+                    data_dir: self.state.store.root(),
+                    allowed_in_data_dir,
+                    run_cwd: self.context.cwd.as_deref(),
+                };
+                let stored_file = crate::attachments::ingest_media_file(
+                    args.kind,
+                    raw_path,
+                    &policy,
+                    &attachments_dir,
+                    remaining_bytes,
+                )?;
+                let title = crate::attachments::sanitize_title(
+                    args.title.as_deref(),
+                    &stored_file.default_title,
+                );
+                let file_name = stored_file.file_name.clone();
+                (
+                    NewCompanyAttachment {
+                        id: stored_file.id,
+                        task_id: task_id.clone(),
+                        run_id: Some(self.context.run_id.clone()),
+                        comment_id: args.comment_id,
+                        agent_id: Some(self.context.agent_id.clone()),
+                        kind: args.kind,
+                        title,
+                        caption,
+                        mime_type: Some(stored_file.mime_type),
+                        file_name: Some(stored_file.file_name),
+                        bytes: Some(stored_file.bytes),
+                        sha256: Some(stored_file.sha256),
+                        url: None,
+                    },
+                    Some(file_name),
+                )
+            }
+        };
+
+        let inserted = match self.db.insert_attachment(new_row) {
+            Ok(row) => row,
+            Err(err) => {
+                if let Some(file_name) = stored_file_name {
+                    let _ = std::fs::remove_file(attachments_dir.join(file_name));
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        let attachment = crate::attachments::hydrate_attachment(inserted, &attachments_dir, false);
+        let result_json = json!({
+            "attachment_id": attachment.id,
+            "kind": attachment.kind,
+            "title": attachment.title,
+            "mime_type": attachment.mime_type,
+            "bytes": attachment.bytes,
+            "url": attachment.url,
+        });
+        self.state.engine.publish(
+            &self.context.company_id,
+            Event::AttachmentCreated {
+                attachment: Box::new(attachment),
+            },
+        );
+        Ok(result_json.to_string())
     }
 
     /// Asks the owner to decide, and tells this run to stop. The activity row is written

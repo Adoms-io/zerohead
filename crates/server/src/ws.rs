@@ -1130,6 +1130,20 @@ async fn handle(
             .await?;
             crate::standalone_chat::dispatch(&state, &method, raw).await
         }
+        "attachments.list"
+        | "attachments.read"
+        | "attachments.delete"
+        | "standalone_chat.attachments" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::attachments::dispatch(&state, &method, raw, session.remote).await
+        }
         "composio.status" | "composio.remove_key" => {
             let checked = state.clone();
             blocking(move || {

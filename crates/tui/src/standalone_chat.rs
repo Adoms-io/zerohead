@@ -82,6 +82,7 @@ pub struct StandaloneChatState {
     pub chats: Vec<StandaloneChatSummary>,
     pub selected: usize,
     pub messages: Vec<StandaloneChatMessage>,
+    pub attachments: Vec<zerohead_core::Attachment>,
     pub has_more: bool,
     pub active_chat: Option<StandaloneChatSummary>,
     pub view: StandaloneChatView,
@@ -523,9 +524,30 @@ impl StandaloneChatState {
                 if self.active_chat.as_ref().is_some_and(|c| c.id == *chat_id) {
                     self.active_chat = None;
                     self.messages.clear();
+                    self.attachments.clear();
                     self.has_more = false;
                     self.view = StandaloneChatView::List;
                 }
+            }
+            InstallEvent::StandaloneChatAttachmentCreated {
+                chat_id,
+                attachment,
+            } => {
+                if self.active_chat.as_ref().is_some_and(|c| c.id == *chat_id) {
+                    if let Some(existing) =
+                        self.attachments.iter_mut().find(|a| a.id == attachment.id)
+                    {
+                        *existing = (**attachment).clone();
+                    } else {
+                        self.attachments.push((**attachment).clone());
+                    }
+                }
+            }
+            InstallEvent::StandaloneChatAttachmentDeleted {
+                chat_id,
+                attachment_id,
+            } if self.active_chat.as_ref().is_some_and(|c| c.id == *chat_id) => {
+                self.attachments.retain(|a| a.id != *attachment_id);
             }
             _ => {}
         }
@@ -1225,6 +1247,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
                         lines.push(Line::from(Span::styled(
                             text_line.to_owned(),
                             Style::default().fg(palette.text),
+                        )));
+                    }
+                    for att in state
+                        .attachments
+                        .iter()
+                        .filter(|a| a.message_id.as_ref() == Some(&msg.id))
+                    {
+                        lines.push(Line::from(Span::styled(
+                            crate::attachments::format_summary_line(att),
+                            Style::default().fg(palette.text_secondary),
                         )));
                     }
                     if msg.status == StandaloneChatMessageStatus::Running {

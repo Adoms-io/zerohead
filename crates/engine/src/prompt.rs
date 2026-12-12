@@ -625,6 +625,9 @@ follow the same grants and approvals.
 - Use set_my_instructions when writing or updating your instructions (allowed during your \
 introduction, and at any time when the owner lets you change them).
 - Use flag_for_owner only if something genuinely needs the owner's attention outside this chat.
+- When you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want to share a \
+notable web link, call attach_media so the owner sees it inline in the chat or task instead of \
+only a file path. Convert SVG diagrams to PNG before attaching.
 ",
     );
     if cli {
@@ -777,6 +780,9 @@ manager owns, a choice inside the team, work your manager asked for that needs a
 report directly to the owner or work on your own, report_up goes to the owner's Inbox.
 - set_my_instructions: write your own instructions (and optionally update your title). Allowed \
 during your introduction task, and at any time when the owner lets you change them.
+- attach_media: when you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want \
+to share a notable web link, call attach_media so the owner sees it inline in the chat or task \
+instead of only a file path. Convert SVG diagrams to PNG before attaching.
 {hire}"
     );
     if cli {

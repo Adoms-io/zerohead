@@ -4,6 +4,8 @@ import type {
   Agent,
   AgentId,
   Approval,
+  Attachment,
+  AttachmentId,
   BudgetsListResult,
   Company,
   CompanyId,
@@ -194,6 +196,10 @@ export const queryKeys = {
   fsListDirsAll: () => ["fs-list-dirs"] as const,
   fsListDirs: (path: string | undefined, showHidden: boolean, query: string | undefined) =>
     ["fs-list-dirs", path ?? null, showHidden, query ?? ""] as const,
+  taskAttachments: (companyId: CompanyId, taskId: TaskId) =>
+    ["task-attachments", companyId, taskId] as const,
+  standaloneChatAttachments: (chatId: StandaloneChatId) =>
+    ["standalone-chat-attachments", chatId] as const,
 };
 
 /**
@@ -800,6 +806,26 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
       return;
     }
+
+    case "attachment.created": {
+      const { attachment } = frame.data;
+      if (attachment.task_id) {
+        queryClient.setQueryData<Attachment[]>(
+          queryKeys.taskAttachments(companyId, attachment.task_id),
+          (prev) => upsertIfLoaded(prev, attachment),
+        );
+      }
+      return;
+    }
+
+    case "attachment.deleted": {
+      const { attachment_id, task_id } = frame.data;
+      queryClient.setQueryData<Attachment[]>(
+        queryKeys.taskAttachments(companyId, task_id),
+        (prev) => removeIfLoaded(prev, attachment_id),
+      );
+      return;
+    }
   }
 }
 
@@ -957,4 +983,27 @@ export function applyStandaloneChatDeleted(
     );
   }
   queryClient.removeQueries({ queryKey: queryKeys.standaloneChat(chatId), exact: true });
+  queryClient.removeQueries({ queryKey: queryKeys.standaloneChatAttachments(chatId), exact: true });
+}
+
+export function applyStandaloneChatAttachmentCreated(
+  queryClient: QueryClient,
+  chatId: StandaloneChatId,
+  attachment: Attachment,
+): void {
+  queryClient.setQueryData<Attachment[]>(
+    queryKeys.standaloneChatAttachments(chatId),
+    (prev) => upsertIfLoaded(prev, attachment),
+  );
+}
+
+export function applyStandaloneChatAttachmentDeleted(
+  queryClient: QueryClient,
+  chatId: StandaloneChatId,
+  attachmentId: AttachmentId,
+): void {
+  queryClient.setQueryData<Attachment[]>(
+    queryKeys.standaloneChatAttachments(chatId),
+    (prev) => removeIfLoaded(prev, attachmentId),
+  );
 }

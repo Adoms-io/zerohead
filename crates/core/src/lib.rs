@@ -5,6 +5,7 @@
 //! zerohead-core` into `web/src/api/generated/`.
 
 pub mod assistants;
+pub mod attachments;
 pub mod chat;
 pub mod composio;
 pub mod connect;
@@ -30,6 +31,7 @@ pub mod update;
 pub mod worktrees;
 
 pub use assistants::*;
+pub use attachments::*;
 pub use chat::*;
 pub use composio::*;
 pub use connect::*;

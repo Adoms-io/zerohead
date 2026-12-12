@@ -471,3 +471,15 @@ export const FOLDER_PICKER_API_LEVEL = 43;
 export function hasFolderPicker(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= FOLDER_PICKER_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports agent media attachments (`attachments.list`,
+ * `attachments.read`, `attachments.delete`, `standalone_chat.attachments`,
+ * `attachment.{created,deleted}`, `standalone_chat.attachment_{created,deleted}`, and local
+ * HTTP `/api/attachments/*` delivery; `plan/44`).
+ */
+export const ATTACHMENTS_API_LEVEL = 44;
+
+export function hasAttachments(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ATTACHMENTS_API_LEVEL;
+}

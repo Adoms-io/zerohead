@@ -2741,7 +2741,9 @@ impl AppState {
             | InstallEvent::ChatChanged { .. }
             | InstallEvent::StandaloneChatUpdated { .. }
             | InstallEvent::StandaloneChatDelta { .. }
-            | InstallEvent::StandaloneChatDeleted { .. } => false,
+            | InstallEvent::StandaloneChatDeleted { .. }
+            | InstallEvent::StandaloneChatAttachmentCreated { .. }
+            | InstallEvent::StandaloneChatAttachmentDeleted { .. } => false,
         }
     }
 
@@ -4610,6 +4612,9 @@ impl AppState {
                 }
                 EventSideEffect::None
             }
+            Event::AttachmentCreated { .. } | Event::AttachmentDeleted { .. } => {
+                EventSideEffect::None
+            }
             Event::CommentCreated { comment } => {
                 browse::push_comment(&mut self.browse, comment.clone());
                 self.assistants.on_comment_event(comment);
@@ -4845,7 +4850,9 @@ impl AppState {
             }
             InstallEvent::StandaloneChatUpdated { .. }
             | InstallEvent::StandaloneChatDelta { .. }
-            | InstallEvent::StandaloneChatDeleted { .. } => {
+            | InstallEvent::StandaloneChatDeleted { .. }
+            | InstallEvent::StandaloneChatAttachmentCreated { .. }
+            | InstallEvent::StandaloneChatAttachmentDeleted { .. } => {
                 self.standalone_chat.apply_install_event(&frame.event);
             }
         }

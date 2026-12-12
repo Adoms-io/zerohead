@@ -20,6 +20,7 @@ import { useApi } from "./provider";
 import {
   hasArchive,
   hasAssistants,
+  hasAttachments,
   hasChatBridge,
   hasComposio,
   hasComposioCli,
@@ -45,6 +46,9 @@ import { isApiError } from "./types";
 import { scopeParams } from "../lib/memoryScope";
 import { knownAgents } from "../lib/team";
 import type {
+  Attachment,
+  AttachmentsDeleteParams,
+  AttachmentsDeleteResult,
   Routine,
   RoutineParams,
   RoutineRunNowResult,
@@ -3272,6 +3276,58 @@ export function useCreateDir() {
     mutationFn: async (params) => await client.rpc("fs.create_dir", params),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.fsListDirsAll() });
+    },
+  });
+}
+
+// Agent media attachments (`plan/44`, API level 44)
+
+export function useTaskAttachments(
+  companyId: CompanyId | null | undefined,
+  taskId: TaskId | null | undefined,
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Attachment[]>({
+    queryKey: queryKeys.taskAttachments(companyId ?? "", taskId ?? ""),
+    queryFn: async () =>
+      (await client.rpc("attachments.list", { company_id: companyId!, task_id: taskId! }))
+        .attachments,
+    enabled:
+      connected &&
+      hasAttachments(connection.server) &&
+      Boolean(companyId) &&
+      Boolean(taskId),
+  });
+}
+
+export function useStandaloneChatAttachments(chatId: StandaloneChatId | null | undefined) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Attachment[]>({
+    queryKey: queryKeys.standaloneChatAttachments(chatId ?? ""),
+    queryFn: async () =>
+      (await client.rpc("standalone_chat.attachments", { chat_id: chatId! })).attachments,
+    enabled: connected && hasAttachments(connection.server) && Boolean(chatId),
+  });
+}
+
+export function useDeleteAttachment() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<AttachmentsDeleteResult, unknown, AttachmentsDeleteParams>({
+    mutationFn: async (params) => await client.rpc("attachments.delete", params),
+    onSuccess: (_res, params) => {
+      if (params.company_id) {
+        void queryClient.invalidateQueries({
+          predicate: (q) => q.queryKey[0] === "task-attachments" && q.queryKey[1] === params.company_id,
+        });
+      }
+      if (params.chat_id) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.standaloneChatAttachments(params.chat_id),
+        });
+      }
     },
   });
 }
