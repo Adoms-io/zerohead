@@ -470,5 +470,69 @@ describe("Inbox screen and routine Tell me", () => {
       expect(approved).toEqual(["p-1"]);
       expect(rejected).toEqual(["p-2"]);
     });
+
+    // At most one main button on screen even with multiple skill proposals.
+    expect(document.querySelectorAll(".btn-main")).toHaveLength(1);
+  });
+
+  it("renders flat cards only for Needs you, rows for To read/Earlier, and never tags non-questions as Question", async () => {
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: SKILLS_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "dec-1",
+              kind: "decision",
+              title: "Launch tier",
+              body: "Pick one.",
+              options: ["Starter", "Pro"],
+            }),
+            inboxItem({
+              id: "rev-1",
+              kind: "review",
+              title: "Check release draft",
+              body: "Ready to check.",
+            }),
+            inboxItem({
+              id: "note-1",
+              kind: "note",
+              source: "system",
+              title: "Webhook deploy",
+              body: "Blocked on upstream 503.",
+            }),
+            inboxItem({
+              id: "old-1",
+              kind: "in_review",
+              source: "system",
+              title: "Past PR",
+              body: "Merged.",
+              read_at: Date.now() - 1000,
+              done_at: Date.now() - 1000,
+            }),
+          ],
+          unread_count: 3,
+          needs_count: 1,
+        }),
+      },
+    });
+
+    const needsList = await screen.findByTestId("inbox-needs-list");
+    const toReadList = screen.getByTestId("inbox-toread-list");
+    const earlier = screen.getByTestId("inbox-earlier");
+
+    expect(needsList).toHaveAttribute("data-kind", "needs");
+    expect(toReadList).toHaveAttribute("data-kind", "rows");
+    expect(earlier.querySelector("ul.inbox-list")).toHaveAttribute("data-kind", "rows");
+
+    // No false "Question" label anywhere when no item has kind === "question".
+    expect(screen.queryByText("Question")).toBeNull();
+    expect(within(needsList).getByText("Decision")).toBeInTheDocument();
+    expect(within(toReadList).getByText("Review")).toBeInTheDocument();
+    expect(within(toReadList).getByText("Note")).toBeInTheDocument();
+    expect(screen.getByText("1 needs you, 2 to read.")).toBeInTheDocument();
   });
 });

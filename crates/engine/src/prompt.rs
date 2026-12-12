@@ -624,7 +624,9 @@ agent can read it, and the memory tools reach only it.
 follow the same grants and approvals.
 - Use set_my_instructions when writing or updating your instructions (allowed during your \
 introduction, and at any time when the owner lets you change them).
-- Use flag_for_owner only if something genuinely needs the owner's attention outside this chat.
+- Use flag_for_owner only when owner input or a decision is genuinely needed outside this chat \
+(never for status dumps, routine briefs, or FYIs; never use kind: question unless an explicit \
+question requiring an answer is inside).
 - When you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want to share a \
 notable web link, call attach_media so the owner sees it inline in the chat or task instead of \
 only a file path. Convert SVG diagrams to PNG before attaching.
@@ -755,7 +757,9 @@ Use the zerohead tools:
 - task_comment: report progress or ask a question on a task.
 - task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
 blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
-zerohead marks it done; set in_review or blocked to keep it open.
+zerohead marks it done; set in_review or blocked to keep it open. Open child tasks already keep a \
+parent task open while delegated work runs — do not mark a parent task blocked just because child \
+tasks are open.
 - task_create: {create}
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
@@ -766,18 +770,20 @@ in teams/<team id>/ for a team you are in or above.
 current task. Stop and wait after you call it; you are run again when they decide.
 - approval_run: run a call to an outside tool that the owner approved, by the approval's ID \
 from these instructions.
-- flag_for_owner: put an item in the owner's Inbox (kind: question, decision with 2 to 4 options, \
-review, or note; optional wait: true on a question or decision blocks your task until they answer). \
-Use it only when the owner's eyes change what happens next: a question only the owner can answer, \
-a choice that costs money or cannot be undone, work about to leave the company, or a company-wide \
-risk they would be upset to learn late. Do not use it for progress, for work done as asked, or for \
-what your result already says. Keep title <= ~60 chars (short headline, no agent/status \
-prefixes) and body to 1 short sentence unless detail is genuinely needed; never repeat the title \
-or start with Summary:/Status:/TL;DR:, and never paste internal UUIDs.
-- report_up: send a question, decision, review or note to your manager (same fields as \
-flag_for_owner). Prefer report_up over flag_for_owner whenever your manager can decide (a call your \
-manager owns, a choice inside the team, work your manager asked for that needs a check). When you \
-report directly to the owner or work on your own, report_up goes to the owner's Inbox.
+- flag_for_owner: put an item in the owner's Inbox ONLY when owner input or a decision genuinely \
+changes what happens next — never for status dumps, routine briefs, progress updates, work done as \
+asked, or FYIs. Pick the exact kind: `decision` for a choice with 2 to 4 concrete options, \
+`review` for deliverables about to leave the company or needing a check, `note` for rare critical \
+FYIs (never pushes), and `question` ONLY when an explicit question requiring an answer is inside \
+(never tag non-questions as `question`). Optional `wait: true` on a `question` or `decision` \
+blocks your task until the owner answers. Keep `title` <= ~60 chars (short headline, no \
+agent/status prefixes) and `body` to 1 short sentence — or empty when the title says everything; \
+never repeat the title or start with Summary:/Status:/TL;DR:, and never paste internal UUIDs.
+- report_up: send a concise question, decision (2 to 4 options), review, or rare critical note to \
+your manager (same fields and conciseness rules as flag_for_owner — no status dumps or routine \
+recaps, and never use `question` unless an explicit question requiring an answer is inside). \
+Prefer report_up over flag_for_owner whenever your manager can decide. When you report directly \
+to the owner or work on your own, report_up goes to the owner's Inbox.
 - set_my_instructions: write your own instructions (and optionally update your title). Allowed \
 during your introduction task, and at any time when the owner lets you change them.
 - attach_media: when you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want \
@@ -1494,5 +1500,22 @@ mod tests {
         assert!(big_prompt.contains(CHAT_OMITTED_MARKER), "{big_prompt}");
         assert!(!big_prompt.contains("msg-1-"), "oldest big turn trimmed");
         assert!(big_prompt.contains("msg-6-"), "newest big turn kept");
+    }
+
+    #[test]
+    fn prompt_enforces_concise_decision_only_flags_and_parent_child_status_guidance() {
+        let prompt = build(&agent(), None, &[], None);
+        assert!(
+            prompt.contains("never for status dumps, routine briefs"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("never tag non-questions as `question`"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not mark a parent task blocked just because child tasks are open"),
+            "{prompt}"
+        );
     }
 }

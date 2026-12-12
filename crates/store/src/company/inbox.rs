@@ -22,7 +22,7 @@ use zerohead_core::{
     INBOX_MAX_OPTIONS, INBOX_MAX_UNREAD_PER_AGENT, INBOX_MIN_OPTIONS, INBOX_READ_RETENTION_MS,
     INBOX_TITLE_CHARS, InboxAnswerResult, InboxItem, InboxItemId, InboxItemKind, InboxListResult,
     REPORT_UP_MAX_OPEN_PER_AGENT, RoutineId, Run, RunId, RunStatus, Task, TaskComment, TaskId,
-    TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str,
+    TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str, text_contains_question,
 };
 
 use super::tasks::{
@@ -935,20 +935,63 @@ pub(super) fn close_open_questions_for_task(
     Ok(closed)
 }
 
-pub(super) fn has_open_agent_question_for_task(
-    tx: &Transaction<'_>,
-    task_id: &TaskId,
-) -> Result<bool> {
+pub(super) fn has_open_agent_flag_for_task(tx: &Transaction<'_>, task_id: &TaskId) -> Result<bool> {
     let exists: i64 = tx.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM inbox_items
              WHERE task_id = ?1 AND source = 'agent'
-               AND kind IN ('question', 'decision') AND done_at IS NULL
+               AND (done_at IS NULL OR read_at IS NULL)
          )",
         [task_id.as_str()],
         |row| row.get(0),
     )?;
     Ok(exists != 0)
+}
+
+pub(super) fn has_open_child_tasks(tx: &Transaction<'_>, task_id: &TaskId) -> Result<bool> {
+    let exists: i64 = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM tasks
+             WHERE parent_task_id = ?1 AND status NOT IN ('done', 'cancelled')
+         )",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn blocked_task_has_non_owner_reason(tx: &Transaction<'_>, task_id: &TaskId) -> Result<bool> {
+    let open_blockers: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM task_blockers b
+         JOIN tasks o ON o.id = b.blocked_by_task_id
+         WHERE b.task_id = ?1 AND o.status NOT IN ('done', 'cancelled')",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if open_blockers > 0 {
+        return Ok(true);
+    }
+    if has_open_child_tasks(tx, task_id)? {
+        return Ok(true);
+    }
+    let pending_approvals: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
+        [task_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if pending_approvals > 0 {
+        return Ok(true);
+    }
+    if has_open_agent_flag_for_task(tx, task_id)? {
+        return Ok(true);
+    }
+    task_waiting_on_manager_report(tx, task_id)
+}
+
+fn close_system_blocked_items(tx: &Transaction<'_>, task_id: &TaskId, now: i64) -> Result<()> {
+    close_by_cause(tx, &format!("task_question:{task_id}"), now)?;
+    close_by_cause(tx, &format!("task_blocked:{task_id}"), now)?;
+    Ok(())
 }
 
 pub(super) fn task_waiting_on_manager_report(
@@ -1021,6 +1064,14 @@ pub(super) fn sync_task_inbox(
     actor: &Actor,
     now: i64,
 ) -> Result<()> {
+    // 0. If this is an open child task, its parent is waiting on delegated child work,
+    //    so close any stale system blocked-task Inbox item on the parent.
+    if let Some(parent_id) = &after.parent_task_id
+        && !after.status.is_closed()
+    {
+        close_system_blocked_items(tx, parent_id, now)?;
+    }
+
     // 1. Team task waiting on the owner to pick an agent.
     let team_cause = format!("team_task:{}", after.id);
     if let Some(team_id) = &after.assignee_team_id
@@ -1087,52 +1138,68 @@ pub(super) fn sync_task_inbox(
         close_by_cause(tx, &review_cause, now)?;
     }
 
-    // 3. Task blocked with a question for the owner.
+    // 3. Task blocked: only emit `InboxItemKind::Question` when an actual question exists and
+    //    the task is not waiting on blockers, open child tasks, pending approvals, an open agent
+    //    flag, or a manager report. Non-question blocked tasks are recorded as `Note` (To read)
+    //    when an agent left context, never as `Question`.
     let question_cause = format!("task_question:{}", after.id);
+    let blocked_note_cause = format!("task_blocked:{}", after.id);
     if after.status == TaskStatus::Blocked {
-        let open_blockers: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM task_blockers b
-             JOIN tasks o ON o.id = b.blocked_by_task_id
-             WHERE b.task_id = ?1 AND o.status NOT IN ('done', 'cancelled')",
-            [after.id.as_str()],
-            |row| row.get(0),
-        )?;
-        let pending_approvals: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
-            [after.id.as_str()],
-            |row| row.get(0),
-        )?;
-        let has_agent_flag = has_open_agent_question_for_task(tx, &after.id)?;
-        let waiting_on_manager = task_waiting_on_manager_report(tx, &after.id)?;
-        if open_blockers == 0
-            && pending_approvals == 0
-            && !has_agent_flag
-            && !waiting_on_manager
-            && before.is_none_or(|b| b.status != TaskStatus::Blocked)
+        if blocked_task_has_non_owner_reason(tx, &after.id)? {
+            close_system_blocked_items(tx, &after.id, now)?;
+        } else if before.is_none_or(|b| b.status != TaskStatus::Blocked)
             && matches!(actor, Actor::Agent(_))
         {
-            let body = last_agent_comment_for_task(tx, &after.id)?
-                .or(last_run_result_for_task(tx, &after.id)?)
-                .unwrap_or_default();
-            upsert_system_item(
-                tx,
-                SystemInboxDraft {
-                    cause_key: question_cause,
-                    kind: InboxItemKind::Question,
-                    title: after.title.clone(),
-                    body,
-                    agent_id: after.assignee_agent_id.clone(),
-                    task_id: Some(after.id.clone()),
-                    run_id: None,
-                    routine_id: None,
-                    approval_id: None,
-                    connector_id: None,
-                },
-                now,
-            )?;
+            let comment = last_agent_comment_for_task(tx, &after.id)?;
+            let run_result = last_run_result_for_task(tx, &after.id)?;
+            let question_body = comment
+                .as_deref()
+                .filter(|t| text_contains_question(t))
+                .or_else(|| run_result.as_deref().filter(|t| text_contains_question(t)));
+            if let Some(body) = question_body {
+                close_by_cause(tx, &blocked_note_cause, now)?;
+                upsert_system_item(
+                    tx,
+                    SystemInboxDraft {
+                        cause_key: question_cause,
+                        kind: InboxItemKind::Question,
+                        title: after.title.clone(),
+                        body: body.to_owned(),
+                        agent_id: after.assignee_agent_id.clone(),
+                        task_id: Some(after.id.clone()),
+                        run_id: None,
+                        routine_id: None,
+                        approval_id: None,
+                        connector_id: None,
+                    },
+                    now,
+                )?;
+            } else {
+                close_by_cause(tx, &question_cause, now)?;
+                if let Some(body) = comment.or(run_result)
+                    && !body.trim().is_empty()
+                {
+                    upsert_system_item(
+                        tx,
+                        SystemInboxDraft {
+                            cause_key: blocked_note_cause,
+                            kind: InboxItemKind::Note,
+                            title: after.title.clone(),
+                            body,
+                            agent_id: after.assignee_agent_id.clone(),
+                            task_id: Some(after.id.clone()),
+                            run_id: None,
+                            routine_id: None,
+                            approval_id: None,
+                            connector_id: None,
+                        },
+                        now,
+                    )?;
+                }
+            }
         }
     } else {
-        close_by_cause(tx, &question_cause, now)?;
+        close_system_blocked_items(tx, &after.id, now)?;
         if after.status.is_closed() || matches!(actor, Actor::User) {
             close_open_questions_for_task(tx, &after.id, now)?;
         }
@@ -1175,8 +1242,10 @@ pub(super) fn sync_task_inbox(
     Ok(())
 }
 
-/// Refreshes a blocked task's `task_question:<id>` item after a run finishes (when the agent wrote
-/// its question in the run's final result text after blocking the task).
+/// Refreshes a blocked task's Inbox item after a run finishes: emits `task_question:<id>`
+/// (`InboxItemKind::Question`) ONLY when an actual question is present in the run result or latest
+/// agent comment; otherwise closes any stale `task_question:<id>` and records a non-pushing `Note`
+/// (`task_blocked:<id>`) when the agent left blocker context.
 pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: i64) -> Result<()> {
     let Some(task_id) = &run.task_id else {
         return Ok(());
@@ -1189,50 +1258,74 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
     if task.status != TaskStatus::Blocked {
         return Ok(());
     }
-    let open_blockers: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM task_blockers b
-         JOIN tasks o ON o.id = b.blocked_by_task_id
-         WHERE b.task_id = ?1 AND o.status NOT IN ('done', 'cancelled')",
-        [task_id.as_str()],
-        |row| row.get(0),
-    )?;
-    let pending_approvals: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
-        [task_id.as_str()],
-        |row| row.get(0),
-    )?;
-    if open_blockers > 0
-        || pending_approvals > 0
-        || has_open_agent_question_for_task(tx, task_id)?
-        || task_waiting_on_manager_report(tx, task_id)?
-    {
+    if blocked_task_has_non_owner_reason(tx, task_id)? {
+        close_system_blocked_items(tx, task_id, now)?;
         return Ok(());
     }
-    let body = run
+    let run_text = run
         .result_text
         .as_deref()
         .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
-        .or(last_agent_comment_for_task(tx, task_id)?)
-        .unwrap_or_default();
-    upsert_system_item(
-        tx,
-        SystemInboxDraft {
-            cause_key: format!("task_question:{}", task.id),
-            kind: InboxItemKind::Question,
-            title: task.title,
-            body,
-            agent_id: task
-                .assignee_agent_id
-                .or_else(|| Some(run.agent_id.clone())),
-            task_id: Some(task.id),
-            run_id: Some(run.id.clone()),
-            routine_id: None,
-            approval_id: None,
-            connector_id: None,
-        },
-        now,
-    )?;
+        .map(str::to_owned);
+    let comment_text = last_agent_comment_for_task(tx, task_id)?;
+    let question_cause = format!("task_question:{}", task.id);
+    let blocked_note_cause = format!("task_blocked:{}", task.id);
+
+    let question_body = run_text
+        .as_deref()
+        .filter(|t| text_contains_question(t))
+        .or_else(|| {
+            comment_text
+                .as_deref()
+                .filter(|t| text_contains_question(t))
+        });
+    if let Some(body) = question_body {
+        close_by_cause(tx, &blocked_note_cause, now)?;
+        upsert_system_item(
+            tx,
+            SystemInboxDraft {
+                cause_key: question_cause,
+                kind: InboxItemKind::Question,
+                title: task.title,
+                body: body.to_owned(),
+                agent_id: task
+                    .assignee_agent_id
+                    .or_else(|| Some(run.agent_id.clone())),
+                task_id: Some(task.id),
+                run_id: Some(run.id.clone()),
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            now,
+        )?;
+    } else {
+        close_by_cause(tx, &question_cause, now)?;
+        if let Some(body) = run_text.or(comment_text)
+            && !body.trim().is_empty()
+        {
+            upsert_system_item(
+                tx,
+                SystemInboxDraft {
+                    cause_key: blocked_note_cause,
+                    kind: InboxItemKind::Note,
+                    title: task.title,
+                    body,
+                    agent_id: task
+                        .assignee_agent_id
+                        .or_else(|| Some(run.agent_id.clone())),
+                    task_id: Some(task.id),
+                    run_id: Some(run.id.clone()),
+                    routine_id: None,
+                    approval_id: None,
+                    connector_id: None,
+                },
+                now,
+            )?;
+        } else {
+            close_by_cause(tx, &blocked_note_cause, now)?;
+        }
+    }
     Ok(())
 }
 
@@ -1321,6 +1414,9 @@ pub(super) fn record_approval_inbox(
     } else {
         approval.details.clone()
     };
+    if let Some(task_id) = &approval.task_id {
+        close_system_blocked_items(tx, task_id, now)?;
+    }
     upsert_system_item(
         tx,
         SystemInboxDraft {
@@ -1627,24 +1723,25 @@ fn flag_for_owner_in_tx(
         }
     };
 
-    // If `wait` is true on a task, block that task and close any generic system question item on it.
+    // Whenever an agent explicitly flags the owner for a task (any kind, with or without `wait`),
+    // close any generic system blocked-task item on that task so it never duplicates or mislabels.
     let mut blocked_task = None;
-    if params.wait
-        && let Some(task_id) = &params.task_id
-    {
-        let current = get_task(tx, task_id)?;
-        if !current.status.is_closed() && current.status != TaskStatus::Blocked {
-            let (_, updated) = update_task_inner(
-                tx,
-                task_id,
-                TaskPatch {
-                    status: Some(TaskStatus::Blocked),
-                    ..TaskPatch::default()
-                },
-            )?;
-            blocked_task = Some(updated);
+    if let Some(task_id) = &params.task_id {
+        if params.wait {
+            let current = get_task(tx, task_id)?;
+            if !current.status.is_closed() && current.status != TaskStatus::Blocked {
+                let (_, updated) = update_task_inner(
+                    tx,
+                    task_id,
+                    TaskPatch {
+                        status: Some(TaskStatus::Blocked),
+                        ..TaskPatch::default()
+                    },
+                )?;
+                blocked_task = Some(updated);
+            }
         }
-        close_by_cause(tx, &format!("task_question:{task_id}"), now)?;
+        close_system_blocked_items(tx, task_id, now)?;
     }
 
     insert_activity(
@@ -2248,8 +2345,8 @@ impl CompanyDb {
                 )?;
                 blocked_task = Some(updated);
             }
-            // Ensure waiting on a manager never shows up as an owner question.
-            close_by_cause(&tx, &format!("task_question:{task_id}"), now)?;
+            // Ensure waiting on a manager never shows up as an owner question or blocked note.
+            close_system_blocked_items(&tx, task_id, now)?;
         }
 
         insert_activity(
@@ -2841,6 +2938,12 @@ mod tests {
             assert_eq!(rev_body, "");
 
             let blocked_task = make_task("t-q", 2, TaskStatus::Blocked, "Need API key?");
+            tx.execute(
+                "INSERT INTO task_comments (id, task_id, author, body, created_at)
+                 VALUES ('c-q', 't-q', ?1, 'Need API key?', 109)",
+                [agent_actor.to_string()],
+            )
+            .unwrap();
             sync_task_inbox(&tx, None, &blocked_task, &agent_actor, 109).unwrap();
             let q_body: String = tx
                 .query_row(
@@ -2888,5 +2991,322 @@ mod tests {
             .unwrap();
         assert_eq!(auth_item.title, "Claude Code is signed out");
         assert_eq!(auth_item.body, "Sign in again to resume runs.");
+    }
+
+    #[test]
+    fn blocked_tasks_never_emit_false_question_inbox_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Lead".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let agent_actor = Actor::Agent(agent.id.clone());
+
+        // 1. Blocked parent task with open child task -> NO Question or Note item!
+        let parent = db
+            .create_task(NewTask {
+                title: "Coordinate release".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        let _child = db
+            .create_task(NewTask {
+                title: "Build binary".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: Some(parent.id.clone()),
+                created_by: agent_actor.clone(),
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(&parent.id, &agent_actor, "Waiting on child task?")
+            .unwrap();
+        db.update_task_with_side_effects(
+            &parent.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        let list = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        assert!(
+            list.items
+                .iter()
+                .all(|i| i.task_id.as_ref() != Some(&parent.id)),
+            "parent task with open child task must not emit Inbox item: {:?}",
+            list.items
+        );
+
+        // 2. Blocked task with non-question status update / URL with `?` -> Note (NOT Question).
+        let status_task = db
+            .create_task(NewTask {
+                title: "Deploy webhook".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(
+            &status_task.id,
+            &agent_actor,
+            "Blocked on Stripe 503. See https://status.stripe.com/?filter=webhooks and `foo?.bar`.",
+        )
+        .unwrap();
+        db.update_task_with_side_effects(
+            &status_task.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        let list = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        let status_items: Vec<_> = list
+            .items
+            .iter()
+            .filter(|i| i.task_id.as_ref() == Some(&status_task.id))
+            .collect();
+        assert_eq!(status_items.len(), 1);
+        assert_eq!(
+            status_items[0].kind,
+            InboxItemKind::Note,
+            "non-question blocked task must never be tagged Question"
+        );
+        assert_eq!(list.needs_count, 0);
+
+        // Unblocking closes the Note item cleanly.
+        db.update_task_with_side_effects(
+            &status_task.id,
+            TaskPatch {
+                status: Some(TaskStatus::InProgress),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        let list_unblocked = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        assert!(
+            list_unblocked
+                .items
+                .iter()
+                .all(|i| i.task_id.as_ref() != Some(&status_task.id))
+        );
+
+        // 3. Blocked task with open Review or Note agent flag (even with wait: false) -> NO Question item!
+        let flagged_task = db
+            .create_task(NewTask {
+                title: "Draft blog post".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.flag_for_owner(
+            AgentNoticeParams {
+                agent_id: agent.id.clone(),
+                run_id: None,
+                kind: AgentFlagKind::Review,
+                title: "Review launch draft".into(),
+                body: "Ready for a quick pass.".into(),
+                task_id: Some(flagged_task.id.clone()),
+                options: vec![],
+                wait: false,
+            },
+            zerohead_core::now_ms(),
+        )
+        .unwrap();
+        db.add_comment(&flagged_task.id, &agent_actor, "Ready to publish?")
+            .unwrap();
+        db.update_task_with_side_effects(
+            &flagged_task.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        let list = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        let flagged_items: Vec<_> = list
+            .items
+            .iter()
+            .filter(|i| i.task_id.as_ref() == Some(&flagged_task.id))
+            .collect();
+        assert_eq!(flagged_items.len(), 1);
+        assert_eq!(flagged_items[0].kind, InboxItemKind::Review);
+
+        // 4. Blocked task with an actual question -> creates Question item; calling flag_for_owner
+        //    later (even with wait: false) closes the generic task_question item.
+        let real_q_task = db
+            .create_task(NewTask {
+                title: "Choose billing plan".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(
+            &real_q_task.id,
+            &agent_actor,
+            "Should we bill monthly or annually?",
+        )
+        .unwrap();
+        db.update_task_with_side_effects(
+            &real_q_task.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        let list = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        let q_items: Vec<_> = list
+            .items
+            .iter()
+            .filter(|i| i.task_id.as_ref() == Some(&real_q_task.id))
+            .collect();
+        assert_eq!(q_items.len(), 1);
+        assert_eq!(q_items[0].kind, InboxItemKind::Question);
+
+        // Calling flag_for_owner(Note, wait: false) closes the generic task_question item.
+        db.flag_for_owner(
+            AgentNoticeParams {
+                agent_id: agent.id.clone(),
+                run_id: None,
+                kind: AgentFlagKind::Note,
+                title: "Billing note".into(),
+                body: "Switched to explicit flag.".into(),
+                task_id: Some(real_q_task.id.clone()),
+                options: vec![],
+                wait: false,
+            },
+            zerohead_core::now_ms(),
+        )
+        .unwrap();
+        let list_after_flag = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        let after_items: Vec<_> = list_after_flag
+            .items
+            .iter()
+            .filter(|i| i.task_id.as_ref() == Some(&real_q_task.id))
+            .collect();
+        assert_eq!(after_items.len(), 1);
+        assert_eq!(after_items[0].kind, InboxItemKind::Note);
+
+        // 5. Adding an open child task to an already-blocked task closes its stale task_question.
+        let parent_later = db
+            .create_task(NewTask {
+                title: "Ship v2".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(&parent_later.id, &agent_actor, "Ready to split this up?")
+            .unwrap();
+        db.update_task_with_side_effects(
+            &parent_later.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+        assert!(
+            db.list_inbox_items(false, zerohead_core::now_ms())
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.task_id.as_ref() == Some(&parent_later.id)
+                    && i.kind == InboxItemKind::Question)
+        );
+        db.create_task_with_side_effects(NewTask {
+            title: "Subtask 1".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(agent.id.clone()),
+            assignee_team_id: None,
+            parent_task_id: Some(parent_later.id.clone()),
+            created_by: agent_actor,
+            blocked_by: vec![],
+            workspace_mode: None,
+        })
+        .unwrap();
+        assert!(
+            db.list_inbox_items(false, zerohead_core::now_ms())
+                .unwrap()
+                .items
+                .iter()
+                .all(|i| i.task_id.as_ref() != Some(&parent_later.id)),
+            "adding open child task must close stale parent task_question"
+        );
     }
 }

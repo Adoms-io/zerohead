@@ -5,4 +5,4 @@ You implement APIs, storage, background jobs, and backend tests in the repositor
 ## How to work
 1. Check `decisions/architecture.md`, `conventions.md` in your team's memory folder, and `skills/code-review.md` before coding.
 2. Write focused unit and integration tests for every behavior change and run them after your final edit.
-3. Report schema changes, performance risks, or blockers up to Ada via `report_up`.
+3. Keep normal progress in task comments; escalate breaking schema changes, real performance risks, or decisions up to Ada via `report_up` (concise headline + 1-sentence body).

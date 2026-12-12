@@ -82,7 +82,7 @@ export function inboxTargetLink(
 /** Plain summary sentence under the Inbox title. */
 export function inboxSubtitle(needsCount: number, toReadCount: number): string {
   const parts: string[] = [];
-  if (needsCount > 0) parts.push(`${needsCount} needing your answer`);
+  if (needsCount > 0) parts.push(`${needsCount} ${needsCount === 1 ? "needs" : "need"} you`);
   if (toReadCount > 0) parts.push(`${toReadCount} to read`);
   if (parts.length === 0) return "You are all caught up.";
   return `${parts.join(", ")}.`;
@@ -467,9 +467,9 @@ function clipWords(text: string, maxChars: number): string {
 }
 
 const BOILERPLATE_ONLY_RE =
-  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)\s*[:\-–—]?$/i;
+  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details|context|background|recap|progress|fyi)\s*[:\-–—]?$/i;
 const BOILERPLATE_PREFIX_RE =
-  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)(?:\s*:\s*|\s+[-–—]\s*)(.+)$/i;
+  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details|context|background|recap|progress|fyi)(?:\s*:\s*|\s+[-–—]\s*)(.+)$/i;
 
 function stripBoilerplatePrefix(plain: string): {
   text: string;
@@ -711,7 +711,6 @@ export function inboxBodyPreview(
     let plain = strippedPlain;
 
     if (!checkedLeadingTitle) {
-      checkedLeadingTitle = true;
       if (normalizedTitle) {
         const normLine = normalizeForCompare(plain);
         const hasMoreLines = idx + 1 < proseLines.length;
@@ -739,6 +738,7 @@ export function inboxBodyPreview(
           }
         }
       }
+      checkedLeadingTitle = true;
     }
 
     if (summaryParts.length > 0) {

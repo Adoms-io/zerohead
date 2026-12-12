@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanInboxText, inboxBodyPreview } from "./inbox";
+import { cleanInboxText, inboxBodyPreview, inboxSubtitle } from "./inbox";
 
 const AGENT_ID = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
 const TEAM_ID = "01a25e26-15df-73c0-8dac-3032b140c834";
@@ -339,5 +339,25 @@ describe("inboxBodyPreview", () => {
     expect(needsResult.truncated).toBe(true);
     expect(needsResult.preview.length).toBeLessThanOrEqual(181);
     expect(needsResult.preview.endsWith("…")).toBe(true);
+
+    expect(inboxBodyPreview("Context: DNS propagated cleanly.", { title: "DNS" })).toEqual({
+      preview: "DNS propagated cleanly.",
+      truncated: true,
+    });
+    expect(inboxBodyPreview("FYI — Cache warmed.", { title: "Cache" })).toEqual({
+      preview: "Cache warmed.",
+      truncated: true,
+    });
+    expect(inboxBodyPreview("Context-aware routing passed.")).toEqual({
+      preview: "Context-aware routing passed.",
+      truncated: false,
+    });
+  });
+
+  it("formats Inbox subtitle concisely without implying every item is a question", () => {
+    expect(inboxSubtitle(0, 0)).toBe("You are all caught up.");
+    expect(inboxSubtitle(1, 0)).toBe("1 needs you.");
+    expect(inboxSubtitle(2, 3)).toBe("2 need you, 3 to read.");
+    expect(inboxSubtitle(0, 4)).toBe("4 to read.");
   });
 });

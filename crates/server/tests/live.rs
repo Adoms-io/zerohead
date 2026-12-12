@@ -268,12 +268,29 @@ async fn a_blocked_question_alerts_once_and_wakes_nothing() {
     // Let the listener see the task before it is blocked, so the block is the new cause.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let wakeups = pending(&server, &company);
-    client
-        .ok(
-            "tasks.update",
-            json!({"company_id": company, "task_id": task, "status": "blocked"}),
+    let db = server
+        .server
+        .store()
+        .company(&CompanyId::from(company.as_str()))
+        .unwrap();
+    let agent_actor = zerohead_core::Actor::Agent(zerohead_core::AgentId::from(ada.as_str()));
+    let task_id = zerohead_core::TaskId::from(task.as_str());
+    db.add_comment(&task_id, &agent_actor, "Should we refund annual plans?")
+        .unwrap();
+    let (_, updated) = db
+        .update_task_with_side_effects(
+            &task_id,
+            zerohead_store::TaskPatch {
+                status: Some(zerohead_core::TaskStatus::Blocked),
+                ..Default::default()
+            },
+            &agent_actor,
         )
-        .await;
+        .unwrap();
+    server.server.engine().publish(
+        &CompanyId::from(company.as_str()),
+        Event::TaskUpdated { task: updated },
+    );
     wait_until("the question alert", || recorder.count() >= 1).await;
     let after_question = recorder.count();
     client
@@ -292,6 +309,124 @@ async fn a_blocked_question_alerts_once_and_wakes_nothing() {
         pending(&server, &company),
         wakeups,
         "the alert woke nothing"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn non_question_or_delegated_blocked_tasks_do_not_send_question_alerts() {
+    let recorder = Recorder::new();
+    let push = recorder.clone();
+    let server = TestServer::start_with(move |config| config.push = Some(push)).await;
+    let mut client = server.client().await;
+    subscribe(&mut client, Some(false)).await;
+
+    let company = client.ok("companies.create", json!({"name": "Calm"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ada = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company,
+                "name": "Ada",
+                "title": "Lead",
+                "adapter": "claude_code",
+                "paused": true
+            }),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = server
+        .server
+        .store()
+        .company(&CompanyId::from(company.as_str()))
+        .unwrap();
+    let agent_actor = zerohead_core::Actor::Agent(zerohead_core::AgentId::from(ada.as_str()));
+
+    // 1. Non-question status blocker.
+    let t_status = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company, "title": "Webhook deploy", "assignee_agent_id": ada}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let t_status_id = zerohead_core::TaskId::from(t_status.as_str());
+    db.add_comment(
+        &t_status_id,
+        &agent_actor,
+        "Waiting on upstream DNS propagation.",
+    )
+    .unwrap();
+    let (_, blocked_status) = db
+        .update_task_with_side_effects(
+            &t_status_id,
+            zerohead_store::TaskPatch {
+                status: Some(zerohead_core::TaskStatus::Blocked),
+                ..Default::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+    server.server.engine().publish(
+        &CompanyId::from(company.as_str()),
+        Event::TaskUpdated {
+            task: blocked_status,
+        },
+    );
+
+    // 2. Delegated parent blocked while child task is open.
+    let t_parent = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company, "title": "Ship release", "assignee_agent_id": ada}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _child = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company,
+                "title": "Run checks",
+                "parent_task_id": t_parent,
+                "assignee_agent_id": ada
+            }),
+        )
+        .await;
+    let t_parent_id = zerohead_core::TaskId::from(t_parent.as_str());
+    db.add_comment(&t_parent_id, &agent_actor, "Waiting on child task?")
+        .unwrap();
+    let (_, blocked_parent) = db
+        .update_task_with_side_effects(
+            &t_parent_id,
+            zerohead_store::TaskPatch {
+                status: Some(zerohead_core::TaskStatus::Blocked),
+                ..Default::default()
+            },
+            &agent_actor,
+        )
+        .unwrap();
+    server.server.engine().publish(
+        &CompanyId::from(company.as_str()),
+        Event::TaskUpdated {
+            task: blocked_parent,
+        },
+    );
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        recorder.count(),
+        0,
+        "non-question and delegated blocked tasks must never push a Question alert"
     );
     server.stop().await;
 }
