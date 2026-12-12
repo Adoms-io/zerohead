@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   applyStandaloneChatDeleted,
   applyStandaloneChatUpdated,
+  mergeStandaloneChatMessage,
   mergeRunLogEntries,
   queryKeys,
 } from "./events";
@@ -2626,13 +2627,13 @@ export function useOpenRouterWaiting(companyId: CompanyId | null, enabled: boole
 }
 
 /** OpenRouter's model catalog (`plan/30`, API level 32). Gated on MODEL_CATALOG_API_LEVEL. */
-export function useOpenRouterModels() {
+export function useOpenRouterModels(enabled = true) {
   const { client, connection } = useApi();
   const connected = useIsConnected();
   return useQuery<OpenRouterModelsResult>({
     queryKey: queryKeys.openRouterModels(),
     queryFn: async () => await client.rpc("openrouter.models", {}),
-    enabled: connected && hasModelCatalog(connection.server),
+    enabled: enabled && connected && hasModelCatalog(connection.server),
   });
 }
 
@@ -3183,15 +3184,17 @@ export function useSendStandaloneChatMessage() {
         queryKeys.standaloneChat(params.chat_id),
         (prev) => {
           if (!prev) return prev;
-          const messages = [...prev.messages];
-          for (const msg of [res.user_message, res.assistant_message]) {
-            const idx = messages.findIndex((m) => m.id === msg.id);
-            if (idx >= 0) messages[idx] = msg;
-            else messages.push(msg);
-          }
+          let messages = mergeStandaloneChatMessage(prev.messages, res.user_message);
+          messages = mergeStandaloneChatMessage(messages, res.assistant_message);
+          const mergedAssistant = messages.find((m) => m.id === res.assistant_message.id);
+          const stillRunning = mergedAssistant?.status === "running";
           return {
             ...prev,
-            chat: { ...prev.chat, is_running: true, last_message_at: res.assistant_message.created_at },
+            chat: {
+              ...prev.chat,
+              is_running: stillRunning ? true : prev.chat.is_running,
+              last_message_at: Math.max(prev.chat.last_message_at, res.assistant_message.created_at),
+            },
             messages,
           };
         },

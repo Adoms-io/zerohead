@@ -853,6 +853,32 @@ export function subscribeStandaloneChatDelta(listener: DeltaListener): () => voi
   };
 }
 
+/**
+ * Merges a standalone chat message into an existing list without letting a stale `running`
+ * placeholder from an RPC response overwrite streamed deltas or revert a fast-completed turn.
+ */
+export function mergeStandaloneChatMessage(
+  messages: StandaloneChatMessage[],
+  incoming: StandaloneChatMessage,
+): StandaloneChatMessage[] {
+  const idx = messages.findIndex((m) => m.id === incoming.id);
+  if (idx < 0) {
+    return [...messages, incoming];
+  }
+  const existing = messages[idx];
+  if (existing && incoming.status === "running") {
+    if (existing.status !== "running") {
+      return messages;
+    }
+    if (existing.content.length > incoming.content.length) {
+      return messages;
+    }
+  }
+  const next = [...messages];
+  next[idx] = incoming;
+  return next;
+}
+
 export function applyStandaloneChatUpdated(
   queryClient: QueryClient,
   chat: StandaloneChatSummary,
@@ -883,16 +909,7 @@ export function applyStandaloneChatUpdated(
     queryKeys.standaloneChat(chat.id),
     (prev) => {
       if (!prev) return prev;
-      let messages = prev.messages;
-      if (message) {
-        const idx = messages.findIndex((m) => m.id === message.id);
-        if (idx >= 0) {
-          messages = [...messages];
-          messages[idx] = message;
-        } else {
-          messages = [...messages, message];
-        }
-      }
+      const messages = message ? mergeStandaloneChatMessage(prev.messages, message) : prev.messages;
       return { ...prev, chat, messages };
     },
   );

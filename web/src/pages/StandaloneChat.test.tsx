@@ -1,9 +1,16 @@
+import { QueryClient } from "@tanstack/react-query";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyStandaloneChatDelta, applyStandaloneChatUpdated, queryKeys } from "../api/events";
 import { STANDALONE_CHAT_API_LEVEL } from "../api/serverInfo";
-import type { StandaloneChatMessage, StandaloneChatSummary } from "../api/types";
+import type {
+  StandaloneChatGetResult,
+  StandaloneChatMessage,
+  StandaloneChatSummary,
+} from "../api/types";
 import { renderInShell } from "../test/harness";
+import { FirstCompanyPage } from "./FirstCompanyPage";
 import { StandaloneChatPage } from "./StandaloneChatPage";
 
 function makeChat(overrides: Partial<StandaloneChatSummary> = {}): StandaloneChatSummary {
@@ -237,5 +244,168 @@ describe("StandaloneChatPage", () => {
     expect(await screen.findByTestId("context-notice")).toHaveTextContent(
       /Disconnected from Acme\. Next message starts a fresh independent session\./i,
     );
+  });
+
+  it("assembles live deltas and does not let stale running updates overwrite deltas or completed turns", () => {
+    const qc = new QueryClient();
+    const chat = makeChat({ is_running: true });
+    const runningMsg = makeMessage({
+      id: "msg-stream",
+      role: "assistant",
+      content: "",
+      status: "running",
+    });
+    qc.setQueryData<StandaloneChatGetResult>(queryKeys.standaloneChat(chat.id), {
+      chat,
+      messages: [runningMsg],
+      has_more: false,
+    });
+
+    applyStandaloneChatDelta(qc, {
+      chat_id: chat.id,
+      message_id: runningMsg.id,
+      seq: 1,
+      delta: "Hello ",
+    });
+    applyStandaloneChatDelta(qc, {
+      chat_id: chat.id,
+      message_id: runningMsg.id,
+      seq: 2,
+      delta: "world!",
+    });
+
+    const afterDeltas = qc.getQueryData<StandaloneChatGetResult>(queryKeys.standaloneChat(chat.id));
+    expect(afterDeltas?.messages[0]?.content).toBe("Hello world!");
+
+    // Stale running placeholder must not clobber streamed deltas.
+    applyStandaloneChatUpdated(qc, chat, { ...runningMsg, content: "" });
+    const afterStaleRunning = qc.getQueryData<StandaloneChatGetResult>(
+      queryKeys.standaloneChat(chat.id),
+    );
+    expect(afterStaleRunning?.messages[0]?.content).toBe("Hello world!");
+
+    // Completed turn must not be reverted to running.
+    const completed = { ...runningMsg, content: "Hello world!", status: "complete" as const };
+    applyStandaloneChatUpdated(qc, { ...chat, is_running: false }, completed);
+    applyStandaloneChatUpdated(qc, chat, { ...runningMsg, content: "" });
+    const afterCompleted = qc.getQueryData<StandaloneChatGetResult>(
+      queryKeys.standaloneChat(chat.id),
+    );
+    expect(afterCompleted?.messages[0]?.status).toBe("complete");
+    expect(afterCompleted?.messages[0]?.content).toBe("Hello world!");
+  });
+
+  it("navigates from FirstCompanyPage to /chat with zero companies", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/",
+      routes: [
+        { index: true, element: <FirstCompanyPage /> },
+        { path: "chat", element: <StandaloneChatPage /> },
+        { path: "chat/:chatId", element: <StandaloneChatPage /> },
+      ],
+      serverApiLevel: STANDALONE_CHAT_API_LEVEL,
+      handlers: {
+        "companies.list": () => ({ companies: [] }),
+        "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+        "standalone_chat.list": () => ({ chats: [] }),
+      },
+    });
+
+    const computerNav = await screen.findByRole("navigation", { name: "Computer navigation" });
+    await user.click(within(computerNav).getByRole("link", { name: /Chat/i }));
+    expect(await screen.findByText(/Start an independent chat/i)).toBeInTheDocument();
+  });
+
+  it("switches mobile pane to conversation on + New chat and back to list on Back", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/chat",
+      routes: [
+        { path: "chat", element: <StandaloneChatPage /> },
+        { path: "chat/:chatId", element: <StandaloneChatPage /> },
+      ],
+      serverApiLevel: STANDALONE_CHAT_API_LEVEL,
+      handlers: {
+        "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+        "standalone_chat.list": () => ({ chats: [makeChat()] }),
+      },
+    });
+
+    const listRail = await screen.findByRole("complementary", { name: "Chats" });
+    const conversation = screen.getByRole("region", { name: "Conversation" });
+    expect(listRail.className).toContain("flex");
+    expect(conversation.className).toContain("hidden");
+
+    await user.click(within(listRail).getByRole("button", { name: /New chat/i }));
+    expect(conversation.className).not.toContain("hidden");
+    expect(listRail.className).toContain("hidden");
+
+    await user.click(within(conversation).getByRole("button", { name: "Back to chats" }));
+    expect(listRail.className).not.toContain("hidden");
+    expect(conversation.className).toContain("hidden");
+  });
+
+  it("renders loading and 404 states for /chat/:chatId without rendering a New chat composer", async () => {
+    await renderInShell({
+      entry: "/chat/missing-id",
+      routes: [
+        { path: "chat", element: <StandaloneChatPage /> },
+        { path: "chat/:chatId", element: <StandaloneChatPage /> },
+      ],
+      serverApiLevel: STANDALONE_CHAT_API_LEVEL,
+      handlers: {
+        "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+        "standalone_chat.list": () => ({ chats: [] }),
+        "standalone_chat.get": () => {
+          throw new Error("not found");
+        },
+      },
+    });
+
+    expect(await screen.findByRole("heading", { name: /Chat not found/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Start a new chat/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Chat message")).not.toBeInTheDocument();
+  });
+
+  it("loads earlier messages when clicking Load earlier messages", async () => {
+    const user = userEvent.setup();
+    const getCalls: Array<Record<string, unknown>> = [];
+    const chat = makeChat();
+    const olderMsg = makeMessage({ id: "msg-0", content: "Earlier question" });
+    const newerMsg = makeMessage({ id: "msg-1", content: "Latest question" });
+
+    await renderInShell({
+      entry: "/chat/sc-1",
+      routes: [
+        { path: "chat", element: <StandaloneChatPage /> },
+        { path: "chat/:chatId", element: <StandaloneChatPage /> },
+      ],
+      serverApiLevel: STANDALONE_CHAT_API_LEVEL,
+      handlers: {
+        "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+        "standalone_chat.list": () => ({ chats: [chat] }),
+        "standalone_chat.get": (params) => {
+          const p = params as Record<string, unknown>;
+          getCalls.push(p);
+          if (p.before_message_id === "msg-1") {
+            return { chat, messages: [olderMsg], has_more: false };
+          }
+          return { chat, messages: [newerMsg], has_more: true };
+        },
+      },
+    });
+
+    expect(await screen.findByText("Latest question")).toBeInTheDocument();
+    const loadBtn = await screen.findByRole("button", { name: /Load earlier messages/i });
+    await user.click(loadBtn);
+
+    expect(await screen.findByText("Earlier question")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Load earlier messages/i })).not.toBeInTheDocument();
+    expect(getCalls).toContainEqual({
+      chat_id: "sc-1",
+      limit: 100,
+      before_message_id: "msg-1",
+    });
   });
 });

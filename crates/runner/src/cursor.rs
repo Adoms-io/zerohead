@@ -29,7 +29,7 @@ const HINT: &str = "Install Cursor's command-line agent so `cursor-agent` is on 
 cursor.com/cli), or set `command` in the adapter config to the full path of the executable";
 
 /// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
-const CONFIG_KEYS: &str = "command, model, effort, env, secrets";
+const CONFIG_KEYS: &str = "command, model, effort, allow_force, env, secrets";
 
 pub struct Cursor;
 
@@ -46,6 +46,9 @@ struct Config {
     effort: Option<String>,
     /// Optional concrete Cursor CLI model ID resolved from the cached catalog for `(model, effort)`.
     resolved_model: Option<String>,
+    /// Defaults to `true` for unattended autonomous agent runs (`--force --trust`).
+    /// Set to `false` (e.g. standalone chat) to omit `--force --trust` and pass `--mode ask`.
+    allow_force: Option<bool>,
     /// Extra environment variables. `CURSOR_API_KEY` goes here.
     env: BTreeMap<String, String>,
     /// Redacted from output, in addition to the MCP token.
@@ -338,18 +341,18 @@ fn resume_id(spec: &RunSpec) -> Result<Option<&str>, RunnerError> {
 }
 
 fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-p",
-        "--output-format",
-        "stream-json",
+    let mut args: Vec<String> = ["-p", "--output-format", "stream-json"]
+        .map(str::to_owned)
+        .to_vec();
+    if config.allow_force.unwrap_or(true) {
         // Nobody is there to answer a prompt. `--force` runs every action, MCP tools included,
         // without asking and with Cursor's sandbox off.
-        "--force",
+        args.push("--force".to_owned());
         // Trusting the workspace is asked in a prompt otherwise.
-        "--trust",
-    ]
-    .map(str::to_owned)
-    .to_vec();
+        args.push("--trust".to_owned());
+    } else {
+        args.extend(["--mode".to_owned(), "ask".to_owned()]);
+    }
     // No `--approve-mcps`: that would start every MCP server there is, the project's included.
     // zerohead's own server is approved before the run with `mcp enable` (see `approve`).
     if let Some(model) = config.resolved_model.as_deref().or(config.model.as_deref()) {
@@ -561,5 +564,24 @@ mod tests {
         let pos = args.iter().position(|a| a == "--model").expect("--model");
         assert_eq!(args[pos + 1], "my-custom");
         assert!(args.iter().all(|a| !a.contains('[')));
+    }
+
+    #[test]
+    fn allow_force_false_uses_ask_mode_without_force_or_trust() {
+        let run = spec();
+        let default_args = arguments(&run, &Config::default());
+        assert!(default_args.iter().any(|a| a == "--force"));
+        assert!(default_args.iter().any(|a| a == "--trust"));
+        assert!(!default_args.iter().any(|a| a == "--mode"));
+
+        let locked = parse_config(&json!({"allow_force": false})).unwrap();
+        let locked_args = arguments(&run, &locked);
+        assert!(!locked_args.iter().any(|a| a == "--force"));
+        assert!(!locked_args.iter().any(|a| a == "--trust"));
+        let pos = locked_args
+            .iter()
+            .position(|a| a == "--mode")
+            .expect("--mode");
+        assert_eq!(locked_args[pos + 1], "ask");
     }
 }

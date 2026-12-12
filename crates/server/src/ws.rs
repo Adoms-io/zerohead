@@ -489,7 +489,7 @@ pub(crate) async fn serve<T: Transport>(
                         return Stop::Ended(Ended::Gone);
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => return Stop::Ended(Ended::Lagged),
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },
             event = composio_events.recv() => match event {

@@ -746,11 +746,7 @@ fn request_refresh(
         gate.pending = true;
         return;
     }
-    let Some(company_id) = app.active_company_id.clone() else {
-        gate.pending = false;
-        gate.subscribe = false;
-        return;
-    };
+    let company_id = app.active_company_id.clone();
     if gate.inflight {
         gate.pending = true;
         return;
@@ -762,8 +758,8 @@ fn request_refresh(
     let client = client.clone();
     let tx = note_tx.clone();
     tokio::spawn(async move {
-        if do_subscribe {
-            let _ = client.subscribe_company(&company_id).await;
+        if do_subscribe && let Some(ref cid) = company_id {
+            let _ = client.subscribe_company(cid).await;
         }
         let (harnesses_res, harness_models_res, openrouter_models_res, update_res) = tokio::join!(
             client.load_harnesses(api_level),
@@ -776,10 +772,13 @@ fn request_refresh(
         let openrouter_models = openrouter_models_res.ok().flatten();
         let update = update_res.ok().flatten();
         let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
-        let data = client
-            .load_company_snapshot(&company_id, api_level, harness_ref)
-            .await
-            .ok();
+        let data = match company_id {
+            Some(ref cid) => client
+                .load_company_snapshot(cid, api_level, harness_ref)
+                .await
+                .ok(),
+            None => None,
+        };
         let _ = tx.send(LoopNote::Snapshot {
             generation,
             harnesses,
@@ -791,7 +790,7 @@ fn request_refresh(
     });
 }
 
-fn spawn_browse_call(
+pub(crate) fn spawn_browse_call(
     client: &crate::client::RpcClient,
     control: &crate::client::RpcClient,
     call: crate::browse::Call,

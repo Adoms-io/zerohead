@@ -586,6 +586,10 @@ impl Server {
             bridge.stop().await;
         }
         self.state.engine.shutdown().await;
+        self.state
+            .standalone_chat
+            .shutdown(Duration::from_secs(10))
+            .await;
     }
 }
 

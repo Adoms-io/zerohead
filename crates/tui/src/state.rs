@@ -2901,9 +2901,10 @@ impl AppState {
             return self.blocked_key(key);
         }
 
-        // First company screen owns all input until a company exists (except `H` for Standalone Chat).
+        // First company screen owns all input until a company exists (except `Ctrl+H` for Standalone Chat).
         if self.is_first_company() {
-            if key.code == KeyCode::Char('H')
+            if matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
                 && self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
             {
                 self.screen = Screen::StandaloneChat;
@@ -3026,25 +3027,29 @@ impl AppState {
 
         // More menu overlay.
         if self.more_open {
+            let items = self.visible_more_screens();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('m') => self.more_open = false,
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.more_index = (self.more_index + 1) % Screen::MORE.len();
+                    if !items.is_empty() {
+                        self.more_index = (self.more_index + 1) % items.len();
+                    }
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    self.more_index = self
-                        .more_index
-                        .checked_sub(1)
-                        .unwrap_or(Screen::MORE.len() - 1);
+                    if !items.is_empty() {
+                        self.more_index = self.more_index.checked_sub(1).unwrap_or(items.len() - 1);
+                    }
                 }
                 KeyCode::Enter => {
-                    let screen = Screen::MORE[self.more_index];
+                    if let Some(&screen) = items.get(self.more_index) {
+                        self.more_open = false;
+                        return self.go_screen(screen);
+                    }
                     self.more_open = false;
-                    return self.go_screen(screen);
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 code => {
-                    if let Some(screen) = screen_for_shortcut(code) {
+                    if let Some(screen) = screen_for_shortcut(code, self.api_level) {
                         self.more_open = false;
                         return self.go_screen(screen);
                     }
@@ -3290,7 +3295,7 @@ impl AppState {
                 KeyAction::None
             }
             code => {
-                if let Some(screen) = screen_for_shortcut(code) {
+                if let Some(screen) = screen_for_shortcut(code, self.api_level) {
                     self.go_screen(screen)
                 } else {
                     KeyAction::None
@@ -4221,11 +4226,26 @@ impl AppState {
         })
     }
 
+    pub fn visible_more_screens(&self) -> Vec<Screen> {
+        Screen::MORE
+            .iter()
+            .copied()
+            .filter(|screen| {
+                *screen != Screen::StandaloneChat
+                    || self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+            })
+            .collect()
+    }
+
     fn standalone_chat_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let connected = crate::standalone_chat::connected_chat_adapters(self);
-        let effect =
-            self.standalone_chat
-                .on_key(key, &self.companies, &connected, self.api_level)?;
+        let effect = self.standalone_chat.on_key(
+            key,
+            &self.companies,
+            &connected,
+            &self.model_catalogs,
+            self.api_level,
+        )?;
         Some(match effect {
             crate::standalone_chat::StandaloneChatEffect::Handled => KeyAction::None,
             crate::standalone_chat::StandaloneChatEffect::Calls(calls) => {
@@ -4802,7 +4822,7 @@ impl AppState {
     }
 }
 
-fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
+fn screen_for_shortcut(code: KeyCode, api_level: u32) -> Option<Screen> {
     match code {
         KeyCode::Char('1') => Some(Screen::Home),
         KeyCode::Char('2') => Some(Screen::Tasks),
@@ -4817,7 +4837,9 @@ fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
         KeyCode::Char(',') => Some(Screen::Settings),
         KeyCode::Char('I') => Some(Screen::Inbox),
         KeyCode::Char('A') => Some(Screen::Assistants),
-        KeyCode::Char('H') => Some(Screen::StandaloneChat),
+        KeyCode::Char('H') if api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL => {
+            Some(Screen::StandaloneChat)
+        }
         _ => None,
     }
 }
@@ -8519,5 +8541,24 @@ mod tests {
         assert!(!app.settings.export_strict);
         press(&mut app, KeyCode::Char('s'));
         assert!(app.settings.export_strict);
+    }
+
+    #[test]
+    fn first_company_form_types_capital_h_and_opens_chat_on_ctrl_h() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::standalone_chat::STANDALONE_CHAT_API_LEVEL,
+            ..Default::default()
+        };
+        assert!(app.is_first_company());
+
+        for ch in "Hello HQ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(app.first_company.name, "Hello HQ");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.screen, Screen::StandaloneChat);
     }
 }

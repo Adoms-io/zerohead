@@ -47,8 +47,8 @@ pub use openrouter::StoredOpenRouterConfig;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;
 pub use standalone_chat::{
-    NewStandaloneChat, StandaloneChatFinish, StandaloneChatPatch, StoredStandaloneChat,
-    derive_standalone_chat_title,
+    ExpectedStandaloneChatConfig, NewStandaloneChat, StandaloneChatFinish, StandaloneChatPatch,
+    StoredStandaloneChat, derive_standalone_chat_title,
 };
 pub use update::{
     HelperOutcome, UpdateCheck, UpdateMode, UpdatePhase, UpdateState, copy_data, data_copy_dir,

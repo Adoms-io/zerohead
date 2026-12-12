@@ -1,4 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
   ArchiveRestore,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { subscribeStandaloneChatDelta } from "../api/events";
+import { queryKeys, subscribeStandaloneChatDelta } from "../api/events";
 import {
   useCancelStandaloneChat,
   useCompanies,
@@ -39,6 +40,7 @@ import type {
   AdapterKind,
   CompanyId,
   EffortLevel,
+  StandaloneChatGetResult,
   StandaloneChatMessage,
   StandaloneChatSummary,
 } from "../api/types";
@@ -94,10 +96,12 @@ function formatAssistantMeta(msg: StandaloneChatMessage): string | null {
 export function StandaloneChatPage() {
   const { chatId } = useParams<{ chatId?: string }>();
   const navigate = useNavigate();
-  const { connection } = useApi();
+  const { client, connection } = useApi();
+  const queryClient = useQueryClient();
   const now = useNow(true, 30_000);
 
   const supported = hasStandaloneChat(connection.server);
+  const [mobilePane, setMobilePane] = useState<"list" | "chat">(chatId ? "chat" : "list");
   const [showArchived, setShowArchived] = useState(false);
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
@@ -107,6 +111,7 @@ export function StandaloneChatPage() {
   const [contextNotice, setContextNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [liveActivity, setLiveActivity] = useState<Record<string, string>>({});
+  const [loadingOlder, setLoadingOlder] = useState(false);
 
   // Defaults for a brand-new chat before the first message is sent.
   const [newAdapter, setNewAdapter] = useState<AdapterKind | null>(null);
@@ -115,7 +120,10 @@ export function StandaloneChatPage() {
   const [newCompanyId, setNewCompanyId] = useState<CompanyId | null>(null);
 
   const sendingRef = useRef(false);
+  const chatGenRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = useRef(true);
 
   const chatsQuery = useStandaloneChats(false, supported);
   const archivedChatsQuery = useStandaloneChats(true, supported && showArchived);
@@ -146,13 +154,14 @@ export function StandaloneChatPage() {
     effectiveAdapter ?? undefined,
     Boolean(effectiveAdapter),
   );
-  const openRouterModelsQuery = useOpenRouterModels();
+  const openRouterEnabled = effectiveAdapter === "pi" || effectiveAdapter === "opencode";
+  const openRouterModelsQuery = useOpenRouterModels(openRouterEnabled);
 
   const modelOptions = useMemo(() => {
     const catalogs = harnessModelsQuery.data ?? [];
     const catalog = catalogs.find((c) => c.harness === effectiveAdapter);
     const items = [...(catalog?.models ?? [])];
-    if (effectiveAdapter === "pi" || effectiveAdapter === "opencode") {
+    if (openRouterEnabled) {
       for (const m of openRouterModelsQuery.data?.models ?? []) {
         if (!items.some((x) => x.id === m.id)) {
           items.push(m);
@@ -160,9 +169,19 @@ export function StandaloneChatPage() {
       }
     }
     return items;
-  }, [effectiveAdapter, harnessModelsQuery.data, openRouterModelsQuery.data]);
+  }, [effectiveAdapter, openRouterEnabled, harnessModelsQuery.data, openRouterModelsQuery.data]);
 
-  const currentModelId = activeChatQuery.data?.chat.model ?? (newModel || null);
+  const activeChat = chatId ? (activeChatQuery.data?.chat ?? null) : null;
+  const messages = chatId ? (activeChatQuery.data?.messages ?? []) : [];
+  const hasMore = chatId ? Boolean(activeChatQuery.data?.has_more) : false;
+  const isRunning = activeChat?.is_running ?? false;
+
+  const isChatLoading = Boolean(chatId) && activeChatQuery.isLoading && !activeChat;
+  const isChatNotFound = Boolean(chatId) && activeChatQuery.isError && !activeChat;
+
+  const currentModelId = activeChat ? activeChat.model : (newModel || null);
+  const currentEffort = activeChat ? activeChat.effort : (newEffort || null);
+
   const availableEfforts = useMemo<EffortLevel[]>(() => {
     const selected = modelOptions.find((m) => m.id === currentModelId);
     if (selected?.effort_levels && selected.effort_levels.length > 0) {
@@ -171,20 +190,35 @@ export function StandaloneChatPage() {
     return ["low", "medium", "high"];
   }, [modelOptions, currentModelId]);
 
-  const activeChat = activeChatQuery.data?.chat ?? null;
-  const messages = activeChatQuery.data?.messages ?? [];
-  const isRunning = activeChat?.is_running ?? false;
+  const activeAdapterDisconnected = Boolean(
+    activeChat &&
+      !harnessesQuery.isLoading &&
+      !connectedHarnesses.some((h) => h.harness === activeChat.adapter),
+  );
 
   const chatHarnessDisconnected = useMemo(() => {
+    if (harnessesQuery.isLoading) return false;
     if (!activeChat) return connectedHarnesses.length === 0;
     return !connectedHarnesses.some((h) => h.harness === activeChat.adapter);
-  }, [activeChat, connectedHarnesses]);
+  }, [harnessesQuery.isLoading, activeChat, connectedHarnesses]);
 
-  // Clear context notice and title editor when switching chats.
+  // Keep mobile pane synced when navigating directly to `/chat/:chatId`.
   useEffect(() => {
+    if (chatId) {
+      setMobilePane("chat");
+    }
+  }, [chatId]);
+
+  // Reset per-chat local UI state and bump async generation when switching chats.
+  useEffect(() => {
+    chatGenRef.current += 1;
+    setDraft("");
     setContextNotice(null);
     setActionError(null);
     setEditingTitle(false);
+    setConfirmDeleteOpen(false);
+    setLoadingOlder(false);
+    nearBottomRef.current = true;
   }, [chatId]);
 
   // Track live tool/thinking activity labels from streaming delta events.
@@ -203,12 +237,41 @@ export function StandaloneChatPage() {
     });
   }, []);
 
-  // Auto-scroll to bottom when messages arrive or stream.
+  // Clear live activity labels when a message finishes without a trailing text delta.
   useEffect(() => {
+    setLiveActivity((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const id of keys) {
+        const msg = messages.find((m) => m.id === id);
+        if (msg && msg.status !== "running") {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [messages]);
+
+  // Auto-scroll to bottom only when the user is near the bottom (avoid fighting manual scroll-up
+  // and avoid "smooth" jank on every 60ms streaming delta).
+  const lastMsg = messages[messages.length - 1];
+  const lastMsgContent = lastMsg?.content ?? "";
+  useEffect(() => {
+    if (!nearBottomRef.current) return;
     if (endRef.current && typeof endRef.current.scrollIntoView === "function") {
-      endRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
+      endRef.current.scrollIntoView({ behavior: "auto", block: "end" });
     }
-  }, [messages.length, messages[messages.length - 1]?.content]);
+  }, [messages.length, lastMsgContent]);
+
+  function handleStreamScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    nearBottomRef.current = distance < 80;
+  }
 
   const activeChats = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -249,8 +312,10 @@ export function StandaloneChatPage() {
   async function handleSend(overrideContent?: string) {
     const text = (overrideContent ?? draft).trim();
     if (!text || sendingRef.current) return;
-    if (isRunning) return;
+    if (isRunning || isChatLoading || isChatNotFound) return;
+    const gen = chatGenRef.current;
     setActionError(null);
+    nearBottomRef.current = true;
     sendingRef.current = true;
     try {
       if (activeChat) {
@@ -270,13 +335,56 @@ export function StandaloneChatPage() {
           company_id: newCompanyId ?? undefined,
           initial_message: text,
         });
-        void navigate(`/chat/${res.chat.id}`);
+        if (chatGenRef.current === gen) {
+          setMobilePane("chat");
+          void navigate(`/chat/${res.chat.id}`);
+        }
       }
     } catch (err) {
-      setActionError(formatErrorMessage(err, "Could not send message."));
-      if (!overrideContent) setDraft(text);
+      if (chatGenRef.current === gen) {
+        setActionError(formatErrorMessage(err, "Could not send message."));
+        if (!overrideContent) setDraft(text);
+      }
     } finally {
       sendingRef.current = false;
+    }
+  }
+
+  async function handleLoadEarlier() {
+    if (!activeChat || !hasMore || loadingOlder || messages.length === 0) return;
+    const firstId = messages[0]?.id;
+    if (!firstId) return;
+    const gen = chatGenRef.current;
+    setLoadingOlder(true);
+    setActionError(null);
+    try {
+      const older = await client.rpc("standalone_chat.get", {
+        chat_id: activeChat.id,
+        limit: 100,
+        before_message_id: firstId,
+      });
+      if (chatGenRef.current !== gen) return;
+      queryClient.setQueryData<StandaloneChatGetResult>(
+        queryKeys.standaloneChat(activeChat.id),
+        (prev) => {
+          if (!prev) return older;
+          const existingIds = new Set(prev.messages.map((m) => m.id));
+          const prepended = older.messages.filter((m) => !existingIds.has(m.id));
+          return {
+            ...prev,
+            has_more: older.has_more,
+            messages: [...prepended, ...prev.messages],
+          };
+        },
+      );
+    } catch (err) {
+      if (chatGenRef.current === gen) {
+        setActionError(formatErrorMessage(err, "Could not load earlier messages."));
+      }
+    } finally {
+      if (chatGenRef.current === gen) {
+        setLoadingOlder(false);
+      }
     }
   }
 
@@ -353,8 +461,16 @@ export function StandaloneChatPage() {
   async function handleChangeModel(nextModel: string) {
     setActionError(null);
     const value = nextModel.trim() || null;
+    const nextOption = value ? modelOptions.find((m) => m.id === value) : undefined;
+    const nextSupportedEfforts =
+      nextOption?.effort_levels && nextOption.effort_levels.length > 0
+        ? nextOption.effort_levels
+        : ["low", "medium", "high"];
+    const clearEffort = Boolean(currentEffort && !nextSupportedEfforts.includes(currentEffort));
+
     if (!activeChat) {
       setNewModel(value ?? "");
+      if (clearEffort) setNewEffort("");
       return;
     }
     if (value === activeChat.model) return;
@@ -362,6 +478,7 @@ export function StandaloneChatPage() {
       await updateChat.mutateAsync({
         chat_id: activeChat.id,
         model: value,
+        ...(clearEffort ? { effort: null } : {}),
       });
     } catch (err) {
       setActionError(formatErrorMessage(err, "Could not change model."));
@@ -393,6 +510,7 @@ export function StandaloneChatPage() {
       const nextArchived = activeChat.archived_at == null;
       await updateChat.mutateAsync({ chat_id: activeChat.id, archived: nextArchived });
       if (nextArchived) {
+        setMobilePane("list");
         void navigate("/chat");
       }
     } catch (err) {
@@ -406,6 +524,7 @@ export function StandaloneChatPage() {
     try {
       await deleteChat.mutateAsync({ chat_id: activeChat.id });
       setConfirmDeleteOpen(false);
+      setMobilePane("list");
       void navigate("/chat");
     } catch (err) {
       setActionError(formatErrorMessage(err, "Could not delete chat."));
@@ -427,13 +546,18 @@ export function StandaloneChatPage() {
     ? activeChat.company_name
     : (companies.find((c) => c.id === newCompanyId)?.name ?? null);
 
+  const showModelControls =
+    !isChatLoading && !isChatNotFound && Boolean(effectiveAdapter) && (connectedHarnesses.length > 0 || Boolean(activeChat));
+  const modelInCatalog = !currentModelId || modelOptions.some((m) => m.id === currentModelId);
+  const effortInCatalog = !currentEffort || availableEfforts.includes(currentEffort);
+
   return (
     <div className="flex h-full min-h-0 bg-[var(--page)] text-[var(--text)]">
       {/* Left rail: chat list */}
       <aside
         aria-label="Chats"
         className={`${
-          chatId ? "hidden md:flex" : "flex"
+          mobilePane === "chat" ? "hidden md:flex" : "flex"
         } w-full md:w-[260px] shrink-0 flex-col border-r border-[var(--line)] bg-[var(--side)] min-h-0`}
       >
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3 py-3">
@@ -441,8 +565,11 @@ export function StandaloneChatPage() {
           <Button
             size="sm"
             variant="ghost"
+            className="min-h-11 md:min-h-8"
             onClick={() => {
               setContextNotice(null);
+              setActionError(null);
+              setMobilePane("chat");
               void navigate("/chat");
             }}
           >
@@ -463,7 +590,7 @@ export function StandaloneChatPage() {
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search chats…"
               aria-label="Search chats"
-              className="w-full rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--page)] py-1.5 pl-8 pr-2.5 text-xs text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--field-line)] focus:outline-none"
+              className="w-full min-h-11 md:min-h-8 rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--page)] py-1.5 pl-8 pr-2.5 text-base sm:text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--field-line)] focus:outline-none"
             />
           </div>
         </div>
@@ -471,7 +598,7 @@ export function StandaloneChatPage() {
         <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1">
           {activeChats.length === 0 ? (
             <p className="px-2 py-6 text-center text-xs text-[var(--text-muted)]">
-              {search ? "No matching chats." : "No chats yet. Start one on the right."}
+              {search ? "No matching chats." : "No chats yet. Tap New chat to start."}
             </p>
           ) : (
             activeChats.map((item) => (
@@ -480,6 +607,7 @@ export function StandaloneChatPage() {
                 chat={item}
                 selected={item.id === chatId}
                 now={now}
+                onSelect={() => setMobilePane("chat")}
               />
             ))
           )}
@@ -488,7 +616,7 @@ export function StandaloneChatPage() {
             <button
               type="button"
               onClick={() => setShowArchived((v) => !v)}
-              className="flex w-full items-center gap-1.5 rounded-[var(--rounded-control)] px-2 py-1.5 text-xs text-[var(--text-muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] cursor-pointer"
+              className="flex min-h-11 md:min-h-8 w-full items-center gap-1.5 rounded-[var(--rounded-control)] px-2 py-1.5 text-xs text-[var(--text-muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] cursor-pointer"
             >
               {showArchived ? (
                 <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -508,6 +636,7 @@ export function StandaloneChatPage() {
                       chat={item}
                       selected={item.id === chatId}
                       now={now}
+                      onSelect={() => setMobilePane("chat")}
                     />
                   ))
                 )}
@@ -521,24 +650,29 @@ export function StandaloneChatPage() {
       <section
         aria-label="Conversation"
         className={`${
-          chatId ? "flex" : "hidden md:flex"
+          mobilePane === "chat" ? "flex" : "hidden md:flex"
         } flex-1 flex-col min-w-0 min-h-0 bg-[var(--page)]`}
       >
         {/* Header bar */}
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
-            {chatId ? (
-              <button
-                type="button"
-                aria-label="Back to chats"
-                onClick={() => void navigate("/chat")}
-                className="md:hidden flex h-8 w-8 items-center justify-center rounded-[var(--rounded-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)] cursor-pointer"
-              >
-                <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-              </button>
-            ) : null}
+            <button
+              type="button"
+              aria-label="Back to chats"
+              onClick={() => {
+                setMobilePane("list");
+                if (chatId) void navigate("/chat");
+              }}
+              className="md:hidden flex h-11 w-11 items-center justify-center rounded-[var(--rounded-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)] cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
 
-            {activeChat ? (
+            {isChatLoading ? (
+              <span className="text-sm font-medium text-[var(--text-muted)]">Loading chat…</span>
+            ) : isChatNotFound ? (
+              <span className="text-sm font-medium text-[var(--text-muted)]">Chat not found</span>
+            ) : activeChat ? (
               editingTitle ? (
                 <input
                   type="text"
@@ -551,7 +685,7 @@ export function StandaloneChatPage() {
                     if (e.key === "Escape") setEditingTitle(false);
                   }}
                   aria-label="Edit chat title"
-                  className="rounded-[var(--rounded-control)] border border-[var(--field-line)] bg-[var(--raised)] px-2 py-1 text-sm font-medium text-[var(--text)] focus:outline-none"
+                  className="min-h-11 md:min-h-8 rounded-[var(--rounded-control)] border border-[var(--field-line)] bg-[var(--raised)] px-2 py-1 text-base sm:text-sm font-medium text-[var(--text)] focus:outline-none"
                 />
               ) : (
                 <button
@@ -561,7 +695,7 @@ export function StandaloneChatPage() {
                     setEditingTitle(true);
                   }}
                   title="Click to rename"
-                  className="truncate text-left text-sm font-medium text-[var(--text)] hover:underline cursor-pointer"
+                  className="min-h-11 md:min-h-8 truncate text-left text-sm font-medium text-[var(--text)] hover:underline cursor-pointer"
                 >
                   {activeChat.title}
                 </button>
@@ -573,15 +707,20 @@ export function StandaloneChatPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Harness / Model / Effort selectors */}
-            {connectedHarnesses.length > 0 && effectiveAdapter ? (
-              <div className="flex items-center gap-1.5">
+            {showModelControls && effectiveAdapter ? (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <select
                   aria-label="Agent tool"
                   disabled={isRunning}
                   value={effectiveAdapter}
                   onChange={(e) => void handleChangeAdapter(e.target.value as AdapterKind)}
-                  className="rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-xs text-[var(--text)] disabled:opacity-50"
+                  className="min-h-11 md:min-h-8 rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-base sm:text-sm text-[var(--text)] disabled:opacity-50"
                 >
+                  {activeAdapterDisconnected && activeChat ? (
+                    <option value={activeChat.adapter} disabled>
+                      {(ADAPTER_LABELS[activeChat.adapter] ?? activeChat.adapter)} (disconnected)
+                    </option>
+                  ) : null}
                   {connectedHarnesses.map((h) => (
                     <option key={h.harness} value={h.harness}>
                       {ADAPTER_LABELS[h.harness] ?? h.harness}
@@ -594,9 +733,14 @@ export function StandaloneChatPage() {
                   disabled={isRunning}
                   value={currentModelId ?? ""}
                   onChange={(e) => void handleChangeModel(e.target.value)}
-                  className="max-w-[180px] rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-xs text-[var(--text)] disabled:opacity-50"
+                  className="min-h-11 md:min-h-8 max-w-[180px] rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-base sm:text-sm text-[var(--text)] disabled:opacity-50"
                 >
                   <option value="">Default model</option>
+                  {!modelInCatalog && currentModelId ? (
+                    <option value={currentModelId} disabled>
+                      {currentModelId} (saved)
+                    </option>
+                  ) : null}
                   {modelOptions.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.label || m.id}
@@ -607,11 +751,16 @@ export function StandaloneChatPage() {
                 <select
                   aria-label="Effort"
                   disabled={isRunning}
-                  value={(activeChat ? activeChat.effort : newEffort) ?? ""}
+                  value={currentEffort ?? ""}
                   onChange={(e) => void handleChangeEffort(e.target.value)}
-                  className="rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-xs text-[var(--text)] disabled:opacity-50"
+                  className="min-h-11 md:min-h-8 rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2 py-1 text-base sm:text-sm text-[var(--text)] disabled:opacity-50"
                 >
                   <option value="">Default effort</option>
+                  {!effortInCatalog && currentEffort ? (
+                    <option value={currentEffort} disabled>
+                      {currentEffort} (saved)
+                    </option>
+                  ) : null}
                   {availableEfforts.map((lvl) => (
                     <option key={lvl} value={lvl}>
                       {lvl}
@@ -622,69 +771,71 @@ export function StandaloneChatPage() {
             ) : null}
 
             {/* Independent / Company context pill */}
-            <DropdownMenu.Root modal={false}>
-              <DropdownMenu.Trigger asChild>
-                <button
-                  type="button"
-                  disabled={isRunning}
-                  title={
-                    isRunning
-                      ? "Stop the reply before changing company context."
-                      : "Choose whether this chat is independent or connected to a company"
-                  }
-                  data-testid="company-context-pill"
-                  className="inline-flex items-center gap-1.5 rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-50 cursor-pointer"
-                >
-                  {selectedCompanyName ? (
-                    <>
-                      <Building2 className="h-3.5 w-3.5 text-[var(--water)]" aria-hidden="true" />
-                      <span className="max-w-[140px] truncate">{selectedCompanyName}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Unlink className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-                      <span>Independent</span>
-                    </>
-                  )}
-                  <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" aria-hidden="true" />
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  className="menu"
-                  align="end"
-                  sideOffset={6}
-                  collisionPadding={8}
-                >
-                  <DropdownMenu.Item
-                    className="menu-item"
-                    onSelect={() => void handleChangeCompany(null)}
+            {!isChatLoading && !isChatNotFound ? (
+              <DropdownMenu.Root modal={false}>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    title={
+                      isRunning
+                        ? "Stop the reply before changing company context."
+                        : "Choose whether this chat is independent or connected to a company"
+                    }
+                    data-testid="company-context-pill"
+                    className="inline-flex min-h-11 md:min-h-8 items-center gap-1.5 rounded-[var(--rounded-control)] border border-[var(--line)] bg-[var(--raised)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-50 cursor-pointer"
                   >
-                    <span className="flex w-4 items-center justify-center">
-                      {selectedCompanyId === null ? <Check className="h-3.5 w-3.5" /> : null}
-                    </span>
-                    <span>
-                      {selectedCompanyId !== null
-                        ? "Disconnect (Independent)"
-                        : "Independent (no company)"}
-                    </span>
-                  </DropdownMenu.Item>
-                  {companies.length > 0 ? <DropdownMenu.Separator className="menu-sep" /> : null}
-                  {companies.map((c) => (
+                    {selectedCompanyName ? (
+                      <>
+                        <Building2 className="h-3.5 w-3.5 text-[var(--water)]" aria-hidden="true" />
+                        <span className="max-w-[140px] truncate">{selectedCompanyName}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Unlink className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+                        <span>Independent</span>
+                      </>
+                    )}
+                    <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" aria-hidden="true" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    className="menu"
+                    align="end"
+                    sideOffset={6}
+                    collisionPadding={8}
+                  >
                     <DropdownMenu.Item
-                      key={c.id}
                       className="menu-item"
-                      onSelect={() => void handleChangeCompany(c.id)}
+                      onSelect={() => void handleChangeCompany(null)}
                     >
                       <span className="flex w-4 items-center justify-center">
-                        {selectedCompanyId === c.id ? <Check className="h-3.5 w-3.5" /> : null}
+                        {selectedCompanyId === null ? <Check className="h-3.5 w-3.5" /> : null}
                       </span>
-                      <span className="truncate">{c.name}</span>
+                      <span>
+                        {selectedCompanyId !== null
+                          ? "Disconnect (Independent)"
+                          : "Independent (no company)"}
+                      </span>
                     </DropdownMenu.Item>
-                  ))}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
+                    {companies.length > 0 ? <DropdownMenu.Separator className="menu-sep" /> : null}
+                    {companies.map((c) => (
+                      <DropdownMenu.Item
+                        key={c.id}
+                        className="menu-item"
+                        onSelect={() => void handleChangeCompany(c.id)}
+                      >
+                        <span className="flex w-4 items-center justify-center">
+                          {selectedCompanyId === c.id ? <Check className="h-3.5 w-3.5" /> : null}
+                        </span>
+                        <span className="truncate">{c.name}</span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            ) : null}
 
             {/* Overflow menu for existing chat */}
             {activeChat ? (
@@ -693,7 +844,7 @@ export function StandaloneChatPage() {
                   <button
                     type="button"
                     aria-label="Chat options"
-                    className="flex h-7 w-7 items-center justify-center rounded-[var(--rounded-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)] cursor-pointer"
+                    className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-[var(--rounded-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)] cursor-pointer"
                   >
                     <Ellipsis className="h-4 w-4" aria-hidden="true" />
                   </button>
@@ -731,163 +882,209 @@ export function StandaloneChatPage() {
         </header>
 
         {/* Message stream */}
-        <div className="flex-1 overflow-y-auto px-4 py-6">
+        <div
+          ref={scrollRef}
+          onScroll={handleStreamScroll}
+          className="flex-1 overflow-y-auto px-4 py-6"
+        >
           <div className="mx-auto w-full max-w-[var(--column-width)] space-y-5">
-            {chatHarnessDisconnected ? (
-              <InlineAlert tone="warning">
-                {connectedHarnesses.length === 0
-                  ? "No agent tool is connected yet. "
-                  : `${ADAPTER_LABELS[activeChat!.adapter]} is disconnected. `}
-                <Link to="/settings/agent-tools" className="underline">
-                  Open Settings → Agent tools
-                </Link>
-              </InlineAlert>
-            ) : null}
-
-            {actionError ? <InlineAlert tone="error">{actionError}</InlineAlert> : null}
-
-            {!activeChat && messages.length === 0 ? (
-              <div className="py-16 text-center space-y-2">
-                <MessagesSquare
-                  className="mx-auto h-7 w-7 text-[var(--text-muted)]"
-                  aria-hidden="true"
-                />
-                <h2 className="text-base font-medium text-[var(--text)]">
-                  Start an independent chat
-                </h2>
-                <p className="mx-auto max-w-md text-sm text-[var(--text-muted)]">
-                  Talk directly with your connected AI tool without creating a company or mixing in
-                  company memory. Attach a company above any time for read-only context.
-                </p>
+            {isChatLoading ? (
+              <div className="py-16 text-center text-sm text-[var(--text-muted)]" role="status">
+                Loading chat…
               </div>
-            ) : null}
+            ) : isChatNotFound ? (
+              <div className="py-16 text-center space-y-3">
+                <h2 className="text-base font-medium text-[var(--text)]">Chat not found</h2>
+                <p className="mx-auto max-w-md text-sm text-[var(--text-muted)]">
+                  This chat may have been deleted or is no longer available.
+                </p>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setMobilePane("chat");
+                    void navigate("/chat");
+                  }}
+                >
+                  Start a new chat
+                </Button>
+              </div>
+            ) : (
+              <>
+                {chatHarnessDisconnected ? (
+                  <InlineAlert tone="warning">
+                    {connectedHarnesses.length === 0
+                      ? "No agent tool is connected yet. "
+                      : `${ADAPTER_LABELS[activeChat!.adapter]} is disconnected. `}
+                    <Link to="/settings/agent-tools" className="underline">
+                      Open Settings → Agent tools
+                    </Link>
+                  </InlineAlert>
+                ) : null}
 
-            {messages.map((msg, idx) => {
-              if (msg.role === "user") {
-                return (
-                  <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[85%] rounded-[var(--rounded-card)] border border-[var(--line)] bg-[var(--raised)] px-3.5 py-2.5 text-sm text-[var(--text)] whitespace-pre-wrap">
-                      <div>{msg.content}</div>
-                      <div className="mt-1 text-right text-[11px] text-[var(--text-muted)]">
-                        {agoWords(msg.created_at, now)}
-                      </div>
-                    </div>
-                  </div>
-                );
-              }
+                {actionError ? <InlineAlert tone="error">{actionError}</InlineAlert> : null}
 
-              const meta = msg.status === "complete" ? formatAssistantMeta(msg) : null;
-              const prevUser =
-                idx > 0 && messages[idx - 1]?.role === "user" ? messages[idx - 1] : null;
-              const activity = liveActivity[msg.id];
-
-              return (
-                <div key={msg.id} className="space-y-1.5">
-                  <div className="text-sm leading-relaxed text-[var(--text)]">
-                    {msg.content ? (
-                      <SafeMarkdown content={msg.content} />
-                    ) : msg.status === "running" ? null : (
-                      <p className="text-xs text-[var(--text-muted)] italic">No reply text.</p>
-                    )}
-                  </div>
-
-                  {msg.status === "running" ? (
-                    <div
-                      className="flex items-center gap-2 text-xs text-[var(--water)]"
-                      data-testid="streaming-indicator"
+                {hasMore ? (
+                  <div className="flex justify-center">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="min-h-11 md:min-h-8"
+                      disabled={loadingOlder}
+                      onClick={() => void handleLoadEarlier()}
                     >
-                      <span
-                        className="h-2 w-2 rounded-full bg-[var(--water)] animate-pulse"
-                        aria-hidden="true"
-                      />
-                      <span>{activity || "Thinking…"}</span>
-                    </div>
-                  ) : null}
+                      {loadingOlder ? "Loading…" : "Load earlier messages"}
+                    </Button>
+                  </div>
+                ) : null}
 
-                  {meta ? (
-                    <p className="text-[11px] text-[var(--text-muted)]">{meta}</p>
-                  ) : null}
+                {!activeChat && messages.length === 0 ? (
+                  <div className="py-16 text-center space-y-2">
+                    <MessagesSquare
+                      className="mx-auto h-7 w-7 text-[var(--text-muted)]"
+                      aria-hidden="true"
+                    />
+                    <h2 className="text-base font-medium text-[var(--text)]">
+                      Start an independent chat
+                    </h2>
+                    <p className="mx-auto max-w-md text-sm text-[var(--text-muted)]">
+                      Talk directly with your connected AI tool without creating a company or mixing
+                      in company memory. Attach a company above any time for read-only context.
+                    </p>
+                  </div>
+                ) : null}
 
-                  {(msg.status === "failed" || msg.status === "cancelled") ? (
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
-                      <span>
-                        {msg.error ||
-                          (msg.status === "cancelled" ? "Stopped." : "Reply failed.")}
-                      </span>
-                      {prevUser && !isRunning ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => void handleSend(prevUser.content)}
+                {messages.map((msg, idx) => {
+                  if (msg.role === "user") {
+                    return (
+                      <div key={msg.id} className="flex justify-end">
+                        <div className="max-w-[85%] rounded-[var(--rounded-card)] border border-[var(--line)] bg-[var(--raised)] px-3.5 py-2.5 text-sm text-[var(--text)] whitespace-pre-wrap">
+                          <div>{msg.content}</div>
+                          <div className="mt-1 text-right text-[11px] text-[var(--text-muted)]">
+                            {agoWords(msg.created_at, now)}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const meta = msg.status === "complete" ? formatAssistantMeta(msg) : null;
+                  const prevUser =
+                    idx > 0 && messages[idx - 1]?.role === "user" ? messages[idx - 1] : null;
+                  const activity = liveActivity[msg.id];
+
+                  return (
+                    <div key={msg.id} className="space-y-1.5">
+                      <div className="text-sm leading-relaxed text-[var(--text)]">
+                        {msg.content ? (
+                          <SafeMarkdown content={msg.content} />
+                        ) : msg.status === "running" ? null : (
+                          <p className="text-xs text-[var(--text-muted)] italic">No reply text.</p>
+                        )}
+                      </div>
+
+                      {msg.status === "running" ? (
+                        <div
+                          className="flex items-center gap-2 text-xs text-[var(--water)]"
+                          data-testid="streaming-indicator"
                         >
-                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          Retry
-                        </Button>
+                          <span
+                            className="h-2 w-2 rounded-full bg-[var(--water)] animate-pulse"
+                            aria-hidden="true"
+                          />
+                          <span>{activity || "Thinking…"}</span>
+                        </div>
+                      ) : null}
+
+                      {meta ? (
+                        <p className="text-[11px] text-[var(--text-muted)]">{meta}</p>
+                      ) : null}
+
+                      {msg.status === "failed" || msg.status === "cancelled" ? (
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                          <span>
+                            {msg.error ||
+                              (msg.status === "cancelled" ? "Stopped." : "Reply failed.")}
+                          </span>
+                          {prevUser && !isRunning ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void handleSend(prevUser.content)}
+                            >
+                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                              Retry
+                            </Button>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                  );
+                })}
 
-            {contextNotice ? (
-              <p
-                role="status"
-                data-testid="context-notice"
-                className="border-t border-b border-[var(--line)] py-2 text-center text-xs text-[var(--text-muted)]"
-              >
-                {contextNotice}
-              </p>
-            ) : null}
+                {contextNotice ? (
+                  <p
+                    role="status"
+                    data-testid="context-notice"
+                    className="border-t border-b border-[var(--line)] py-2 text-center text-xs text-[var(--text-muted)]"
+                  >
+                    {contextNotice}
+                  </p>
+                ) : null}
 
-            <div ref={endRef} />
+                <div ref={endRef} />
+              </>
+            )}
           </div>
         </div>
 
         {/* Docked composer */}
-        <div className="border-t border-[var(--line)] bg-[var(--page)] px-4 py-3">
-          <div className="mx-auto flex w-full max-w-[var(--column-width)] items-end gap-2">
-            <Textarea
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={handleComposerKeyDown}
-              disabled={chatHarnessDisconnected || activeChat?.archived_at != null}
-              placeholder={
-                activeChat?.archived_at != null
-                  ? "Unarchive this chat to send messages."
-                  : "Message… (Enter to send, Shift+Enter for new line)"
-              }
-              aria-label="Chat message"
-              rows={2}
-              className="flex-1 resize-none"
-            />
-            {isRunning ? (
-              <Button
-                variant="secondary"
-                onClick={() => void handleStop()}
-                disabled={cancelChat.isPending}
-              >
-                <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                Stop
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                onClick={() => void handleSend()}
-                disabled={
-                  !draft.trim() ||
-                  chatHarnessDisconnected ||
-                  activeChat?.archived_at != null ||
-                  createChat.isPending ||
-                  sendMessage.isPending
+        {!isChatLoading && !isChatNotFound ? (
+          <div className="border-t border-[var(--line)] bg-[var(--page)] px-4 py-3">
+            <div className="mx-auto flex w-full max-w-[var(--column-width)] items-end gap-2">
+              <Textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={handleComposerKeyDown}
+                disabled={chatHarnessDisconnected || activeChat?.archived_at != null}
+                placeholder={
+                  activeChat?.archived_at != null
+                    ? "Unarchive this chat to send messages."
+                    : "Message… (Enter to send, Shift+Enter for new line)"
                 }
-              >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                Send
-              </Button>
-            )}
+                aria-label="Chat message"
+                rows={2}
+                className="flex-1 resize-none text-base sm:text-sm"
+              />
+              {isRunning ? (
+                <Button
+                  variant="secondary"
+                  className="min-h-11 md:min-h-9"
+                  onClick={() => void handleStop()}
+                  disabled={cancelChat.isPending}
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  Stop
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  className="min-h-11 md:min-h-9"
+                  onClick={() => void handleSend()}
+                  disabled={
+                    !draft.trim() ||
+                    chatHarnessDisconnected ||
+                    activeChat?.archived_at != null ||
+                    createChat.isPending ||
+                    sendMessage.isPending
+                  }
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  Send
+                </Button>
+              )}
+            </div>
           </div>
-        </div>
+        ) : null}
       </section>
 
       <ConfirmSheet
@@ -906,15 +1103,18 @@ function ChatListItem({
   chat,
   selected,
   now,
+  onSelect,
 }: {
   chat: StandaloneChatSummary;
   selected: boolean;
   now: number;
+  onSelect: () => void;
 }) {
   return (
     <Link
       to={`/chat/${chat.id}`}
-      className={`block rounded-[var(--rounded-control)] px-2.5 py-2 transition-colors ${
+      onClick={onSelect}
+      className={`block min-h-11 rounded-[var(--rounded-control)] px-2.5 py-2 transition-colors ${
         selected
           ? "bg-[var(--current)] text-[var(--text)]"
           : "text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"

@@ -58,6 +58,24 @@ pub struct StandaloneChatFinish {
     pub cost_e7: Option<i64>,
 }
 
+/// Expected runtime config checked atomically inside [`Store::begin_standalone_chat_turn`]
+/// to prevent TOCTOU races with concurrent `standalone_chat.update` calls.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedStandaloneChatConfig<'a> {
+    pub adapter: AdapterKind,
+    pub model: Option<&'a str>,
+    pub effort: Option<EffortLevel>,
+}
+
+fn is_safe_chat_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Derives a clean one-line title from the first non-empty line of a message.
 pub fn derive_standalone_chat_title(message: &str) -> String {
     let Some(first_line) = message.lines().map(str::trim).find(|line| !line.is_empty()) else {
@@ -328,11 +346,76 @@ fn has_running_turn(conn: &Connection, chat_id: &StandaloneChatId) -> Result<boo
     Ok(running != 0)
 }
 
+fn query_messages(
+    conn: &Connection,
+    chat_id: &StandaloneChatId,
+    limit: u32,
+    before_message_id: Option<&StandaloneChatMessageId>,
+) -> Result<(Vec<StandaloneChatMessage>, bool)> {
+    let limit = limit.clamp(1, 200) as i64;
+    let fetch_limit = limit + 1;
+
+    let mut rows = if let Some(before_id) = before_message_id {
+        let anchor: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT created_at, id FROM standalone_chat_messages
+                  WHERE id = ?1 AND chat_id = ?2",
+                params![before_id.as_str(), chat_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((anchor_ts, anchor_id)) = anchor else {
+            return Err(StoreError::NotFound(format!(
+                "standalone chat message {}",
+                before_id.as_str()
+            )));
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
+                    input_tokens, output_tokens, cost_e7, created_at, finished_at
+               FROM standalone_chat_messages
+              WHERE chat_id = ?1
+                AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?4",
+        )?;
+        stmt.query_map(
+            params![chat_id.as_str(), anchor_ts, anchor_id, fetch_limit],
+            read_message,
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
+                    input_tokens, output_tokens, cost_e7, created_at, finished_at
+               FROM standalone_chat_messages
+              WHERE chat_id = ?1
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?2",
+        )?;
+        stmt.query_map(params![chat_id.as_str(), fetch_limit], read_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    rows.reverse();
+    Ok((rows, has_more))
+}
+
 impl Store {
     /// Isolated working directory for a standalone chat: `<data dir>/chats/<chat-id>/`.
-    /// Only call with a canonical UUIDv7 `StandaloneChatId` loaded from `instance.sqlite`.
-    pub fn standalone_chat_dir(&self, id: &StandaloneChatId) -> PathBuf {
-        self.root().join("chats").join(id.as_str())
+    /// Rejects malformed IDs containing path separators or traversal characters.
+    pub fn standalone_chat_dir(&self, id: &StandaloneChatId) -> Result<PathBuf> {
+        let raw = id.as_str();
+        if !is_safe_chat_id(raw) {
+            return Err(StoreError::Invalid(format!(
+                "invalid standalone chat id: {raw}"
+            )));
+        }
+        Ok(self.root().join("chats").join(raw))
     }
 
     pub fn create_standalone_chat(&self, new: NewStandaloneChat) -> Result<StandaloneChatSummary> {
@@ -412,6 +495,20 @@ impl Store {
         Ok(rows)
     }
 
+    /// Reads both the chat summary and a chronological page of messages in one read transaction.
+    pub fn get_standalone_chat_with_messages(
+        &self,
+        chat_id: &StandaloneChatId,
+        limit: u32,
+        before_message_id: Option<&StandaloneChatMessageId>,
+    ) -> Result<(StandaloneChatSummary, Vec<StandaloneChatMessage>, bool)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let summary = query_summary(&tx, chat_id)?;
+        let (messages, has_more) = query_messages(&tx, chat_id, limit, before_message_id)?;
+        Ok((summary, messages, has_more))
+    }
+
     /// Returns messages in chronological order (`created_at ASC, id ASC`), along with `has_more`
     /// indicating whether older messages exist before the returned page.
     pub fn list_standalone_chat_messages(
@@ -423,57 +520,7 @@ impl Store {
         let conn = self.conn();
         // Ensure the chat exists.
         let _ = query_stored(&conn, chat_id)?;
-        let limit = limit.clamp(1, 200) as i64;
-        let fetch_limit = limit + 1;
-
-        let mut rows = if let Some(before_id) = before_message_id {
-            let anchor: Option<(i64, String)> = conn
-                .query_row(
-                    "SELECT created_at, id FROM standalone_chat_messages
-                      WHERE id = ?1 AND chat_id = ?2",
-                    params![before_id.as_str(), chat_id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((anchor_ts, anchor_id)) = anchor else {
-                return Err(StoreError::NotFound(format!(
-                    "standalone chat message {}",
-                    before_id.as_str()
-                )));
-            };
-            let mut stmt = conn.prepare(
-                "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                        input_tokens, output_tokens, cost_e7, created_at, finished_at
-                   FROM standalone_chat_messages
-                  WHERE chat_id = ?1
-                    AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
-                  ORDER BY created_at DESC, id DESC
-                  LIMIT ?4",
-            )?;
-            stmt.query_map(
-                params![chat_id.as_str(), anchor_ts, anchor_id, fetch_limit],
-                read_message,
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                        input_tokens, output_tokens, cost_e7, created_at, finished_at
-                   FROM standalone_chat_messages
-                  WHERE chat_id = ?1
-                  ORDER BY created_at DESC, id DESC
-                  LIMIT ?2",
-            )?;
-            stmt.query_map(params![chat_id.as_str(), fetch_limit], read_message)?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-
-        let has_more = rows.len() as i64 > limit;
-        if has_more {
-            rows.truncate(limit as usize);
-        }
-        rows.reverse();
-        Ok((rows, has_more))
+        query_messages(&conn, chat_id, limit, before_message_id)
     }
 
     /// Returns up to `limit` completed/cancelled messages prior to `before_message_id` in
@@ -501,6 +548,7 @@ impl Store {
                     input_tokens, output_tokens, cost_e7, created_at, finished_at
                FROM standalone_chat_messages
               WHERE chat_id = ?1
+                AND status IN ('complete', 'cancelled')
                 AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
               ORDER BY created_at DESC, id DESC
               LIMIT ?4",
@@ -516,11 +564,13 @@ impl Store {
     }
 
     /// Atomically begins one user → assistant turn for `chat_id`.
-    /// Rejects archived chats or chats that already have an in-flight assistant turn.
+    /// Rejects archived chats, chats that already have an in-flight assistant turn, or chats
+    /// whose runtime config changed since pre-flight validation (when `expected` is provided).
     pub fn begin_standalone_chat_turn(
         &self,
         chat_id: &StandaloneChatId,
         user_content: &str,
+        expected: Option<ExpectedStandaloneChatConfig<'_>>,
     ) -> Result<(
         StandaloneChatSummary,
         StandaloneChatMessage,
@@ -531,6 +581,15 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = query_stored(&tx, chat_id)?;
+        if let Some(exp) = expected
+            && (stored.chat.adapter != exp.adapter
+                || stored.chat.model.as_deref() != exp.model
+                || stored.chat.effort != exp.effort)
+        {
+            return Err(StoreError::Conflict(
+                "Chat settings changed while starting your message. Send again.".to_owned(),
+            ));
+        }
         if stored.chat.archived_at.is_some() {
             return Err(StoreError::Conflict(
                 "This chat is archived. Unarchive it before sending a message.".to_owned(),
@@ -596,7 +655,10 @@ impl Store {
         }
 
         tx.execute(
-            "UPDATE standalone_chats SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE standalone_chats
+                SET last_message_at = MAX(last_message_at, ?1),
+                    updated_at = MAX(updated_at, ?1)
+              WHERE id = ?2",
             params![assistant_ts, chat_id.as_str()],
         )?;
 
@@ -672,13 +734,13 @@ impl Store {
                     output_tokens = ?5,
                     cost_e7 = ?6,
                     finished_at = ?7
-              WHERE id = ?8 AND chat_id = ?9",
+              WHERE id = ?8 AND chat_id = ?9 AND status = 'running'",
             params![
                 finish.content,
                 status_str,
                 finish.error,
-                finish.input_tokens.map(|v| v as i64),
-                finish.output_tokens.map(|v| v as i64),
+                finish.input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                finish.output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
                 finish.cost_e7,
                 now,
                 message_id.as_str(),
@@ -692,7 +754,10 @@ impl Store {
             )));
         }
         tx.execute(
-            "UPDATE standalone_chats SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE standalone_chats
+                SET last_message_at = MAX(last_message_at, ?1),
+                    updated_at = MAX(updated_at, ?1)
+              WHERE id = ?2",
             params![now, chat_id.as_str()],
         )?;
         let message = tx.query_row(
@@ -853,7 +918,7 @@ mod tests {
         assert!(!created.is_running);
 
         let (summary, user_msg, asst_msg, stored) = store
-            .begin_standalone_chat_turn(&created.id, "Hello world\nsecond line")
+            .begin_standalone_chat_turn(&created.id, "Hello world\nsecond line", None)
             .unwrap();
         assert_eq!(summary.title, "Hello world");
         assert!(summary.is_running);
@@ -862,7 +927,7 @@ mod tests {
         assert!(stored.harness_session_id.is_none());
 
         // Second concurrent turn must fail with Conflict.
-        let conflict = store.begin_standalone_chat_turn(&created.id, "Another");
+        let conflict = store.begin_standalone_chat_turn(&created.id, "Another", None);
         assert!(matches!(conflict, Err(StoreError::Conflict(_))));
 
         // Updating model while running must also fail with Conflict.
@@ -1032,7 +1097,9 @@ mod tests {
                 company_id: None,
             })
             .unwrap();
-        let (_, _, asst, _) = store.begin_standalone_chat_turn(&chat.id, "Ping").unwrap();
+        let (_, _, asst, _) = store
+            .begin_standalone_chat_turn(&chat.id, "Ping", None)
+            .unwrap();
         assert_eq!(asst.status, StandaloneChatMessageStatus::Running);
 
         let recovered = store.recover_orphaned_standalone_chats().unwrap();
@@ -1048,5 +1115,44 @@ mod tests {
             msgs[1].error.as_deref(),
             Some("Interrupted because zerohead restarted.")
         );
+    }
+
+    #[test]
+    fn dir_rejects_traversal_and_expected_config_blocks_toctou() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        assert!(
+            store
+                .standalone_chat_dir(&StandaloneChatId::from("../escape".to_owned()))
+                .is_err()
+        );
+        assert!(
+            store
+                .standalone_chat_dir(&StandaloneChatId::from("a/b".to_owned()))
+                .is_err()
+        );
+
+        let chat = store
+            .create_standalone_chat(NewStandaloneChat {
+                title: "Check".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("sonnet".into()),
+                effort: None,
+                company_id: None,
+            })
+            .unwrap();
+        assert!(store.standalone_chat_dir(&chat.id).is_ok());
+
+        let mismatch = store.begin_standalone_chat_turn(
+            &chat.id,
+            "Hi",
+            Some(ExpectedStandaloneChatConfig {
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("opus"),
+                effort: None,
+            }),
+        );
+        assert!(matches!(mismatch, Err(StoreError::Conflict(_))));
     }
 }

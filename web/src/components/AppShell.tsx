@@ -491,7 +491,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 {setup.left} setup {setup.left === 1 ? "step" : "steps"} left
               </button>
             ) : null}
-            <MoreMenu variant="side" />
+            <MoreMenu variant="side" hasCompanies={hasCompanies} />
           </div>
         </aside>
 
@@ -594,11 +594,14 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-mobile" />
               ) : to === "/inbox" && count !== null ? (
                 <NavCount count={count} words={countWords("Inbox", count)} testId="inbox-count-mobile" />
+              ) : to === "/chat" && count !== null ? (
+                <NavCount count={count} words={countWords("Chat", count)} testId="chat-running-mobile" />
               ) : null}
             </NavLink>
           ))}
           <MoreMenu
             variant="tab"
+            hasCompanies={hasCompanies}
             setupLeft={setup.steps ? setup.left : 0}
             onOpenSetup={() => setSetupOpen(true)}
             onAddComputer={() => setAddComputerOpen(true)}

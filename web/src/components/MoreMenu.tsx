@@ -47,11 +47,13 @@ export function isMorePath(pathname: string): boolean {
  */
 export function MoreMenu({
   variant,
+  hasCompanies = true,
   setupLeft = 0,
   onOpenSetup,
   onAddComputer,
 }: {
   variant: "side" | "tab";
+  hasCompanies?: boolean;
   setupLeft?: number;
   onOpenSetup?: () => void;
   onAddComputer?: () => void;
@@ -64,9 +66,12 @@ export function MoreMenu({
   const assistantsOn = hasAssistants(connection.server);
   const standaloneChatOn = hasStandaloneChat(connection.server);
   const { confirmLeave } = useUnsavedGuard();
-  const memoryInMore = variant === "tab" && inboxOn;
-  const teamInMore = variant === "tab" && assistantsOn;
-  const assistantsInMore = variant === "tab" && assistantsOn && standaloneChatOn;
+  const memoryInMore = hasCompanies && variant === "tab" && inboxOn;
+  const teamInMore = hasCompanies && variant === "tab" && assistantsOn;
+  const assistantsInMore = hasCompanies && variant === "tab" && assistantsOn && standaloneChatOn;
+  const visibleMoreItems = hasCompanies
+    ? MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines")
+    : MORE_ITEMS.filter((item) => item.to === "/settings");
   const current =
     isMorePath(pathname) ||
     (assistantsInMore && (pathname === "/assistants" || pathname.startsWith("/assistants/"))) ||
@@ -157,7 +162,20 @@ export function MoreMenu({
               </Link>
             </DropdownMenu.Item>
           ) : null}
-          {MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines").map(({ to, label, icon: Icon, match }) => {
+          {!hasCompanies ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/"
+                className="menu-item"
+                data-current={pathname === "/" ? "true" : undefined}
+                aria-current={pathname === "/" ? "page" : undefined}
+              >
+                <Plus className="icon" aria-hidden="true" />
+                Create company
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
+          {visibleMoreItems.map(({ to, label, icon: Icon, match }) => {
             const here = match.some((m) => pathname === m || pathname.startsWith(`${m}/`));
             return (
               <DropdownMenu.Item key={to} asChild>
