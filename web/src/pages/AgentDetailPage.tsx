@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { AlertTriangle, CornerDownLeft } from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 import {
   useAgent,
   useAgentMemoryPages,
@@ -56,6 +56,7 @@ import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCar
 import { Sheet } from "../components/Sheet";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskDockComposer } from "../components/TaskDockComposer";
 import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
 import { nextWords, scheduleWords } from "../lib/routines";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
@@ -184,6 +185,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [createdTask, setCreatedTask] = useState<Awaited<ReturnType<typeof createTask.mutateAsync>> | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
@@ -854,32 +856,19 @@ export function AgentDetailPage() {
       </div>
 
       {retired ? null : (
-      <div className="home-dock">
-        <div className="col">
-          <form
-            className="write"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setTaskTitle(draft.trim());
-            }}
-          >
-            <label className="sr-only" htmlFor="agent-new-task">
-              {`Give ${agent.name} a task`}
-            </label>
-            <input
-              id="agent-new-task"
-              type="text"
-              placeholder={`Give ${agent.name} a task`}
-              autoComplete="off"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-            />
-            <button type="submit" className="icon-btn" aria-label="Create the task">
-              <CornerDownLeft className="icon" aria-hidden="true" />
-            </button>
-          </form>
-        </div>
-      </div>
+        <TaskDockComposer
+          companyId={activeCompanyId}
+          inputId="agent-new-task"
+          label={`Give ${agent.name} a task`}
+          placeholder={`Give ${agent.name} a task`}
+          draft={draft}
+          onDraftChange={setDraft}
+          fixedAssignee={{ agentId: agent.id, name: agent.name }}
+          createdTask={createdTask}
+          isPending={createTask.isPending}
+          onCreateTask={(params) => createTask.mutateAsync(params)}
+          onOpenDetails={({ title }) => setTaskTitle(title)}
+        />
       )}
 
       <ConfirmSheet
@@ -922,29 +911,32 @@ export function AgentDetailPage() {
         />
       ) : null}
 
-      <Sheet
-        open={taskTitle !== null}
-        onOpenChange={(open) => {
-          if (!open) setTaskTitle(null);
-        }}
-        title={`New task for ${agent.name}`}
-      >
-        <TaskCreateForm
-          companyId={activeCompanyId}
-          agents={agents}
-          projects={projects}
-          tasks={allTasks}
-          defaultAssigneeId={agent.id}
-          defaultTitle={taskTitle ?? ""}
-          submitting={createTask.isPending}
-          onSubmit={async (params) => {
-            await createTask.mutateAsync(params);
-            setDraft("");
-            setTaskTitle(null);
+      {taskTitle !== null ? (
+        <Sheet
+          open
+          onOpenChange={(open) => {
+            if (!open) setTaskTitle(null);
           }}
-          onCancel={() => setTaskTitle(null)}
-        />
-      </Sheet>
+          title={`New task for ${agent.name}`}
+        >
+          <TaskCreateForm
+            companyId={activeCompanyId}
+            agents={agents}
+            projects={projects}
+            tasks={allTasks}
+            defaultAssigneeId={agent.id}
+            defaultTitle={taskTitle}
+            submitting={createTask.isPending}
+            onSubmit={async (params) => {
+              const task = await createTask.mutateAsync(params);
+              setDraft("");
+              setTaskTitle(null);
+              setCreatedTask(task);
+            }}
+            onCancel={() => setTaskTitle(null)}
+          />
+        </Sheet>
+      ) : null}
     </div>
   );
 }

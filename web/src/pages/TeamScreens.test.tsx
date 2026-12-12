@@ -167,6 +167,59 @@ describe("One agent", () => {
     expect(main().queryByRole("link", { name: "All its tasks" })).toBeNull();
   });
 
+  it("dispatches a task to the agent directly on Enter, ignores empty submit, preserves draft on error, and opens Add details", async () => {
+    const user = userEvent.setup();
+    let shouldFail = false;
+    const { calls } = await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: ADA }),
+        "tasks.list": () => ({ tasks: [] }),
+        "tasks.create": (p) => {
+          if (shouldFail) throw new Error("Network lost");
+          return {
+            task: task(42, {
+              title: String(p.title ?? ""),
+              assignee_agent_id: (p.assignee_agent_id as string | undefined) ?? null,
+            }),
+          };
+        },
+      },
+    });
+
+    const input = await screen.findByLabelText("Give Ada a task");
+    // Empty Enter does nothing.
+    await user.type(input, "   {Enter}");
+    expect(calls.some((c) => c.method === "tasks.create")).toBe(false);
+
+    // Direct dispatch on Enter.
+    await user.type(input, "Audit the logs{Enter}");
+    await vi.waitFor(() => expect(calls.some((c) => c.method === "tasks.create")).toBe(true));
+    expect(calls.find((c) => c.method === "tasks.create")?.params).toMatchObject({
+      title: "Audit the logs",
+      description: "",
+      status: "todo",
+      priority: "medium",
+      assignee_agent_id: ADA.id,
+    });
+    expect(input).toHaveValue("");
+    expect(await screen.findByRole("status")).toHaveTextContent("Task #42 given to Ada.");
+
+    // RPC error preserves draft.
+    shouldFail = true;
+    await user.type(input, "Retry this{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Network lost");
+    expect(input).toHaveValue("Retry this");
+
+    // Add details opens the full form with Title and Assignee pre-filled.
+    await user.click(screen.getByRole("button", { name: "Add details" }));
+    const dialog = await screen.findByRole("dialog", { name: "New task for Ada" });
+    expect(within(dialog).getByLabelText("Title")).toHaveValue("Retry this");
+    expect(within(dialog).getByLabelText("Assignee")).toHaveValue(ADA.id);
+  });
+
   it("puts its runs first, above its settings, the newest five with a link to the rest", async () => {
     const many = Array.from({ length: 7 }, (_, i) => ({ ...RUNNING, id: `run-${i}` }));
     await renderInShell({

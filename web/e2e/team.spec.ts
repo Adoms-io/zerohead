@@ -117,6 +117,8 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("list", { name: "Recent runs" })).toContainText("Running", { timeout: 60_000 });
       await expect(main(page).getByRole("button", { name: "Run now" })).toBeVisible();
       await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeHidden();
+      await expect(page.locator("#agent-new-task")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Add details" })).toBeVisible();
       await shoot(page, size, "agent-running");
       await main(page).getByText("Instructions and settings").click();
       await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeVisible();

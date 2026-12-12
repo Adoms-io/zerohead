@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { CornerDownLeft } from "lucide-react";
 import { useCreateTask, useTaskTeams, useTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { TaskStatus, Team } from "../api/types";
+import type { Task, TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskDockComposer } from "../components/TaskDockComposer";
 import { ErrorState, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { agentsByTeam, teamPath } from "../lib/teams";
@@ -61,7 +61,8 @@ export function TasksPage() {
   const facts = useTaskRowFacts(companyId);
   const { tasksQuery, projects, state, now, agentsById, waiting, runningIds } = facts;
   const createTask = useCreateTask();
-  const [createTitle, setCreateTitle] = useState<string | null>(null);
+  const [createSheet, setCreateSheet] = useState<{ title: string; assigneeId: string } | null>(null);
+  const [createdTask, setCreatedTask] = useState<Task | null>(null);
   const [draft, setDraft] = useState("");
   const [grouping, setGrouping] = useState<TaskGrouping>(readTaskGrouping);
   const chooseGrouping = (value: TaskGrouping) => {
@@ -329,38 +330,27 @@ export function TasksPage() {
         </div>
       </div>
 
-      <div className="home-dock">
-        <div className="col">
-          <form
-            className="write"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setCreateTitle(draft.trim());
-            }}
-          >
-            <label className="sr-only" htmlFor="tasks-new-task">
-              New task
-            </label>
-            <input
-              id="tasks-new-task"
-              type="text"
-              placeholder="Write a task for your company"
-              autoComplete="off"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-            />
-            <button type="submit" className="icon-btn" aria-label="Create the task">
-              <CornerDownLeft className="icon" aria-hidden="true" />
-            </button>
-          </form>
-        </div>
-      </div>
+      <TaskDockComposer
+        companyId={companyId}
+        inputId="tasks-new-task"
+        label="New task"
+        placeholder="Write a task for your company"
+        draft={draft}
+        onDraftChange={setDraft}
+        agents={state.agents}
+        teams={taskTeams}
+        preferredAssignee={extra.agent && extra.agent !== UNASSIGNED ? extra.agent : undefined}
+        createdTask={createdTask}
+        isPending={createTask.isPending}
+        onCreateTask={(params) => createTask.mutateAsync(params)}
+        onOpenDetails={({ title, assigneeId }) => setCreateSheet({ title, assigneeId })}
+      />
 
-      {createTitle !== null ? (
+      {createSheet !== null ? (
         <Sheet
           open
           onOpenChange={(open) => {
-            if (!open) setCreateTitle(null);
+            if (!open) setCreateSheet(null);
           }}
           title="New task"
         >
@@ -370,14 +360,16 @@ export function TasksPage() {
             teams={taskTeams}
             projects={projects}
             tasks={allTasks ?? []}
-            defaultTitle={createTitle}
+            defaultTitle={createSheet.title}
+            defaultAssigneeId={createSheet.assigneeId}
             submitting={createTask.isPending}
             onSubmit={async (params) => {
-              await createTask.mutateAsync(params);
+              const task = await createTask.mutateAsync(params);
               setDraft("");
-              setCreateTitle(null);
+              setCreateSheet(null);
+              setCreatedTask(task);
             }}
-            onCancel={() => setCreateTitle(null)}
+            onCancel={() => setCreateSheet(null)}
           />
         </Sheet>
       ) : null}
