@@ -442,6 +442,27 @@ export function hasChatBridge(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer supports per-tool enable/disable (`Connector.disabled_tools`,
+ * `ConnectorsUpdateParams.disabled_tools`) and the company-wide granular connector access switch
+ * (`CompanySettings.granular_connector_access`; `plan/41`).
+ */
+export const CONNECTOR_TOOL_CONTROLS_API_LEVEL = 41;
+
+export function hasConnectorToolControls(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CONNECTOR_TOOL_CONTROLS_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports standalone continuous chat (`standalone_chat.*` RPCs and
+ * `standalone_chat.{updated,delta,deleted}` install events; `plan/42`).
+ */
+export const STANDALONE_CHAT_API_LEVEL = 42;
+
+export function hasStandaloneChat(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= STANDALONE_CHAT_API_LEVEL;
+}
+
+/**
  * From this level the computer supports host directory browsing and folder creation
  * (`fs.list_dirs`, `fs.create_dir`; `plan/43`). Local-only: refused on remote sessions.
  */

@@ -29,6 +29,7 @@ pub mod settings;
 pub mod settings_ui;
 pub mod spending;
 pub mod spending_ui;
+pub mod standalone_chat;
 pub mod state;
 pub mod tasks_model;
 pub mod team;
@@ -745,11 +746,7 @@ fn request_refresh(
         gate.pending = true;
         return;
     }
-    let Some(company_id) = app.active_company_id.clone() else {
-        gate.pending = false;
-        gate.subscribe = false;
-        return;
-    };
+    let company_id = app.active_company_id.clone();
     if gate.inflight {
         gate.pending = true;
         return;
@@ -761,8 +758,8 @@ fn request_refresh(
     let client = client.clone();
     let tx = note_tx.clone();
     tokio::spawn(async move {
-        if do_subscribe {
-            let _ = client.subscribe_company(&company_id).await;
+        if do_subscribe && let Some(ref cid) = company_id {
+            let _ = client.subscribe_company(cid).await;
         }
         let (harnesses_res, harness_models_res, openrouter_models_res, update_res) = tokio::join!(
             client.load_harnesses(api_level),
@@ -775,10 +772,13 @@ fn request_refresh(
         let openrouter_models = openrouter_models_res.ok().flatten();
         let update = update_res.ok().flatten();
         let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
-        let data = client
-            .load_company_snapshot(&company_id, api_level, harness_ref)
-            .await
-            .ok();
+        let data = match company_id {
+            Some(ref cid) => client
+                .load_company_snapshot(cid, api_level, harness_ref)
+                .await
+                .ok(),
+            None => None,
+        };
         let _ = tx.send(LoopNote::Snapshot {
             generation,
             harnesses,
@@ -790,7 +790,7 @@ fn request_refresh(
     });
 }
 
-fn spawn_browse_call(
+pub(crate) fn spawn_browse_call(
     client: &crate::client::RpcClient,
     control: &crate::client::RpcClient,
     call: crate::browse::Call,
@@ -854,6 +854,14 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::assistants::execute(&c, call).await;
                 let _ = tx.send(ActionResult::Assistants { company_id, result });
+            });
+        }
+        Call::StandaloneChat(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::standalone_chat::execute(&c, call).await;
+                let _ = tx.send(ActionResult::StandaloneChat(Box::new(result)));
             });
         }
         Call::LoadRunLog { company_id, run_id } => {
@@ -1054,20 +1062,20 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::UpdateProject { company_id, result });
             });
         }
-        Call::ListDirs(params) => {
+        Call::ListDirs { request_id, params } => {
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
                 let result = c.list_dirs(&params).await.map_err(format_tui_error);
-                let _ = tx.send(ActionResult::ListDirs { result });
+                let _ = tx.send(ActionResult::ListDirs { request_id, result });
             });
         }
-        Call::CreateDir(params) => {
+        Call::CreateDir { request_id, params } => {
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
                 let result = c.create_dir(&params).await.map_err(format_tui_error);
-                let _ = tx.send(ActionResult::CreateDir { result });
+                let _ = tx.send(ActionResult::CreateDir { request_id, result });
             });
         }
         Call::ReadMemoryPage(params) => {

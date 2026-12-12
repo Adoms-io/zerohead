@@ -2,6 +2,13 @@
 //! and Projects (list, create, edit). Pure state and validation; no IO or drawing.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PICKER_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_picker_req_id() -> u64 {
+    NEXT_PICKER_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
@@ -1710,6 +1717,7 @@ impl ProjectFormDialog {
 #[derive(Debug, Clone)]
 pub struct FolderPickerDialog {
     pub return_to: ProjectFormDialog,
+    pub request_id: u64,
     pub current: String,
     pub parent: Option<String>,
     pub home: String,
@@ -1732,6 +1740,7 @@ impl FolderPickerDialog {
     pub fn new(return_to: ProjectFormDialog) -> (Self, FsListDirsParams) {
         let initial = return_to.path.trim();
         let use_initial = !initial.is_empty() && looks_absolute_path(initial);
+        let request_id = next_picker_req_id();
         let params = FsListDirsParams {
             path: if use_initial {
                 Some(initial.to_owned())
@@ -1743,6 +1752,7 @@ impl FolderPickerDialog {
         };
         let dialog = Self {
             return_to,
+            request_id,
             current: String::new(),
             parent: None,
             home: String::new(),
@@ -3375,8 +3385,9 @@ fn folder_basename(raw: &str) -> String {
 
 fn open_folder_picker(team: &mut Team, form: ProjectFormDialog) -> TeamEffect {
     let (picker, params) = FolderPickerDialog::new(form);
+    let request_id = picker.request_id;
     team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-    TeamEffect::Calls(vec![Call::ListDirs(params)])
+    TeamEffect::Calls(vec![Call::ListDirs { request_id, params }])
 }
 
 fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent) -> TeamEffect {
@@ -3504,12 +3515,17 @@ fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEv
                     picker.creating_dir = Some(name);
                     picker.creating_submitting = true;
                     picker.error = None;
+                    let request_id = next_picker_req_id();
+                    picker.request_id = request_id;
                     let parent = picker.current.clone();
                     team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-                    return TeamEffect::Calls(vec![Call::CreateDir(FsCreateDirParams {
-                        parent,
-                        name: trimmed,
-                    })]);
+                    return TeamEffect::Calls(vec![Call::CreateDir {
+                        request_id,
+                        params: FsCreateDirParams {
+                            parent,
+                            name: trimmed,
+                        },
+                    }]);
                 }
             }
             _ => {
@@ -3541,38 +3557,50 @@ fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEv
                 && let Some(entry) = picker.entries.get(picker.cursor)
             {
                 let next_path = entry.path.clone();
+                let request_id = next_picker_req_id();
+                picker.request_id = request_id;
                 picker.loading = true;
                 picker.attempted_initial_fallback = false;
                 picker.notice = None;
                 picker.error = None;
                 let show_hidden = picker.show_hidden;
                 team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
-                    path: Some(next_path),
-                    show_hidden,
-                    query: None,
-                })]);
+                return TeamEffect::Calls(vec![Call::ListDirs {
+                    request_id,
+                    params: FsListDirsParams {
+                        path: Some(next_path),
+                        show_hidden,
+                        query: None,
+                    },
+                }]);
             }
         }
         KeyCode::Backspace | KeyCode::Left => {
             if !picker.loading
                 && let Some(parent) = picker.parent.clone()
             {
+                let request_id = next_picker_req_id();
+                picker.request_id = request_id;
                 picker.loading = true;
                 picker.attempted_initial_fallback = false;
                 picker.notice = None;
                 picker.error = None;
                 let show_hidden = picker.show_hidden;
                 team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
-                    path: Some(parent),
-                    show_hidden,
-                    query: None,
-                })]);
+                return TeamEffect::Calls(vec![Call::ListDirs {
+                    request_id,
+                    params: FsListDirsParams {
+                        path: Some(parent),
+                        show_hidden,
+                        query: None,
+                    },
+                }]);
             }
         }
         KeyCode::Char('h') => {
             if !picker.loading {
+                let request_id = next_picker_req_id();
+                picker.request_id = request_id;
                 picker.show_hidden = !picker.show_hidden;
                 picker.loading = true;
                 picker.notice = None;
@@ -3580,11 +3608,14 @@ fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEv
                 let show_hidden = picker.show_hidden;
                 let path = (!picker.current.is_empty()).then(|| picker.current.clone());
                 team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
-                    path,
-                    show_hidden,
-                    query: None,
-                })]);
+                return TeamEffect::Calls(vec![Call::ListDirs {
+                    request_id,
+                    params: FsListDirsParams {
+                        path,
+                        show_hidden,
+                        query: None,
+                    },
+                }]);
             }
         }
         KeyCode::Char('r') => {
@@ -3593,17 +3624,22 @@ fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEv
                 let next_idx = (picker.root_cycle + 1) % places.len();
                 picker.root_cycle = next_idx;
                 let target = places[next_idx].clone();
+                let request_id = next_picker_req_id();
+                picker.request_id = request_id;
                 picker.loading = true;
                 picker.attempted_initial_fallback = false;
                 picker.notice = None;
                 picker.error = None;
                 let show_hidden = picker.show_hidden;
                 team.overlay = Some(TeamOverlay::FolderPicker(Box::new(picker)));
-                return TeamEffect::Calls(vec![Call::ListDirs(FsListDirsParams {
-                    path: Some(target),
-                    show_hidden,
-                    query: None,
-                })]);
+                return TeamEffect::Calls(vec![Call::ListDirs {
+                    request_id,
+                    params: FsListDirsParams {
+                        path: Some(target),
+                        show_hidden,
+                        query: None,
+                    },
+                }]);
             }
         }
         KeyCode::Char('n') => {
@@ -3612,7 +3648,7 @@ fn folder_picker_key(team: &mut Team, mut picker: FolderPickerDialog, key: KeyEv
                 picker.error = None;
             }
         }
-        KeyCode::Char('s') if !picker.current.is_empty() => {
+        KeyCode::Char('s') if !picker.loading && !picker.current.is_empty() => {
             let mut form = picker.return_to;
             form.path = picker.current.clone();
             if form.editing_id.is_none() && form.name.trim().is_empty() {
@@ -3757,11 +3793,15 @@ pub fn project_saved(
 
 pub fn folder_picker_loaded(
     team: &mut Team,
+    request_id: u64,
     result: Result<FsListDirsResult, String>,
 ) -> Option<Call> {
     let Some(TeamOverlay::FolderPicker(picker)) = team.overlay.as_mut() else {
         return None;
     };
+    if request_id != picker.request_id {
+        return None;
+    }
     match result {
         Ok(res) => {
             picker.loading = false;
@@ -3779,15 +3819,20 @@ pub fn folder_picker_loaded(
         }
         Err(message) => {
             if picker.attempted_initial_fallback {
+                let next_id = next_picker_req_id();
+                picker.request_id = next_id;
                 picker.attempted_initial_fallback = false;
                 picker.loading = true;
                 picker.error = None;
                 picker.notice = Some("Could not open that folder — showing Home instead.".into());
-                return Some(Call::ListDirs(FsListDirsParams {
-                    path: None,
-                    show_hidden: picker.show_hidden,
-                    query: None,
-                }));
+                return Some(Call::ListDirs {
+                    request_id: next_id,
+                    params: FsListDirsParams {
+                        path: None,
+                        show_hidden: picker.show_hidden,
+                        query: None,
+                    },
+                });
             }
             picker.loading = false;
             picker.error = Some(if message.trim().is_empty() {
@@ -3802,23 +3847,32 @@ pub fn folder_picker_loaded(
 
 pub fn folder_picker_created(
     team: &mut Team,
+    request_id: u64,
     result: Result<FsCreateDirResult, String>,
 ) -> Option<Call> {
     let Some(TeamOverlay::FolderPicker(picker)) = team.overlay.as_mut() else {
         return None;
     };
+    if request_id != picker.request_id {
+        return None;
+    }
     picker.creating_submitting = false;
     match result {
         Ok(res) => {
+            let next_id = next_picker_req_id();
+            picker.request_id = next_id;
             picker.creating_dir = None;
             picker.error = None;
             picker.notice = None;
             picker.loading = true;
-            Some(Call::ListDirs(FsListDirsParams {
-                path: Some(res.entry.path),
-                show_hidden: picker.show_hidden,
-                query: None,
-            }))
+            Some(Call::ListDirs {
+                request_id: next_id,
+                params: FsListDirsParams {
+                    path: Some(res.entry.path),
+                    show_hidden: picker.show_hidden,
+                    query: None,
+                },
+            })
         }
         Err(message) => {
             picker.error = Some(if message.trim().is_empty() {
@@ -5773,15 +5827,43 @@ mod tests {
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
             &view,
         );
-        assert!(matches!(
-            eff,
-            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(_)])
-        ));
+        let Some(TeamEffect::Calls(calls)) = eff else {
+            panic!("expected ListDirs call");
+        };
+        let [
+            Call::ListDirs {
+                request_id: req1, ..
+            },
+        ] = calls.as_slice()
+        else {
+            panic!("expected single ListDirs call");
+        };
+        let req1 = *req1;
         assert!(matches!(team.overlay, Some(TeamOverlay::FolderPicker(_))));
+
+        // Stale response with wrong request_id is ignored
+        folder_picker_loaded(
+            &mut team,
+            req1 + 999,
+            Ok(FsListDirsResult {
+                current: "/stale".into(),
+                parent: None,
+                home: "/stale".into(),
+                roots: vec![],
+                current_is_git_repo: false,
+                entries: vec![],
+                truncated: false,
+            }),
+        );
+        if let Some(TeamOverlay::FolderPicker(ref p)) = team.overlay {
+            assert!(p.loading);
+            assert!(p.current.is_empty());
+        }
 
         // Populate directory listing, move cursor, open child, select folder -> auto-fills name
         folder_picker_loaded(
             &mut team,
+            req1,
             Ok(FsListDirsResult {
                 current: "/home/user".into(),
                 parent: Some("/home".into()),
@@ -5810,13 +5892,28 @@ mod tests {
 
         on_projects_key(&mut team, key(KeyCode::Down), &view);
         let eff = on_projects_key(&mut team, key(KeyCode::Enter), &view);
-        assert!(matches!(
-            eff,
-            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(p)] if p.path.as_deref() == Some("/home/user/my-app"))
-        ));
+        let Some(TeamEffect::Calls(calls)) = eff else {
+            panic!("expected ListDirs call for my-app");
+        };
+        let [
+            Call::ListDirs {
+                request_id: req2,
+                params,
+            },
+        ] = calls.as_slice()
+        else {
+            panic!("expected single ListDirs call");
+        };
+        let req2 = *req2;
+        assert_eq!(params.path.as_deref(), Some("/home/user/my-app"));
+
+        // Pressing 's' while loading is ignored so stale current cannot be selected mid-load
+        on_projects_key(&mut team, key(KeyCode::Char('s')), &view);
+        assert!(matches!(team.overlay, Some(TeamOverlay::FolderPicker(_))));
 
         folder_picker_loaded(
             &mut team,
+            req2,
             Ok(FsListDirsResult {
                 current: "/home/user/my-app".into(),
                 parent: Some("/home/user".into()),
@@ -5849,12 +5946,27 @@ mod tests {
         on_projects_key(&mut edit_team, key(KeyCode::Tab), &edit_view);
         // Browse button is focused
         let eff = on_projects_key(&mut edit_team, key(KeyCode::Enter), &edit_view);
+        let Some(TeamEffect::Calls(calls)) = eff else {
+            panic!("expected ListDirs call");
+        };
+        let [
+            Call::ListDirs {
+                request_id: edit_req,
+                params,
+            },
+        ] = calls.as_slice()
+        else {
+            panic!("expected single ListDirs call");
+        };
+        assert_eq!(params.path.as_deref(), Some("/does/not/exist"));
+        let fallback = folder_picker_loaded(
+            &mut edit_team,
+            *edit_req,
+            Err("That folder does not exist.".into()),
+        );
         assert!(matches!(
-            eff,
-            Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::ListDirs(p)] if p.path.as_deref() == Some("/does/not/exist"))
+            fallback,
+            Some(Call::ListDirs { params, .. }) if params.path.is_none()
         ));
-        let fallback =
-            folder_picker_loaded(&mut edit_team, Err("That folder does not exist.".into()));
-        assert!(matches!(fallback, Some(Call::ListDirs(p)) if p.path.is_none()));
     }
 }

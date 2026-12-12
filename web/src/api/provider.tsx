@@ -9,7 +9,14 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { applyEventToQueryCache, invalidateCompanyQueries, queryKeys } from "./events";
+import {
+  applyEventToQueryCache,
+  applyStandaloneChatDeleted,
+  applyStandaloneChatDelta,
+  applyStandaloneChatUpdated,
+  invalidateCompanyQueries,
+  queryKeys,
+} from "./events";
 import { pairDevice } from "./http";
 import { hasRemotes } from "./serverInfo";
 import {
@@ -421,6 +428,15 @@ export function ApiProvider({
       }
       if (frame.event === "chat.changed") {
         queryClient.setQueryData(queryKeys.chatBridgeStatus(), frame.data.status);
+      }
+      if (frame.event === "standalone_chat.updated") {
+        applyStandaloneChatUpdated(queryClient, frame.data.chat, frame.data.message);
+      }
+      if (frame.event === "standalone_chat.delta") {
+        applyStandaloneChatDelta(queryClient, frame.data);
+      }
+      if (frame.event === "standalone_chat.deleted") {
+        applyStandaloneChatDeleted(queryClient, frame.data.chat_id);
       }
     });
 

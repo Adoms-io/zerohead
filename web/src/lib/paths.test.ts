@@ -65,5 +65,8 @@ describe("paths helpers", () => {
     expect(joinChildPath("/tmp/app", ".agents/skills")).toBe("/tmp/app/.agents/skills");
     expect(joinChildPath("/", "srv")).toBe("/srv");
     expect(joinChildPath("C:\\dev\\app\\", ".agents\\skills")).toBe("C:\\dev\\app\\.agents\\skills");
+    expect(joinChildPath(joinChildPath("C:/dev/app", ".agents"), "skills")).toBe(
+      "C:/dev/app/.agents/skills",
+    );
   });
 });

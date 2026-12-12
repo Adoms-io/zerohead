@@ -31,6 +31,7 @@ pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
 pub use hiring::{HireAsk, Hired};
 pub use managers::{AgentUpdate, DeleteAsk, DeleteOutcome};
+pub use prompt::quote_memory;
 pub use routines::{ROUTINE_LATE_MS, next_due, task_title, zone_of};
 pub use triggers::{OWN_ACTION_WINDOW_MS, TriggerDelivery};
 pub use update::{UPDATING, UpdateHold};

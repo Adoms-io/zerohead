@@ -81,6 +81,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0027_fallback_models.sql"),
     include_str!("../../migrations/company/0028_skills_and_feedback.sql"),
     include_str!("../../migrations/company/0029_task_worktrees.sql"),
+    include_str!("../../migrations/company/0030_connector_tool_controls.sql"),
 ];
 
 pub struct CompanyDb {
@@ -438,10 +439,12 @@ impl CompanyDb {
             company_skills_need_approval,
             None,
             None,
+            None,
         )
     }
 
-    /// Extended settings updater including workspace/sandbox defaults (`plan/34`).
+    /// Extended settings updater including workspace/sandbox defaults (`plan/34`) and granular
+    /// connector access (`plan/41`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_company_settings_ext(
         &self,
@@ -454,6 +457,7 @@ impl CompanyDb {
         company_skills_need_approval: Option<bool>,
         default_workspace_mode: Option<WorkspaceMode>,
         low_trust_requires_sandbox: Option<bool>,
+        granular_connector_access: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let fallback_json = default_fallback_chain
@@ -474,6 +478,7 @@ impl CompanyDb {
                  company_skills_need_approval = COALESCE(?8, company_skills_need_approval),
                  default_workspace_mode = COALESCE(?9, default_workspace_mode),
                  low_trust_requires_sandbox = COALESCE(?10, low_trust_requires_sandbox),
+                 granular_connector_access = COALESCE(?11, granular_connector_access),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -487,6 +492,7 @@ impl CompanyDb {
                 company_skills_need_approval,
                 default_mode_str,
                 low_trust_requires_sandbox,
+                granular_connector_access,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -506,6 +512,7 @@ impl CompanyDb {
                 "company_skills_need_approval": settings.company_skills_need_approval,
                 "default_workspace_mode": settings.default_workspace_mode,
                 "low_trust_requires_sandbox": settings.low_trust_requires_sandbox,
+                "granular_connector_access": settings.granular_connector_access,
             }),
             now,
         )?;
@@ -954,12 +961,13 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         skills_approval,
         ws_mode,
         low_trust_sandbox,
-    ): (i64, i64, i64, i64, i64, String, i64, String, i64) = conn.query_row(
+        granular_connector_access,
+    ): (i64, i64, i64, i64, i64, String, i64, String, i64, i64) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
                 agents_use_all_connectors, outside_calls_need_approval,
                 agents_delete_without_approval, default_fallback_chain,
                 company_skills_need_approval, default_workspace_mode,
-                low_trust_requires_sandbox
+                low_trust_requires_sandbox, granular_connector_access
          FROM company_settings WHERE id = 1",
         [],
         |row| {
@@ -973,6 +981,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
                 row.get(6)?,
                 row.get(7)?,
                 row.get(8)?,
+                row.get(9)?,
             ))
         },
     )?;
@@ -990,6 +999,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         company_skills_need_approval: skills_approval != 0,
         default_workspace_mode,
         low_trust_requires_sandbox: low_trust_sandbox != 0,
+        granular_connector_access: granular_connector_access != 0,
     })
 }
 
@@ -1270,6 +1280,76 @@ pub(crate) mod tests {
         assert_eq!(agent.instructions, "Existing");
         assert_eq!(agent.instructions_author, None);
         assert_eq!(agent.instructions_updated_at, None);
+    }
+
+    #[test]
+    fn upgrading_to_connector_tool_controls_preserves_customized_access_and_defaults_untouched_off()
+    {
+        // (a) Untouched default stays granular_connector_access = false.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(!db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (b) agents_use_all_connectors = 0 becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute(
+                "UPDATE company_settings SET agents_use_all_connectors = 0",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (c) Existing connector_grants row becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO agents (id, name, title, adapter, instructions, created_at, updated_at)
+                     VALUES ('a1', 'Ada', 'Engineer', 'claude_code', '', 1, 1);
+                 INSERT INTO connectors (id, kind, slug, name, url, auth, headers, enabled, approval,
+                         created_at, updated_at)
+                     VALUES ('c1', 'mcp', 'gh', 'GitHub', 'https://example.test/mcp',
+                             '{\"type\":\"none\"}', '{}', 1, '{\"type\":\"always\"}', 1, 1);
+                 INSERT INTO connector_grants (agent_id, connector_id, scope, created_at)
+                     VALUES ('a1', 'c1', '{\"type\":\"connector\"}', 1);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (d) Existing agents.use_all_connectors IS NOT NULL becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute(
+                "INSERT INTO agents (id, name, title, adapter, instructions, use_all_connectors, created_at, updated_at)
+                 VALUES ('a1', 'Ada', 'Engineer', 'claude_code', '', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
     }
 
     #[test]

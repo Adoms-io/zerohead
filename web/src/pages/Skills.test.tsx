@@ -281,4 +281,60 @@ describe("Company Skills UI (Plan 33)", () => {
     });
     expect(screen.getByLabelText("Name (when linking)")).toHaveValue(".agents skills");
   });
+
+  it("derives clean label for drive-root skills folder and keeps forward-slash Windows paths consistent", async () => {
+    await renderInShell({
+      entry: "/memory/skills",
+      serverApiLevel: FOLDER_PICKER_API_LEVEL,
+      routes: [
+        {
+          path: "memory",
+          element: <MemoryLayout />,
+          children: [{ path: "skills", element: <SkillsPage /> }],
+        },
+      ],
+      handlers: {
+        "companies.list": () => ({ companies: [COMPANY] }),
+        "skills.list": () => ({ skills: [] }),
+        "skills.sources.list": () => ({ sources: [] }),
+        "projects.list": () => ({
+          projects: [
+            {
+              id: "proj-win",
+              company_id: "comp-1",
+              name: "WinApp",
+              path: "C:/dev/app",
+              workspace_mode: "direct",
+              base_branch: null,
+              sandbox_mode: "local",
+              environment_config: null,
+              created_at: 1,
+            },
+          ],
+        }),
+        "fs.list_dirs": () => ({
+          current: "C:\\skills",
+          parent: "C:\\",
+          home: "C:\\Users\\jawad",
+          roots: ["C:\\"],
+          current_is_git_repo: false,
+          entries: [],
+          truncated: false,
+        }),
+      },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Import \/ Link folder/i }));
+    fireEvent.click(screen.getByRole("button", { name: /WinApp \(\.agents\/skills\)/i }));
+    expect(screen.getByLabelText("Local folder path")).toHaveValue("C:/dev/app/.agents/skills");
+
+    fireEvent.change(screen.getByLabelText("Name (when linking)"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /Browse/i }));
+    await screen.findByTitle("C:\\skills");
+    fireEvent.click(screen.getByRole("button", { name: "Select this folder" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Local folder path")).toHaveValue("C:\\skills");
+    });
+    expect(screen.getByLabelText("Name (when linking)")).toHaveValue("skills");
+  });
 });

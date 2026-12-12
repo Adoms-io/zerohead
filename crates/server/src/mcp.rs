@@ -358,10 +358,12 @@ const TOOLS: [Tool; 26] = [
                       leave the company (review), or something they would be upset to learn late \
                       (note, never sends a push). Do not use it for progress, for work done as \
                       asked, or for what your result already says. Pass wait: true on a question \
-                      or decision to block your current task until they answer. Keep title and body \
-                      concise (lead with the takeaway or question) and refer to agents, teams, and \
-                      tasks by name or #number — never include internal UUIDs. At most 5 unread \
-                      items per agent; a new flag on the same task replaces the older unread one.",
+                      or decision to block your current task until they answer. Keep title <= ~60 \
+                      chars (short headline, no agent/status prefix) and body to 1 short sentence \
+                      (leave body empty when the title says everything; never repeat the title or \
+                      start with Summary:/Status:/TL;DR:), and refer to agents, teams, and tasks \
+                      by name or #number — never include internal UUIDs. At most 5 unread items per \
+                      agent; a new flag on the same task replaces the older unread one.",
         properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
         required: &["kind", "title"],
     },
@@ -372,10 +374,12 @@ const TOOLS: [Tool; 26] = [
                       If you report to another agent, zerohead creates one task for that manager \
                       and wakes it once (not the owner's Inbox); if wait: true, your task waits \
                       blocked until the manager comments. If you report directly to the owner or \
-                      work on your own, it goes to the owner's Inbox. Keep title and body concise \
-                      (lead with the takeaway or question) and refer to agents, teams, and tasks \
-                      by name or #number — never include internal UUIDs. Never skips a layer; use \
-                      task_create for people below you.",
+                      work on your own, it goes to the owner's Inbox. Keep title <= ~60 chars (short \
+                      headline, no agent/status prefix) and body to 1 short sentence (leave body \
+                      empty when the title says everything; never repeat the title or start with \
+                      Summary:/Status:/TL;DR:), and refer to agents, teams, and tasks by name or \
+                      #number — never include internal UUIDs. Never skips a layer; use task_create \
+                      for people below you.",
         properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
         required: &["kind", "title"],
     },
@@ -1670,11 +1674,16 @@ impl Caller<'_> {
                 scope.proposal_created(proposal.clone()),
             );
             if is_skill {
-                let title = format!("{} proposed a skill change: {}", agent.name, proposal.path);
-                let body = format!(
-                    "{}\n\n```markdown\n{}\n```",
-                    proposal.message, proposal.content
-                );
+                let title = format!("Update {}", proposal.path);
+                let body = if proposal.message.trim().is_empty() {
+                    format!("```markdown\n{}\n```", proposal.content)
+                } else {
+                    format!(
+                        "{}\n\n```markdown\n{}\n```",
+                        proposal.message.trim(),
+                        proposal.content
+                    )
+                };
                 if let Ok(Some(item)) = self.db.open_skill_proposal_inbox_item(
                     &proposal.id,
                     &self.context.agent_id,

@@ -22,6 +22,11 @@ import type {
   TaskId,
   TaskStatus,
   Routine,
+  StandaloneChatGetResult,
+  StandaloneChatId,
+  StandaloneChatMessage,
+  StandaloneChatMessageId,
+  StandaloneChatSummary,
   Team,
   Trigger,
 } from "./types";
@@ -146,6 +151,11 @@ export const queryKeys = {
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
   openRouterStatus: () => ["openrouter-status"] as const,
   chatBridgeStatus: () => ["chat-bridge-status"] as const,
+  standaloneChatsAll: () => ["standalone-chats"] as const,
+  standaloneChats: (includeArchived = false) =>
+    ["standalone-chats", includeArchived] as const,
+  standaloneChat: (chatId: StandaloneChatId) =>
+    ["standalone-chat", chatId] as const,
   openRouterWaiting: (companyId: CompanyId) => ["openrouter-waiting", companyId] as const,
   /** Every trigger of a company (API level 12); each list is filtered in the app. */
   triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
@@ -826,4 +836,125 @@ function applyApprovalToLists(
       [...next].sort((a, b) => b.created_at - a.created_at),
     );
   }
+}
+
+export interface StandaloneChatDeltaPayload {
+  chat_id: StandaloneChatId;
+  message_id: StandaloneChatMessageId;
+  seq: number;
+  delta: string;
+  activity?: string;
+}
+
+type DeltaListener = (payload: StandaloneChatDeltaPayload) => void;
+const standaloneChatDeltaListeners = new Set<DeltaListener>();
+
+export function subscribeStandaloneChatDelta(listener: DeltaListener): () => void {
+  standaloneChatDeltaListeners.add(listener);
+  return () => {
+    standaloneChatDeltaListeners.delete(listener);
+  };
+}
+
+/**
+ * Merges a standalone chat message into an existing list without letting a stale `running`
+ * placeholder from an RPC response overwrite streamed deltas or revert a fast-completed turn.
+ */
+export function mergeStandaloneChatMessage(
+  messages: StandaloneChatMessage[],
+  incoming: StandaloneChatMessage,
+): StandaloneChatMessage[] {
+  const idx = messages.findIndex((m) => m.id === incoming.id);
+  if (idx < 0) {
+    return [...messages, incoming];
+  }
+  const existing = messages[idx];
+  if (existing && incoming.status === "running") {
+    if (existing.status !== "running") {
+      return messages;
+    }
+    if (existing.content.length > incoming.content.length) {
+      return messages;
+    }
+  }
+  const next = [...messages];
+  next[idx] = incoming;
+  return next;
+}
+
+export function applyStandaloneChatUpdated(
+  queryClient: QueryClient,
+  chat: StandaloneChatSummary,
+  message?: StandaloneChatMessage,
+): void {
+  const lists = queryClient.getQueriesData<StandaloneChatSummary[]>({
+    queryKey: queryKeys.standaloneChatsAll(),
+  });
+  for (const [key, prev] of lists) {
+    if (!prev) continue;
+    const includeArchived = Boolean(key[1]);
+    const shouldShow = includeArchived || chat.archived_at == null;
+    if (!shouldShow) {
+      queryClient.setQueryData<StandaloneChatSummary[]>(
+        key,
+        prev.filter((c) => c.id !== chat.id),
+      );
+      continue;
+    }
+    const next = upsertIfLoaded(prev, chat, true) ?? prev;
+    queryClient.setQueryData<StandaloneChatSummary[]>(
+      key,
+      [...next].sort((a, b) => b.last_message_at - a.last_message_at),
+    );
+  }
+
+  queryClient.setQueryData<StandaloneChatGetResult>(
+    queryKeys.standaloneChat(chat.id),
+    (prev) => {
+      if (!prev) return prev;
+      const messages = message ? mergeStandaloneChatMessage(prev.messages, message) : prev.messages;
+      return { ...prev, chat, messages };
+    },
+  );
+}
+
+export function applyStandaloneChatDelta(
+  queryClient: QueryClient,
+  payload: StandaloneChatDeltaPayload,
+): void {
+  if (payload.delta) {
+    queryClient.setQueryData<StandaloneChatGetResult>(
+      queryKeys.standaloneChat(payload.chat_id),
+      (prev) => {
+        if (!prev) return prev;
+        const idx = prev.messages.findIndex((m) => m.id === payload.message_id);
+        if (idx < 0) return prev;
+        const target = prev.messages[idx];
+        if (!target || target.status !== "running") return prev;
+        const messages = [...prev.messages];
+        messages[idx] = { ...target, content: target.content + payload.delta };
+        return { ...prev, messages };
+      },
+    );
+  }
+  for (const listener of standaloneChatDeltaListeners) {
+    listener(payload);
+  }
+}
+
+export function applyStandaloneChatDeleted(
+  queryClient: QueryClient,
+  chatId: StandaloneChatId,
+): void {
+  const lists = queryClient.getQueriesData<StandaloneChatSummary[]>({
+    queryKey: queryKeys.standaloneChatsAll(),
+  });
+  for (const [key, prev] of lists) {
+    if (!prev) continue;
+    queryClient.setQueryData<StandaloneChatSummary[]>(
+      key,
+      prev.filter((c) => c.id !== chatId),
+    );
+  }
+  queryClient.removeQueries({ queryKey: queryKeys.standaloneChat(chatId), exact: true });
 }

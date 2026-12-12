@@ -22,11 +22,7 @@ pub(crate) fn list_dirs(params: FsListDirsParams) -> Result<FsListDirsResult, Rp
     let target_input = if target_raw.is_empty() {
         home_path.clone()
     } else {
-        let p = Path::new(target_raw);
-        if !p.is_absolute() {
-            return Err(RpcError::invalid("path must be an absolute folder path"));
-        }
-        strip_verbatim_prefix_path(p)
+        validate_absolute_dir_input(target_raw, "path")?
     };
 
     let meta = std::fs::metadata(&target_input).map_err(|err| match err.kind() {
@@ -64,13 +60,15 @@ pub(crate) fn list_dirs(params: FsListDirsParams) -> Result<FsListDirsResult, Rp
         let Ok(entry) = entry_res else {
             continue;
         };
+        let Some(name) = entry_name_utf8(&entry) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
         let entry_path = entry.path();
         let ft = entry.file_type().ok();
         if !is_entry_dir(ft.as_ref(), &entry_path) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.is_empty() {
             continue;
         }
         let hidden = is_hidden(&name, &entry_path);
@@ -124,10 +122,10 @@ pub(crate) fn list_dirs(params: FsListDirsParams) -> Result<FsListDirsResult, Rp
 /// Creates a single direct child folder under `params.parent`.
 pub(crate) fn create_dir(params: FsCreateDirParams) -> Result<FsCreateDirResult, RpcError> {
     let parent_raw = params.parent.trim();
-    if parent_raw.is_empty() || !Path::new(parent_raw).is_absolute() {
+    if parent_raw.is_empty() {
         return Err(RpcError::invalid("parent must be an absolute folder path"));
     }
-    let parent_path = strip_verbatim_prefix_path(Path::new(parent_raw));
+    let parent_path = validate_absolute_dir_input(parent_raw, "parent")?;
     let parent_meta = std::fs::metadata(&parent_path).map_err(|err| match err.kind() {
         ErrorKind::NotFound => RpcError::invalid("Parent folder does not exist."),
         ErrorKind::PermissionDenied => {
@@ -182,6 +180,9 @@ fn validate_dir_name(raw: &str) -> Result<&str, RpcError> {
             "Folder name contains invalid control characters.",
         ));
     }
+    if name.ends_with('.') {
+        return Err(RpcError::invalid("Folder name must not end with a dot."));
+    }
     if name
         .chars()
         .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
@@ -191,7 +192,7 @@ fn validate_dir_name(raw: &str) -> Result<&str, RpcError> {
         ));
     }
     let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
+    let upper = stem.trim_end().to_ascii_uppercase();
     let is_reserved = matches!(
         upper.as_str(),
         "CON"
@@ -310,8 +311,29 @@ fn windows_anchor_root(path: &str) -> Option<String> {
     }
 }
 
+fn validate_absolute_dir_input(raw: &str, field: &str) -> Result<PathBuf, RpcError> {
+    let stripped = strip_verbatim_prefix_str(raw);
+    if stripped.starts_with(r"\\?\") {
+        return Err(RpcError::invalid(format!(
+            "{field} must be an absolute folder path"
+        )));
+    }
+    let path = Path::new(&stripped);
+    if !path.is_absolute() {
+        return Err(RpcError::invalid(format!(
+            "{field} must be an absolute folder path"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(RpcError::invalid(format!(
+            "{field} must not contain '..' segments"
+        )));
+    }
+    Ok(PathBuf::from(stripped))
+}
+
 /// Strips Windows verbatim prefixes (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`)
-/// when present. On non-Windows targets returns `path` unchanged.
+/// when present. Leaves non-drive/non-UNC verbatim paths (`\\?\foo\bar`, `\\?\..\sub`) untouched.
 fn strip_verbatim_prefix_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let stripped = strip_verbatim_prefix_str(&raw);
@@ -323,15 +345,20 @@ fn strip_verbatim_prefix_path(path: &Path) -> PathBuf {
 }
 
 fn strip_verbatim_prefix_str(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"unc\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return rest.to_owned();
+        }
     }
+    raw.to_owned()
 }
 
 /// Cleans `.` / `..` / redundant separators lexically while preserving roots (`/` on POSIX,
@@ -341,17 +368,20 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
     let mut out = PathBuf::new();
     let mut has_prefix = false;
     let mut has_root = false;
+    let mut is_unc = false;
+    let mut depth_after_root: usize = 0;
 
     for comp in cleaned_input.components() {
         match comp {
             Component::Prefix(prefix) => {
                 has_prefix = true;
                 match prefix.kind() {
-                    Prefix::VerbatimDisk(d) => {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
                         let ch = (d as char).to_ascii_uppercase();
                         out.push(format!("{ch}:"));
                     }
-                    Prefix::VerbatimUNC(server, share) => {
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        is_unc = true;
                         out.push(format!(
                             "\\\\{}\\{}",
                             server.to_string_lossy(),
@@ -367,12 +397,14 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if out.parent().is_some() {
+                if depth_after_root > 0 && out.parent().is_some() {
                     out.pop();
+                    depth_after_root -= 1;
                 }
             }
             Component::Normal(part) => {
                 out.push(part);
+                depth_after_root += 1;
             }
         }
     }
@@ -380,6 +412,9 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
     let mut s = out.to_string_lossy().into_owned();
     if has_prefix && has_root && s.ends_with(':') {
         s.push('\\');
+    }
+    if is_unc && depth_after_root == 0 && s.ends_with('\\') {
+        s.pop();
     }
 
     // Strip redundant trailing separators on non-root paths only.
@@ -397,6 +432,17 @@ pub(crate) fn normalize_display_path(path: &Path) -> String {
     }
 
     if s.is_empty() { "/".to_owned() } else { s }
+}
+
+fn entry_name_utf8(entry: &std::fs::DirEntry) -> Option<String> {
+    #[cfg(unix)]
+    {
+        entry.file_name().into_string().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        Some(entry.file_name().to_string_lossy().into_owned())
+    }
 }
 
 fn is_entry_dir(file_type: Option<&FileType>, path: &Path) -> bool {
@@ -426,13 +472,18 @@ fn dir_has_children(path: &Path, show_hidden: bool) -> bool {
         let Ok(entry) = entry_res else {
             continue;
         };
-        if !show_hidden && entry.file_name().to_string_lossy().starts_with('.') {
+        let Some(name) = entry_name_utf8(&entry) else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let ft = entry.file_type().ok();
+        if !is_entry_dir(ft.as_ref(), &entry_path) {
             continue;
         }
-        let ft = entry.file_type().ok();
-        if is_entry_dir(ft.as_ref(), &entry.path()) {
-            return true;
+        if !show_hidden && is_hidden(&name, &entry_path) {
+            continue;
         }
+        return true;
     }
     false
 }
@@ -718,8 +769,13 @@ mod tests {
             "bad:name",
             "bad*name",
             "CON",
+            "CON.",
+            "CON .txt",
             "nul.txt",
+            "Nul  .md",
             "lpt1",
+            "foo.",
+            "...",
         ] {
             let err = create_dir(FsCreateDirParams {
                 parent: parent.clone(),
@@ -728,6 +784,89 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::Invalid, "expected Invalid for {bad:?}");
         }
+    }
+
+    #[test]
+    fn rejects_parent_dir_traversal_in_list_and_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let with_dotdot = format!("{}/..", sub.display());
+
+        let err = list_dirs(FsListDirsParams {
+            path: Some(with_dotdot.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+
+        let err = create_dir(FsCreateDirParams {
+            parent: with_dotdot,
+            name: "child".into(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn strip_verbatim_only_accepts_unc_and_drive_roots() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UnC\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Users\jawad"),
+            r"C:\Users\jawad"
+        );
+        // Bare or relative verbatim prefixes must NOT be stripped.
+        assert_eq!(strip_verbatim_prefix_str(r"\\?\foo\bar"), r"\\?\foo\bar");
+        assert_eq!(strip_verbatim_prefix_str(r"\\?\..\sub"), r"\\?\..\sub");
+
+        // validate_absolute_dir_input rejects bare/relative verbatim paths on all platforms.
+        assert_eq!(
+            validate_absolute_dir_input(r"\\?\foo\bar", "path")
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            validate_absolute_dir_input(r"\\?\..\sub", "path")
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_non_utf8_directory_entries_cleanly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let non_utf8 = OsStr::from_bytes(b"bad-\xff-dir");
+        std::fs::create_dir(tmp.path().join(non_utf8)).unwrap();
+        std::fs::create_dir(tmp.path().join("good-dir")).unwrap();
+
+        let only_bad = tmp.path().join("only-bad");
+        std::fs::create_dir(&only_bad).unwrap();
+        std::fs::create_dir(only_bad.join(non_utf8)).unwrap();
+
+        let res = list_dirs(FsListDirsParams {
+            path: Some(tmp.path().to_string_lossy().into_owned()),
+            show_hidden: true,
+            query: None,
+        })
+        .unwrap();
+
+        let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["good-dir", "only-bad"]);
+        let only_bad_entry = res.entries.iter().find(|e| e.name == "only-bad").unwrap();
+        assert!(!only_bad_entry.has_children);
     }
 
     #[test]
@@ -741,13 +880,21 @@ mod tests {
             normalize_display_path(Path::new("/home/jawad/a/../b")),
             "/home/jawad/b"
         );
-        assert_eq!(
-            strip_verbatim_prefix_str(r"\\?\UNC\server\share\repo"),
-            r"\\server\share\repo"
-        );
-        assert_eq!(
-            strip_verbatim_prefix_str(r"\\?\C:\Users\jawad"),
-            r"C:\Users\jawad"
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_display_path(Path::new(r"c:\users\jawad\")),
+                r"C:\users\jawad"
+            );
+            assert_eq!(normalize_display_path(Path::new(r"c:\")), r"C:\");
+            assert_eq!(
+                normalize_display_path(Path::new(r"\\server\share\")),
+                r"\\server\share"
+            );
+            assert_eq!(
+                normalize_display_path(Path::new(r"\\?\UNC\server\share\")),
+                r"\\server\share"
+            );
+        }
     }
 }

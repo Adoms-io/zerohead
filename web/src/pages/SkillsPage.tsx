@@ -25,12 +25,11 @@ import { joinChildPath, pathBasename } from "../lib/paths";
 type ScopeFilter = "all" | "company" | "team" | "external";
 
 function deriveSourceLabel(folderPath: string): string {
-  const parts = folderPath
-    .trim()
-    .split(/[\\/]+/)
-    .filter(Boolean);
+  const trimmed = folderPath.trim();
+  const withoutDrive = trimmed.replace(/^[A-Za-z]:/, "");
+  const parts = withoutDrive.split(/[\\/]+/).filter(Boolean);
   if (parts.length >= 2) return parts.slice(-2).join(" ");
-  return pathBasename(folderPath) || "Linked skills";
+  return pathBasename(trimmed) || "Linked skills";
 }
 
 function slugify(input: string): string {
@@ -115,15 +114,14 @@ export function SkillsPage() {
   const suggestedFolders = useMemo(() => {
     const out: Array<{ label: string; path: string; projectId: string }> = [];
     for (const p of projectsQuery.data ?? []) {
-      const sep = p.path.includes("\\") ? "\\" : "/";
       out.push({
         label: `${p.name} (.agents/skills)`,
-        path: joinChildPath(p.path, `.agents${sep}skills`),
+        path: joinChildPath(joinChildPath(p.path, ".agents"), "skills"),
         projectId: p.id,
       });
       out.push({
         label: `${p.name} (.claude/skills)`,
-        path: joinChildPath(p.path, `.claude${sep}skills`),
+        path: joinChildPath(joinChildPath(p.path, ".claude"), "skills"),
         projectId: p.id,
       });
     }

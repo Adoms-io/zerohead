@@ -18,6 +18,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
+use crate::standalone_chat::*;
 use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 use crate::worktrees::*;
 
@@ -134,7 +135,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 167] = [
+pub const METHODS: [&str; 174] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -300,6 +301,13 @@ pub const METHODS: [&str; 167] = [
     "chat.unpair",
     "chat.set_options",
     "chat.test",
+    "standalone_chat.list",
+    "standalone_chat.get",
+    "standalone_chat.create",
+    "standalone_chat.send",
+    "standalone_chat.cancel",
+    "standalone_chat.update",
+    "standalone_chat.delete",
     "fs.list_dirs",
     "fs.create_dir",
 ];
@@ -678,6 +686,8 @@ pub struct CompanySettingsUpdateParams {
     pub default_workspace_mode: Option<WorkspaceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_trust_requires_sandbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granular_connector_access: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1743,6 +1753,20 @@ pub struct Methods {
     pub chat_set_options: MethodDef<ChatSetOptionsParams, ChatBridgeStatus>,
     #[ts(rename = "chat.test")]
     pub chat_test: MethodDef<ChatPlatformParams, ChatTestResult>,
+    #[ts(rename = "standalone_chat.list")]
+    pub standalone_chat_list: MethodDef<StandaloneChatListParams, StandaloneChatListResult>,
+    #[ts(rename = "standalone_chat.get")]
+    pub standalone_chat_get: MethodDef<StandaloneChatGetParams, StandaloneChatGetResult>,
+    #[ts(rename = "standalone_chat.create")]
+    pub standalone_chat_create: MethodDef<StandaloneChatCreateParams, StandaloneChatCreateResult>,
+    #[ts(rename = "standalone_chat.send")]
+    pub standalone_chat_send: MethodDef<StandaloneChatSendParams, StandaloneChatSendResult>,
+    #[ts(rename = "standalone_chat.cancel")]
+    pub standalone_chat_cancel: MethodDef<StandaloneChatCancelParams, StandaloneChatCancelResult>,
+    #[ts(rename = "standalone_chat.update")]
+    pub standalone_chat_update: MethodDef<StandaloneChatUpdateParams, StandaloneChatUpdateResult>,
+    #[ts(rename = "standalone_chat.delete")]
+    pub standalone_chat_delete: MethodDef<StandaloneChatDeleteParams, StandaloneChatDeleteResult>,
     #[ts(rename = "fs.list_dirs")]
     pub fs_list_dirs: MethodDef<FsListDirsParams, FsListDirsResult>,
     #[ts(rename = "fs.create_dir")]

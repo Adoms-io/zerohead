@@ -8,7 +8,13 @@ import {
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { mergeRunLogEntries, queryKeys } from "./events";
+import {
+  applyStandaloneChatDeleted,
+  applyStandaloneChatUpdated,
+  mergeStandaloneChatMessage,
+  mergeRunLogEntries,
+  queryKeys,
+} from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
 import {
@@ -26,6 +32,7 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSkills,
+  hasStandaloneChat,
   hasTemplates,
   hasTeams, hasTeamTasks,
   hasSeenMark,
@@ -63,6 +70,19 @@ import type {
   ChatPlatformParams,
   ChatSetOptionsParams,
   ChatTestResult,
+  StandaloneChatCancelParams,
+  StandaloneChatCancelResult,
+  StandaloneChatCreateParams,
+  StandaloneChatCreateResult,
+  StandaloneChatDeleteParams,
+  StandaloneChatDeleteResult,
+  StandaloneChatGetResult,
+  StandaloneChatId,
+  StandaloneChatSendParams,
+  StandaloneChatSendResult,
+  StandaloneChatSummary,
+  StandaloneChatUpdateParams,
+  StandaloneChatUpdateResult,
   FallbackClearCooldownParams,
   OpenRouterSetKeyParams,
   OpenRouterSetKeyResult,
@@ -1915,7 +1935,12 @@ export function useUpdateConnector() {
   return useMutation({
     mutationFn: async (params: ConnectorsUpdateParams) =>
       (await client.rpc("connectors.update", params)).connector,
-    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+    onSuccess: (connector, params) => {
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(params.company_id), (prev) =>
+        prev ? prev.map((c) => (c.id === connector.id ? connector : c)) : prev,
+      );
+      return invalidateConnectors(queryClient, params.company_id);
+    },
   });
 }
 
@@ -1935,7 +1960,12 @@ export function useSetToolApproval() {
   return useMutation({
     mutationFn: async (params: ConnectorsSetToolApprovalParams) =>
       (await client.rpc("connectors.set_tool_approval", params)).connector,
-    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+    onSuccess: (connector, params) => {
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(params.company_id), (prev) =>
+        prev ? prev.map((c) => (c.id === connector.id ? connector : c)) : prev,
+      );
+      return invalidateConnectors(queryClient, params.company_id);
+    },
   });
 }
 
@@ -2602,13 +2632,13 @@ export function useOpenRouterWaiting(companyId: CompanyId | null, enabled: boole
 }
 
 /** OpenRouter's model catalog (`plan/30`, API level 32). Gated on MODEL_CATALOG_API_LEVEL. */
-export function useOpenRouterModels() {
+export function useOpenRouterModels(enabled = true) {
   const { client, connection } = useApi();
   const connected = useIsConnected();
   return useQuery<OpenRouterModelsResult>({
     queryKey: queryKeys.openRouterModels(),
     queryFn: async () => await client.rpc("openrouter.models", {}),
-    enabled: connected && hasModelCatalog(connection.server),
+    enabled: enabled && connected && hasModelCatalog(connection.server),
   });
 }
 
@@ -3108,6 +3138,108 @@ export function useCheckEnvironment() {
   });
 }
 
+// Standalone continuous chat (`plan/42`, API level 42)
+
+export function useStandaloneChats(includeArchived = false, enabled = true) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<StandaloneChatSummary[]>({
+    queryKey: queryKeys.standaloneChats(includeArchived),
+    queryFn: async () =>
+      (await client.rpc("standalone_chat.list", { include_archived: includeArchived })).chats,
+    enabled: enabled && connected && hasStandaloneChat(connection.server),
+  });
+}
+
+export function useStandaloneChat(chatId: StandaloneChatId | null | undefined, enabled = true) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<StandaloneChatGetResult>({
+    queryKey: chatId ? queryKeys.standaloneChat(chatId) : ["standalone-chat", "none"],
+    queryFn: async () => await client.rpc("standalone_chat.get", { chat_id: chatId!, limit: 100 }),
+    enabled: Boolean(chatId) && enabled && connected && hasStandaloneChat(connection.server),
+  });
+}
+
+export function useCreateStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatCreateResult, unknown, StandaloneChatCreateParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.create", params),
+    onSuccess: (res) => {
+      applyStandaloneChatUpdated(queryClient, res.chat);
+      if (res.user_message) {
+        applyStandaloneChatUpdated(queryClient, res.chat, res.user_message);
+      }
+      if (res.assistant_message) {
+        applyStandaloneChatUpdated(queryClient, res.chat, res.assistant_message);
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useSendStandaloneChatMessage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatSendResult, unknown, StandaloneChatSendParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.send", params),
+    onSuccess: (res, params) => {
+      queryClient.setQueryData<StandaloneChatGetResult>(
+        queryKeys.standaloneChat(params.chat_id),
+        (prev) => {
+          if (!prev) return prev;
+          let messages = mergeStandaloneChatMessage(prev.messages, res.user_message);
+          messages = mergeStandaloneChatMessage(messages, res.assistant_message);
+          const mergedAssistant = messages.find((m) => m.id === res.assistant_message.id);
+          const stillRunning = mergedAssistant?.status === "running";
+          return {
+            ...prev,
+            chat: {
+              ...prev.chat,
+              is_running: stillRunning ? true : prev.chat.is_running,
+              last_message_at: Math.max(prev.chat.last_message_at, res.assistant_message.created_at),
+            },
+            messages,
+          };
+        },
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useCancelStandaloneChat() {
+  const { client } = useApi();
+  return useMutation<StandaloneChatCancelResult, unknown, StandaloneChatCancelParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.cancel", params),
+  });
+}
+
+export function useUpdateStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatUpdateResult, unknown, StandaloneChatUpdateParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.update", params),
+    onSuccess: (res) => {
+      applyStandaloneChatUpdated(queryClient, res.chat);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
+export function useDeleteStandaloneChat() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<StandaloneChatDeleteResult, unknown, StandaloneChatDeleteParams>({
+    mutationFn: async (params) => await client.rpc("standalone_chat.delete", params),
+    onSuccess: (_res, params) => {
+      applyStandaloneChatDeleted(queryClient, params.chat_id);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.standaloneChatsAll() });
+    },
+  });
+}
+
 // Host folder picker (`plan/43`, API level 43)
 
 export function useListDirs(params: FsListDirsParams, enabled: boolean) {
@@ -3118,6 +3250,18 @@ export function useListDirs(params: FsListDirsParams, enabled: boolean) {
     queryFn: async () => await client.rpc("fs.list_dirs", params),
     enabled: connected && hasFolderPicker(connection.server) && enabled,
     retry: false,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "fs-list-dirs" &&
+        prevKey[1] === (params.path ?? null) &&
+        prevKey[2] === (params.show_hidden ?? false)
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
 }
 

@@ -4,10 +4,14 @@ import type { ComposioStatus } from "./ComposioStatus";
 import type { ConnectStatus } from "./ConnectStatus";
 import type { OpenRouterStatus } from "./OpenRouterStatus";
 import type { RemoteComputer } from "./RemoteComputer";
+import type { StandaloneChatId } from "./StandaloneChatId";
+import type { StandaloneChatMessage } from "./StandaloneChatMessage";
+import type { StandaloneChatMessageId } from "./StandaloneChatMessageId";
+import type { StandaloneChatSummary } from "./StandaloneChatSummary";
 import type { UpdateStatus } from "./UpdateStatus";
 
 /**
  * An install event as sent to a client. `seq` is the connection's event counter, shared with
  * company events.
  */
-export type InstallEventFrame = { seq: number, } & ({ "event": "connect.changed", "data": { status: ConnectStatus, } } | { "event": "remotes.changed", "data": { remotes: Array<RemoteComputer>, } } | { "event": "update.changed", "data": { status: UpdateStatus, } } | { "event": "composio.changed", "data": { status: ComposioStatus, } } | { "event": "openrouter.changed", "data": { status: OpenRouterStatus, } } | { "event": "chat.changed", "data": { status: ChatBridgeStatus, } });
+export type InstallEventFrame = { seq: number, } & ({ "event": "connect.changed", "data": { status: ConnectStatus, } } | { "event": "remotes.changed", "data": { remotes: Array<RemoteComputer>, } } | { "event": "update.changed", "data": { status: UpdateStatus, } } | { "event": "composio.changed", "data": { status: ComposioStatus, } } | { "event": "openrouter.changed", "data": { status: OpenRouterStatus, } } | { "event": "chat.changed", "data": { status: ChatBridgeStatus, } } | { "event": "standalone_chat.updated", "data": { chat: StandaloneChatSummary, message?: StandaloneChatMessage, } } | { "event": "standalone_chat.delta", "data": { chat_id: StandaloneChatId, message_id: StandaloneChatMessageId, seq: number, delta: string, activity?: string, } } | { "event": "standalone_chat.deleted", "data": { chat_id: StandaloneChatId, } });

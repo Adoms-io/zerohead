@@ -95,7 +95,11 @@ export function splitBreadcrumbs(path: string): BreadcrumbSegment[] {
 /** Joins `base` and `child` using the style of `base` (backslash for Windows, slash for POSIX). */
 export function joinChildPath(base: string, child: string): string {
   const trimmed = base.trim();
-  const sep = trimmed.startsWith("\\\\") || /^[A-Za-z]:/.test(trimmed) ? "\\" : "/";
+  const sep =
+    trimmed.startsWith("\\\\") ||
+    (/^[A-Za-z]:/.test(trimmed) && !(trimmed.includes("/") && !trimmed.includes("\\")))
+      ? "\\"
+      : "/";
   const cleanBase =
     trimmed === "/" || /^[A-Za-z]:[\\/]?$/.test(trimmed)
       ? trimmed.endsWith(sep)

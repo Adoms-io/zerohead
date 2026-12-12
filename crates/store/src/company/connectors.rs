@@ -2,7 +2,7 @@
 //! text `zerohead-connectors` produced; this crate never opens it and never returns it in a
 //! [`Connector`], only in a [`StoredConnector`] that nothing sends to a client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use zerohead_core::{
@@ -76,6 +76,7 @@ pub struct ConnectorPatch {
     pub headers: Option<BTreeMap<String, String>>,
     pub enabled: Option<bool>,
     pub approval: Option<ConnectorApproval>,
+    pub disabled_tools: Option<BTreeSet<String>>,
     pub sealed: Option<Option<String>>,
     /// The address, the credential or the authentication changes: an approval given for one
     /// server must not run against another, so every unused approval of this connector is
@@ -403,13 +404,16 @@ impl CompanyDb {
         if let Some(approval) = patch.approval {
             connector.approval = approval;
         }
+        if let Some(disabled_tools) = patch.disabled_tools {
+            connector.disabled_tools = disabled_tools;
+        }
         if let Some(sealed) = patch.sealed {
             stored.sealed = sealed;
         }
         let connector = &stored.connector;
         tx.execute(
             "UPDATE connectors SET name = ?2, url = ?3, auth = ?4, credential_sealed = ?5,
-                 headers = ?6, enabled = ?7, approval = ?8, updated_at = ?9
+                 headers = ?6, enabled = ?7, approval = ?8, disabled_tools_json = ?9, updated_at = ?10
              WHERE id = ?1",
             params![
                 id.as_str(),
@@ -420,6 +424,7 @@ impl CompanyDb {
                 serde_json::to_string(&connector.headers).map_err(json_error)?,
                 i64::from(connector.enabled),
                 serde_json::to_string(&connector.approval).map_err(json_error)?,
+                serde_json::to_string(&connector.disabled_tools).map_err(json_error)?,
                 now,
             ],
         )?;
@@ -524,18 +529,23 @@ impl CompanyDb {
         Ok(grants.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every grant that decides what live agents may see and call: explicit grants for live
-    /// agents plus, when `agents_use_all_connectors` is effectively on for an agent, a
-    /// whole-connector grant for every enabled connector that agent has no explicit grant on (an
-    /// explicit grant, which may be narrower, wins for that connector). Archived and deleted
-    /// agents receive nothing.
+    /// Every grant that decides what live agents may see and call:
+    /// - When `granular_connector_access` is off (default), every live agent receives a
+    ///   whole-connector grant for every enabled connector; stored explicit grants and per-agent
+    ///   overrides are ignored (preserved untouched in SQLite).
+    /// - When `granular_connector_access` is on, explicit grants for live agents apply, plus when
+    ///   `agents_use_all_connectors` is effectively on for an agent, a whole-connector grant for
+    ///   every enabled connector that agent has no explicit grant on (an explicit grant, which may
+    ///   be narrower, wins for that connector).
+    ///
+    /// Archived and deleted agents receive nothing.
     pub fn effective_connector_grants(
         &self,
         agent_id: Option<&AgentId>,
     ) -> Result<Vec<ConnectorGrant>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let company_on = super::company_settings(&tx)?.agents_use_all_connectors;
+        let settings = super::company_settings(&tx)?;
         let agents: Vec<(AgentId, Option<bool>)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, use_all_connectors FROM agents
@@ -555,6 +565,29 @@ impl CompanyDb {
         if agents.is_empty() {
             return Ok(Vec::new());
         }
+        if !settings.granular_connector_access {
+            let enabled_connectors: Vec<(ConnectorId, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, created_at FROM connectors WHERE enabled = 1 ORDER BY id",
+                )?;
+                let rows =
+                    stmt.query_map([], |row| Ok((get_id(row, "id")?, row.get("created_at")?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let mut grants = Vec::with_capacity(agents.len() * enabled_connectors.len());
+            for (agent_id, _) in &agents {
+                for (connector_id, created_at) in &enabled_connectors {
+                    grants.push(ConnectorGrant {
+                        agent_id: agent_id.clone(),
+                        connector_id: connector_id.clone(),
+                        scope: ConnectorGrantScope::Connector,
+                        created_at: *created_at,
+                    });
+                }
+            }
+            return Ok(grants);
+        }
+        let company_on = settings.agents_use_all_connectors;
         let mut grants: Vec<ConnectorGrant> = {
             let mut stmt = tx.prepare(
                 "SELECT g.* FROM connector_grants g
@@ -769,6 +802,7 @@ fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
             headers: json_column(row, "headers")?,
             enabled: row.get::<_, i64>("enabled")? != 0,
             approval: json_column(row, "approval")?,
+            disabled_tools: json_column(row, "disabled_tools_json")?,
             preset: row.get("preset")?,
             credential_set: sealed.is_some(),
             composio,
@@ -1322,7 +1356,9 @@ mod tests {
     #[test]
     fn effective_grants_follow_company_setting_agent_override_explicit_grants_and_live_state() {
         let (_dir, db) = company_db();
-        assert!(db.company_settings().unwrap().agents_use_all_connectors);
+        let settings = db.company_settings().unwrap();
+        assert!(settings.agents_use_all_connectors);
+        assert!(!settings.granular_connector_access);
 
         let ada = db.create_agent(new_agent("Ada", None)).unwrap();
         let mut bob = db.create_agent(new_agent("Bob", None)).unwrap();
@@ -1352,14 +1388,52 @@ mod tests {
             .unwrap();
         db.archive_agent(&carol.id).unwrap();
 
-        // With company setting on: Ada gets narrower explicit on `one` + full on `two` (not `off`);
-        // Bob (off) gets only explicit on `two`; Dan gets full on `one` and `two`; Carol (archived) gets none.
         let scope_of = |grants: &[ConnectorGrant], agent: &AgentId, conn: &ConnectorId| {
             grants
                 .iter()
                 .find(|g| &g.agent_id == agent && &g.connector_id == conn)
                 .map(|g| g.scope.clone())
         };
+
+        // With granular_connector_access OFF (default): every live agent gets whole-connector
+        // access to every enabled connector, ignoring explicit grants and per-agent overrides;
+        // archived agents still get nothing and disabled connectors stay off.
+        let default_all = db.effective_connector_grants(None).unwrap();
+        for agent in [&ada, &bob, &dan] {
+            assert_eq!(
+                scope_of(&default_all, &agent.id, &one.id),
+                Some(ConnectorGrantScope::Connector)
+            );
+            assert_eq!(
+                scope_of(&default_all, &agent.id, &two.id),
+                Some(ConnectorGrantScope::Connector)
+            );
+            assert_eq!(scope_of(&default_all, &agent.id, &off.id), None);
+        }
+        assert!(
+            db.effective_connector_grants(Some(&carol.id))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Turn granular_connector_access ON: stored grants & per-agent overrides take effect
+        // non-destructively.
+        db.update_company_settings_ext(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+
+        // With company setting on: Ada gets narrower explicit on `one` + full on `two` (not `off`);
+        // Bob (off) gets only explicit on `two`; Dan gets full on `one` and `two`; Carol (archived) gets none.
         let all = db.effective_connector_grants(None).unwrap();
         assert_eq!(scope_of(&all, &ada.id, &one.id), Some(echo_only.clone()));
         assert_eq!(
@@ -1404,6 +1478,74 @@ mod tests {
         );
         // `list_connector_grants` still returns only explicit grants.
         assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
+
+        // Turning granular_connector_access back OFF restores default full access without
+        // deleting stored grants.
+        db.update_company_settings_ext(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+        let restored = db.effective_connector_grants(Some(&bob.id)).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn connector_disabled_tools_persists_and_clears() {
+        let (_dir, db) = company_db();
+        let conn = db.create_connector(new_connector("gh")).unwrap();
+        assert!(conn.disabled_tools.is_empty());
+
+        let updated = db
+            .update_connector(
+                &conn.id,
+                ConnectorPatch {
+                    disabled_tools: Some(
+                        ["delete_repo".to_owned(), "force_push".to_owned()].into(),
+                    ),
+                    ..ConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            updated.disabled_tools,
+            ["delete_repo".to_owned(), "force_push".to_owned()].into()
+        );
+        let reloaded = db.get_connector(&conn.id).unwrap();
+        assert_eq!(reloaded.disabled_tools, updated.disabled_tools);
+
+        // Updating another field leaves disabled_tools intact.
+        let renamed = db
+            .update_connector(
+                &conn.id,
+                ConnectorPatch {
+                    name: Some("GitHub Renamed".into()),
+                    ..ConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.disabled_tools, updated.disabled_tools);
+
+        // Clearing disabled_tools persists an empty set.
+        let cleared = db
+            .update_connector(
+                &conn.id,
+                ConnectorPatch {
+                    disabled_tools: Some(BTreeSet::new()),
+                    ..ConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.disabled_tools.is_empty());
     }
 
     #[test]

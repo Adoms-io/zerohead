@@ -11,7 +11,7 @@ import {
   useRejectMemoryProposal,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasInbox } from "../api/serverInfo";
+import { hasInbox, hasSkills } from "../api/serverInfo";
 import type { InboxItem } from "../api/types";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
@@ -176,8 +176,15 @@ export function InboxPage() {
     const canAnswerInline =
       isNeeds && (item.kind === "question" || item.kind === "decision");
     const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
+    const plainBody = cleanInboxText(item.body, entityNames);
     const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
-    const { preview, truncated } = inboxBodyPreview(displayBody, { needsAnswer: isNeeds });
+    const { preview, truncated } = inboxBodyPreview(plainBody, {
+      needsAnswer: isNeeds,
+      title: displayTitle,
+    });
+    const hasFeedbackBar =
+      hasSkills(connection.server) && Boolean(item.run_id && item.kind !== "skill_proposal");
+    const hasDetails = truncated || hasFeedbackBar;
     const isExpanded = Boolean(expanded[item.id]);
 
     return (
@@ -187,6 +194,15 @@ export function InboxPage() {
         data-needs={isNeeds ? "true" : undefined}
         data-unread={isUnread ? "true" : undefined}
         data-earlier={mode === "earlier" ? "true" : undefined}
+        data-has-details={hasDetails ? "true" : undefined}
+        data-expandable={hasDetails && !isExpanded ? "true" : undefined}
+        onClick={(e) => {
+          if (!hasDetails || isExpanded) return;
+          const el = e.target as HTMLElement | null;
+          if (el?.closest("a, button, textarea, input, summary, select, label")) return;
+          if (window.getSelection()?.toString()) return;
+          setExpanded((prev) => ({ ...prev, [item.id]: true }));
+        }}
       >
         <div className="inbox-item-head">
           <div className="inbox-item-meta">
@@ -217,16 +233,30 @@ export function InboxPage() {
 
         <h3 className="inbox-item-title">{displayTitle}</h3>
 
-        {displayBody ? (
-          truncated && !isExpanded ? (
+        {!isExpanded ? (
+          preview ? (
             <p className="inbox-item-preview" data-needs={isNeeds ? "true" : undefined}>
               {preview}
             </p>
-          ) : (
-            <div className="inbox-item-body">
-              <SafeMarkdown content={displayBody} className="needs-md" />
-            </div>
-          )
+          ) : null
+        ) : hasDetails ? (
+          <div id={`inbox-details-${item.id}`} className="inbox-item-expanded">
+            {displayBody && (preview !== "" || truncated) ? (
+              <div className="inbox-item-body">
+                <SafeMarkdown content={displayBody} className="needs-md" />
+              </div>
+            ) : null}
+            {hasFeedbackBar && item.run_id ? (
+              <RunFeedbackBar
+                runId={item.run_id}
+                agentId={item.agent_id}
+                agentName={who}
+                taskTitle={displayTitle}
+                resultExcerpt={displayBody}
+                inboxItemId={item.id}
+              />
+            ) : null}
+          </div>
         ) : null}
 
         {canAnswerInline && item.kind === "decision" && (item.options?.length ?? 0) > 0 ? (
@@ -315,29 +345,19 @@ export function InboxPage() {
           </div>
         ) : null}
 
-        {item.run_id && item.kind !== "skill_proposal" ? (
-          <RunFeedbackBar
-            runId={item.run_id}
-            agentId={item.agent_id}
-            agentName={who}
-            taskTitle={displayTitle}
-            resultExcerpt={displayBody}
-            inboxItemId={item.id}
-          />
-        ) : null}
-
-        {truncated || target ? (
+        {hasDetails || target ? (
           <div className="inbox-item-actions">
-            {truncated ? (
+            {hasDetails ? (
               <button
                 type="button"
                 className="btn btn-plain"
                 aria-expanded={isExpanded}
+                aria-controls={`inbox-details-${item.id}`}
                 onClick={() =>
                   setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                 }
               >
-                {isExpanded ? "Show less" : "Show more"}
+                {isExpanded ? "Hide details" : "Details"}
               </button>
             ) : null}
             {target ? (
