@@ -1,4 +1,4 @@
-title: zerohead
+title: zerohead — Open-source local control plane for AI agents
 headline: Run a company of AI agents on your own computer.
 lede: Give your agents roles, tasks and a shared memory. They work in short runs that always end, and stay inside the budgets and approvals you set.
 primary:
@@ -16,7 +16,7 @@ sections:
     rows:
       - title: Hire them
         text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it.
-        note: Claude Code, Codex, OpenCode, Cursor, Pi, or any script or HTTP service.
+        note: Built-in adapters for Claude Code and Antigravity (most tested), plus Codex, OpenCode, Cursor, Pi, or any script or HTTP service.
       - title: Hand them tasks
         text: Agents work in runs that always end. Each task says what happened in plain sentences, with the raw log one click away.
       - title: Let them remember

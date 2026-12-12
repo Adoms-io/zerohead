@@ -1,16 +1,18 @@
-status: It installs on Linux, macOS and Windows today.
+status: It installs on Linux (x86_64), macOS (Apple Silicon) and Windows 10/11 (x64) today.
 start:
   title: Install it.
   commands:
-    - label: Linux (x86_64) and macOS (Apple Silicon), in a terminal
+    - label: Linux (x86_64) and macOS (Apple Silicon — Intel Macs not supported), in a terminal
       code: curl -fsSL https://zerohead.app/install.sh | sh
       systems: [linux, macos]
-    - label: Windows, in PowerShell
+    - label: Windows 10/11 (x64), in PowerShell
       code: irm https://zerohead.app/install.ps1 | iex
+      note: "Requires Git for Windows. Agents run with your Windows user's permissions with no built-in sandbox by default (Claude Code has no sandbox on Windows; use a Docker or SSH project sandbox if you need isolation)."
       systems: [windows]
   others: Other systems
+  requires: "Free, MIT-licensed. Requires git (for company memory) and at least one supported agent CLI installed and signed in."
   text: This installs zerohead for your user, starts it in the background, and prints a link to pair your browser.
-  note: On Linux x86_64, Macs with Apple Silicon, and Windows x64.
+  note: On Linux (x86_64), macOS (Apple Silicon; Intel Macs are not supported), and Windows 10/11 (x64).
   link:
-    label: Read how to install
+    label: Read the install guide
     to: /docs/get-started/install
