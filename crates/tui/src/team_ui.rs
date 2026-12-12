@@ -604,7 +604,10 @@ fn render_agent_detail(
             palette,
         ));
     }
-    if let Some(company) = app.company_data.use_all_connectors_company {
+    let show_use_all_connectors = app.api_level
+        < crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL
+        || app.company_data.granular_connector_access_company == Some(true);
+    if show_use_all_connectors && let Some(company) = app.company_data.use_all_connectors_company {
         lines.push(meta_pair(
             "Uses every connector",
             &own_instructions_words(agent.use_all_connectors, company),

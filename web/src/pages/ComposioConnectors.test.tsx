@@ -234,11 +234,11 @@ describe("Composio connectors UI", () => {
       },
     });
 
-    // Tools are sorted read-only first with a Read-only badge.
-    const toolItems = await screen.findAllByTestId("connector-tool");
-    expect(toolItems[0]).toHaveTextContent("GMAIL_FETCH_EMAILS");
-    expect(toolItems[0]).toHaveTextContent("Read-only");
-    expect(toolItems[1]).toHaveTextContent("GMAIL_SEND_EMAIL");
+    // Tools are grouped into Read tools (first) and Write tools.
+    const readSection = await screen.findByTestId("connector-tools-read");
+    const writeSection = screen.getByTestId("connector-tools-write");
+    expect(within(readSection).getByTestId("connector-tool")).toHaveTextContent("GMAIL_FETCH_EMAILS");
+    expect(within(writeSection).getByTestId("connector-tool")).toHaveTextContent("GMAIL_SEND_EMAIL");
 
     // Interactive tool picker defaults to "Only the tools I pick" and supports "Select read-only".
     await user.selectOptions(screen.getByLabelText("Agent"), ADA.id);
@@ -364,7 +364,7 @@ describe("Composio connectors UI", () => {
     const user = userEvent.setup();
     const manyTools: ComposioToolkitToolsResult = {
       ...GMAIL_TOOLS,
-      tools: Array.from({ length: 9 }, (_, i) => ({
+      tools: Array.from({ length: 17 }, (_, i) => ({
         name: `GMAIL_TOOL_${i + 1}`,
         exposed_name: `x_gmail_GMAIL_TOOL_${i + 1}`,
         description: `Tool description ${i + 1}`,
@@ -387,19 +387,19 @@ describe("Composio connectors UI", () => {
       },
     });
 
-    // Only the first 6 tools render initially, with a button to expand all 9.
-    expect(await screen.findAllByTestId("connector-tool")).toHaveLength(6);
-    expect(screen.getByRole("button", { name: "Show all 9 tools" })).toBeInTheDocument();
+    // 2 read tools + first 12 of 15 write tools render initially (14 total), with Show all 15 write tools.
+    expect(await screen.findAllByTestId("connector-tool")).toHaveLength(14);
+    expect(screen.getByRole("button", { name: "Show all 15 write tools" })).toBeInTheDocument();
 
-    // Filtering matches tools beyond the initial 6 immediately.
+    // Filtering matches tools beyond the initial 12 immediately.
     const filterInput = screen.getByLabelText("Filter toolkit tools");
-    await user.type(filterInput, "TOOL_9");
+    await user.type(filterInput, "TOOL_17");
     expect(screen.getAllByTestId("connector-tool")).toHaveLength(1);
-    expect(screen.getByTestId("connector-tool")).toHaveTextContent("GMAIL_TOOL_9");
+    expect(screen.getByTestId("connector-tool")).toHaveTextContent("GMAIL_TOOL_17");
 
-    // Clearing filter and expanding reveals all 9 tools.
+    // Clearing filter and expanding reveals all 17 tools.
     await user.clear(filterInput);
-    await user.click(screen.getByRole("button", { name: "Show all 9 tools" }));
-    expect(screen.getAllByTestId("connector-tool")).toHaveLength(9);
+    await user.click(screen.getByRole("button", { name: "Show all 15 write tools" }));
+    expect(screen.getAllByTestId("connector-tool")).toHaveLength(17);
   });
 });

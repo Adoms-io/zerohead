@@ -73,6 +73,7 @@ impl Preset {
             headers: self.headers.clone(),
             enabled: true,
             approval: self.approval(),
+            disabled_tools: BTreeSet::new(),
         }
     }
 }

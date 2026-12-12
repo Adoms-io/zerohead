@@ -21,9 +21,10 @@ use zerohead_core::connectors::{
     ConnectorsSetCredentialParams, ConnectorsSetToolApprovalParams, ConnectorsTestParams,
     ConnectorsUpdateParams, Credential,
 };
-use zerohead_core::rpc::Empty;
+use zerohead_core::rpc::{CompanySettingsResult, CompanySettingsUpdateParams, Empty};
 use zerohead_core::{
-    Agent, AgentId, CompanyId, ConnectorCallId, ConnectorId, ErrorCode, Event, TriggerId,
+    Agent, AgentId, CompanyId, CompanySettings, ConnectorCallId, ConnectorId, ErrorCode, Event,
+    TriggerId,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -36,6 +37,8 @@ use crate::triggers::TriggerForm;
 
 /// The calls page of the app.
 pub const CALLS_PAGE: u32 = 20;
+/// Compact connector tools, per-tool enable/disable, and granular access control (`plan/41`).
+pub const CONNECTOR_TOOL_CONTROLS_API_LEVEL: u32 = 41;
 const MAX_TEXT: usize = 200;
 
 // ---- The credential --------------------------------------------------------
@@ -907,6 +910,11 @@ pub enum ConnConfirm {
     DeleteTrigger {
         trigger_id: TriggerId,
     },
+    DisableAllTools {
+        connector_id: ConnectorId,
+        name: String,
+        tools: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -960,8 +968,28 @@ pub struct Connectors {
     pub overlay: Option<ConnOverlay>,
     /// The key that sent the last call. The same key is ignored until another one arrives.
     pub latch: Option<KeyCode>,
+    /// Whether tool descriptions are shown inline on a connector's detail screen (`v`).
+    pub show_descriptions: bool,
     /// Composio's apps, their pages and triggers (`composio_app.rs`).
     pub app: AppState,
+}
+
+/// Partitions a connector's tools into `(read_tools, write_tools)` while keeping each group's
+/// relative order. Both `detail_rows()` and the UI renderers call this so cursor navigation
+/// never drifts from what is drawn.
+pub fn partitioned_tools(
+    tools: &[ConnectorToolInfo],
+) -> (Vec<&ConnectorToolInfo>, Vec<&ConnectorToolInfo>) {
+    let mut read = Vec::new();
+    let mut write = Vec::new();
+    for tool in tools {
+        if tool.read_only {
+            read.push(tool);
+        } else {
+            write.push(tool);
+        }
+    }
+    (read, write)
 }
 
 impl Connectors {
@@ -992,19 +1020,37 @@ impl Connectors {
         self.grants_of(id).count()
     }
 
+    pub fn detail_tools(&self) -> Vec<String> {
+        let Some(id) = self.open.as_ref() else {
+            return Vec::new();
+        };
+        let slice: &[ConnectorToolInfo] = if self.open_connector().is_some_and(is_composio) {
+            match self.app.tools.get(id) {
+                Some(Load::Done(found)) => &found.tools,
+                _ => &[],
+            }
+        } else {
+            match self.tests.get(id) {
+                Some(TestState::Done(result)) => &result.tools,
+                _ => &[],
+            }
+        };
+        let (read, write) = partitioned_tools(slice);
+        read.into_iter()
+            .chain(write)
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
     pub fn detail_rows(&self) -> Vec<DetailRow> {
         let Some(id) = self.open.as_ref() else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
-        if self.open_connector().is_some_and(is_composio) {
-            // A Composio app's tools come from Composio, read-only first; there is no test.
-            if let Some(Load::Done(found)) = self.app.tools.get(id) {
-                rows.extend(found.tools.iter().map(|t| DetailRow::Tool(t.name.clone())));
-            }
-        } else if let Some(TestState::Done(result)) = self.tests.get(id) {
-            rows.extend(result.tools.iter().map(|t| DetailRow::Tool(t.name.clone())));
-        }
+        let mut rows: Vec<DetailRow> = self
+            .detail_tools()
+            .into_iter()
+            .map(DetailRow::Tool)
+            .collect();
         rows.extend(
             self.grants_of(id)
                 .map(|g| DetailRow::Grant(g.agent_id.clone())),
@@ -1232,6 +1278,8 @@ pub enum ConnCall {
     Grant(ConnectorsGrantParams),
     Revoke(ConnectorsRevokeParams),
     Delete(ConnectorsDeleteParams),
+    /// Toggle `granular_connector_access` or `agents_use_all_connectors` (`companies.update_settings`).
+    UpdateCompanySettings(Box<CompanySettingsUpdateParams>),
     /// `composio.*` and `triggers.*` for a company (`composio_app.rs`).
     App(AppCall),
 }
@@ -1284,6 +1332,7 @@ pub enum ConnResult {
         connector_id: ConnectorId,
         result: Result<(), Coded>,
     },
+    SettingsUpdated(Result<CompanySettings, String>),
     App(AppResult),
 }
 
@@ -1377,6 +1426,13 @@ pub async fn execute(client: &RpcClient, call: ConnCall) -> ConnResult {
                 .map(|_| ())
                 .map_err(coded),
         },
+        ConnCall::UpdateCompanySettings(p) => ConnResult::SettingsUpdated(
+            client
+                .call::<_, CompanySettingsResult>("companies.update_settings", &*p)
+                .await
+                .map(|r| r.settings)
+                .map_err(fe),
+        ),
     }
 }
 
@@ -1385,6 +1441,8 @@ pub struct Applied {
     pub notice: Option<String>,
     /// Calls to send next (the call log of a connector that was just added).
     pub calls: Vec<ConnCall>,
+    /// Updated company settings when `G` or `U` toggled granular/all-connectors access.
+    pub settings: Option<CompanySettings>,
 }
 
 fn message_or(message: &str, fallback: &str) -> String {
@@ -1540,8 +1598,26 @@ pub fn apply(c: &mut Connectors, page: &PageView<'_>, result: ConnResult) -> App
         },
         ConnResult::Updated { result } => match result {
             Ok(connector) => {
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_ref()
+                    && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
+                {
+                    c.overlay = None;
+                }
+                let disabled_note = if connector.disabled_tools.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " {} tool{} disabled.",
+                        connector.disabled_tools.len(),
+                        if connector.disabled_tools.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    )
+                };
                 applied.notice = Some(format!(
-                    "{} is {}. {}",
+                    "{} is {}. {}{disabled_note}",
                     crate::memory_ui::clean(&connector.name),
                     if connector.enabled { "on" } else { "off" },
                     describe_approval(&connector.approval)
@@ -1551,9 +1627,39 @@ pub fn apply(c: &mut Connectors, page: &PageView<'_>, result: ConnResult) -> App
                 }
             }
             Err(message) => {
-                applied.notice = Some(format!(
+                let text = format!(
                     "{} Nothing changed.",
                     message_or(&message, "Could not change the connector.")
+                );
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut()
+                    && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
+                {
+                    confirm.fail(&text);
+                } else {
+                    applied.notice = Some(text);
+                }
+            }
+        },
+        ConnResult::SettingsUpdated(result) => match result {
+            Ok(settings) => {
+                applied.notice = Some(if settings.granular_connector_access {
+                    format!(
+                        "Granular connector control is on (every agent: {}).",
+                        if settings.agents_use_all_connectors {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )
+                } else {
+                    "Granular connector control is off (all agents can use enabled tools).".into()
+                });
+                applied.settings = Some(settings);
+            }
+            Err(message) => {
+                applied.notice = Some(format!(
+                    "{} Nothing changed.",
+                    message_or(&message, "Could not save the setting.")
                 ));
             }
         },
@@ -1654,6 +1760,10 @@ pub struct ConnView<'a> {
     pub api_level: u32,
     /// `composio.status`, once it has come (Settings keeps it).
     pub composio: Option<&'a ComposioStatus>,
+    /// `CompanySettings.granular_connector_access` at API level >= 41.
+    pub granular_connector_access: Option<bool>,
+    /// `CompanySettings.agents_use_all_connectors` at API level >= 26.
+    pub use_all_connectors: Option<bool>,
 }
 
 impl ConnView<'_> {
@@ -1755,6 +1865,29 @@ fn list_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<Co
             c.overlay = Some(ConnOverlay::Confirm(delete_confirm(&connector)));
             Some(ConnEffect::Handled)
         }
+        KeyCode::Char('G') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            let next = !view.granular_connector_access.unwrap_or(false);
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::UpdateCompanySettings(Box::new(
+                    company_settings_update(view.company_id, Some(next), None),
+                ))],
+            ))
+        }
+        KeyCode::Char('U')
+            if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+                && view.granular_connector_access == Some(true) =>
+        {
+            let next = !view.use_all_connectors.unwrap_or(true);
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::UpdateCompanySettings(Box::new(
+                    company_settings_update(view.company_id, None, Some(next)),
+                ))],
+            ))
+        }
         _ => None,
     }
 }
@@ -1796,6 +1929,68 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
         }
         KeyCode::Char('k') | KeyCode::Up => {
             c.detail_index = c.detail_index.saturating_sub(1);
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('v') => {
+            c.show_descriptions = !c.show_descriptions;
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('e') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            let Some(DetailRow::Tool(tool)) = rows.get(c.detail_index) else {
+                return Some(ConnEffect::Notice(
+                    "Select a tool, then press e to enable or disable it.".into(),
+                ));
+            };
+            let connector = c.open_connector()?.clone();
+            let mut next = connector.disabled_tools.clone();
+            if !next.remove(tool) {
+                next.insert(tool.clone());
+            }
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::Update(ConnectorsUpdateParams {
+                    disabled_tools: Some(next.into_iter().collect()),
+                    ..update_params(view.company_id, &id)
+                })],
+            ))
+        }
+        KeyCode::Char('E') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            let connector = c.open_connector()?.clone();
+            if connector.disabled_tools.is_empty() {
+                return Some(ConnEffect::Notice("All tools are already enabled.".into()));
+            }
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::Update(ConnectorsUpdateParams {
+                    disabled_tools: Some(Vec::new()),
+                    ..update_params(view.company_id, &id)
+                })],
+            ))
+        }
+        KeyCode::Char('X') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            let connector = c.open_connector()?.clone();
+            let tools = c.detail_tools();
+            if tools.is_empty() {
+                return Some(ConnEffect::Notice(
+                    "No tools loaded yet. Test or refresh the connector first.".into(),
+                ));
+            }
+            c.overlay = Some(ConnOverlay::Confirm(Confirm::new(
+                ConnConfirm::DisableAllTools {
+                    connector_id: id,
+                    name: connector.name.clone(),
+                    tools,
+                },
+                "Disable all tools?",
+                format!(
+                    "Disable every tool on {}? Agents will not see or call any of its tools until you re-enable them.",
+                    crate::memory_ui::clean(&connector.name)
+                ),
+                "Disable all tools",
+                "Saving…",
+            )));
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('t') => {
@@ -1885,6 +2080,14 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('g') => {
+            if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+                && view.granular_connector_access != Some(true)
+            {
+                return Some(ConnEffect::Notice(
+                    "All agents can use enabled tools. Press G on Connectors to enable granular control."
+                        .into(),
+                ));
+            }
             if view.agents.is_empty() {
                 return Some(ConnEffect::Notice(
                     "There is no agent to give access to yet.".into(),
@@ -1904,6 +2107,14 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('x') => {
+            if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+                && view.granular_connector_access != Some(true)
+            {
+                return Some(ConnEffect::Notice(
+                    "All agents can use enabled tools. Press G on Connectors to enable granular control."
+                        .into(),
+                ));
+            }
             let Some(DetailRow::Grant(agent_id)) = rows.get(c.detail_index) else {
                 return Some(ConnEffect::Notice(
                     "Select an agent under Who may use it, then press x to take its access away."
@@ -1962,6 +2173,27 @@ fn update_params(company_id: &CompanyId, connector_id: &ConnectorId) -> Connecto
         headers: None,
         enabled: None,
         approval: None,
+        disabled_tools: None,
+    }
+}
+
+fn company_settings_update(
+    company_id: &CompanyId,
+    granular_connector_access: Option<bool>,
+    agents_use_all_connectors: Option<bool>,
+) -> CompanySettingsUpdateParams {
+    CompanySettingsUpdateParams {
+        company_id: company_id.clone(),
+        agents_edit_own_instructions: None,
+        agents_hire_without_approval: None,
+        agents_use_all_connectors,
+        outside_calls_need_approval: None,
+        agents_delete_without_approval: None,
+        default_fallback_chain: None,
+        company_skills_need_approval: None,
+        default_workspace_mode: None,
+        low_trust_requires_sandbox: None,
+        granular_connector_access,
     }
 }
 
@@ -2021,6 +2253,14 @@ fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEf
                     ConnConfirm::ApprovalOff { connector_id, tool } => ConnCall::SetToolApproval(
                         approval_params(view.company_id, connector_id, tool, false),
                     ),
+                    ConnConfirm::DisableAllTools {
+                        connector_id,
+                        tools,
+                        ..
+                    } => ConnCall::Update(ConnectorsUpdateParams {
+                        disabled_tools: Some(tools.clone()),
+                        ..update_params(view.company_id, connector_id)
+                    }),
                 };
                 c.overlay = Some(ConnOverlay::Confirm(confirm));
                 ConnEffect::Calls(vec![call])
@@ -2405,6 +2645,7 @@ pub(crate) mod tests {
             headers: BTreeMap::new(),
             enabled: true,
             approval,
+            disabled_tools: BTreeSet::new(),
             preset: None,
             credential_set: true,
             composio: None,
@@ -2499,6 +2740,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -2574,6 +2817,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("github", ConnectorPresetStatus::Ready)]);
@@ -2615,6 +2860,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("slack", ConnectorPresetStatus::WaitingOnOauth)]);
@@ -2637,6 +2884,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view); // open
@@ -2692,6 +2941,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2784,6 +3035,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2879,6 +3132,8 @@ pub(crate) mod tests {
             known: &known,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2919,6 +3174,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -3046,6 +3303,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -3076,6 +3335,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Char('n')), &view);
@@ -3102,6 +3363,8 @@ pub(crate) mod tests {
                 known: &agents,
                 api_level: 13,
                 composio: None,
+                granular_connector_access: None,
+                use_all_connectors: None,
             };
             let mut c = loaded(ConnectorApproval::Always);
             open_detail(&mut c, &view, &["alpha", "beta"]);
@@ -3144,6 +3407,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         // Every tool is switched off already, so a stray Enter on the tool row would write.
         let mut c = loaded(ConnectorApproval::Never);
@@ -3194,6 +3459,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list
@@ -3228,6 +3495,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &["alpha"]);
@@ -3262,6 +3531,7 @@ pub(crate) mod tests {
             headers: None,
             enabled: None,
             approval: None,
+            disabled_tools: None,
         }
     }
 
@@ -3275,6 +3545,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -3329,6 +3601,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -3376,6 +3650,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -3447,6 +3723,8 @@ pub(crate) mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list.as_mut().unwrap()[0].auth = ConnectorAuth::None;
@@ -3456,5 +3734,110 @@ pub(crate) mod tests {
             Some(ConnEffect::Notice(_))
         ));
         assert!(c.overlay.is_none());
+    }
+
+    #[test]
+    fn tool_controls_toggle_descriptions_disabled_tools_and_granular_access() {
+        let company = CompanyId::from("c1");
+        let agents = vec![agent("a1", "Ada")];
+        let view_off = ConnView {
+            company_id: &company,
+            agents: &agents,
+            known: &agents,
+            api_level: CONNECTOR_TOOL_CONTROLS_API_LEVEL,
+            composio: None,
+            granular_connector_access: Some(false),
+            use_all_connectors: Some(true),
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+
+        // On list screen, G toggles granular_connector_access via companies.update_settings.
+        let effect = on_key(&mut c, press(KeyCode::Char('G')), &view_off);
+        assert!(matches!(
+            effect,
+            Some(ConnEffect::Calls(ref calls))
+                if matches!(
+                    calls.as_slice(),
+                    [ConnCall::UpdateCompanySettings(p)] if p.granular_connector_access == Some(true)
+                )
+        ));
+        c.latch = None;
+
+        // Open detail with one read tool and one write tool.
+        open_detail(&mut c, &view_off, &["write_one", "read_one"]);
+        if let Some(TestState::Done(res)) = c.tests.get_mut(&ConnectorId::from("k1")) {
+            res.tools[1].read_only = true;
+        }
+        // Read tools sort before write tools in detail_rows.
+        assert_eq!(
+            c.detail_rows(),
+            vec![
+                DetailRow::Tool("read_one".into()),
+                DetailRow::Tool("write_one".into()),
+            ]
+        );
+
+        // Descriptions are hidden by default and toggled with `v`.
+        assert!(!c.show_descriptions);
+        on_key(&mut c, press(KeyCode::Char('v')), &view_off);
+        assert!(c.show_descriptions);
+        on_key(&mut c, press(KeyCode::Char('v')), &view_off);
+        assert!(!c.show_descriptions);
+
+        // `g` is guarded while granular control is off.
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('g')), &view_off),
+            Some(ConnEffect::Notice(msg)) if msg.contains("Press G")
+        ));
+        assert!(c.overlay.is_none());
+
+        // `e` disables the selected tool (`read_one`).
+        let effect = on_key(&mut c, press(KeyCode::Char('e')), &view_off);
+        assert!(matches!(
+            effect,
+            Some(ConnEffect::Calls(ref calls))
+                if matches!(
+                    calls.as_slice(),
+                    [ConnCall::Update(p)] if p.disabled_tools == Some(vec!["read_one".to_owned()])
+                )
+        ));
+        c.latch = None;
+
+        // Simulate server update with read_one disabled, then `E` enables all tools.
+        c.list.as_mut().unwrap()[0]
+            .disabled_tools
+            .insert("read_one".into());
+        let effect = on_key(&mut c, press(KeyCode::Char('E')), &view_off);
+        assert!(matches!(
+            effect,
+            Some(ConnEffect::Calls(ref calls))
+                if matches!(
+                    calls.as_slice(),
+                    [ConnCall::Update(p)] if p.disabled_tools == Some(vec![])
+                )
+        ));
+        c.latch = None;
+
+        // `X` opens a confirmation overlay before disabling all tools; confirming sends them.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('X')), &view_off),
+            Some(ConnEffect::Handled)
+        );
+        assert!(matches!(
+            c.overlay.as_ref(),
+            Some(ConnOverlay::Confirm(confirm))
+                if matches!(confirm.kind, ConnConfirm::DisableAllTools { .. })
+        ));
+        on_key(&mut c, press(KeyCode::Tab), &view_off);
+        let confirm_effect = on_key(&mut c, press(KeyCode::Enter), &view_off);
+        assert!(matches!(
+            confirm_effect,
+            Some(ConnEffect::Calls(ref calls))
+                if matches!(
+                    calls.as_slice(),
+                    [ConnCall::Update(p)]
+                        if p.disabled_tools == Some(vec!["read_one".to_owned(), "write_one".to_owned()])
+                )
+        ));
     }
 }

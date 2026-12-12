@@ -310,6 +310,9 @@ pub struct CompanyData {
     /// The company's "Every agent can use every connector" (`companies.settings`, API level 26).
     /// `None` below that level or when the call failed.
     pub use_all_connectors_company: Option<bool>,
+    /// The company's "Granular connector control" (`companies.settings`, API level 41).
+    /// `None` below that level or when the call failed.
+    pub granular_connector_access_company: Option<bool>,
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
@@ -377,6 +380,7 @@ impl Default for CompanyData {
             triggers: Vec::new(),
             own_instructions_company: None,
             use_all_connectors_company: None,
+            granular_connector_access_company: None,
             outside_calls_need_approval_company: None,
             default_fallback_chain: Vec::new(),
             projects_known: false,
@@ -2499,6 +2503,16 @@ impl AppState {
                     composio: self.settings.composio.data.as_ref(),
                 };
                 let applied = crate::connectors::apply(&mut self.connectors, &page, result);
+                if let Some(settings) = applied.settings {
+                    if self.api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
+                        self.company_data.use_all_connectors_company =
+                            Some(settings.agents_use_all_connectors);
+                    }
+                    if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                        self.company_data.granular_connector_access_company =
+                            Some(settings.granular_connector_access);
+                    }
+                }
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
@@ -4076,6 +4090,8 @@ impl AppState {
                 known: &known,
                 api_level: self.api_level,
                 composio: self.settings.composio.data.as_ref(),
+                granular_connector_access: self.company_data.granular_connector_access_company,
+                use_all_connectors: self.company_data.use_all_connectors_company,
             };
             crate::connectors::on_key(&mut self.connectors, key, &view)?
         };
@@ -4457,6 +4473,10 @@ impl AppState {
                 if self.api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
                     self.company_data.use_all_connectors_company =
                         Some(settings.agents_use_all_connectors);
+                }
+                if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                    self.company_data.granular_connector_access_company =
+                        Some(settings.granular_connector_access);
                 }
                 if self.api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
                     self.company_data.outside_calls_need_approval_company =
@@ -7943,6 +7963,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: false,
             composio: None,
@@ -8157,6 +8178,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: true,
             composio: None,

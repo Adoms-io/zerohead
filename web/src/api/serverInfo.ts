@@ -440,3 +440,14 @@ export const CHAT_BRIDGE_API_LEVEL = 40;
 export function hasChatBridge(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports per-tool enable/disable (`Connector.disabled_tools`,
+ * `ConnectorsUpdateParams.disabled_tools`) and the company-wide granular connector access switch
+ * (`CompanySettings.granular_connector_access`; `plan/41`).
+ */
+export const CONNECTOR_TOOL_CONTROLS_API_LEVEL = 41;
+
+export function hasConnectorToolControls(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CONNECTOR_TOOL_CONTROLS_API_LEVEL;
+}

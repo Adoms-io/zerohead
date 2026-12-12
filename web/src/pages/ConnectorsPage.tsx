@@ -12,7 +12,12 @@ import {
   useImportComposio,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAllConnectors, hasComposio, hasComposioDirect } from "../api/serverInfo";
+import {
+  hasAllConnectors,
+  hasComposio,
+  hasComposioDirect,
+  hasConnectorToolControls,
+} from "../api/serverInfo";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
@@ -60,6 +65,8 @@ export function ConnectorsPage() {
     }
     return byConn;
   }, [grantsQuery.data]);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
+  const granularAccessOn = Boolean(settingsQuery.data?.granular_connector_access);
   const allConnectorsOn =
     hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
   const agents = agentsQuery.data ?? [];
@@ -155,7 +162,11 @@ export function ConnectorsPage() {
           {connectors.map((connector) => {
             const explicitSet = explicitByConnector.get(connector.id);
             const granted = explicitSet?.size ?? 0;
+            const disabledCount = connector.disabled_tools?.length ?? 0;
             const accessText = (() => {
+              if (supportsToolControls && !granularAccessOn) {
+                return connector.enabled ? "all agents" : "switched off";
+              }
               if (allConnectorsOn && connector.enabled) {
                 const excluded = agents.filter(
                   (a) => a.use_all_connectors === false && !explicitSet?.has(a.id),
@@ -211,6 +222,11 @@ export function ConnectorsPage() {
                   {!connector.enabled ? (
                     <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-secondary)]">
                       Off
+                    </span>
+                  ) : null}
+                  {disabledCount > 0 ? (
+                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)] tabular-nums">
+                      {disabledCount} {disabledCount === 1 ? "tool" : "tools"} disabled
                     </span>
                   ) : null}
                 </div>

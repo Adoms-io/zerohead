@@ -461,6 +461,7 @@ fn companies_update_settings(
         p.company_skills_need_approval,
         p.default_workspace_mode,
         p.low_trust_requires_sandbox,
+        p.granular_connector_access,
     )?;
     state.engine.publish(
         &p.company_id,

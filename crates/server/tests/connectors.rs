@@ -922,7 +922,11 @@ async fn nothing_is_listed_or_callable_by_default_and_no_server_is_contacted() {
     rig.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": rig.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": rig.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     let connector = rig.connector("stand", None).await;
@@ -983,6 +987,12 @@ async fn nothing_is_listed_or_callable_by_default_and_no_server_is_contacted() {
 #[tokio::test]
 async fn a_connector_wide_grant_and_a_per_tool_grant_list_and_call_what_they_cover() {
     let mut rig = Rig::new().await;
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "granular_connector_access": true}),
+        )
+        .await;
     let connector = rig.connector("stand", None).await;
     rig.set_rule(&connector, json!({"type": "never"})).await;
     let ada = rig.agent("Ada").await;
@@ -1041,7 +1051,11 @@ async fn a_connector_wide_grant_and_a_per_tool_grant_list_and_call_what_they_cov
     rig.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": rig.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": rig.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     rig.client
@@ -1061,6 +1075,12 @@ async fn a_connector_wide_grant_and_a_per_tool_grant_list_and_call_what_they_cov
 #[tokio::test]
 async fn no_connection_is_made_to_a_server_the_agent_holds_no_grant_for() {
     let mut rig = Rig::new().await;
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "granular_connector_access": true}),
+        )
+        .await;
     let other = Standin::start(Era::Modern).await;
     let granted = rig.connector("stand", Some(SECRET)).await;
     let ungranted = rig
@@ -1657,7 +1677,11 @@ async fn calls_are_listed_per_connector_and_per_agent_in_pages() {
     rig.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": rig.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": rig.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     let one = rig.connector("one", None).await;
@@ -1960,7 +1984,11 @@ async fn the_fake_agent_without_a_grant_is_shown_nothing_and_says_so() {
     live.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": live.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": live.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     // Take the grant away before the first run reads its tools.
@@ -2173,7 +2201,11 @@ async fn approval_run_refuses_what_is_not_the_callers_or_not_usable_and_says_why
     rig.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": rig.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": rig.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     rig.client
@@ -2470,6 +2502,7 @@ async fn the_claim_itself_proves_whose_approval_it_is() {
             headers: BTreeMap::new(),
             enabled: true,
             approval: zc::ApprovalRule::Always,
+            disabled_tools: Default::default(),
         },
         None,
     )
@@ -2617,6 +2650,13 @@ async fn company_and_agent_all_connectors_setting_controls_tools_calls_and_appro
         .ok("companies.settings", json!({"company_id": rig.company_id}))
         .await;
     assert_eq!(settings["settings"]["agents_use_all_connectors"], true);
+    assert_eq!(settings["settings"]["granular_connector_access"], false);
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "granular_connector_access": true}),
+        )
+        .await;
 
     let connector = rig.connector("stand", None).await;
     let ada = rig.agent("Ada").await;
@@ -2660,7 +2700,11 @@ async fn company_and_agent_all_connectors_setting_controls_tools_calls_and_appro
     rig.client
         .ok(
             "companies.update_settings",
-            json!({"company_id": rig.company_id, "agents_use_all_connectors": false}),
+            json!({
+                "company_id": rig.company_id,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false
+            }),
         )
         .await;
     assert!(ada.connector_tools(&rig).await.is_empty());
@@ -2797,6 +2841,187 @@ async fn outside_calls_need_approval_setting_controls_whether_approval_is_requir
         "{asked_again}"
     );
     assert_eq!(rig.standin.calls(), 1);
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_tools_are_hidden_from_listing_and_blocked_for_direct_and_approved_calls() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let connector_id = connector["id"].as_str().unwrap().to_owned();
+    let ada = rig.agent("Ada").await;
+
+    // Both tools are visible before disabling.
+    let initial = ada.connector_tools(&rig).await;
+    assert!(initial.contains(&"x_stand_echo".to_owned()), "{initial:?}");
+    assert!(
+        initial.contains(&"x_stand_headers".to_owned()),
+        "{initial:?}"
+    );
+
+    // Raise and approve a call to `echo`, then disable `echo` before `approval_run`.
+    let asked = ada
+        .call(&rig, "x_stand_echo", json!({"text": "approved-once"}))
+        .await
+        .unwrap();
+    assert!(asked.contains("needs the owner's approval"), "{asked}");
+    let pending = rig
+        .client
+        .ok(
+            "approvals.list",
+            json!({"company_id": rig.company_id, "status": "pending"}),
+        )
+        .await;
+    let approval = pending["approvals"][0].clone();
+    rig.decide(&approval, "approved").await;
+
+    // Disable `echo` via `connectors.update`.
+    let updated = rig
+        .client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "disabled_tools": ["echo"]
+            }),
+        )
+        .await;
+    assert_eq!(updated["connector"]["disabled_tools"], json!(["echo"]));
+
+    // `echo` is hidden from `tools/list` while `headers` stays visible.
+    let after = ada.connector_tools(&rig).await;
+    assert!(!after.contains(&"x_stand_echo".to_owned()), "{after:?}");
+    assert!(after.contains(&"x_stand_headers".to_owned()), "{after:?}");
+
+    // Direct call to disabled tool fails closed with generic agent text and never reaches standin.
+    let direct = ada
+        .call(&rig, "x_stand_echo", json!({"text": "nope"}))
+        .await;
+    assert_eq!(direct, Err("That is not a tool you can use.".into()));
+    assert_eq!(rig.standin.calls(), 0);
+
+    // `connector_calls.detail` explains it was disabled for owner visibility.
+    let calls = rig
+        .client
+        .ok(
+            "connectors.calls",
+            json!({"company_id": rig.company_id, "connector_id": connector_id}),
+        )
+        .await;
+    let log = calls["calls"].as_array().unwrap();
+    assert!(
+        log.iter().any(|c| {
+            c["status"] == "denied"
+                && c["detail"] == "this tool is disabled on the connector"
+                && c["tool"] == "echo"
+        }),
+        "{log:?}"
+    );
+
+    // `approval_run` refuses while disabled and does NOT spend the approval.
+    let blocked = run_approval(&rig, &ada, &approval).await;
+    assert!(
+        blocked
+            .as_ref()
+            .is_err_and(|text| text.contains("disabled on its connector")),
+        "{blocked:?}"
+    );
+    assert_eq!(rig.standin.calls(), 0);
+
+    // Re-enabling `echo` lets the unspent approval run cleanly.
+    let reenabled = rig
+        .client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "disabled_tools": []
+            }),
+        )
+        .await;
+    assert!(reenabled["connector"].get("disabled_tools").is_none());
+    let ran = run_approval(&rig, &ada, &approval).await.unwrap();
+    assert!(ran.contains("approved-once"), "{ran}");
+    assert_eq!(rig.standin.calls(), 1);
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn granular_connector_access_off_by_default_and_nondestructive_when_toggled() {
+    let mut rig = Rig::new().await;
+    let settings = rig
+        .client
+        .ok("companies.settings", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(settings["settings"]["granular_connector_access"], false);
+
+    let connector = rig.connector("stand", None).await;
+    rig.set_rule(&connector, json!({"type": "never"})).await;
+    let ada = rig.agent("Ada").await;
+    let bob = rig.agent("Bob").await;
+
+    // Store granular restrictions while granular_connector_access is still OFF.
+    rig.client
+        .ok(
+            "agents.update",
+            json!({"company_id": rig.company_id, "agent_id": bob.id, "use_all_connectors": false}),
+        )
+        .await;
+    rig.grant(
+        &connector,
+        &ada,
+        json!({"type": "tools", "tools": ["echo"]}),
+    )
+    .await;
+
+    // With granular_connector_access OFF, both Ada and Bob see and call all enabled tools.
+    assert!(
+        ada.connector_tools(&rig)
+            .await
+            .contains(&"x_stand_headers".to_owned())
+    );
+    assert!(
+        bob.connector_tools(&rig)
+            .await
+            .contains(&"x_stand_echo".to_owned())
+    );
+    assert!(
+        bob.call(&rig, "x_stand_echo", json!({"text": "ok"}))
+            .await
+            .is_ok()
+    );
+
+    // Turning granular_connector_access ON enforces the preserved grant & override.
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "granular_connector_access": true}),
+        )
+        .await;
+    assert_eq!(ada.connector_tools(&rig).await, ["x_stand_echo"]);
+    assert!(bob.connector_tools(&rig).await.is_empty());
+
+    // Turning granular_connector_access back OFF restores full access without deleting grants.
+    rig.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": rig.company_id, "granular_connector_access": false}),
+        )
+        .await;
+    assert!(
+        bob.connector_tools(&rig)
+            .await
+            .contains(&"x_stand_echo".to_owned())
+    );
+    let grants = rig
+        .client
+        .ok("connectors.grants", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(grants["grants"].as_array().unwrap().len(), 1);
 
     rig.stop().await;
 }

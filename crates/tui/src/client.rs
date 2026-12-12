@@ -967,6 +967,10 @@ impl RpcClient {
             if api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
                 data.use_all_connectors_company = Some(res.settings.agents_use_all_connectors);
             }
+            if api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                data.granular_connector_access_company =
+                    Some(res.settings.granular_connector_access);
+            }
             if api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
                 data.outside_calls_need_approval_company =
                     Some(res.settings.outside_calls_need_approval);

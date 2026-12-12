@@ -18,7 +18,9 @@ use crate::composio::{
 use crate::composio_app::{Load, TypePick, triggers_off_words};
 use crate::connectors::{AddFlow, AddFocus, ChooseRow, Connectors, DetailRow, choose_rows};
 use crate::connectors::{cap_outside_text, describe_approval};
-use crate::connectors_ui::{agent_name, call_lines, dots, form_popup, grant_lines, row_line};
+use crate::connectors_ui::{
+    agent_name, call_lines, dots, form_popup, grant_lines, row_line, tool_lines,
+};
 use crate::memory_ui::{
     amber_style, bold, button, clean, field_label, fit, input_value, into_view, muted_line,
     muted_style, picker_value, secondary_style, text_line, text_style, wrap_plain,
@@ -392,7 +394,6 @@ pub fn detail(
     lines.push(Line::raw(""));
 
     let rows = c.detail_rows();
-    let selected_row = rows.get(c.detail_index);
     let mut selected_at = 0;
     let mut selected_rows = 1;
 
@@ -416,46 +417,17 @@ pub fn detail(
             palette,
         )),
         Some(Load::Done(found)) => {
-            for tool in &found.tools {
-                let selected = selected_row == Some(&DetailRow::Tool(tool.name.clone()));
-                let before = lines.len();
-                let needs = connector.approval.needs_approval(&tool.name);
-                lines.push(row_line(
-                    selected,
-                    fit(
-                        &format!(
-                            "{}{}  {}",
-                            clean(&tool.name),
-                            if tool.read_only { "  Read-only" } else { "" },
-                            if needs {
-                                "asks you first"
-                            } else {
-                                "no approval needed"
-                            }
-                        ),
-                        width.saturating_sub(2),
-                    ),
-                    palette,
-                ));
-                let description = cap_outside_text(&clean(&tool.description), 160);
-                lines.push(muted_line(
-                    fit(
-                        &format!(
-                            "    {}",
-                            if description.is_empty() {
-                                "No description."
-                            } else {
-                                &description
-                            }
-                        ),
-                        width,
-                    ),
-                    palette,
-                ));
-                if selected {
-                    selected_at = before;
-                    selected_rows = 2;
-                }
+            if let Some((at, span)) = tool_lines(
+                &mut lines,
+                app,
+                connector,
+                &found.tools,
+                &rows,
+                width,
+                palette,
+            ) {
+                selected_at = at;
+                selected_rows = span;
             }
             if found.skipped_total > 0 {
                 let names: Vec<String> = found
@@ -487,7 +459,7 @@ pub fn detail(
     lines.push(Line::raw(""));
 
     // Grants
-    if let Some(at) = grant_lines(&mut lines, c, connector, &agents, &rows, width, palette) {
+    if let Some(at) = grant_lines(&mut lines, app, connector, &agents, &rows, width, palette) {
         selected_at = at;
         selected_rows = 1;
     }
@@ -652,14 +624,30 @@ fn trigger_lines(
 
 pub fn detail_keybar(app: &AppState, connector: &Connector) -> String {
     let page = page_view(app);
-    let mut keys = vec![
-        "Esc Back",
-        "t Tools",
-        "Space Approval",
-        "g Grant",
-        "i Sign in",
-        "d Disconnect",
-    ];
+    let mut keys = if app.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+        vec![
+            "Esc Back",
+            "t Tools",
+            "v Descriptions",
+            "e Enable/Disable",
+            "E All on",
+            "X All off",
+            "Space Approval",
+            "g Grant",
+            "i Sign in",
+            "d Disconnect",
+        ]
+    } else {
+        vec![
+            "Esc Back",
+            "t Tools",
+            "v Descriptions",
+            "Space Approval",
+            "g Grant",
+            "i Sign in",
+            "d Disconnect",
+        ]
+    };
     let on_trigger = matches!(
         app.connectors
             .detail_rows()
