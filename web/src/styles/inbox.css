@@ -107,13 +107,16 @@
   color: var(--text-secondary);
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+.inbox-item[data-has-details="true"] .inbox-item-preview {
   display: -webkit-box;
   -webkit-line-clamp: 1;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-.inbox-item-preview[data-needs="true"] {
+.inbox-item[data-has-details="true"] .inbox-item-preview[data-needs="true"] {
   -webkit-line-clamp: 2;
 }
 
@@ -179,7 +182,8 @@
 
   .inbox-item-head .btn,
   .inbox-item-actions .btn,
-  .inbox-options .btn {
+  .inbox-options .btn,
+  .inbox-reply .btn {
     min-height: 44px;
   }
 }

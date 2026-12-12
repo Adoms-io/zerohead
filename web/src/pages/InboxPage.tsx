@@ -11,7 +11,7 @@ import {
   useRejectMemoryProposal,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasInbox } from "../api/serverInfo";
+import { hasInbox, hasSkills } from "../api/serverInfo";
 import type { InboxItem } from "../api/types";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
@@ -176,12 +176,14 @@ export function InboxPage() {
     const canAnswerInline =
       isNeeds && (item.kind === "question" || item.kind === "decision");
     const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
+    const plainBody = cleanInboxText(item.body, entityNames);
     const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
-    const { preview, truncated } = inboxBodyPreview(displayBody, {
+    const { preview, truncated } = inboxBodyPreview(plainBody, {
       needsAnswer: isNeeds,
       title: displayTitle,
     });
-    const hasFeedbackBar = Boolean(item.run_id && item.kind !== "skill_proposal");
+    const hasFeedbackBar =
+      hasSkills(connection.server) && Boolean(item.run_id && item.kind !== "skill_proposal");
     const hasDetails = truncated || hasFeedbackBar;
     const isExpanded = Boolean(expanded[item.id]);
 
@@ -192,13 +194,14 @@ export function InboxPage() {
         data-needs={isNeeds ? "true" : undefined}
         data-unread={isUnread ? "true" : undefined}
         data-earlier={mode === "earlier" ? "true" : undefined}
-        data-expandable={hasDetails ? "true" : undefined}
+        data-has-details={hasDetails ? "true" : undefined}
+        data-expandable={hasDetails && !isExpanded ? "true" : undefined}
         onClick={(e) => {
-          if (!hasDetails) return;
+          if (!hasDetails || isExpanded) return;
           const el = e.target as HTMLElement | null;
           if (el?.closest("a, button, textarea, input, summary, select, label")) return;
           if (window.getSelection()?.toString()) return;
-          setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+          setExpanded((prev) => ({ ...prev, [item.id]: true }));
         }}
       >
         <div className="inbox-item-head">
@@ -237,7 +240,7 @@ export function InboxPage() {
             </p>
           ) : null
         ) : hasDetails ? (
-          <div className="inbox-item-expanded">
+          <div id={`inbox-details-${item.id}`} className="inbox-item-expanded">
             {displayBody && (preview !== "" || truncated) ? (
               <div className="inbox-item-body">
                 <SafeMarkdown content={displayBody} className="needs-md" />
@@ -349,6 +352,7 @@ export function InboxPage() {
                 type="button"
                 className="btn btn-plain"
                 aria-expanded={isExpanded}
+                aria-controls={`inbox-details-${item.id}`}
                 onClick={() =>
                   setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                 }

@@ -726,7 +726,7 @@ fn normalize_inbox_compare(text: &str) -> String {
     collapsed
         .trim_end_matches(['.', '!', '?', ':', ';', '…', '—', '–', '-'])
         .trim()
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn adapter_label(adapter: zerohead_core::AdapterKind) -> &'static str {
@@ -751,7 +751,8 @@ pub(super) fn upsert_system_item(
 ) -> Result<InboxItem> {
     let title = clip_chars(draft.title.trim(), INBOX_TITLE_CHARS);
     let mut body = clip_chars(draft.body.trim(), INBOX_BODY_CHARS);
-    if !body.is_empty() && normalize_inbox_compare(&body) == normalize_inbox_compare(&title) {
+    let norm_title = normalize_inbox_compare(&title);
+    if !body.is_empty() && !norm_title.is_empty() && normalize_inbox_compare(&body) == norm_title {
         body.clear();
     }
     let existing: Option<(String, Option<i64>)> = tx
@@ -2623,37 +2624,38 @@ mod tests {
             .unwrap();
 
         // 1. upsert_system_item clears body when it normalizes to title.
-        let conn = db.conn();
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        let tx = conn.unchecked_transaction().unwrap();
-        let dedup = upsert_system_item(
-            &tx,
-            SystemInboxDraft {
-                cause_key: "test:dedup".into(),
-                kind: InboxItemKind::Note,
-                title: "Check launch post".into(),
-                body: "check launch post.".into(),
-                agent_id: None,
-                task_id: None,
-                run_id: None,
-                routine_id: None,
-                approval_id: None,
-                connector_id: None,
-            },
-            100,
-        )
-        .unwrap();
-        assert_eq!(dedup.body, "");
+        {
+            let conn = db.conn();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let dedup = upsert_system_item(
+                &tx,
+                SystemInboxDraft {
+                    cause_key: "test:dedup".into(),
+                    kind: InboxItemKind::Note,
+                    title: "Check launch post".into(),
+                    body: "check launch post.".into(),
+                    agent_id: None,
+                    task_id: None,
+                    run_id: None,
+                    routine_id: None,
+                    approval_id: None,
+                    connector_id: None,
+                },
+                100,
+            )
+            .unwrap();
+            assert_eq!(dedup.body, "");
 
-        // 2. record_expired_account_inbox does not repeat connector name in body.
-        let cid = ConnectorId::new();
-        let expired = record_expired_account_inbox(&tx, &cid, "GitHub", 101).unwrap();
-        assert_eq!(expired.title, "GitHub expired");
-        assert_eq!(expired.body, "Reconnect to restore agent access.");
+            // 2. record_expired_account_inbox does not repeat connector name in body.
+            let cid = ConnectorId::new();
+            let expired = record_expired_account_inbox(&tx, &cid, "GitHub", 101).unwrap();
+            assert_eq!(expired.title, "GitHub expired");
+            assert_eq!(expired.body, "Reconnect to restore agent access.");
 
-        // 3. record_approval_inbox stores concise external/hire summaries without mutating Approval.details.
-        let run_id = RunId::new();
-        let ext_approval = Approval {
+            // 3. record_approval_inbox stores concise external/hire summaries without mutating Approval.details.
+            let run_id = RunId::new();
+            let ext_approval = Approval {
             id: ApprovalId::new(),
             kind: "external_action".into(),
             title: "Send Slack message".into(),
@@ -2681,53 +2683,210 @@ mod tests {
             created_at: 102,
             updated_at: 102,
         };
-        let ext_inbox = record_approval_inbox(&tx, &ext_approval, 102).unwrap();
-        assert_eq!(ext_inbox.body, "channel: #eng, text: Shipped");
-        assert!(
-            ext_approval
-                .details
-                .contains("The arguments, as the agent gave them")
-        );
+            let ext_inbox = record_approval_inbox(&tx, &ext_approval, 102).unwrap();
+            assert_eq!(ext_inbox.body, "channel: #eng, text: Shipped");
+            assert!(
+                ext_approval
+                    .details
+                    .contains("The arguments, as the agent gave them")
+            );
 
-        let hire_approval = Approval {
-            id: ApprovalId::new(),
-            kind: "hire_agent".into(),
-            title: "Hire Sam".into(),
-            details: "Name: Sam\nRole: QA Engineer\nTool: Claude Code\n...".into(),
-            agent_id: agent.id.clone(),
-            run_id,
-            task_id: None,
-            blocked_task: false,
-            status: zerohead_core::governance::ApprovalStatus::Pending,
-            decided_by: None,
-            decided_at: None,
-            reason: None,
-            external: None,
-            hire: Some(zerohead_core::governance::HireRequest {
-                name: "Sam".into(),
-                title: "QA Engineer".into(),
-                adapter: AdapterKind::ClaudeCode,
-                model: Some("sonnet".into()),
-                adapter_config: None,
-                heartbeat_interval_s: None,
-                trust: None,
-                can_edit_own_instructions: None,
-                use_all_connectors: None,
-                team_id: None,
-                team_name: None,
-                instructions: "Test things.".into(),
-                reason: "Need release coverage.".into(),
-                agent_id: None,
-            }),
-            delete: None,
-            created_at: 103,
-            updated_at: 103,
-        };
-        let hire_inbox = record_approval_inbox(&tx, &hire_approval, 103).unwrap();
-        assert_eq!(
-            hire_inbox.body,
-            "QA Engineer on Claude Code (sonnet) — Need release coverage."
-        );
-        tx.commit().unwrap();
+            let hire_approval = Approval {
+                id: ApprovalId::new(),
+                kind: "hire_agent".into(),
+                title: "Hire Sam".into(),
+                details: "Name: Sam\nRole: QA Engineer\nTool: Claude Code\n...".into(),
+                agent_id: agent.id.clone(),
+                run_id,
+                task_id: None,
+                blocked_task: false,
+                status: zerohead_core::governance::ApprovalStatus::Pending,
+                decided_by: None,
+                decided_at: None,
+                reason: None,
+                external: None,
+                hire: Some(zerohead_core::governance::HireRequest {
+                    name: "Sam".into(),
+                    title: "QA Engineer".into(),
+                    adapter: AdapterKind::ClaudeCode,
+                    model: Some("sonnet".into()),
+                    adapter_config: None,
+                    heartbeat_interval_s: None,
+                    trust: None,
+                    can_edit_own_instructions: None,
+                    use_all_connectors: None,
+                    team_id: None,
+                    team_name: None,
+                    instructions: "Test things.".into(),
+                    reason: "Need release coverage.".into(),
+                    agent_id: None,
+                }),
+                delete: None,
+                created_at: 103,
+                updated_at: 103,
+            };
+            let hire_inbox = record_approval_inbox(&tx, &hire_approval, 103).unwrap();
+            assert_eq!(
+                hire_inbox.body,
+                "QA Engineer on Claude Code (sonnet) — Need release coverage."
+            );
+
+            // 4. record_approval_inbox omits empty `{}` arguments_summary.
+            let mut empty_args_approval = ext_approval.clone();
+            empty_args_approval.id = ApprovalId::new();
+            empty_args_approval
+                .external
+                .as_mut()
+                .unwrap()
+                .arguments_summary = "{}".into();
+            let empty_args_inbox = record_approval_inbox(&tx, &empty_args_approval, 104).unwrap();
+            assert_eq!(empty_args_inbox.body, "");
+
+            // 5. Punctuation-only title/body are NOT treated as duplicates.
+            let punct = upsert_system_item(
+                &tx,
+                SystemInboxDraft {
+                    cause_key: "test:punct".into(),
+                    kind: InboxItemKind::Note,
+                    title: "...".into(),
+                    body: "---".into(),
+                    agent_id: None,
+                    task_id: None,
+                    run_id: None,
+                    routine_id: None,
+                    approval_id: None,
+                    connector_id: None,
+                },
+                105,
+            )
+            .unwrap();
+            assert_eq!(punct.body, "---");
+
+            // 6. record_failed_run_inbox handles error: None and error matching title.
+            let mut failed_none = Run {
+                id: RunId::new(),
+                agent_id: agent.id.clone(),
+                task_id: None,
+                status: RunStatus::Failed,
+                started_at: Some(100),
+                finished_at: Some(106),
+                exit_code: Some(1),
+                error: None,
+                session_id: None,
+                result_text: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_e7: None,
+                estimated_cost_e7: None,
+                seen_at: None,
+                effective_adapter: None,
+                effective_model: None,
+                effective_effort: None,
+                fallback_reason: None,
+                fallback_index: None,
+                worktree_branch: None,
+                created_at: 100,
+                updated_at: 106,
+            };
+            let failed_none_inbox = record_failed_run_inbox(&tx, &failed_none, 106)
+                .unwrap()
+                .unwrap();
+            assert_eq!(failed_none_inbox.title, "Run failed");
+            assert_eq!(failed_none_inbox.body, "");
+
+            failed_none.id = RunId::new();
+            failed_none.error = Some("Run failed.".into());
+            let failed_dup_inbox = record_failed_run_inbox(&tx, &failed_none, 107)
+                .unwrap()
+                .unwrap();
+            assert_eq!(failed_dup_inbox.title, "Run failed");
+            assert_eq!(failed_dup_inbox.body, "");
+
+            // 7. sync_task_inbox uses empty-body fallback for task_in_review, task_question, and routine_result.
+            let make_task = |id: &str, number: i64, status: TaskStatus, title: &str| Task {
+                id: TaskId::from(id.to_owned()),
+                number,
+                title: title.into(),
+                description: String::new(),
+                status,
+                kind: zerohead_core::TaskKind::Work,
+                priority: zerohead_core::TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                asked_agent_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                checkout_run_id: None,
+                status_version: 1,
+                blocked_by: Vec::new(),
+                last_message_at: None,
+                promoted_from_task_id: None,
+                workspace_mode: None,
+                worktree: None,
+                created_at: 100,
+                updated_at: 108,
+            };
+            let agent_actor = Actor::Agent(agent.id.clone());
+
+            let review_task = make_task("t-rev", 1, TaskStatus::InReview, "Ship release");
+            sync_task_inbox(&tx, None, &review_task, &agent_actor, 108).unwrap();
+            let rev_body: String = tx
+                .query_row(
+                    "SELECT body FROM inbox_items WHERE cause_key = 'task_in_review:t-rev'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rev_body, "");
+
+            let blocked_task = make_task("t-q", 2, TaskStatus::Blocked, "Need API key?");
+            sync_task_inbox(&tx, None, &blocked_task, &agent_actor, 109).unwrap();
+            let q_body: String = tx
+                .query_row(
+                    "SELECT body FROM inbox_items WHERE cause_key = 'task_question:t-q'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(q_body, "");
+
+            tx.execute(
+            "INSERT INTO routines (id, title, instructions, agent_id, kind, at_minute, time_zone, anchor_at, paused, notify, created_at, updated_at)
+             VALUES ('rt-1', 'Daily check', 'Run checks.', ?1, 'daily', 540, 'UTC', 100, 0, 'each_time', 100, 100)",
+            [agent.id.as_str()],
+        )
+        .unwrap();
+            tx.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority, assignee_agent_id, routine_id, created_by, status_version, created_at, updated_at)
+             VALUES ('t-rt', 3, 'Daily check', '', 'done', 'work', 'medium', ?1, 'rt-1', 'user', 1, 100, 110)",
+            [agent.id.as_str()],
+        )
+        .unwrap();
+            let routine_task = make_task("t-rt", 3, TaskStatus::Done, "Daily check");
+            sync_task_inbox(&tx, None, &routine_task, &agent_actor, 110).unwrap();
+            let rt_body: String = tx
+                .query_row(
+                    "SELECT body FROM inbox_items WHERE cause_key = 'routine_result:t-rt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rt_body, "");
+
+            tx.commit().unwrap();
+        }
+
+        // 8. upsert_adapter_auth_inbox stores concise title/body without repeating adapter name.
+        let auth_item = db
+            .upsert_adapter_auth_inbox(
+                AdapterKind::ClaudeCode,
+                "Claude Code is signed out",
+                "Sign in again to resume runs.",
+                111,
+            )
+            .unwrap();
+        assert_eq!(auth_item.title, "Claude Code is signed out");
+        assert_eq!(auth_item.body, "Sign in again to resume runs.");
     }
 }

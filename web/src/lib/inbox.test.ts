@@ -103,14 +103,14 @@ describe("cleanInboxText", () => {
 });
 
 describe("inboxBodyPreview", () => {
-  it("keeps short plain bodies and heading-only bodies expanded without truncation", () => {
+  it("keeps short plain bodies expanded and strips Markdown headings in previews", () => {
     expect(inboxBodyPreview("Ready to publish.")).toEqual({
       preview: "Ready to publish.",
       truncated: false,
     });
     expect(inboxBodyPreview("### Ready to deploy")).toEqual({
-      preview: "### Ready to deploy",
-      truncated: false,
+      preview: "Ready to deploy",
+      truncated: true,
     });
   });
 
@@ -220,10 +220,14 @@ describe("inboxBodyPreview", () => {
     expect(result.preview).toBe("Should we launch at $29 or $49?");
   });
 
-  it("strips boilerplate prefixes and standalone label headings", () => {
+  it("strips boilerplate prefixes and standalone label headings without corrupting hyphenated words", () => {
     expect(inboxBodyPreview("TL;DR: Fixed the auth race.")).toEqual({
       preview: "Fixed the auth race.",
-      truncated: false,
+      truncated: true,
+    });
+    expect(inboxBodyPreview("TL; DR: Fixed the auth race.")).toEqual({
+      preview: "Fixed the auth race.",
+      truncated: true,
     });
     expect(
       inboxBodyPreview("### Summary\n\n**Status:** Deployed v0.15.2 cleanly."),
@@ -231,13 +235,96 @@ describe("inboxBodyPreview", () => {
       preview: "Deployed v0.15.2 cleanly.",
       truncated: true,
     });
+    for (const phrase of [
+      "Note-taking app is ready.",
+      "Status-check workflow passed.",
+      "Result-driven plan approved.",
+      "Update-only migration finished.",
+    ]) {
+      expect(inboxBodyPreview(phrase)).toEqual({
+        preview: phrase,
+        truncated: false,
+      });
+    }
+  });
+
+  it("handles 2-line needsAnswer dedup, title prefixes, short Markdown/links, abbreviations, and short openers", () => {
+    expect(
+      inboxBodyPreview("### Pricing decision\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+        title: "Pricing decision",
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("### Summary\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("### Pricing decision — Q4\n\nShould we launch at $29 or $49?", {
+        needsAnswer: true,
+        title: "Pricing decision",
+      }),
+    ).toEqual({
+      preview: "Should we launch at $29 or $49?",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Auth fix: Rolled out cleanly.\n\nLogs attached.", {
+        title: "Auth fix",
+      }),
+    ).toEqual({
+      preview: "Rolled out cleanly.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Check [PR #42](https://example.com/42) and **deploy** with qa\\_bot."),
+    ).toEqual({
+      preview: "Check PR #42 and deploy with qa_bot.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview(
+        "Supports e.g. GitHub, i.e. PRs, vs. manual runs, etc. in CI. Full details are in the report below for your review over the weekend.",
+      ),
+    ).toEqual({
+      preview: "Supports e.g. GitHub, i.e. PRs, vs. manual runs, etc. in CI.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview(
+        "See https://example.com/v1.0/report. Check the metrics when you have a moment.",
+      ),
+    ).toEqual({
+      preview: "See https://example.com/v1.0/report.",
+      truncated: true,
+    });
+
+    expect(
+      inboxBodyPreview("Hi! Quick update on launch. More details are attached below for review."),
+    ).toEqual({
+      preview: "Hi! Quick update on launch.",
+      truncated: true,
+    });
   });
 
   it("prefers the first crisp sentence with version/decimal guards and 120/180 char caps", () => {
     const twoSentences =
-      "Auth check passed. Full audit logs and timings are attached in the artifact below for review over the weekend.";
+      "Authentication check passed. Full audit logs and timings are attached in the artifact below for review over the weekend.";
     expect(inboxBodyPreview(twoSentences)).toEqual({
-      preview: "Auth check passed.",
+      preview: "Authentication check passed.",
       truncated: true,
     });
 

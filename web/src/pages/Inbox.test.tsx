@@ -137,7 +137,7 @@ describe("Inbox screen and routine Tell me", () => {
     await waitFor(() => expect(markedAll).toBe(true));
   });
 
-  it("strips internal UUIDs and collapses long verbose items behind Show more", async () => {
+  it("strips internal UUIDs and collapses long verbose items behind Details", async () => {
     const user = userEvent.setup();
     const uuid = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
     const teamUuid = "01a25e26-15df-73c0-8dac-3032b140c834";
@@ -336,6 +336,139 @@ describe("Inbox screen and routine Tell me", () => {
     await waitFor(() => {
       expect(updates).toHaveLength(1);
       expect(updates[0]).toMatchObject({ routine_id: "r-1", notify: "only_when_needed" });
+    });
+  });
+
+  it("expands on card click, keeps expanded panel interactive without collapsing, and respects aria-controls", async () => {
+    const user = userEvent.setup();
+    const marked: string[] = [];
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: SKILLS_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "skills.run_context": () => ({ used: [], recent_feedback: [] }),
+        "inbox.mark_read": (params) => {
+          marked.push(String(params.item_id));
+          return { marked: 1 };
+        },
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "expand-1",
+              kind: "note",
+              source: "agent",
+              run_id: "run-10",
+              title: "Release notes",
+              body: "Check [PR #42](https://example.com/42) with **qa\\_bot**.",
+            }),
+          ],
+          unread_count: 1,
+          needs_count: 0,
+        }),
+      },
+    });
+
+    const list = await screen.findByTestId("inbox-toread-list");
+    const card = list.querySelector("li.inbox-item")!;
+    expect(card).toHaveAttribute("data-expandable", "true");
+    expect(card).toHaveAttribute("data-has-details", "true");
+
+    // Collapsed preview strips Markdown and backslash escapes cleanly.
+    expect(within(list).getByText("Check PR #42 with qa_bot.")).toBeInTheDocument();
+    expect(list.textContent).not.toContain("\\_");
+
+    const detailsBtn = within(list).getByRole("button", { name: "Details" });
+    expect(detailsBtn).toHaveAttribute("aria-expanded", "false");
+    expect(detailsBtn).toHaveAttribute("aria-controls", "inbox-details-expand-1");
+
+    // Clicking Mark read button does NOT expand the card.
+    await user.click(within(list).getByRole("button", { name: "Mark read" }));
+    expect(marked).toEqual(["expand-1"]);
+    expect(within(list).queryByTestId("run-feedback-bar")).toBeNull();
+
+    // Clicking the card title expands it.
+    await user.click(within(list).getByText("Release notes"));
+    expect(card).not.toHaveAttribute("data-expandable");
+    const expandedPanel = document.getElementById("inbox-details-expand-1");
+    expect(expandedPanel).not.toBeNull();
+    expect(await within(list).findByTestId("run-feedback-bar")).toBeInTheDocument();
+
+    // Clicking inside the expanded panel does NOT collapse the card.
+    await user.click(expandedPanel!);
+    expect(within(list).getByTestId("run-feedback-bar")).toBeInTheDocument();
+
+    // Clicking Hide details collapses it.
+    await user.click(within(list).getByRole("button", { name: "Hide details" }));
+    expect(within(list).queryByTestId("run-feedback-bar")).toBeNull();
+  });
+
+  it("hides Details on older servers without skills support and supports inline skill_proposal Approve/Reject", async () => {
+    const user = userEvent.setup();
+    const approved: string[] = [];
+    const rejected: string[] = [];
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: INBOX_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "memory.approve": (params) => {
+          approved.push(String(params.proposal_id));
+          return { proposal: { id: params.proposal_id } };
+        },
+        "memory.reject": (params) => {
+          rejected.push(String(params.proposal_id));
+          return { proposal: { id: params.proposal_id } };
+        },
+        "inbox.list": () => ({
+          items: [
+            inboxItem({
+              id: "old-srv-run",
+              kind: "note",
+              source: "system",
+              run_id: "run-99",
+              title: "Launch checklist",
+              body: "Launch checklist",
+            }),
+            inboxItem({
+              id: "prop-1",
+              kind: "skill_proposal",
+              source: "system",
+              proposal_id: "p-1",
+              title: "Update skills/deploy.md",
+              body: "Add rollback note.",
+            }),
+            inboxItem({
+              id: "prop-2",
+              kind: "skill_proposal",
+              source: "system",
+              proposal_id: "p-2",
+              title: "Update skills/test.md",
+              body: "Add smoke test.",
+            }),
+          ],
+          unread_count: 1,
+          needs_count: 2,
+        }),
+      },
+    });
+
+    const toRead = await screen.findByTestId("inbox-toread-list");
+    expect(within(toRead).queryByRole("button", { name: "Details" })).toBeNull();
+
+    const needs = await screen.findByTestId("inbox-needs-list");
+    const approveButtons = within(needs).getAllByRole("button", { name: "Approve" });
+    const rejectButtons = within(needs).getAllByRole("button", { name: "Reject" });
+    await user.click(approveButtons[0]!);
+    await user.click(rejectButtons[1]!);
+
+    await waitFor(() => {
+      expect(approved).toEqual(["p-1"]);
+      expect(rejected).toEqual(["p-2"]);
     });
   });
 });

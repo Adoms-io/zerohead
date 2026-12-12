@@ -1621,41 +1621,67 @@ fn strip_inline_markdown(line: &str) -> String {
     owned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn boilerplate_label_len(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4 && bytes[..2].eq_ignore_ascii_case(b"tl") {
+        let mut i = 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if bytes
+            .get(i..i + 2)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"dr"))
+        {
+            return Some(i + 2);
+        }
+    }
+    const LABELS: &[&str] = &[
+        "tldr", "summary", "status", "update", "result", "overview", "note", "takeaway", "details",
+    ];
+    LABELS
+        .iter()
+        .find(|lbl| {
+            trimmed
+                .get(..lbl.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(lbl))
+        })
+        .map(|lbl| lbl.len())
+}
+
 fn strip_boilerplate_prefix(plain: &str) -> (&str, bool, bool) {
     let trimmed = plain.trim();
     if trimmed.is_empty() {
         return ("", false, false);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let label_len = if lower.starts_with("tl;dr") || lower.starts_with("tl dr") {
-        Some(5)
-    } else {
-        const LABELS: &[&str] = &[
-            "tldr", "summary", "status", "update", "result", "overview", "note", "takeaway",
-            "details",
-        ];
-        LABELS
-            .iter()
-            .find(|lbl| lower.starts_with(*lbl))
-            .map(|lbl| lbl.len())
-    };
-    let Some(len) = label_len else {
+    let Some(len) = boilerplate_label_len(trimmed) else {
         return (trimmed, false, false);
     };
-    let rest = trimmed[len..].trim_start();
+    let after_label = &trimmed[len..];
+    let has_space_before = after_label.starts_with(char::is_whitespace);
+    let rest = after_label.trim_start();
     if rest.is_empty() {
         return ("", true, true);
     }
     let Some(first_ch) = rest.chars().next() else {
         return ("", true, true);
     };
-    if matches!(first_ch, ':' | '-' | '–' | '—') {
+    let is_sep = first_ch == ':' || (has_space_before && matches!(first_ch, '-' | '–' | '—'));
+    if is_sep {
         let after = rest[first_ch.len_utf8()..].trim();
         if after.is_empty() {
             ("", true, true)
         } else {
             (after, true, false)
         }
+    } else if matches!(first_ch, '-' | '–' | '—') && rest[first_ch.len_utf8()..].trim().is_empty()
+    {
+        ("", true, true)
     } else {
         (trimmed, false, false)
     }
@@ -1747,10 +1773,12 @@ fn first_sentence_or_clip(text: &str, max_chars: usize, max_sentences: usize) ->
         if i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
             continue;
         }
-        sentences += 1;
         let end = i + 1;
+        if end >= 20 {
+            sentences += 1;
+        }
         last_end = Some(end);
-        if end >= 12 && sentences >= max_sentences {
+        if end >= 20 && sentences >= max_sentences {
             let lead: String = chars[..end]
                 .iter()
                 .collect::<String>()
@@ -1764,7 +1792,7 @@ fn first_sentence_or_clip(text: &str, max_chars: usize, max_sentences: usize) ->
         return (text.to_owned(), false);
     }
     if let Some(end) = last_end
-        && end >= 12
+        && end >= 20
     {
         let lead: String = chars[..end]
             .iter()
@@ -1774,6 +1802,25 @@ fn first_sentence_or_clip(text: &str, max_chars: usize, max_sentences: usize) ->
         return (lead, true);
     }
     (clip_words(text, max_chars), true)
+}
+
+fn strip_lowercase_prefix<'a>(s: &'a str, lower_prefix: &str) -> Option<&'a str> {
+    let mut s_chars = s.char_indices().peekable();
+    let mut p_chars = lower_prefix.chars();
+    while let Some(pc) = p_chars.next() {
+        let (_, sc) = s_chars.next()?;
+        let mut lower = sc.to_lowercase();
+        if lower.next() != Some(pc) {
+            return None;
+        }
+        for extra in lower {
+            if p_chars.next() != Some(extra) {
+                return None;
+            }
+        }
+    }
+    let next_byte = s_chars.peek().map_or(s.len(), |(idx, _)| *idx);
+    Some(&s[next_byte..])
 }
 
 /// Builds a concise opening preview for a long or structured Inbox body in the TUI detail pane.
@@ -1896,35 +1943,14 @@ fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
         return (String::new(), false);
     }
 
-    if !has_structured
-        && trimmed.chars().count() <= max_chars
-        && non_empty_outside_fence <= max_lines
-    {
-        let single_plain = strip_inline_markdown(trimmed);
-        let (unprefixed, stripped, is_only_label) = strip_boilerplate_prefix(&single_plain);
-        if is_only_label {
-            return (String::new(), false);
-        }
-        if stripped {
-            if !normalized_title.is_empty() && normalize_for_compare(unprefixed) == normalized_title
-            {
-                return (String::new(), false);
-            }
-            return first_sentence_or_clip(unprefixed, max_chars, max_sentences);
-        }
-        let (preview, clipped) = first_sentence_or_clip(&single_plain, max_chars, max_sentences);
-        if !clipped {
-            return (trimmed.to_owned(), false);
-        }
-        return (preview, true);
-    }
-
     let mut summary = String::new();
     let mut has_body_prose = false;
     let mut last_was_heading = false;
     let mut total_chars = 0usize;
     let mut checked_leading_title = false;
     let mut dropped_content = has_structured || non_empty_outside_fence > max_lines;
+    let mut has_formatting_or_link =
+        trimmed.contains("http://") || trimmed.contains("https://") || trimmed.contains("](");
 
     for (idx, entry) in prose_lines.iter().enumerate() {
         if (entry.is_heading || entry.after_rule) && has_body_prose {
@@ -1935,26 +1961,59 @@ fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
             dropped_content = true;
             break;
         }
+        let entry_normalized = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
         let raw_plain = strip_inline_markdown(entry.text);
-        let (plain, stripped, is_only_label) = strip_boilerplate_prefix(&raw_plain);
+        if raw_plain != entry_normalized {
+            has_formatting_or_link = true;
+        }
+        let (stripped_plain, stripped, is_only_label) = strip_boilerplate_prefix(&raw_plain);
         if stripped {
             dropped_content = true;
         }
-        if is_only_label || plain.is_empty() {
+        if is_only_label || stripped_plain.is_empty() {
             continue;
         }
+        let mut plain = stripped_plain.to_owned();
         if !checked_leading_title {
             checked_leading_title = true;
             if !normalized_title.is_empty() {
-                let norm_line = normalize_for_compare(plain);
+                let norm_line = normalize_for_compare(&plain);
                 let has_more_lines = idx + 1 < prose_lines.len();
-                let starts_with_title_sep = has_more_lines
-                    && norm_line
-                        .strip_prefix(&normalized_title)
-                        .is_some_and(|rest| rest.starts_with([':', '-', '–', '—', '.', '!', '?']));
-                if norm_line == normalized_title || starts_with_title_sep {
+                if norm_line == normalized_title {
                     dropped_content = true;
                     continue;
+                }
+                if let Some(norm_tail) = norm_line.strip_prefix(&normalized_title)
+                    && (norm_tail.starts_with([':', '-', '–', '—', '.', '!', '?'])
+                        || (norm_tail.starts_with(' ')
+                            && norm_tail
+                                .trim_start_matches(' ')
+                                .starts_with(['-', '–', '—'])))
+                {
+                    if entry.is_heading && has_more_lines {
+                        dropped_content = true;
+                        continue;
+                    }
+                    if let Some(after_title) = strip_lowercase_prefix(&plain, &normalized_title) {
+                        let after_trim = after_title.trim_start();
+                        if let Some(sep_ch) = after_trim.chars().next() {
+                            let has_space_before = after_title.starts_with(char::is_whitespace);
+                            let after_sep = &after_trim[sep_ch.len_utf8()..];
+                            let is_sep = matches!(sep_ch, ':' | '.' | '!' | '?')
+                                || (matches!(sep_ch, '-' | '–' | '—')
+                                    && (has_space_before
+                                        || after_sep.is_empty()
+                                        || after_sep.starts_with(char::is_whitespace)));
+                            if is_sep {
+                                let rest = after_sep.trim();
+                                dropped_content = true;
+                                if rest.is_empty() {
+                                    continue;
+                                }
+                                plain = rest.to_owned();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1969,7 +2028,7 @@ fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
             total_chars += sep.chars().count();
         }
         total_chars += plain.chars().count();
-        summary.push_str(plain);
+        summary.push_str(&plain);
         last_was_heading = entry.is_heading;
         if !entry.is_heading {
             has_body_prose = true;
@@ -2003,7 +2062,10 @@ fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
     }
 
     let (preview, clipped) = first_sentence_or_clip(&summary, max_chars, max_sentences);
-    (preview, clipped || dropped_content)
+    (
+        preview,
+        clipped || dropped_content || has_formatting_or_link,
+    )
 }
 
 #[cfg(test)]
@@ -2179,10 +2241,10 @@ mod tests {
 
     #[test]
     fn body_preview_handles_headings_needs_answer_fences_and_inline_markdown() {
-        // Heading-only body is not truncated.
+        // Heading-only body strips the heading marker and allows expanding.
         assert_eq!(
             body_preview("### Ready to deploy", "", false),
-            ("### Ready to deploy".into(), false)
+            ("Ready to deploy".into(), true)
         );
 
         // Needs-answer keeps the question visible past a leading heading and short intro.
@@ -2224,8 +2286,65 @@ mod tests {
         );
         assert_eq!(
             body_preview("TL;DR: Fixed the auth race.", "Auth race", false),
-            ("Fixed the auth race.".into(), false)
+            ("Fixed the auth race.".into(), true)
         );
+        assert_eq!(
+            body_preview("TL; DR: Fixed the auth race.", "Auth race", false),
+            ("Fixed the auth race.".into(), true)
+        );
+        for phrase in [
+            "Note-taking app is ready.",
+            "Status-check workflow passed.",
+            "Result-driven plan approved.",
+            "Update-only migration finished.",
+        ] {
+            assert_eq!(
+                body_preview(phrase, "Update", false),
+                (phrase.into(), false)
+            );
+        }
+        // 2-line needs_answer heading dedup without trailing section, spaced dash, and title prefix.
+        assert_eq!(
+            body_preview(
+                "### Pricing decision\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "### Pricing decision — Q4\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Auth fix: Rolled out cleanly.\n\nLogs attached.",
+                "Auth fix",
+                false
+            ),
+            ("Rolled out cleanly.".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Hi! Quick update on launch. More details are attached below for review.",
+                "Launch",
+                false
+            ),
+            ("Hi! Quick update on launch.".into(), true)
+        );
+        // Multi-byte UTF-8 title prefix and clipping safety.
+        assert_eq!(
+            body_preview("Café fix: Déjà vu 🚀 shipped cleanly.", "Café fix", false),
+            ("Déjà vu 🚀 shipped cleanly.".into(), true)
+        );
+        let emojis = vec!["🚀"; 130].join(" ");
+        let (emoji_preview, emoji_trunc) = body_preview(&emojis, "Emojis", false);
+        assert!(emoji_trunc);
+        assert!(emoji_preview.ends_with('…'));
         assert_eq!(
             body_preview(
                 "Released v0.15.2 for Linux and macOS. Smoke tests passed.",
@@ -2343,5 +2462,62 @@ mod tests {
             rendered2.contains("Short note."),
             "detail pane clipped:\n{rendered2}"
         );
+    }
+
+    #[test]
+    fn tui_render_omits_duplicate_body_and_shows_stripped_boilerplate_preview() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = AppState {
+            api_level: SKILLS_API_LEVEL,
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        app.inbox.loaded = true;
+
+        let mut dup = item("dup-1", InboxItemKind::InReview, None, None);
+        dup.title = "Launch checklist".into();
+        dup.body = "Launch checklist.".into();
+
+        let mut tldr = item("tldr-1", InboxItemKind::Note, None, None);
+        tldr.title = "Auth race".into();
+        tldr.body = "TL;DR: Fixed the auth race.".into();
+
+        app.inbox.items = vec![dup, tldr];
+        app.inbox.unread_count = 2;
+
+        let palette = Palette::for_state(crate::theme::ColorMode::Plain, None);
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+
+        // Duplicate body is omitted from the detail pane.
+        app.inbox.index = 0;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out0 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out0.push_str(buf[(x, y)].symbol());
+            }
+            out0.push('\n');
+        }
+        assert!(!out0.contains("Launch checklist."));
+
+        // Stripped boilerplate prefix renders the concise preview when collapsed.
+        app.inbox.index = 1;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out1 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out1.push_str(buf[(x, y)].symbol());
+            }
+            out1.push('\n');
+        }
+        assert!(out1.contains("Fixed the auth race."));
+        assert!(!out1.contains("TL;DR:"));
+        assert!(out1.contains("Press e to show full update."));
     }
 }

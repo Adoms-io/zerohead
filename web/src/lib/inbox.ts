@@ -469,7 +469,7 @@ function clipWords(text: string, maxChars: number): string {
 const BOILERPLATE_ONLY_RE =
   /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)\s*[:\-–—]?$/i;
 const BOILERPLATE_PREFIX_RE =
-  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)\s*[:\-–—]\s*(.+)$/i;
+  /^(?:tl\s*;?\s*dr|summary|status|update|result|overview|note|takeaway|details)(?:\s*:\s*|\s+[-–—]\s*)(.+)$/i;
 
 function stripBoilerplatePrefix(plain: string): {
   text: string;
@@ -539,9 +539,10 @@ function firstSentenceOrClip(
     const after = i + 1 < chars.length ? chars[i + 1]! : "";
     if (after !== "" && !/\s/.test(after)) continue;
 
-    sentences += 1;
-    lastEnd = i + 1;
-    if (lastEnd >= 12 && sentences >= maxSentences) {
+    const end = i + 1;
+    if (end >= 20) sentences += 1;
+    lastEnd = end;
+    if (lastEnd >= 20 && sentences >= maxSentences) {
       const lead = chars.slice(0, lastEnd).join("").trimEnd();
       return { preview: lead, clipped: lastEnd < chars.length };
     }
@@ -550,7 +551,7 @@ function firstSentenceOrClip(
   if (chars.length <= maxChars) {
     return { preview: text, clipped: false };
   }
-  if (lastEnd >= 12) {
+  if (lastEnd >= 20) {
     const lead = chars.slice(0, lastEnd).join("").trimEnd();
     return { preview: lead, clipped: true };
   }
@@ -681,34 +682,13 @@ export function inboxBodyPreview(
     return { preview: "", truncated: false };
   }
 
-  const charCount = Array.from(trimmed).length;
-  if (!hasStructured && charCount <= maxChars && nonEmptyOutsideFence <= maxLines) {
-    const singlePlain = stripInlineMarkdown(trimmed);
-    const { text: unprefixed, stripped, isOnlyLabel } = stripBoilerplatePrefix(singlePlain);
-    if (isOnlyLabel) {
-      return { preview: "", truncated: false };
-    }
-    if (stripped) {
-      if (normalizedTitle && normalizeForCompare(unprefixed) === normalizedTitle) {
-        return { preview: "", truncated: false };
-      }
-      const { preview, clipped } = firstSentenceOrClip(unprefixed, maxChars, maxSentences);
-      return { preview, truncated: clipped };
-    }
-    const { clipped } = firstSentenceOrClip(singlePlain, maxChars, maxSentences);
-    if (!clipped) {
-      return { preview: trimmed, truncated: false };
-    }
-    const { preview } = firstSentenceOrClip(singlePlain, maxChars, maxSentences);
-    return { preview, truncated: true };
-  }
-
   const summaryParts: string[] = [];
   let hasBodyProse = false;
   let lastWasHeading = false;
   let totalChars = 0;
   let checkedLeadingTitle = false;
   let droppedContent = hasStructured || nonEmptyOutsideFence > maxLines;
+  let hasFormattingOrLink = /https?:\/\/|\[[^\]]+\]\([^)]+\)/i.test(trimmed);
 
   for (let idx = 0; idx < proseLines.length; idx += 1) {
     const entry = proseLines[idx]!;
@@ -720,24 +700,43 @@ export function inboxBodyPreview(
       droppedContent = true;
       break;
     }
+    const entryNormalized = entry.text.trim().replace(/\s+/g, " ");
     const rawPlain = stripInlineMarkdown(entry.text);
-    const { text: plain, stripped, isOnlyLabel } = stripBoilerplatePrefix(rawPlain);
+    if (rawPlain !== entryNormalized) {
+      hasFormattingOrLink = true;
+    }
+    const { text: strippedPlain, stripped, isOnlyLabel } = stripBoilerplatePrefix(rawPlain);
     if (stripped) droppedContent = true;
-    if (isOnlyLabel || !plain) continue;
+    if (isOnlyLabel || !strippedPlain) continue;
+    let plain = strippedPlain;
 
     if (!checkedLeadingTitle) {
       checkedLeadingTitle = true;
       if (normalizedTitle) {
         const normLine = normalizeForCompare(plain);
         const hasMoreLines = idx + 1 < proseLines.length;
-        if (
-          normLine === normalizedTitle ||
-          (hasMoreLines &&
-            normLine.startsWith(normalizedTitle) &&
-            /^[:\-–—.!?]/.test(normLine.slice(normalizedTitle.length)))
-        ) {
+        if (normLine === normalizedTitle) {
           droppedContent = true;
           continue;
+        }
+        if (
+          normLine.startsWith(normalizedTitle) &&
+          /^(?:[:\-–—.!?]|\s+[-–—])/.test(normLine.slice(normalizedTitle.length))
+        ) {
+          if (entry.isHeading && hasMoreLines) {
+            droppedContent = true;
+            continue;
+          }
+          if (plain.toLowerCase().startsWith(normalizedTitle)) {
+            const afterTitle = plain.slice(normalizedTitle.length);
+            const sepMatch = /^\s*(?:[:.!?]|\s[-–—]|[-–—](?=\s|$))\s*/.exec(afterTitle);
+            if (sepMatch) {
+              const withoutTitle = afterTitle.slice(sepMatch[0].length).trim();
+              droppedContent = true;
+              if (!withoutTitle) continue;
+              plain = withoutTitle;
+            }
+          }
         }
       }
     }
@@ -776,6 +775,6 @@ export function inboxBodyPreview(
   const { preview, clipped } = firstSentenceOrClip(joined, maxChars, maxSentences);
   return {
     preview,
-    truncated: clipped || droppedContent,
+    truncated: clipped || droppedContent || hasFormattingOrLink,
   };
 }

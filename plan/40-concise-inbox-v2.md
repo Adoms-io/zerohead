@@ -1,6 +1,6 @@
 # 40. Concise Inbox v2: Calm, Scannable Cards and Non-Redundant Items
 
-Status: Planned. Builds on `plan/29` (owner Inbox), `plan/33` (Company Skills & `RunFeedbackBar`), and PR #150 (`7058b5c3`, UUID stripping + collapsible previews). Zero SQLite migrations, zero API level bump (`API_LEVEL` stays `40`).
+Status: Built 2026-12-12. Builds on `plan/29` (owner Inbox), `plan/33` (Company Skills & `RunFeedbackBar`), and PR #150 (`7058b5c3`, UUID stripping + collapsible previews). Zero SQLite migrations, zero API level bump (`API_LEVEL` stays `40`).
 
 ---
 
