@@ -1,15 +1,19 @@
 //! Integration tests for standalone continuous chat (`plan/42`, API level 42).
 
 mod common;
+#[cfg(unix)]
 #[path = "../../connectors/tests/openrouter_standin/mod.rs"]
 mod openrouter_standin;
 
 use std::time::Duration;
 
 use common::TestServer;
+#[cfg(unix)]
 use openrouter_standin::OpenRouterStandin;
 use serde_json::{Value, json};
-use zerohead_core::{AdapterKind, ErrorCode, StandaloneChatId};
+use zerohead_core::ErrorCode;
+#[cfg(unix)]
+use zerohead_core::{AdapterKind, StandaloneChatId};
 
 async fn wait_for_chat_finished(client: &mut common::Client, chat_id: &str) -> (Value, Vec<Value>) {
     let mut deltas = Vec::new();
