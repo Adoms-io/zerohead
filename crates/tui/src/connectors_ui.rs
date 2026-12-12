@@ -138,8 +138,14 @@ pub fn keybar(app: &AppState) -> String {
     }) {
         crate::composio_ui::detail_keybar(app, connector)
     } else if c.open.is_some() {
+        let granular = app.api_level < CONNECTOR_TOOL_CONTROLS_API_LEVEL
+            || app.company_data.granular_connector_access_company == Some(true);
         if app.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL {
-            "Esc Back  t Test  v Descriptions  e Enable/Disable  E All on  X All off  Space Approval  g Grant  D Remove".into()
+            if granular {
+                "Esc Back  t Test  v Descriptions  e Enable/Disable  E All on  X All off  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
+            } else {
+                "Esc Back  t Test  v Descriptions  e Enable/Disable  E All on  X All off  Space Approval  D Remove  L Older calls".into()
+            }
         } else {
             "Esc Back  t Test  v Descriptions  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
         }

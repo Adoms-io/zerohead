@@ -66,6 +66,7 @@ export function ConnectorsPage() {
     return byConn;
   }, [grantsQuery.data]);
   const supportsToolControls = hasConnectorToolControls(connection.server);
+  const settingsPending = supportsToolControls && settingsQuery.isLoading;
   const granularAccessOn = Boolean(settingsQuery.data?.granular_connector_access);
   const allConnectorsOn =
     hasAllConnectors(connection.server) && Boolean(settingsQuery.data?.agents_use_all_connectors);
@@ -164,6 +165,9 @@ export function ConnectorsPage() {
             const granted = explicitSet?.size ?? 0;
             const disabledCount = connector.disabled_tools?.length ?? 0;
             const accessText = (() => {
+              if (supportsToolControls && settingsPending) {
+                return connector.enabled ? null : "switched off";
+              }
               if (supportsToolControls && !granularAccessOn) {
                 return connector.enabled ? "all agents" : "switched off";
               }
@@ -244,22 +248,21 @@ export function ConnectorsPage() {
                 ) : (
                   <p className="text-xs break-all text-[var(--text-muted)]">{connector.url}</p>
                 )}
-                <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                  {composio ? (
-                    <>{accessText}</>
-                  ) : (
-                    <>
-                      {describeAuth(connector.auth)}
-                      {connector.auth.type !== "none"
-                        ? connector.credential_set
-                          ? " · credential set"
-                          : " · no credential"
-                        : ""}
-                      {" · "}
-                      {accessText}
-                    </>
-                  )}
-                </p>
+                {composio ? (
+                  accessText ? (
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">{accessText}</p>
+                  ) : null
+                ) : (
+                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                    {describeAuth(connector.auth)}
+                    {connector.auth.type !== "none"
+                      ? connector.credential_set
+                        ? " · credential set"
+                        : " · no credential"
+                      : ""}
+                    {accessText ? ` · ${accessText}` : ""}
+                  </p>
+                )}
               </li>
             );
           })}

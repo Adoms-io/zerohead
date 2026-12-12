@@ -510,7 +510,12 @@ impl Access {
         agent_id: &str,
         connector_id: &str,
     ) -> Option<Vec<String>> {
-        let config = self.by_id(connector_id).map(Connector::config);
+        let Some(config) = self.by_id(connector_id).map(Connector::config) else {
+            return Some(Vec::new());
+        };
+        if !config.enabled {
+            return Some(Vec::new());
+        }
         let mut names = BTreeSet::new();
         for grant in self
             .grants
@@ -521,7 +526,7 @@ impl Access {
                 GrantScope::Connector => return None,
                 GrantScope::Tools(tools) => {
                     for tool in tools {
-                        if config.is_none_or(|c| c.is_tool_enabled(tool)) {
+                        if config.is_tool_enabled(tool) {
                             names.insert(tool.clone());
                         }
                     }

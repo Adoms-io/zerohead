@@ -624,8 +624,10 @@ fn trigger_lines(
 
 pub fn detail_keybar(app: &AppState, connector: &Connector) -> String {
     let page = page_view(app);
+    let granular = app.api_level < crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL
+        || app.company_data.granular_connector_access_company == Some(true);
     let mut keys = if app.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
-        vec![
+        let mut list = vec![
             "Esc Back",
             "t Tools",
             "v Descriptions",
@@ -633,10 +635,14 @@ pub fn detail_keybar(app: &AppState, connector: &Connector) -> String {
             "E All on",
             "X All off",
             "Space Approval",
-            "g Grant",
-            "i Sign in",
-            "d Disconnect",
-        ]
+        ];
+        if granular {
+            list.push("g Grant");
+            list.push("x Revoke");
+        }
+        list.push("i Sign in");
+        list.push("d Disconnect");
+        list
     } else {
         vec![
             "Esc Back",
@@ -644,6 +650,7 @@ pub fn detail_keybar(app: &AppState, connector: &Connector) -> String {
             "v Descriptions",
             "Space Approval",
             "g Grant",
+            "x Revoke",
             "i Sign in",
             "d Disconnect",
         ]

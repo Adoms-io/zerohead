@@ -970,6 +970,10 @@ pub struct Connectors {
     pub latch: Option<KeyCode>,
     /// Whether tool descriptions are shown inline on a connector's detail screen (`v`).
     pub show_descriptions: bool,
+    /// True when granular control is off at API level >= 41 so `detail_rows()` omits `Grant` rows.
+    pub hide_grants: bool,
+    /// True while a `connectors.update` call for tool controls is in flight.
+    pub update_pending: bool,
     /// Composio's apps, their pages and triggers (`composio_app.rs`).
     pub app: AppState,
 }
@@ -1051,10 +1055,12 @@ impl Connectors {
             .into_iter()
             .map(DetailRow::Tool)
             .collect();
-        rows.extend(
-            self.grants_of(id)
-                .map(|g| DetailRow::Grant(g.agent_id.clone())),
-        );
+        if !self.hide_grants {
+            rows.extend(
+                self.grants_of(id)
+                    .map(|g| DetailRow::Grant(g.agent_id.clone())),
+            );
+        }
         rows.extend(
             self.app
                 .triggers_of(id)
@@ -1596,50 +1602,53 @@ pub fn apply(c: &mut Connectors, page: &PageView<'_>, result: ConnResult) -> App
                 }
             }
         },
-        ConnResult::Updated { result } => match result {
-            Ok(connector) => {
-                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_ref()
-                    && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
-                {
-                    c.overlay = None;
+        ConnResult::Updated { result } => {
+            c.update_pending = false;
+            match result {
+                Ok(connector) => {
+                    if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_ref()
+                        && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
+                    {
+                        c.overlay = None;
+                    }
+                    let disabled_note = if connector.disabled_tools.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " {} tool{} disabled.",
+                            connector.disabled_tools.len(),
+                            if connector.disabled_tools.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        )
+                    };
+                    applied.notice = Some(format!(
+                        "{} is {}. {}{disabled_note}",
+                        crate::memory_ui::clean(&connector.name),
+                        if connector.enabled { "on" } else { "off" },
+                        describe_approval(&connector.approval)
+                    ));
+                    if let Some(list) = c.list.as_mut() {
+                        upsert(list, connector, |x| &x.id);
+                    }
                 }
-                let disabled_note = if connector.disabled_tools.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " {} tool{} disabled.",
-                        connector.disabled_tools.len(),
-                        if connector.disabled_tools.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        }
-                    )
-                };
-                applied.notice = Some(format!(
-                    "{} is {}. {}{disabled_note}",
-                    crate::memory_ui::clean(&connector.name),
-                    if connector.enabled { "on" } else { "off" },
-                    describe_approval(&connector.approval)
-                ));
-                if let Some(list) = c.list.as_mut() {
-                    upsert(list, connector, |x| &x.id);
+                Err(message) => {
+                    let text = format!(
+                        "{} Nothing changed.",
+                        message_or(&message, "Could not change the connector.")
+                    );
+                    if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut()
+                        && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
+                    {
+                        confirm.fail(&text);
+                    } else {
+                        applied.notice = Some(text);
+                    }
                 }
             }
-            Err(message) => {
-                let text = format!(
-                    "{} Nothing changed.",
-                    message_or(&message, "Could not change the connector.")
-                );
-                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut()
-                    && matches!(&confirm.kind, ConnConfirm::DisableAllTools { .. })
-                {
-                    confirm.fail(&text);
-                } else {
-                    applied.notice = Some(text);
-                }
-            }
-        },
+        }
         ConnResult::SettingsUpdated(result) => match result {
             Ok(settings) => {
                 applied.notice = Some(if settings.granular_connector_access {
@@ -1790,6 +1799,8 @@ pub enum ConnEffect {
 }
 
 pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
+    c.hide_grants = view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL
+        && view.granular_connector_access != Some(true);
     // A key that sent a call is ignored while it is held; any other key frees it. This holds
     // after a form or a question that sent the call has closed, so the same held key cannot
     // land on the screen underneath it.
@@ -1936,6 +1947,9 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('e') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            if c.update_pending {
+                return Some(ConnEffect::Notice("Saving tool changes…".into()));
+            }
             let Some(DetailRow::Tool(tool)) = rows.get(c.detail_index) else {
                 return Some(ConnEffect::Notice(
                     "Select a tool, then press e to enable or disable it.".into(),
@@ -1946,6 +1960,7 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             if !next.remove(tool) {
                 next.insert(tool.clone());
             }
+            c.update_pending = true;
             Some(send(
                 c,
                 key,
@@ -1956,10 +1971,14 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             ))
         }
         KeyCode::Char('E') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            if c.update_pending {
+                return Some(ConnEffect::Notice("Saving tool changes…".into()));
+            }
             let connector = c.open_connector()?.clone();
             if connector.disabled_tools.is_empty() {
                 return Some(ConnEffect::Notice("All tools are already enabled.".into()));
             }
+            c.update_pending = true;
             Some(send(
                 c,
                 key,
@@ -1970,12 +1989,18 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             ))
         }
         KeyCode::Char('X') if view.api_level >= CONNECTOR_TOOL_CONTROLS_API_LEVEL => {
+            if c.update_pending {
+                return Some(ConnEffect::Notice("Saving tool changes…".into()));
+            }
             let connector = c.open_connector()?.clone();
             let tools = c.detail_tools();
             if tools.is_empty() {
                 return Some(ConnEffect::Notice(
                     "No tools loaded yet. Test or refresh the connector first.".into(),
                 ));
+            }
+            if tools.iter().all(|t| connector.disabled_tools.contains(t)) {
+                return Some(ConnEffect::Notice("All tools are already disabled.".into()));
             }
             c.overlay = Some(ConnOverlay::Confirm(Confirm::new(
                 ConnConfirm::DisableAllTools {
@@ -2257,10 +2282,13 @@ fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEf
                         connector_id,
                         tools,
                         ..
-                    } => ConnCall::Update(ConnectorsUpdateParams {
-                        disabled_tools: Some(tools.clone()),
-                        ..update_params(view.company_id, connector_id)
-                    }),
+                    } => {
+                        c.update_pending = true;
+                        ConnCall::Update(ConnectorsUpdateParams {
+                            disabled_tools: Some(tools.clone()),
+                            ..update_params(view.company_id, connector_id)
+                        })
+                    }
                 };
                 c.overlay = Some(ConnOverlay::Confirm(confirm));
                 ConnEffect::Calls(vec![call])
@@ -3803,10 +3831,23 @@ pub(crate) mod tests {
         ));
         c.latch = None;
 
+        // While the update is in flight, moving with `j` and pressing `e` does not overwrite.
+        on_key(&mut c, press(KeyCode::Char('j')), &view_off);
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('e')), &view_off),
+            Some(ConnEffect::Notice(msg)) if msg.contains("Saving")
+        ));
+
         // Simulate server update with read_one disabled, then `E` enables all tools.
-        c.list.as_mut().unwrap()[0]
-            .disabled_tools
-            .insert("read_one".into());
+        let mut with_read_disabled = c.list.as_ref().unwrap()[0].clone();
+        with_read_disabled.disabled_tools.insert("read_one".into());
+        apply(
+            &mut c,
+            &page(&company),
+            ConnResult::Updated {
+                result: Ok(with_read_disabled),
+            },
+        );
         let effect = on_key(&mut c, press(KeyCode::Char('E')), &view_off);
         assert!(matches!(
             effect,
@@ -3817,6 +3858,14 @@ pub(crate) mod tests {
                 )
         ));
         c.latch = None;
+        let current_conn = c.list.as_ref().unwrap()[0].clone();
+        apply(
+            &mut c,
+            &page(&company),
+            ConnResult::Updated {
+                result: Ok(current_conn),
+            },
+        );
 
         // `X` opens a confirmation overlay before disabling all tools; confirming sends them.
         assert_eq!(
@@ -3839,5 +3888,78 @@ pub(crate) mod tests {
                         if p.disabled_tools == Some(vec!["read_one".to_owned(), "write_one".to_owned()])
                 )
         ));
+        c.latch = None;
+
+        // Once all tools are disabled, `X` shows a no-op notice instead of opening Confirm.
+        let mut all_disabled = c.list.as_ref().unwrap()[0].clone();
+        all_disabled.disabled_tools = ["read_one".to_owned(), "write_one".to_owned()]
+            .into_iter()
+            .collect();
+        apply(
+            &mut c,
+            &page(&company),
+            ConnResult::Updated {
+                result: Ok(all_disabled),
+            },
+        );
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('X')), &view_off),
+            Some(ConnEffect::Notice(msg)) if msg.contains("already disabled")
+        ));
+        assert!(c.overlay.is_none());
+    }
+
+    #[test]
+    fn detail_rows_omits_hidden_grants_while_granular_control_is_off() {
+        let company = CompanyId::from("co1".to_owned());
+        let mut c = loaded(ConnectorApproval::Always);
+        c.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a1".to_owned()),
+            connector_id: ConnectorId::from("k1".to_owned()),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        let view_off = ConnView {
+            company_id: &company,
+            api_level: CONNECTOR_TOOL_CONTROLS_API_LEVEL,
+            agents: &[],
+            known: &[],
+            composio: None,
+            use_all_connectors: Some(false),
+            granular_connector_access: Some(false),
+        };
+        open_detail(&mut c, &view_off, &[]);
+        c.tests.insert(
+            ConnectorId::from("k1".to_owned()),
+            TestState::Done(Box::new(ConnectorTestResult {
+                ok: true,
+                tools: vec![ConnectorToolInfo {
+                    name: "read_one".into(),
+                    exposed_name: "x_k1_read_one".into(),
+                    description: String::new(),
+                    needs_approval: false,
+                    read_only: true,
+                }],
+                skipped: vec![],
+                skipped_total: 0,
+                error: None,
+            })),
+        );
+
+        // Press `j` repeatedly: cursor stays on the single tool and never lands on DetailRow::Grant.
+        for _ in 0..5 {
+            on_key(&mut c, press(KeyCode::Char('j')), &view_off);
+            let rows = c.detail_rows();
+            assert!(!rows.iter().any(|r| matches!(r, DetailRow::Grant(_))));
+            assert_eq!(
+                rows.get(c.detail_index),
+                Some(&DetailRow::Tool("read_one".into()))
+            );
+        }
+        on_key(&mut c, press(KeyCode::Char('k')), &view_off);
+        assert_eq!(
+            c.detail_rows().get(c.detail_index),
+            Some(&DetailRow::Tool("read_one".into()))
+        );
     }
 }

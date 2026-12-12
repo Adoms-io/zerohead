@@ -2511,6 +2511,8 @@ impl AppState {
                     if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
                         self.company_data.granular_connector_access_company =
                             Some(settings.granular_connector_access);
+                        self.connectors.hide_grants = !settings.granular_connector_access;
+                        self.connectors.clamp_rows();
                     }
                 }
                 if let Some(notice) = applied.notice {
@@ -4477,6 +4479,8 @@ impl AppState {
                 if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
                     self.company_data.granular_connector_access_company =
                         Some(settings.granular_connector_access);
+                    self.connectors.hide_grants = !settings.granular_connector_access;
+                    self.connectors.clamp_rows();
                 }
                 if self.api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
                     self.company_data.outside_calls_need_approval_company =

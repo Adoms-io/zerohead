@@ -1283,6 +1283,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn upgrading_to_connector_tool_controls_preserves_customized_access_and_defaults_untouched_off()
+    {
+        // (a) Untouched default stays granular_connector_access = false.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(!db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (b) agents_use_all_connectors = 0 becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute(
+                "UPDATE company_settings SET agents_use_all_connectors = 0",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (c) Existing connector_grants row becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO agents (id, name, title, adapter, instructions, created_at, updated_at)
+                     VALUES ('a1', 'Ada', 'Engineer', 'claude_code', '', 1, 1);
+                 INSERT INTO connectors (id, kind, slug, name, url, auth, headers, enabled, approval,
+                         created_at, updated_at)
+                     VALUES ('c1', 'mcp', 'gh', 'GitHub', 'https://example.test/mcp',
+                             '{\"type\":\"none\"}', '{}', 1, '{\"type\":\"always\"}', 1, 1);
+                 INSERT INTO connector_grants (agent_id, connector_id, scope, created_at)
+                     VALUES ('a1', 'c1', '{\"type\":\"connector\"}', 1);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
+
+        // (d) Existing agents.use_all_connectors IS NOT NULL becomes granular_connector_access = true.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("company.sqlite");
+            let conn = db::open(&path, &MIGRATIONS[..29]).unwrap();
+            conn.execute(
+                "INSERT INTO agents (id, name, title, adapter, instructions, use_all_connectors, created_at, updated_at)
+                 VALUES ('a1', 'Ada', 'Engineer', 'claude_code', '', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let db = CompanyDb::open(dir.path()).unwrap();
+            assert!(db.company_settings().unwrap().granular_connector_access);
+        }
+    }
+
+    #[test]
     fn the_agent_cannot_write_its_instructions_after_the_owner_has_or_once_the_task_is_closed() {
         let (_dir, db) = company_db();
         let (agent, task) = db

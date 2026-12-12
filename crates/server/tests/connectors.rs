@@ -3025,3 +3025,33 @@ async fn granular_connector_access_off_by_default_and_nondestructive_when_toggle
 
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn connectors_update_rejects_oversized_disabled_tools() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let connector_id = connector["id"].as_str().unwrap().to_owned();
+
+    let max_tools = zerohead_connectors::Limits::default().max_tools;
+    let oversized: Vec<String> = (0..=max_tools).map(|i| format!("tool_{i}")).collect();
+    let err = rig
+        .client
+        .call(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "disabled_tools": oversized
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, zerohead_core::ErrorCode::Invalid);
+    assert!(
+        err.message.contains("disabled_tools"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    rig.stop().await;
+}

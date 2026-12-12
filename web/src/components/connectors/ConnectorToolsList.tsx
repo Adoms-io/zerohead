@@ -189,7 +189,7 @@ export function ConnectorToolsList({
                       <Info className="h-4 w-4" aria-hidden="true" />
                     </button>
                     {supportsToolControls ? (
-                      <label className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)] sm:min-h-8">
+                      <label className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-end gap-1.5 text-xs text-[var(--text-secondary)] sm:min-h-8 sm:min-w-0">
                         <input
                           type="checkbox"
                           role="switch"
@@ -199,7 +199,7 @@ export function ConnectorToolsList({
                           disabled={updatePending}
                           onChange={(event) => setSingleToolEnabled(tool.name, event.target.checked)}
                         />
-                        <span className="sr-only">Enable</span>
+                        <span>Enable</span>
                       </label>
                     ) : null}
                   </div>

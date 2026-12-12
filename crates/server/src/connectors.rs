@@ -504,12 +504,23 @@ pub(crate) fn update(
     let db = require_company(state, &p.company_id)?;
     let stored = db.get_stored_connector(&p.connector_id)?;
     let current = &stored.connector;
+    let max_tools = state.connectors.gateway.limits().max_tools;
     let disabled_tools = match &p.disabled_tools {
         Some(tools) => {
+            if tools.len() > max_tools {
+                return Err(invalid(format!(
+                    "disabled_tools cannot contain more than {max_tools} tools"
+                )));
+            }
             let mut set = BTreeSet::new();
             for tool in tools {
                 check_tool_name(tool)?;
                 set.insert(tool.clone());
+            }
+            if set.len() > max_tools {
+                return Err(invalid(format!(
+                    "disabled_tools cannot contain more than {max_tools} tools"
+                )));
             }
             Some(set)
         }

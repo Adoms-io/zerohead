@@ -500,6 +500,7 @@ function ComposioToolsCard({
   }
 
   async function setDisabledTools(disabledTools: string[]) {
+    if (update.isPending) return;
     setError(null);
     try {
       await update.mutateAsync({
@@ -785,6 +786,7 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
   }
 
   async function setDisabledTools(disabledTools: string[]) {
+    if (update.isPending) return;
     setError(null);
     try {
       await update.mutateAsync({
@@ -987,7 +989,15 @@ function AccessCard({
     [filteredPickerTools],
   );
 
-  if (supportsToolControls && !settingsPending && !granularAccessOn) {
+  if (supportsToolControls && settingsPending) {
+    return (
+      <Card className="p-4">
+        <p className="text-xs text-[var(--text-muted)]">Loading access settings…</p>
+      </Card>
+    );
+  }
+
+  if (supportsToolControls && !granularAccessOn) {
     return (
       <Card className="p-4" data-testid="connector-access-default-note">
         <p className="text-xs text-[var(--text-secondary)]">

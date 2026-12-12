@@ -40,9 +40,7 @@ function gmailConnector(over: Partial<Connector> = {}): Connector {
 }
 
 const GMAIL_TOOLS: ComposioToolkitToolsResult = {
-  toolkit: "gmail",
   pinned_version: "20260101_00",
-  latest_version: null,
   tools: [
     {
       name: "GMAIL_FETCH_EMAILS",
