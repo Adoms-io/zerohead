@@ -1105,3 +1105,112 @@ details[open] > summary > .fold-icon {
     height: 44px;
   }
 }
+
+/* ---------- quiet hairline relations (parent, subtasks, blockers) on one task ---------- */
+.task-relations {
+  margin-top: 24px;
+  display: grid;
+  gap: 18px;
+}
+.rel-group {
+  min-width: 0;
+}
+.rel-heading {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rel-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.rel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+a.rel-row:hover {
+  background: var(--hover);
+}
+a.rel-row:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+.rel-num {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: 13px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rel-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rel-missing-id {
+  font-family: var(--font-code);
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.rel-owner {
+  flex: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.rel-state {
+  flex: none;
+  min-width: 120px;
+  max-width: 190px;
+  text-align: right;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.rel-state[data-tone="you"] {
+  color: var(--light);
+}
+.rel-state[data-tone="done"] {
+  color: var(--text-muted);
+}
+.rel-row[data-done="true"] .rel-title {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+@media (max-width: 599.98px) {
+  .rel-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    min-height: 44px;
+    padding: 10px 2px;
+  }
+  .rel-title {
+    flex: 1 1 180px;
+  }
+  .rel-owner {
+    max-width: none;
+  }
+  .rel-state {
+    min-width: 0;
+    max-width: none;
+    text-align: left;
+    margin-left: auto;
+  }
+}

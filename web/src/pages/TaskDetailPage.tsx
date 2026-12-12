@@ -38,6 +38,7 @@ import { TaskComments } from "../components/TaskComments";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
+import { TaskRelationsSection } from "../components/task/TaskRelationsSection";
 import { TaskRunsCard } from "../components/task/TaskRunsCard";
 import { TaskSubtasksCard } from "../components/task/TaskSubtasksCard";
 import { TaskWorktreePanel } from "../components/task/TaskWorktreePanel";
@@ -59,6 +60,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskLinks } from "../lib/taskLinks";
+import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
@@ -225,7 +227,12 @@ export function TaskDetailPage() {
   const seenMark = hasSeenMark(connection.server);
   const taskTeams = useTaskTeams(activeCompanyId);
   // A task given to a team that waits for the owner to pick an agent (Home's "Pick an agent in Design").
-  const { teamTasks } = useAgentsState(activeCompanyId);
+  const agentsState = useAgentsState(activeCompanyId);
+  const { teamTasks } = agentsState;
+  const teamsById = useMemo(
+    () => new Map((taskTeams ?? agentsState.teams).map((t) => [t.id, t])),
+    [taskTeams, agentsState.teams],
+  );
   const taskApprovals = useMemo(() => {
     const byId = new Map<string, Approval>();
     for (const a of approvalsAll.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
@@ -359,6 +366,19 @@ export function TaskDetailPage() {
   });
   const teamName =
     !assignee && task.assignee_team_id ? (taskTeams?.find((t) => t.id === task.assignee_team_id)?.name ?? null) : null;
+  const relations = buildTaskRelations({
+    task,
+    parentTask,
+    subtasks,
+    tasksById,
+    agentsById,
+    teamsById,
+    runs: agentsState.runs,
+    approvals: agentsState.approvals,
+    unseenFailed: agentsState.unseenFailed,
+    teamTasks,
+    now,
+  });
 
   /** The run going on now: Stop is offered only while there is one. */
   const going = runs.find((r) => r.status === "running") ?? null;
@@ -991,6 +1011,8 @@ export function TaskDetailPage() {
                 resultExcerpt={shownLastRun.result_text}
               />
             ) : null}
+
+            <TaskRelationsSection relations={relations} />
 
             <details className="task-details">
             <summary>Details</summary>
