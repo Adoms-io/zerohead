@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Task detail page: wrap the task header and body in a single main column so a tall History/Links rail no longer stretches a vertical gap between them on desktop, balance the desktop rail width (`252px`), and make the sidebar `Links` list toggleable and collapsed by default.
+
 ## [0.15.2] - 2026-12-12
 
 ### Changed
