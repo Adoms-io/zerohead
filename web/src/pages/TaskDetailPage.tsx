@@ -169,6 +169,7 @@ export function TaskDetailPage() {
   const [draft, setDraft] = useState("");
   const [dockError, setDockError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const sending = useRef(false);
 
@@ -183,6 +184,7 @@ export function TaskDetailPage() {
     setDraft("");
     setDockError(null);
     setHistoryOpen(false);
+    setLinksOpen(false);
   }, [taskId]);
 
   useEffect(() => {
@@ -618,24 +620,33 @@ export function TaskDetailPage() {
               </ol>
             </aside>
             {links.length > 0 ? (
-              <aside className="task-links" aria-labelledby="task-links">
-                <h2 className="label" id="task-links">
-                  Links
-                </h2>
-                <ul>
-                  {links.map((link) => (
-                    <li key={link.url}>
-                      <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
-                        {link.pullRequest ? (
-                          <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        )}
-                        <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
-                      </a>
-                    </li>
-                  ))}
-                </ul>
+              <aside className="task-links" aria-label="Links" data-open={linksOpen || undefined}>
+                <button
+                  type="button"
+                  className="task-links-toggle"
+                  aria-expanded={linksOpen}
+                  aria-controls={linksOpen ? "task-links-list" : undefined}
+                  onClick={() => setLinksOpen((o) => !o)}
+                >
+                  <span>Links · {links.length}</span>
+                  <ChevronDown className="fold-icon" aria-hidden="true" />
+                </button>
+                {linksOpen ? (
+                  <ul id="task-links-list" className="task-links-list">
+                    {links.map((link) => (
+                      <li key={link.url}>
+                        <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
+                          {link.pullRequest ? (
+                            <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </aside>
             ) : null}
           </div>
