@@ -545,8 +545,7 @@ export function TaskDetailPage() {
     <div className="home task-page">
       <div className="home-body">
         <div className="task-grid">
-          <div className="task-main">
-            <header className="task-head">
+          <header className="task-head">
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
@@ -576,7 +575,83 @@ export function TaskDetailPage() {
             {saveError ? <InlineAlert className="mt-3">{saveError}</InlineAlert> : null}
           </header>
 
-            <div className="task-centre">
+          <div className="task-side" data-open={historyOpen || undefined}>
+            <button
+              type="button"
+              className="hist-row"
+              aria-expanded={historyOpen}
+              aria-controls="task-rail"
+              onClick={() => setHistoryOpen((o) => !o)}
+            >
+              <span>
+                History · {allRounds.length} {allRounds.length === 1 ? "round" : "rounds"}
+              </span>
+              <ChevronDown className="fold-icon" aria-hidden="true" />
+            </button>
+            <aside className="task-rail" id="task-rail" aria-label="What happened">
+              {runsWords ? (
+                <p className="rail-total">
+                  {cost ? <b>{cost.short}</b> : null}
+                  {[cost ? "" : null, runsWords, timeWords].filter((w) => w !== null).join(" · ")}
+                </p>
+              ) : null}
+              <h2 className="label">What happened</h2>
+              <ol className="rounds">
+                {allRounds.map((round) => (
+                  <li key={round.key}>
+                    <button
+                      type="button"
+                      className="round"
+                      aria-current={round === shown ? "true" : undefined}
+                      onClick={() => pick(round)}
+                    >
+                      <RoundMark state={round.state} />
+                      <span>
+                        <span className="q">
+                          <i>{clockTime(round.at, now)}</i>
+                          {round.asker ? `${round.asker}: ` : ""}
+                          {firstWords(round.request)}
+                        </span>
+                        <span className="m">{roundWords(round)}</span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            </aside>
+            {links.length > 0 ? (
+              <aside className="task-links" aria-label="Links" data-open={linksOpen || undefined}>
+                <button
+                  type="button"
+                  className="task-links-toggle"
+                  aria-expanded={linksOpen}
+                  aria-controls={linksOpen ? "task-links-list" : undefined}
+                  onClick={() => setLinksOpen((o) => !o)}
+                >
+                  <span>Links · {links.length}</span>
+                  <ChevronDown className="fold-icon" aria-hidden="true" />
+                </button>
+                {linksOpen ? (
+                  <ul id="task-links-list" className="task-links-list">
+                    {links.map((link) => (
+                      <li key={link.url}>
+                        <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
+                          {link.pullRequest ? (
+                            <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </aside>
+            ) : null}
+          </div>
+
+          <div className="task-centre">
             {activeCompanyId ? (
               <TaskWorktreePanel key={task.id} companyId={activeCompanyId} task={task} />
             ) : null}
@@ -852,83 +927,6 @@ export function TaskDetailPage() {
               <TaskRunsCard runs={runs} agentsById={agentsById} loading={runsQuery.isLoading} />
             </div>
           </details>
-            </div>
-          </div>
-
-          <div className="task-side" data-open={historyOpen || undefined}>
-            <button
-              type="button"
-              className="hist-row"
-              aria-expanded={historyOpen}
-              aria-controls="task-rail"
-              onClick={() => setHistoryOpen((o) => !o)}
-            >
-              <span>
-                History · {allRounds.length} {allRounds.length === 1 ? "round" : "rounds"}
-              </span>
-              <ChevronDown className="fold-icon" aria-hidden="true" />
-            </button>
-            <aside className="task-rail" id="task-rail" aria-label="What happened">
-              {runsWords ? (
-                <p className="rail-total">
-                  {cost ? <b>{cost.short}</b> : null}
-                  {[cost ? "" : null, runsWords, timeWords].filter((w) => w !== null).join(" · ")}
-                </p>
-              ) : null}
-              <h2 className="label">What happened</h2>
-              <ol className="rounds">
-                {allRounds.map((round) => (
-                  <li key={round.key}>
-                    <button
-                      type="button"
-                      className="round"
-                      aria-current={round === shown ? "true" : undefined}
-                      onClick={() => pick(round)}
-                    >
-                      <RoundMark state={round.state} />
-                      <span>
-                        <span className="q">
-                          <i>{clockTime(round.at, now)}</i>
-                          {round.asker ? `${round.asker}: ` : ""}
-                          {firstWords(round.request)}
-                        </span>
-                        <span className="m">{roundWords(round)}</span>
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ol>
-            </aside>
-            {links.length > 0 ? (
-              <aside className="task-links" aria-label="Links" data-open={linksOpen || undefined}>
-                <button
-                  type="button"
-                  className="task-links-toggle"
-                  aria-expanded={linksOpen}
-                  aria-controls="task-links-list"
-                  onClick={() => setLinksOpen((o) => !o)}
-                >
-                  <span>Links · {links.length}</span>
-                  <ChevronDown className="fold-icon" aria-hidden="true" />
-                </button>
-                {linksOpen ? (
-                  <ul id="task-links-list" className="task-links-list">
-                    {links.map((link) => (
-                      <li key={link.url}>
-                        <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
-                          {link.pullRequest ? (
-                            <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                          )}
-                          <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </aside>
-            ) : null}
           </div>
         </div>
       </div>

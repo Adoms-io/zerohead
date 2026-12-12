@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Instant task dispatch from the bottom dock (`plan/39`): pressing Enter or Send in the bottom task box on an agent's page, Home, or Tasks now creates the task immediately (with a compact inline **Assign task to** selector on Home and Tasks), while **Add details** beside Send opens the full **New task** sheet pre-filled with the draft.
+
 ### Fixed
-- Task detail page: wrap the task header and body in a single main column so a tall History/Links rail no longer stretches a vertical gap between them on desktop, balance the desktop rail width (`252px`), and make the sidebar `Links` list toggleable and collapsed by default.
+- Task detail page: size the desktop grid rows (`auto 1fr`) so a tall History/Links rail no longer stretches a vertical gap between the header and body, balance the desktop rail width (`252px`), and make the sidebar `Links` list toggleable and collapsed by default.
 
 ## [0.15.2] - 2026-12-12
 
