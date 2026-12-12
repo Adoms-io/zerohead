@@ -87,8 +87,9 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
   const activeSection: SettingsSection = propSection ?? parsedParam ?? "general";
 
   // Scroll anchored cards into view on deep links (e.g. /settings/tools#composio).
+  // Skip while redirecting a legacy `/settings#<hash>` URL so scroll runs after mount.
   useEffect(() => {
-    if (!location.hash) return;
+    if (legacyTarget || !location.hash) return;
     const id = location.hash.slice(1);
     if (!id) return;
     const scrollTarget = () => {
@@ -104,7 +105,7 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
         window.cancelAnimationFrame(frame);
       }
     };
-  }, [activeSection, location.hash]);
+  }, [activeSection, location.hash, legacyTarget]);
 
   if (legacyTarget) {
     return <Navigate to={`/settings/${legacyTarget}${location.hash}`} replace />;
@@ -189,7 +190,7 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
             ) : null}
 
             {activeSection === "company" ? (
-              !hasCompanies || !activeCompanyId ? (
+              !hasCompanies ? (
                 <div className="settings-empty" data-testid="settings-no-company">
                   <p>
                     Company policies apply once you create a company. Your install-wide tools,
@@ -204,7 +205,7 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
                     </Link>
                   </div>
                 </div>
-              ) : !hasAutonomyCards && !hasExecutionCards ? (
+              ) : !activeCompanyId ? null : !hasAutonomyCards && !hasExecutionCards ? (
                 <div className="settings-empty" data-testid="settings-company-unsupported">
                   <p>
                     This computer&apos;s zerohead is older than this app and has no company-wide

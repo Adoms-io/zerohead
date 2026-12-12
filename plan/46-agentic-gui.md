@@ -143,9 +143,9 @@ pub enum DecisionField {
 - `ToggleRoutine { routine_id, paused }`
 - `SetBudget { scope, target_id, monthly_limit_cents }`
 - `ToggleConnectorTool { connector_id, tool_name, disabled }`
-- `UpdateCompanyPolicy { field, enabled }` *(strict allowlist of non-destructive boolean policies; never touches secrets or remote access)*
+- `UpdateCompanyPolicy { field, enabled }` *(strict allowlist of non-security-weakening company preferences only; never touches secrets, remote access, or approval/sandbox-weakening toggles such as `outside_calls_need_approval`, `agents_hire_without_approval`, `agents_delete_without_approval`, `low_trust_requires_sandbox`, or `company_skills_need_approval`)*
 
-**Explicitly excluded from `ProposedAction`:** deleting companies, deleting agents permanently without existing approval flow, reading/writing API keys/secrets, changing Connect/pairing/Chat Bridge credentials, or executing arbitrary shell commands.
+**Explicitly excluded from `ProposedAction`:** deleting companies, deleting agents permanently without existing approval flow, weakening approval/sandbox safety gates, reading/writing API keys/secrets, changing Connect/pairing/Chat Bridge credentials, or executing arbitrary shell commands.
 
 ### 4.2 Caps & Server-Side Validation (`crates/server/src/ui_blocks.rs`)
 
@@ -162,7 +162,7 @@ pub enum DecisionField {
    - Indexes on `(task_id, created_at)`, `(assistant_thread_id, created_at)`, and `(status)` for fast hydration.
 2. **Instance DB (`instance/0021_standalone_chat_ui_blocks.sql`):**
    - Table `standalone_chat_ui_blocks`: `id TEXT PRIMARY KEY`, `chat_id TEXT NOT NULL REFERENCES standalone_chats(id) ON DELETE CASCADE`, `turn_id TEXT NOT NULL`, `kind TEXT NOT NULL`, `status TEXT NOT NULL`, `payload_json TEXT NOT NULL`, `resolution_json TEXT`, `created_at INTEGER NOT NULL`, `resolved_at INTEGER`.
-   - Note: Independent standalone chats (`company_id IS NULL`) allow only non-mutating blocks (`DecisionCard`, `MetricTable`, `ChecklistCard`). `ActionProposal` and `EntitySnapshot` are rejected when `company_id` is `None`.
+   - Note: Standalone Chats (`RunSpec.mcp = None`) allow only non-mutating `zerohead-ui` blocks (`DecisionCard`, `MetricTable`, `ChecklistCard`), regardless of whether read-only company context is attached. `ActionProposal` and `EntitySnapshot` are rejected in Standalone Chat so `RunSpec.mcp = None` never becomes a mutation channel.
 
 ### 4.4 Agent Emission Paths
 
@@ -180,7 +180,7 @@ pub enum DecisionField {
 - `ui_blocks.resolve` (`{ company_id, block_id, action: "submit" | "apply" | "dismiss", answers?, selected_op_indices?, force_on_drift? }`) →
   - For `DecisionCard`: validates required fields, marks `Resolved`, appends a clean plain-English owner reply to the task comment / assistant thread (and unblocks the task if `wait_for_owner` was set), and emits `ui_block.updated`.
   - For `ActionProposal`: re-checks `state_hash` (if drifted and `!force_on_drift`, returns structured drift summary without mutating), executes selected `ProposedAction` items through the exact same internal service layer as normal RPCs, writes an `Activity` entry per applied change, and stores per-step outcomes in `resolution_json`.
-  - For `ChecklistCard`: toggles item checked state (`ui_blocks.toggle_check`).
+- `ui_blocks.toggle_check` (`{ company_id, block_id, item_index, checked }`) → toggles checked state on an interactive `ChecklistCard` and emits `ui_block.updated`.
 - `standalone_chat.ui_blocks` & `standalone_chat.resolve_ui_block` for `/chat` blocks.
 - Real-time events: `ui_block.created`, `ui_block.updated`, `standalone_chat.ui_block_created`, `standalone_chat.ui_block_updated`.
 
@@ -237,7 +237,7 @@ Because zerohead runs locally with no built-in cloud LLM key:
   - `inspect_routines` & `inspect_connectors` (enabled connectors, granular access mode, trigger states — **never** secret values)
   - `inspect_settings` (non-secret company policy flags)
   - `emit_operator_plan` (emits a validated Phase 1 `UiBlockPayload` — `ActionProposal`, `EntitySnapshot`, or `MetricTable`)
-- **Zero write tools, zero shell/filesystem access:** Even if prompt-injected via a malicious task title or connector description, the operator process cannot mutate state directly; untrusted text from tasks/memory is wrapped in explicit data delimiters (matching `plan/42`'s read-only company context framing).
+- **Zero write tools, zero built-in shell/file/web tools:** Running a coding-agent harness in an empty temp directory with a read-only MCP server is *not* sufficient on its own because built-in Bash/filesystem/network tools could still read `~/.zerohead` or invoke the `zerohead` CLI under prompt injection. Every adapter eligible for the Operator runtime must explicitly disable all built-in shell, filesystem, and network tools (enforcing a strict MCP-only tool allowlist to the read-only inspector endpoint); adapters that cannot enforce zero built-in tools are excluded from `OperatorConfig.adapter`. Untrusted text from tasks/memory is also wrapped in explicit data delimiters (matching `plan/42`'s read-only company context framing).
 - **Hard timeouts:** 45 s per operator turn, single attempt, cancelable at any time (`operator.cancel`).
 
 ### 5.4 Protocol & RPCs (Target `API_LEVEL = 46`)

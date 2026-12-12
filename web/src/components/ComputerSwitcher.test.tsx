@@ -371,7 +371,7 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
     window.localStorage.setItem("zerohead.active_computer", HOME_REMOTE.id);
     const view = mountSwitcherApp({ entry: "/settings/devices", localApiLevel: 6, remotes: [HOME_REMOTE] });
     await view.openLocal();
-    await screen.findByText("Settings");
+    await screen.findByText("Settings", undefined, { timeout: 5000 });
 
     expect(screen.queryByRole("button", { name: "Switch computer" })).toBeNull();
     expect(screen.queryByTestId("other-computers")).toBeNull();

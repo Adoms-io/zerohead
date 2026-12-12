@@ -1,6 +1,6 @@
 # 45. Settings Redesign — Distinct URL-Addressable Sections
 
-> **Status:** Approved & implementing (web + TUI overview parity, zero backend/protocol changes, `API_LEVEL` unchanged).
+> **Status:** Built (web + TUI overview parity, zero backend/protocol changes, `API_LEVEL` unchanged).
 
 ---
 
@@ -79,16 +79,16 @@ Any old link or bookmark to `/settings#<id>` transparently redirects to the card
 - **Tokens only:** every color, radius, font, and spacing value uses `@zerohead/design/tokens.css` variables (`--page`, `--raised`, `--hover`, `--current`, `--line`, `--text`, `--text-secondary`, `--text-muted`, `--font-title`, `--rounded-control`, `--column-width`). Zero hardcoded hex colors, zero shadows, zero gradients, zero amber on non-attention UI.
 - **Screen header:** single Newsreader serif title `<h1 className="say">Settings</h1>` + one-line section summary `<p className="sub">`.
 - **Desktop (`>= 960px`):** centered `.settings-shell` (`max-width: 1020px`, `padding: 26px 44px 48px`) containing a two-column grid:
-  - Left column (`208px`, `position: sticky; top: 24px`): vertical `<nav aria-label="Settings sections">` using flat nav rows (`min-height: 36px`, `--rounded-control`, `--hover`, `--current` active state with `aria-current="page"`, 16px Lucide icons with 1.75 stroke).
-  - Right column (`minmax(0, var(--column-width))`): stacked section cards (`gap: 18px`), with quiet 13px muted sub-group labels inside **Company** (`Autonomy and approvals`, `Workspaces, models and export`).
+  - Left column (`208px`, `position: sticky; top: 24px`): vertical `<nav aria-label="Settings sections">` using flat nav rows (`min-height: 36px`, `--rounded-control`, `--hover`, `--current` active state with `aria-current="page"`, 17px Lucide icons with 1.75 stroke).
+  - Right column (`minmax(0, var(--column-width))`): stacked section cards (`gap: 16px`), with quiet 13px muted sub-group labels inside **Company** (`Autonomy and approvals`, `Workspaces, models and export`).
 - **Tablet & Mobile (`< 960px`):** single-column layout; `.settings-nav` turns into a horizontal scrollable strip divided from the content by a 1px `--line` hairline, with `min-height: 44px` tap targets on `< 600px` (WCAG 2.2 AA).
-- **Accessibility:** keyboard-navigable `<NavLink>` elements with visible `:focus-visible` outlines, `aria-current="page"`, proper landmark `<nav aria-label="Settings sections">`, no horizontal overflow on 390px viewports.
+- **Accessibility:** keyboard-navigable `<Link aria-current={...}>` elements with visible `:focus-visible` outlines, `aria-current="page"`, proper landmark `<nav aria-label="Settings sections">`, no horizontal overflow on 390px viewports.
 
 ---
 
 ## 5. Module Decomposition (`web/`)
 
-- `web/src/lib/settings.ts` — section registry, path constants, `parseSettingsSection`, `sectionForSettingsHash`, and `SETTINGS_CARD_ANCHORS`.
+- `web/src/lib/settings.ts` — section registry, path constants, `parseSettingsSection`, `sectionForSettingsHash`, and `SETTINGS_HASH_SECTIONS`.
 - `web/src/pages/settings/ConnectionCards.tsx` — `ConnectionCard`, `ThisDeviceCard`, `PairedDevicesCard` extracted cleanly from `SettingsPage.tsx`.
 - `web/src/pages/settings/AgentToolsSummaryCard.tsx` — `AgentToolsSummaryCard` extracted cleanly from `SettingsPage.tsx`.
 - `web/src/pages/SettingsPage.tsx` — section shell, navigation rail/strip, legacy hash redirect, hash scroll effect, and section content switcher (also accepts optional `section?: SettingsSection` prop for focused component testing).

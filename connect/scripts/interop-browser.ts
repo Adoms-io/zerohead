@@ -810,6 +810,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
     // ---- Notifications -----------------------------------------------------------------
     await check(`${viewport.name}: notifications are turned on, one arrives through the service, and a tap opens the right screen`, async () => {
+      await page.goto("/settings/notifications");
       await page.getByTestId("notifications-state").waitFor();
       await until("the notifications card to settle", 20_000, async () => (await page.getByTestId("notifications-state").getAttribute("data-state")) !== "checking");
       const initial = await page.getByTestId("notifications-state").textContent();
@@ -858,7 +859,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       // A cold start from a tap: the new window opens the path directly.
       await page.goto("/approvals");
       await page.getByRole("heading", { name: "Approvals" }).first().waitFor({ timeout: 30_000 });
-      await page.goto("/settings/devices");
+      await page.goto("/settings/notifications");
       await page.getByRole("button", { name: "Turn off" }).click();
       await page.getByTestId("notifications-state").and(page.locator('[data-state="off"]')).waitFor();
       const left = (await accountApi("GET", "/v1/devices"))["devices"] as Json[];

@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { Link } from "react-router";
 import { KeyRound, Plug, Trash2 } from "lucide-react";
 import {
   useComposioCliInstall,
@@ -17,6 +18,7 @@ import { hasComposio, hasComposioCli, hasComposioDirect, hasTriggers } from "../
 import { canChangeComposioKey, describeComposioImport } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
+import { REMOTE_ACCESS_SETTINGS_PATH } from "../lib/settings";
 import { Button, Card, Field, InlineAlert, Input } from "./ui";
 
 /**
@@ -402,11 +404,20 @@ export function ComposioCard() {
       {triggers ? (
         <div className="space-y-2 border-t border-[var(--border)] pt-3" data-testid="composio-triggers">
           <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-            {triggers.on
-              ? "Triggers are on. Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer until it takes them."
-              : triggers.linked
-                ? "Triggers are off. Turned on, Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer. Add triggers on each app's page."
-                : "Triggers need this computer linked to zerohead Connect, which receives events while it sleeps. Link it in Settings → Remote access first."}
+            {triggers.on ? (
+              "Triggers are on. Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer until it takes them."
+            ) : triggers.linked ? (
+              "Triggers are off. Turned on, Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer. Add triggers on each app's page."
+            ) : (
+              <>
+                Triggers need this computer linked to zerohead Connect, which receives events while
+                it sleeps.{" "}
+                <Link to={REMOTE_ACCESS_SETTINGS_PATH} className="underline">
+                  Link it in Settings → Remote access
+                </Link>{" "}
+                first.
+              </>
+            )}
           </p>
           {mayChange && triggers.on && !confirmOff ? (
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmOff(true)}>

@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
 import {
@@ -254,6 +254,7 @@ describe("SettingsPage sections (plan/45)", () => {
 
   it("redirects legacy /settings#<hash> deep links to their owning section while keeping the hash", async () => {
     const cases: Array<[string, string, string]> = [
+      ["/settings#updates", "/settings/general", "updates-card"],
       ["/settings#openrouter", "/settings/tools", "openrouter-card"],
       ["/settings#other-computers", "/settings/devices", "other-computers"],
       ["/settings#chat-bridge", "/settings/notifications", "chat-bridge-card"],
@@ -262,16 +263,24 @@ describe("SettingsPage sections (plan/45)", () => {
     ];
 
     for (const [entry, expectedPath, testId] of cases) {
-      const { router } = await renderInShell({
-        entry,
-        routes: ROUTES,
-        serverApiLevel: ATTACHMENTS_API_LEVEL,
-        handlers: FULL_HANDLERS,
-      });
-      await waitFor(() => expect(router.state.location.pathname).toBe(expectedPath));
-      expect(router.state.location.hash).toBe(entry.slice("/settings".length));
-      expect(await screen.findByTestId(testId)).toBeInTheDocument();
-      cleanup();
+      const scrollSpy = vi.fn();
+      const origScroll = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = scrollSpy;
+      try {
+        const { router } = await renderInShell({
+          entry,
+          routes: ROUTES,
+          serverApiLevel: ATTACHMENTS_API_LEVEL,
+          handlers: FULL_HANDLERS,
+        });
+        await waitFor(() => expect(router.state.location.pathname).toBe(expectedPath));
+        expect(router.state.location.hash).toBe(entry.slice("/settings".length));
+        expect(await screen.findByTestId(testId)).toBeInTheDocument();
+        await waitFor(() => expect(scrollSpy).toHaveBeenCalled());
+      } finally {
+        HTMLElement.prototype.scrollIntoView = origScroll;
+        cleanup();
+      }
     }
   });
 

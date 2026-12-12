@@ -46,6 +46,13 @@ export function NewsByEmailCard() {
     void load();
   }, [load]);
 
+  // If this lazy chunk finishes loading after SettingsPage's initial hash scroll, bring it into view.
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.location.hash === "#news-by-email") {
+      document.getElementById("news-by-email")?.scrollIntoView?.({ block: "start" });
+    }
+  }, []);
+
   async function once(work: () => Promise<void>) {
     if (calling.current) return;
     calling.current = true;
