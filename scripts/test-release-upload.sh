@@ -86,14 +86,26 @@ sum_of() { sed -n 's/^sha256=//p' "$1/latest/$2"; }
 
 one="$(build 0.1.0)"
 run "$one" 0.1.0
-want=""
-for p in "${all[@]}"; do
-  n="$(name 0.1.0 "$p")"
-  want="${want}releases/0.1.0/$n.sha256 releases/0.1.0/$n.signed releases/0.1.0/$n "
-done
-want="${want}latest/linux-x86_64 latest/macos-aarch64 latest/windows-x86_64 "
+line_of() { grep -n "^$bucket/$1$" "$tmp/writes" | head -n 1 | cut -d: -f1; }
+order_ok() {
+  local p n l_sum l_sig l_arc l_lat min_lat=""
+  [ "$(wrote)" -eq 12 ] || return 1
+  for p in "${all[@]}"; do
+    l_lat="$(line_of "latest/$p")"
+    [ -n "$l_lat" ] || return 1
+    if [ -z "$min_lat" ] || [ "$l_lat" -lt "$min_lat" ]; then min_lat="$l_lat"; fi
+  done
+  for p in "${all[@]}"; do
+    n="$(name 0.1.0 "$p")"
+    l_sum="$(line_of "releases/0.1.0/$n.sha256")"
+    l_sig="$(line_of "releases/0.1.0/$n.signed")"
+    l_arc="$(line_of "releases/0.1.0/$n")"
+    [ -n "$l_sum" ] && [ -n "$l_sig" ] && [ -n "$l_arc" ] || return 1
+    [ "$l_sum" -lt "$l_sig" ] && [ "$l_sig" -lt "$l_arc" ] && [ "$l_arc" -lt "$min_lat" ] || return 1
+  done
+}
 check "a first release uploads each platform's checksum, statement and archive, then every latest/" \
-  [ "$rc" = 0 -a "$(order)" = "$want" ]
+  eval '[ "$rc" = 0 ] && order_ok'
 check "the Windows archive is the .zip" [ -f "$(archive 0.1.0 windows-x86_64)" ]
 for p in "${all[@]}"; do
   check "and says the checksum of $p" grep -q "^sha256_${p//-/_}=$(sum_of "$one" "$p")$" "$tmp/out"
