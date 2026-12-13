@@ -1,11 +1,19 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.18.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.19.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.19.0 — 2026-12-13
+
+### Added
+
+- **Spend-anomaly detection (`API_LEVEL = 47`, zero migrations):** Detects per-agent UTC daily priced spend spikes (> 4× the last 7 complete days' average and at least $1.00, or quiet 7-day history with at least $1.00 today) from the scheduler pass at most every 10 minutes, surfacing one deduplicated to-read **Spend spike** item per agent per day across [Inbox](/docs/using-zerohead/inbox) (with an **Open spending** link to [Budgets & approvals](/docs/using-zerohead/budgets-and-approvals)), [Notifications](/docs/using-zerohead/notifications), [Chat bridge](/docs/using-zerohead/chat-bridge), and the TUI without reopening dismissed spikes on restart.
+- **Task Unblocks relations:** [Task pages](/docs/using-zerohead/tasks-and-runs) now show open tasks waiting on an open task in the hairline relations section, sorted and deduplicated, and automatically hidden once the task closes.
+- **Weekly reflection starter routines:** All three starter [Templates](/docs/using-zerohead/templates) now ship with a paused Friday **Weekly reflection** [Routine](/docs/using-zerohead/routines) (`notify = "only_when_needed"`) that reviews recent runs and tasks and records concrete process improvements in memory or reusable skills under `skills/`.
 
 ## 0.18.0 — 2026-12-13
 
