@@ -677,11 +677,11 @@ fn validate_agent_notice(params: &AgentNoticeParams) -> Result<(String, String, 
     if params.wait
         && !matches!(
             params.kind,
-            AgentFlagKind::Question | AgentFlagKind::Decision
+            AgentFlagKind::Question | AgentFlagKind::ActionNeeded | AgentFlagKind::Decision
         )
     {
         return Err(StoreError::Invalid(
-            "wait is only for a question or a decision.".into(),
+            "wait is only for a question, action_needed, or a decision.".into(),
         ));
     }
     let mut cleaned_options = Vec::new();
@@ -909,7 +909,7 @@ pub(super) fn close_by_cause(
     Ok(Some(get_item(tx, &InboxItemId::from(id))?))
 }
 
-/// Closes any open `question` or `decision` Inbox items tied to `task_id`.
+/// Closes any open `question`, `action_needed`, or `decision` Inbox items tied to `task_id`.
 pub(super) fn close_open_questions_for_task(
     tx: &Transaction<'_>,
     task_id: &TaskId,
@@ -918,7 +918,7 @@ pub(super) fn close_open_questions_for_task(
     let ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT id FROM inbox_items
-             WHERE task_id = ?1 AND kind IN ('question', 'decision') AND done_at IS NULL",
+             WHERE task_id = ?1 AND kind IN ('question', 'action_needed', 'decision') AND done_at IS NULL",
         )?;
         let rows = stmt.query_map([task_id.as_str()], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -1139,12 +1139,13 @@ pub(super) fn sync_task_inbox(
         close_by_cause(tx, &review_cause, now)?;
     }
 
-    // 3. Task blocked: only emit `InboxItemKind::Question` when an actual question exists and
-    //    the task is not waiting on blockers, open child tasks, pending approvals, an open agent
-    //    flag, or a manager report. Non-question blocked tasks are recorded as `Note` (To read)
-    //    when an agent left context, never as `Question`.
+    // 3. Task blocked: only emit `InboxItemKind::Question` when an actual question (`?`) exists
+    //    and the task is not waiting on blockers, open child tasks, pending approvals, an open
+    //    agent flag, or a manager report. Declarative standalone blockers without `?` emit
+    //    `InboxItemKind::ActionNeeded` (`task_blocked:<id>`) so they land under Needs you and push
+    //    without being mislabeled as `Question`.
     let question_cause = format!("task_question:{}", after.id);
-    let blocked_note_cause = format!("task_blocked:{}", after.id);
+    let blocked_cause = format!("task_blocked:{}", after.id);
     if after.status == TaskStatus::Blocked {
         if blocked_task_has_non_owner_reason(tx, &after.id)? {
             close_system_blocked_items(tx, &after.id, now)?;
@@ -1158,7 +1159,7 @@ pub(super) fn sync_task_inbox(
                 .filter(|t| text_contains_question(t))
                 .or_else(|| run_result.as_deref().filter(|t| text_contains_question(t)));
             if let Some(body) = question_body {
-                close_by_cause(tx, &blocked_note_cause, now)?;
+                close_by_cause(tx, &blocked_cause, now)?;
                 upsert_system_item(
                     tx,
                     SystemInboxDraft {
@@ -1183,8 +1184,8 @@ pub(super) fn sync_task_inbox(
                     upsert_system_item(
                         tx,
                         SystemInboxDraft {
-                            cause_key: blocked_note_cause,
-                            kind: InboxItemKind::Note,
+                            cause_key: blocked_cause,
+                            kind: InboxItemKind::ActionNeeded,
                             title: after.title.clone(),
                             body,
                             agent_id: after.assignee_agent_id.clone(),
@@ -1244,9 +1245,9 @@ pub(super) fn sync_task_inbox(
 }
 
 /// Refreshes a blocked task's Inbox item after a run finishes: emits `task_question:<id>`
-/// (`InboxItemKind::Question`) ONLY when an actual question is present in the run result or latest
-/// agent comment; otherwise closes any stale `task_question:<id>` and records a non-pushing `Note`
-/// (`task_blocked:<id>`) when the agent left blocker context.
+/// (`InboxItemKind::Question`) ONLY when an actual question (`?`) is present in the run result or
+/// latest agent comment; otherwise closes any stale `task_question:<id>` and records
+/// `InboxItemKind::ActionNeeded` (`task_blocked:<id>`) when the agent left blocker context.
 pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: i64) -> Result<()> {
     let Some(task_id) = &run.task_id else {
         return Ok(());
@@ -1270,7 +1271,7 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
         .map(str::to_owned);
     let comment_text = last_agent_comment_for_task(tx, task_id)?;
     let question_cause = format!("task_question:{}", task.id);
-    let blocked_note_cause = format!("task_blocked:{}", task.id);
+    let blocked_cause = format!("task_blocked:{}", task.id);
 
     let question_body = run_text
         .as_deref()
@@ -1281,7 +1282,7 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
                 .filter(|t| text_contains_question(t))
         });
     if let Some(body) = question_body {
-        close_by_cause(tx, &blocked_note_cause, now)?;
+        close_by_cause(tx, &blocked_cause, now)?;
         upsert_system_item(
             tx,
             SystemInboxDraft {
@@ -1308,8 +1309,8 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
             upsert_system_item(
                 tx,
                 SystemInboxDraft {
-                    cause_key: blocked_note_cause,
-                    kind: InboxItemKind::Note,
+                    cause_key: blocked_cause,
+                    kind: InboxItemKind::ActionNeeded,
                     title: task.title,
                     body,
                     agent_id: task
@@ -1324,7 +1325,7 @@ pub(super) fn sync_blocked_task_after_run(tx: &Transaction<'_>, run: &Run, now: 
                 now,
             )?;
         } else {
-            close_by_cause(tx, &blocked_note_cause, now)?;
+            close_by_cause(tx, &blocked_cause, now)?;
         }
     }
     Ok(())
@@ -1800,7 +1801,7 @@ impl CompanyDb {
         )?;
         let needs_count: u32 = conn.query_row(
             "SELECT COUNT(*) FROM inbox_items
-             WHERE done_at IS NULL AND kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')",
+             WHERE done_at IS NULL AND kind IN ('question', 'action_needed', 'decision', 'approval', 'team_task', 'skill_proposal')",
             [],
             |row| row.get(0),
         )?;
@@ -1901,14 +1902,14 @@ impl CompanyDb {
         } else if let Some(tid) = task_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
+                 WHERE task_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'action_needed', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([tid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         } else if let Some(rid) = run_id {
             let mut stmt = tx.prepare(
                 "SELECT * FROM inbox_items
-                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')))",
+                 WHERE run_id = ?1 AND (read_at IS NULL OR (done_at IS NULL AND kind NOT IN ('question', 'action_needed', 'decision', 'approval', 'team_task', 'skill_proposal')))",
             )?;
             let rows = stmt.query_map([rid.as_str()], inbox_item_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -1981,14 +1982,14 @@ impl CompanyDb {
              SET read_at = COALESCE(read_at, ?1),
                  done_at = COALESCE(done_at, ?1),
                  updated_at = ?1
-             WHERE kind NOT IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
+             WHERE kind NOT IN ('question', 'action_needed', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND (read_at IS NULL OR done_at IS NULL)",
             [now],
         )?;
         let needs = tx.execute(
             "UPDATE inbox_items
              SET read_at = ?1, updated_at = ?1
-             WHERE kind IN ('question', 'decision', 'approval', 'team_task', 'skill_proposal')
+             WHERE kind IN ('question', 'action_needed', 'decision', 'approval', 'team_task', 'skill_proposal')
                AND read_at IS NULL AND done_at IS NULL",
             [now],
         )?;
@@ -2007,8 +2008,9 @@ impl CompanyDb {
         Ok(((to_read + needs) as u32, updated_runs))
     }
 
-    /// Answers an open `question` or `decision` Inbox item. Writes the owner's comment onto the
-    /// linked task (if any), unblocks it if blocked, wakes its agent once, and closes the item.
+    /// Answers an open `question`, `action_needed`, or `decision` Inbox item. Writes the owner's
+    /// comment onto the linked task (if any), unblocks it if blocked, wakes its agent once, and
+    /// closes the item.
     pub fn answer_inbox_item(
         &self,
         item_id: &InboxItemId,
@@ -2026,10 +2028,10 @@ impl CompanyDb {
         }
         if !matches!(
             current.kind,
-            InboxItemKind::Question | InboxItemKind::Decision
+            InboxItemKind::Question | InboxItemKind::ActionNeeded | InboxItemKind::Decision
         ) {
             return Err(StoreError::Invalid(
-                "Only a question or a decision can be answered here.".into(),
+                "Only a question, action needed item, or decision can be answered here.".into(),
             ));
         }
         let body_trimmed = body.map(str::trim).filter(|s| !s.is_empty());
@@ -2054,7 +2056,7 @@ impl CompanyDb {
                     ));
                 }
             }
-            InboxItemKind::Question => match body_trimmed {
+            InboxItemKind::Question | InboxItemKind::ActionNeeded => match body_trimmed {
                 Some(text) => text.to_owned(),
                 None => return Err(StoreError::Invalid("Write an answer first.".into())),
             },
@@ -2273,6 +2275,7 @@ impl CompanyDb {
         // Compose the manager's task description cleanly.
         let kind_label = match params.kind {
             AgentFlagKind::Question => "Question",
+            AgentFlagKind::ActionNeeded => "Action needed",
             AgentFlagKind::Decision => "Decision",
             AgentFlagKind::Review => "Review",
             AgentFlagKind::Note => "Note",
@@ -3076,7 +3079,8 @@ mod tests {
             list.items
         );
 
-        // 2. Blocked task with non-question status update / URL with `?` -> Note (NOT Question).
+        // 2. Standalone blocked task without `?` (even with URL `?` or code `?.`) -> ActionNeeded
+        //    (lands under Needs you, NEVER Question).
         let status_task = db
             .create_task(NewTask {
                 title: "Deploy webhook".into(),
@@ -3117,12 +3121,12 @@ mod tests {
         assert_eq!(status_items.len(), 1);
         assert_eq!(
             status_items[0].kind,
-            InboxItemKind::Note,
-            "non-question blocked task must never be tagged Question"
+            InboxItemKind::ActionNeeded,
+            "standalone blocked task without `?` must emit ActionNeeded, never Question"
         );
-        assert_eq!(list.needs_count, 0);
+        assert_eq!(list.needs_count, 1);
 
-        // Unblocking closes the Note item cleanly.
+        // Unblocking closes the ActionNeeded item cleanly.
         db.update_task_with_side_effects(
             &status_task.id,
             TaskPatch {
@@ -3139,6 +3143,7 @@ mod tests {
                 .iter()
                 .all(|i| i.task_id.as_ref() != Some(&status_task.id))
         );
+        assert_eq!(list_unblocked.needs_count, 0);
 
         // 3. Blocked task with open Review or Note agent flag (even with wait: false) -> NO Question item!
         let flagged_task = db
@@ -3315,6 +3320,246 @@ mod tests {
                 .iter()
                 .all(|i| i.task_id.as_ref() != Some(&parent_later.id)),
             "adding open child task must close stale parent task_question"
+        );
+    }
+
+    #[test]
+    fn action_needed_upgrades_legacy_blocked_note_rows_and_suppresses_non_owner_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let boss = db
+            .create_agent(NewAgent {
+                name: "Boss".into(),
+                title: "Lead".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let emp = db
+            .create_agent(NewAgent {
+                name: "Emp".into(),
+                title: "Engineer".into(),
+                reports_to: Some(boss.id.clone()),
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+        let emp_actor = Actor::Agent(emp.id.clone());
+
+        // 1. Legacy `task_blocked:<id>` row with `kind = 'note'` is upgraded to `action_needed`
+        //    by `sync_blocked_task_after_run` and closed cleanly when unblocked or answered.
+        let legacy_task = db
+            .create_task_with_side_effects(NewTask {
+                title: "Start local Postgres".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(emp.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        let wakeup = db
+            .pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.task_id.as_ref() == Some(&legacy_task.id))
+            .unwrap();
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.update_task_with_side_effects(
+            &legacy_task.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &emp_actor,
+        )
+        .unwrap();
+        // Seed a legacy `kind = 'note'` row for `task_blocked:<id>`.
+        db.conn()
+            .execute(
+                "INSERT INTO inbox_items (
+                     id, cause_key, kind, source, title, body, options_json,
+                     agent_id, task_id, created_at, updated_at
+                 ) VALUES ('legacy-1', ?1, 'note', 'system', 'Start local Postgres', 'Old note', '[]', ?2, ?3, 100, 100)",
+                params![
+                    format!("task_blocked:{}", legacy_task.id),
+                    emp.id.as_str(),
+                    legacy_task.id.as_str(),
+                ],
+            )
+            .unwrap();
+        db.finish_run(
+            &run.id,
+            crate::RunFinish {
+                status: RunStatus::Succeeded,
+                exit_code: Some(0),
+                error: None,
+                result_text: Some("Please start Postgres on port 5432 and reply here.".into()),
+            },
+        )
+        .unwrap();
+        let list = db.list_inbox_items(false, zerohead_core::now_ms()).unwrap();
+        let legacy_items: Vec<_> = list
+            .items
+            .iter()
+            .filter(|i| i.task_id.as_ref() == Some(&legacy_task.id))
+            .collect();
+        assert_eq!(legacy_items.len(), 1);
+        assert_eq!(legacy_items[0].id.as_str(), "legacy-1");
+        assert_eq!(legacy_items[0].kind, InboxItemKind::ActionNeeded);
+        assert_eq!(list.needs_count, 1);
+
+        // Answering the upgraded ActionNeeded item posts a comment, closes the item, and unblocks.
+        let answered = db
+            .answer_inbox_item(
+                &legacy_items[0].id,
+                None,
+                Some("Postgres is up."),
+                zerohead_core::now_ms(),
+            )
+            .unwrap();
+        assert!(answered.item.done_at.is_some());
+        assert_eq!(answered.task.unwrap().status, TaskStatus::Todo);
+        assert_eq!(answered.comment.unwrap().body, "Postgres is up.");
+
+        // 2. Blocked task with an open blocker emits neither Question nor ActionNeeded.
+        let blocker = db
+            .create_task(NewTask {
+                title: "Upstream task".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(emp.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        let dep = db
+            .create_task(NewTask {
+                title: "Dependent task".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(emp.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![blocker.id.clone()],
+                workspace_mode: None,
+            })
+            .unwrap();
+        db.add_comment(&dep.id, &emp_actor, "Waiting on upstream task.")
+            .unwrap();
+        db.update_task_with_side_effects(
+            &dep.id,
+            TaskPatch {
+                status: Some(TaskStatus::Blocked),
+                ..TaskPatch::default()
+            },
+            &emp_actor,
+        )
+        .unwrap();
+        assert!(
+            db.list_inbox_items(false, zerohead_core::now_ms())
+                .unwrap()
+                .items
+                .iter()
+                .all(|i| i.task_id.as_ref() != Some(&dep.id)),
+            "task with open blocker must not emit Question or ActionNeeded"
+        );
+
+        // 3. Blocked task waiting on manager report_up(ActionNeeded, wait: true) emits neither
+        //    Question nor ActionNeeded in the owner's Inbox.
+        let mgr_wait = db
+            .create_task(NewTask {
+                title: "Provision staging".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(emp.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+            })
+            .unwrap();
+        let outcome = db
+            .report_up(
+                AgentNoticeParams {
+                    agent_id: emp.id.clone(),
+                    run_id: None,
+                    kind: AgentFlagKind::ActionNeeded,
+                    title: "Need staging credentials".into(),
+                    body: "Please rotate the staging token.".into(),
+                    task_id: Some(mgr_wait.id.clone()),
+                    options: vec![],
+                    wait: true,
+                },
+                zerohead_core::now_ms(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, ReportUpOutcome::ToManager { .. }));
+        assert_eq!(
+            db.get_task(&mgr_wait.id).unwrap().status,
+            TaskStatus::Blocked
+        );
+        assert!(
+            db.list_inbox_items(false, zerohead_core::now_ms())
+                .unwrap()
+                .items
+                .iter()
+                .all(|i| i.task_id.as_ref() != Some(&mgr_wait.id)),
+            "task waiting on manager report must not emit owner Inbox item"
+        );
+
+        // 4. Passing options on action_needed is rejected.
+        let err = db
+            .flag_for_owner(
+                AgentNoticeParams {
+                    agent_id: boss.id.clone(),
+                    run_id: None,
+                    kind: AgentFlagKind::ActionNeeded,
+                    title: "Start service".into(),
+                    body: "Start Redis.".into(),
+                    task_id: None,
+                    options: vec!["A".into(), "B".into()],
+                    wait: true,
+                },
+                zerohead_core::now_ms(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("options is only for a decision"),
+            "{err}"
         );
     }
 }

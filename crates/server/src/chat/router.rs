@@ -101,6 +101,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
     match kind {
         InboxItemKind::Approval => "Approval",
         InboxItemKind::Question => "Question",
+        InboxItemKind::ActionNeeded => "Action needed",
         InboxItemKind::Decision => "Decision",
         InboxItemKind::TeamTask => "Team task",
         InboxItemKind::Review => "Review",
@@ -147,6 +148,7 @@ pub(crate) fn should_mirror_inbox_item(
         }
         InboxItemKind::Approval
         | InboxItemKind::Question
+        | InboxItemKind::ActionNeeded
         | InboxItemKind::Decision
         | InboxItemKind::TeamTask
         | InboxItemKind::Review
@@ -253,7 +255,7 @@ pub(crate) fn format_inbox_outbound(
                 }
             }
         }
-        InboxItemKind::Question => {
+        InboxItemKind::Question | InboxItemKind::ActionNeeded => {
             text.push_str("\n\nReply to this message to answer.");
         }
         InboxItemKind::Decision => {
@@ -793,9 +795,12 @@ pub(crate) fn handle_reply_to_delivery(
     text: &str,
     reply_msg_id: &str,
 ) -> Result<OutboundReply, String> {
-    // 1. Open question or decision inbox item.
+    // 1. Open question, action_needed, or decision inbox item.
     if let Some(item_id) = &delivery.inbox_item_id
-        && matches!(delivery.kind.as_str(), "question" | "decision")
+        && matches!(
+            delivery.kind.as_str(),
+            "question" | "action_needed" | "decision"
+        )
         && delivery.resolved_at.is_none()
     {
         match answer_inbox_and_publish(state, &delivery.company_id, item_id, None, Some(text)) {
@@ -1552,7 +1557,9 @@ mod tests {
     #[test]
     fn kind_labels_never_mislabel_non_questions_as_question() {
         assert_eq!(kind_label(InboxItemKind::Question), "Question");
+        assert_eq!(kind_label(InboxItemKind::ActionNeeded), "Action needed");
         for kind in [
+            InboxItemKind::ActionNeeded,
             InboxItemKind::Decision,
             InboxItemKind::Review,
             InboxItemKind::Note,

@@ -175,7 +175,8 @@ export function InboxPage() {
     const who = item.agent_id ? agentNameOf(known.data, item.agent_id) : null;
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =
-      isNeeds && (item.kind === "question" || item.kind === "decision");
+      isNeeds &&
+      (item.kind === "question" || item.kind === "action_needed" || item.kind === "decision");
     const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
     const plainBody = cleanInboxText(item.body, entityNames);
     const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
@@ -276,7 +277,7 @@ export function InboxPage() {
           </div>
         ) : null}
 
-        {canAnswerInline && item.kind === "question" ? (
+        {canAnswerInline && (item.kind === "question" || item.kind === "action_needed") ? (
           <form
             className="inbox-reply"
             onSubmit={(e) => {
@@ -287,8 +288,16 @@ export function InboxPage() {
             <textarea
               className="inbox-reply-input"
               rows={2}
-              aria-label={`Answer ${displayTitle}`}
-              placeholder="Write your answer…"
+              aria-label={
+                item.kind === "action_needed"
+                  ? `Reply to ${displayTitle}`
+                  : `Answer ${displayTitle}`
+              }
+              placeholder={
+                item.kind === "action_needed"
+                  ? "Confirm what you did or reply…"
+                  : "Write your answer…"
+              }
               value={drafts[item.id] ?? ""}
               onChange={(e) =>
                 setDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))

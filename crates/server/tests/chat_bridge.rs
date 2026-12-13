@@ -546,11 +546,105 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
     })
     .await;
 
+    // 3b. ActionNeeded Inbox item mirrors with "Action needed" label and swipe-reply unblocks task.
+    let act_task = db
+        .create_task(NewTask {
+            title: "Start local Redis".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(ada.id.clone()),
+            assignee_team_id: None,
+            parent_task_id: None,
+            created_by: Actor::User,
+            blocked_by: vec![],
+            workspace_mode: None,
+        })
+        .unwrap();
+    let act_flagged = db
+        .flag_for_owner(
+            AgentNoticeParams {
+                agent_id: ada.id.clone(),
+                kind: AgentFlagKind::ActionNeeded,
+                title: "Start Redis on port 6379".into(),
+                body: "Local cache daemon is stopped.".into(),
+                options: vec![],
+                task_id: Some(act_task.id.clone()),
+                run_id: None,
+                wait: true,
+            },
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.get_task(&act_task.id).unwrap().status,
+        TaskStatus::Blocked
+    );
+    server.server.engine().publish(
+        &company_id,
+        Event::InboxUpdated {
+            item: Box::new(act_flagged.item.clone()),
+        },
+    );
+    wait_for(|| {
+        standin.sent().iter().any(|m| {
+            let txt = m["text"].as_str().unwrap_or("");
+            txt.contains("Action needed (Ada): Start Redis on port 6379")
+                && txt.contains("Reply to this message to answer.")
+        })
+    })
+    .await;
+    let act_msg_id = standin
+        .sent()
+        .into_iter()
+        .find(|m| {
+            m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Action needed (Ada): Start Redis on port 6379")
+        })
+        .unwrap()["_message_id"]
+        .as_i64()
+        .unwrap();
+
+    standin.push_update(json!({
+        "update_id": 7,
+        "message": {
+            "message_id": 16,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "text": "Redis is running now.",
+            "reply_to_message": { "message_id": act_msg_id }
+        }
+    }));
+    wait_for(|| db.get_task(&act_task.id).unwrap().status == TaskStatus::Todo).await;
+    assert!(
+        db.list_comments(&act_task.id)
+            .unwrap()
+            .iter()
+            .any(|c| c.body == "Redis is running now.")
+    );
+    assert!(
+        db.get_inbox_item(&act_flagged.item.id)
+            .unwrap()
+            .done_at
+            .is_some()
+    );
+    wait_for(|| {
+        standin.edited().iter().any(|e| {
+            e["message_id"].as_i64() == Some(act_msg_id)
+                && e["text"].as_str().unwrap_or("").contains("✓ Answered")
+        })
+    })
+    .await;
+
     // 4. Quick task creation + rate limit (configured to 2/hour above).
     for (uid, text) in [
-        (7, "@Ada First task"),
-        (8, "@Ada Second task"),
-        (9, "@Ada Third blocked"),
+        (8, "@Ada First task"),
+        (9, "@Ada Second task"),
+        (10, "@Ada Third blocked"),
     ] {
         standin.push_update(json!({
             "update_id": uid,

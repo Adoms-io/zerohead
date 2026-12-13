@@ -624,9 +624,9 @@ agent can read it, and the memory tools reach only it.
 follow the same grants and approvals.
 - Use set_my_instructions when writing or updating your instructions (allowed during your \
 introduction, and at any time when the owner lets you change them).
-- Use flag_for_owner only when owner input or a decision is genuinely needed outside this chat \
-(never for status dumps, routine briefs, or FYIs; never use kind: question unless an explicit \
-question requiring an answer is inside).
+- Use flag_for_owner only when owner input, an owner-only action (`kind: action_needed`), or a \
+decision is genuinely needed outside this chat (never for status dumps, routine briefs, or FYIs; \
+never use kind: question unless an explicit question requiring an answer is inside).
 - When you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want to share a \
 notable web link, call attach_media so the owner sees it inline in the chat or task instead of \
 only a file path. Convert SVG diagrams to PNG before attaching.
@@ -779,20 +779,25 @@ in teams/<team id>/ for a team you are in or above.
 current task. Stop and wait after you call it; you are run again when they decide.
 - approval_run: run a call to an outside tool that the owner approved, by the approval's ID \
 from these instructions.
-- flag_for_owner: put an item in the owner's Inbox ONLY when owner input or a decision genuinely \
-changes what happens next — never for status dumps, routine briefs, progress updates, work done as \
-asked, or FYIs. Pick the exact kind: `decision` for a choice with 2 to 4 concrete options, \
-`review` for deliverables about to leave the company or needing a check, `note` for rare critical \
-FYIs (never pushes), and `question` ONLY when an explicit question requiring an answer is inside \
-(never tag non-questions as `question`). Optional `wait: true` on a `question` or `decision` \
-blocks your task until the owner answers. Keep `title` <= ~60 chars (short headline, no \
-agent/status prefixes) and `body` to 1 short sentence — or empty when the title says everything; \
-never repeat the title or start with Summary:/Status:/TL;DR:, and never paste internal UUIDs.
-- report_up: send a concise question, decision (2 to 4 options), review, or rare critical note to \
-your manager (same fields and conciseness rules as flag_for_owner — no status dumps or routine \
-recaps, and never use `question` unless an explicit question requiring an answer is inside). \
-Prefer report_up over flag_for_owner whenever your manager can decide. When you report directly \
-to the owner or work on your own, report_up goes to the owner's Inbox.
+- flag_for_owner: put an item in the owner's Inbox ONLY when owner input, an owner-only action, or \
+a decision genuinely changes what happens next — never for status dumps, routine briefs, progress \
+updates, work done as asked, or FYIs. Pick the exact kind: `action_needed` (with `wait: true` when \
+blocked) whenever an owner-only action or external unblock is required (e.g., starting a local \
+service, signing in, granting access) rather than marking `blocked` silently or forcing a fake `?` \
+— call flag_for_owner directly for owner-only blockers instead of hiding them behind report_up; \
+`decision` for a choice with 2 to 4 concrete options; `review` for deliverables about to leave the \
+company or needing a check; `note` for rare critical FYIs (never pushes); and `question` ONLY when \
+an explicit question requiring an answer is inside (never tag non-questions as `question`). \
+Optional `wait: true` on `question`, `action_needed`, or `decision` blocks your task until the \
+owner answers. Keep `title` <= ~60 chars (short headline, no agent/status prefixes) and `body` to \
+1 short sentence — or empty when the title says everything; never repeat the title or start with \
+Summary:/Status:/TL;DR:, and never paste internal UUIDs.
+- report_up: send a concise question, action_needed blocker, decision (2 to 4 options), review, or \
+rare critical note to your manager (same fields and conciseness rules as flag_for_owner — no status \
+dumps or routine recaps, and never use `question` unless an explicit question requiring an answer \
+is inside). Prefer report_up over flag_for_owner whenever your manager can decide or unblock; call \
+flag_for_owner directly for owner-only blockers. When you report directly to the owner or work on \
+your own, report_up goes to the owner's Inbox.
 - set_my_instructions: write your own instructions (and optionally update your title). Allowed \
 during your introduction task, and at any time when the owner lets you change them.
 - attach_media: when you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want \

@@ -400,31 +400,39 @@ const TOOLS: [Tool; 33] = [
     },
     Tool {
         name: "flag_for_owner",
-        description: "Put a concise item in the owner's Inbox ONLY when owner input or a decision \
-                      genuinely changes what happens next. Never use for status dumps, routine \
-                      briefs, progress updates, work done as asked, or routine FYIs. Pick the \
-                      exact kind: `decision` (2 to 4 concrete options), `review` (deliverable to \
-                      check), `note` (rare critical FYI, never pushes), or `question` ONLY when \
-                      an explicit question requiring an answer is inside. Keep title <= ~60 chars \
+        description: "Put a concise item in the owner's Inbox ONLY when owner input, an owner-only \
+                      action, or a decision genuinely changes what happens next. Never use for \
+                      status dumps, routine briefs, progress updates, work done as asked, or \
+                      routine FYIs. Pick the exact kind: `action_needed` (with `wait: true` when \
+                      blocked) whenever an owner-only action or external unblock is required \
+                      (e.g., starting a local service, signing in, granting access) rather than \
+                      marking `blocked` silently or forcing a fake `?` — call `flag_for_owner` \
+                      directly for owner-only blockers instead of hiding them behind `report_up`; \
+                      `decision` (2 to 4 concrete options); `review` (deliverable to check); \
+                      `note` (rare critical FYI, never pushes); or `question` ONLY when an \
+                      explicit question requiring an answer is inside. Keep title <= ~60 chars \
                       and body to 1 short sentence or empty; never repeat the title, start with \
                       Summary:/Status:/TL;DR:, or include internal UUIDs. At most 5 unread items \
                       per agent; a new flag on the same task replaces the older unread one.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"], "description": "Exact item type: `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs (never pushes), or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question` or `decision`): set true to block the task until the owner answers."}}"#,
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "action_needed", "decision", "review", "note"], "description": "Exact item type: `action_needed` for an owner-only action or external unblock (e.g., starting a local service, signing in, granting access), `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs (never pushes), or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question`, `action_needed`, or `decision`): set true to block the task until the owner answers."}}"#,
         required: &["kind", "title"],
     },
     Tool {
         name: "report_up",
-        description: "Escalate a concise decision (2 to 4 options), review, explicit question, or \
-                      rare critical note to your manager. Prefer this over flag_for_owner whenever \
-                      your manager can decide. Never use for status dumps, routine recaps, or \
-                      normal progress (put those in task comments); never use `question` unless \
-                      an explicit question requiring an answer is inside. If you report to another \
-                      agent, zerohead creates one task for that manager and wakes it once (not the \
-                      owner's Inbox); if wait: true, your task waits blocked until the manager \
-                      comments. If you report directly to the owner or work on your own, it goes \
-                      to the owner's Inbox. Never skips a layer; use task_create for people below \
-                      you.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"], "description": "Exact item type: `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs, or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question` or `decision`): set true to block your task until the manager (or owner) answers."}}"#,
+        description: "Escalate a concise action_needed blocker, decision (2 to 4 options), review, \
+                      explicit question, or rare critical note to your manager. Prefer this over \
+                      flag_for_owner whenever your manager can decide or unblock; for owner-only \
+                      blockers (e.g., starting a local service, signing in, granting access), \
+                      call flag_for_owner directly with `kind: \"action_needed\"` (`wait: true`) \
+                      instead of hiding them behind report_up. Never use for status dumps, \
+                      routine recaps, or normal progress (put those in task comments); never use \
+                      `question` unless an explicit question requiring an answer is inside. If \
+                      you report to another agent, zerohead creates one task for that manager \
+                      and wakes it once (not the owner's Inbox); if wait: true, your task waits \
+                      blocked until the manager comments. If you report directly to the owner or \
+                      work on your own, it goes to the owner's Inbox. Never skips a layer; use \
+                      task_create for people below you.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "action_needed", "decision", "review", "note"], "description": "Exact item type: `action_needed` when an external action or unblock is required, `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs, or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question`, `action_needed`, or `decision`): set true to block your task until the manager (or owner) answers."}}"#,
         required: &["kind", "title"],
     },
     Tool {
@@ -2707,6 +2715,23 @@ mod tests {
                     .unwrap()
                     .contains("ONLY when an explicit question"),
                 "{tool_name}.kind missing strict question guidance"
+            );
+            let kind_enum: Vec<&str> = props["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert!(
+                kind_enum.contains(&"action_needed"),
+                "{tool_name}.kind enum missing action_needed: {kind_enum:?}"
+            );
+            assert!(
+                props["wait"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("action_needed"),
+                "{tool_name}.wait missing action_needed guidance"
             );
         }
         let status_tool = tools
