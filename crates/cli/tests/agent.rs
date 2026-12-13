@@ -269,11 +269,46 @@ async fn each_short_form_calls_its_tool() {
             "low",
             "--parent",
             &task,
+            "--workspace-mode",
+            "in_place",
         ],
         "",
     )
     .await;
     assert!(said.ok, "{}", said.err);
+    let created: Value = serde_json::from_str(&said.out).unwrap();
+    assert_eq!(created["workspace_mode"], "in_place");
+
+    let said = agent(
+        session,
+        &[
+            "task",
+            "update",
+            created["id"].as_str().unwrap(),
+            "--title",
+            "Write CLI docs",
+            "--priority",
+            "high",
+        ],
+        "",
+    )
+    .await;
+    assert!(
+        said.ok && said.out.contains("Write CLI docs"),
+        "{}",
+        said.err
+    );
+
+    let said = agent(session, &["task", "below"], "").await;
+    assert!(said.ok && said.out.contains("\"tasks\""), "{}", said.err);
+    let said = agent(session, &["agents"], "").await;
+    assert!(said.ok && said.out.contains("\"agents\""), "{}", said.err);
+    let said = agent(session, &["teams"], "").await;
+    assert!(said.ok && said.out.contains("\"teams\""), "{}", said.err);
+    let said = agent(session, &["projects"], "").await;
+    assert!(said.ok && said.out.contains("\"projects\""), "{}", said.err);
+    let said = agent(session, &["runs", "--limit", "5"], "").await;
+    assert!(said.ok && said.out.contains("\"runs\""), "{}", said.err);
 
     let said = agent(
         session,
@@ -337,11 +372,12 @@ async fn each_short_form_calls_its_tool() {
         .await["tasks"]
         .clone();
     assert!(
-        tasks
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["title"] == "Write the docs" && t["parent_task_id"] == json!(task)),
+        tasks.as_array().unwrap().iter().any(|t| {
+            t["title"] == "Write CLI docs"
+                && t["priority"] == "high"
+                && t["workspace_mode"] == "in_place"
+                && t["parent_task_id"] == json!(task)
+        }),
         "{tasks}"
     );
     let approvals = held

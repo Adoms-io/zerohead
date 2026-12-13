@@ -14,7 +14,9 @@ use zerohead_core::{
 
 use super::CompanyDb;
 use super::TaskPatch;
-use super::tasks::{get_task, insert_activity, insert_task_bundle, update_task_inner};
+use super::tasks::{
+    emit_closure_wakeups, get_task, insert_activity, insert_task_bundle, update_task_inner,
+};
 use crate::db::get_id;
 use crate::{Result, StoreError};
 
@@ -399,7 +401,7 @@ impl CompanyDb {
     ) -> Result<Task> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (_, task) = update_task_inner(
+        let (before, task) = update_task_inner(
             &tx,
             task_id,
             TaskPatch {
@@ -407,6 +409,7 @@ impl CompanyDb {
                 ..TaskPatch::default()
             },
         )?;
+        emit_closure_wakeups(&tx, &before, &task, &Actor::System, now)?;
         tx.execute(
             "UPDATE wakeups SET status = 'done', updated_at = ?2
              WHERE task_id = ?1 AND status = 'pending'",

@@ -192,9 +192,15 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
         [
             "task_get",
             "task_list_mine",
+            "task_list_below",
             "task_comment",
             "task_set_status",
             "task_create",
+            "task_update",
+            "agent_list",
+            "team_list",
+            "project_list",
+            "run_list_recent",
             "memory_search",
             "memory_list",
             "memory_read",
@@ -216,6 +222,7 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "delete_agent",
             "flag_for_owner",
             "report_up",
+            "attach_media",
         ]
     );
     assert_eq!(
@@ -986,6 +993,598 @@ async fn mcp_memory_tools_report_missing_git_clearly() {
     assert!(
         write_err.to_lowercase().contains("git is required"),
         "expected git-is-required message from memory_write: {write_err}"
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn tree_scoped_discovery_tools_isolate_subtrees_and_omit_secrets() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    let peer_id = org.member("Peer").id.as_str().unwrap().to_owned();
+
+    // Inject secrets into Worker's adapter_config and a project's environment_config.
+    let agent_secret = "sk-ant-super-secret-agent-token-999999";
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "adapter_config": {
+                    "model": "claude-sonnet-4-5",
+                    "effort": "high",
+                    "env": { "ANTHROPIC_API_KEY": agent_secret }
+                }
+            }),
+        )
+        .await;
+
+    let ssh_secret = "/home/owner/.ssh/super_secret_deploy_key";
+    let project = org
+        .client
+        .ok(
+            "projects.create",
+            json!({
+                "company_id": c,
+                "name": "Core Repo",
+                "path": "/tmp/core-repo",
+                "sandbox_mode": "ssh",
+                "environment_config": {
+                    "host": "build.internal",
+                    "user": "deploy",
+                    "remote_path": "/srv/core-repo",
+                    "identity_file": ssh_secret
+                }
+            }),
+        )
+        .await["project"]
+        .clone();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    // Create teams: Eng under Boss, SubEng under Worker, PeerTeam under Peer, TopTeam at top.
+    let eng = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "Eng", "place": {"agent_id": boss_id}}),
+        )
+        .await["team"]
+        .clone();
+    let sub_eng = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "SubEng", "place": {"agent_id": worker_id}}),
+        )
+        .await["team"]
+        .clone();
+    let peer_team = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "PeerTeam", "place": {"agent_id": peer_id}}),
+        )
+        .await["team"]
+        .clone();
+    let top_team = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "TopTeam", "place": {}}),
+        )
+        .await["team"]
+        .clone();
+
+    // Put Junior in SubEng.
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": junior_id, "team_id": sub_eng["id"]}),
+        )
+        .await;
+
+    // 1. agent_list: Boss sees Worker and Junior only (no Boss, no Peer, no secrets).
+    let boss_agents_raw = org.tool("Boss", "agent_list", json!({})).await.unwrap();
+    assert!(!boss_agents_raw.contains(agent_secret), "secret leaked!");
+    assert!(!boss_agents_raw.contains("ANTHROPIC_API_KEY"));
+    assert!(!boss_agents_raw.contains("adapter_config"));
+    let boss_agents: Value = serde_json::from_str(&boss_agents_raw).unwrap();
+    let boss_agent_ids: Vec<&str> = boss_agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(boss_agent_ids.len(), 2);
+    assert!(boss_agent_ids.contains(&worker_id.as_str()));
+    assert!(boss_agent_ids.contains(&junior_id.as_str()));
+    assert!(!boss_agent_ids.contains(&boss_id.as_str()));
+    assert!(!boss_agent_ids.contains(&peer_id.as_str()));
+    let worker_entry = boss_agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == worker_id)
+        .unwrap();
+    assert_eq!(worker_entry["model"], "claude-sonnet-4-5");
+    assert_eq!(worker_entry["effort"], "high");
+
+    // Worker sees Junior only; Junior and Peer see nobody.
+    let worker_agents: Value =
+        serde_json::from_str(&org.tool("Worker", "agent_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(worker_agents["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(worker_agents["agents"][0]["id"], junior_id);
+    let junior_agents: Value =
+        serde_json::from_str(&org.tool("Junior", "agent_list", json!({})).await.unwrap()).unwrap();
+    assert!(junior_agents["agents"].as_array().unwrap().is_empty());
+    // Filtering agent_list by an out-of-scope team is refused.
+    assert!(
+        org.tool("Boss", "agent_list", json!({"team_id": peer_team["id"]}))
+            .await
+            .is_err()
+    );
+
+    // 2. team_list: Boss sees Eng and SubEng; never PeerTeam or TopTeam.
+    let boss_teams: Value =
+        serde_json::from_str(&org.tool("Boss", "team_list", json!({})).await.unwrap()).unwrap();
+    let boss_team_ids: Vec<&str> = boss_teams["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(boss_team_ids.len(), 2);
+    assert!(boss_team_ids.contains(&eng["id"].as_str().unwrap()));
+    assert!(boss_team_ids.contains(&sub_eng["id"].as_str().unwrap()));
+    assert!(!boss_team_ids.contains(&peer_team["id"].as_str().unwrap()));
+    assert!(!boss_team_ids.contains(&top_team["id"].as_str().unwrap()));
+
+    // Worker sees SubEng only (not Eng above it, not PeerTeam).
+    let worker_teams: Value =
+        serde_json::from_str(&org.tool("Worker", "team_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(worker_teams["teams"].as_array().unwrap().len(), 1);
+    assert_eq!(worker_teams["teams"][0]["id"], sub_eng["id"]);
+    assert_eq!(
+        worker_teams["teams"][0]["member_agent_ids"],
+        json!([junior_id])
+    );
+
+    // 3. project_list: returns safe metadata and omits environment_config/secrets.
+    let projects_raw = org.tool("Boss", "project_list", json!({})).await.unwrap();
+    assert!(!projects_raw.contains(ssh_secret), "project secret leaked!");
+    assert!(!projects_raw.contains("environment_config"));
+    let projects: Value = serde_json::from_str(&projects_raw).unwrap();
+    assert_eq!(projects["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(projects["projects"][0]["id"], project_id);
+    assert_eq!(projects["projects"][0]["name"], "Core Repo");
+
+    // 4. task_list_below: includes subordinate agent and subordinate team tasks; excludes self, peer, top-team, unassigned.
+    let eng_task = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Eng queue task",
+                "assignee_team_id": eng["id"],
+                "project_id": project_id,
+            }),
+        )
+        .await["task"]
+        .clone();
+    let peer_team_task = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Peer team task", "assignee_team_id": peer_team["id"]}),
+        )
+        .await["task"]
+        .clone();
+    let _unassigned = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Unassigned"}),
+        )
+        .await["task"]
+        .clone();
+
+    let below: Value = serde_json::from_str(
+        &org.tool("Boss", "task_list_below", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let below_ids: Vec<&str> = below["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(below_ids.contains(&org.member("Worker").task["id"].as_str().unwrap()));
+    assert!(below_ids.contains(&org.member("Junior").task["id"].as_str().unwrap()));
+    assert!(below_ids.contains(&eng_task["id"].as_str().unwrap()));
+    assert!(!below_ids.contains(&org.member("Boss").task["id"].as_str().unwrap()));
+    assert!(!below_ids.contains(&org.member("Peer").task["id"].as_str().unwrap()));
+    assert!(!below_ids.contains(&peer_team_task["id"].as_str().unwrap()));
+
+    // Filter by project_id, assignee_team_id, limit.
+    let by_team: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_list_below",
+            json!({"assignee_team_id": eng["id"], "project_id": project_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(by_team["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(by_team["tasks"][0]["id"], eng_task["id"]);
+
+    // Out-of-scope filters refused on task_list_below.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_list_below",
+            json!({"assignee_agent_id": peer_id})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Worker",
+            "task_list_below",
+            json!({"assignee_agent_id": boss_id})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_list_below",
+            json!({"assignee_team_id": peer_team["id"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_list_below",
+            json!({"parent_task_id": org.member("Peer").task["id"]})
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. run_list_recent: returns runs strictly within Caller::scope(), never Peer or superior.
+    // Also verify secret redaction on a run's error field.
+    let company_db = org
+        .server
+        .server
+        .engine()
+        .store()
+        .company(&zerohead_core::CompanyId::from(c.as_str()))
+        .unwrap();
+    let worker_aid = zerohead_core::AgentId::from(worker_id.as_str());
+    company_db
+        .add_wakeup(&worker_aid, None, zerohead_core::WakeReason::Manual)
+        .unwrap();
+    let wu = company_db
+        .pending_wakeups()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.agent_id == worker_aid && w.task_id.is_none())
+        .unwrap();
+    let err_run = company_db.claim_wakeup(&wu).unwrap().unwrap();
+    company_db.mark_run_running(&err_run.id).unwrap();
+    company_db
+        .finish_run(
+            &err_run.id,
+            zerohead_store::RunFinish {
+                status: zerohead_core::RunStatus::Failed,
+                exit_code: Some(1),
+                error: Some(format!("request failed with key {agent_secret}")),
+                result_text: Some("raw secret output".into()),
+            },
+        )
+        .unwrap();
+
+    let boss_runs_raw = org
+        .tool("Boss", "run_list_recent", json!({"limit": 20}))
+        .await
+        .unwrap();
+    assert!(
+        !boss_runs_raw.contains(agent_secret),
+        "run error leaked agent secret!"
+    );
+    assert!(
+        !boss_runs_raw.contains("raw secret output"),
+        "run result_text should be omitted!"
+    );
+    assert!(!boss_runs_raw.contains("session_id"));
+    let boss_runs: Value = serde_json::from_str(&boss_runs_raw).unwrap();
+    let run_agent_ids: Vec<&str> = boss_runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["agent_id"].as_str().unwrap())
+        .collect();
+    assert!(run_agent_ids.contains(&boss_id.as_str()));
+    assert!(run_agent_ids.contains(&worker_id.as_str()));
+    assert!(run_agent_ids.contains(&junior_id.as_str()));
+    assert!(!run_agent_ids.contains(&peer_id.as_str()));
+
+    // Worker can list Worker & Junior runs, NOT Boss or Peer.
+    assert!(
+        org.tool("Worker", "run_list_recent", json!({"agent_id": junior_id}))
+            .await
+            .is_ok()
+    );
+    assert!(
+        org.tool("Worker", "run_list_recent", json!({"agent_id": boss_id}))
+            .await
+            .is_err()
+    );
+    assert!(
+        org.tool("Boss", "run_list_recent", json!({"agent_id": peer_id}))
+            .await
+            .is_err()
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn task_create_extended_and_task_update_enforce_scope_exclusivity_and_blocker_acyclic() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    let peer_id = org.member("Peer").id.as_str().unwrap().to_owned();
+    let worker_task_id = org.member("Worker").task["id"].as_str().unwrap().to_owned();
+    let peer_task_id = org.member("Peer").task["id"].as_str().unwrap().to_owned();
+
+    let project = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "App", "path": "/tmp/app"}),
+        )
+        .await["project"]
+        .clone();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let eng = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "Eng", "place": {"agent_id": boss_id}}),
+        )
+        .await["team"]
+        .clone();
+    let eng_id = eng["id"].as_str().unwrap().to_owned();
+    let peer_team = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "PeerTeam", "place": {"agent_id": peer_id}}),
+        )
+        .await["team"]
+        .clone();
+
+    // Extended task_create: team assignment + project_id + blocked_by + workspace_mode.
+    let created: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Team follow-up",
+                "assignee_team_id": eng_id,
+                "project_id": project_id,
+                "blocked_by": [worker_task_id],
+                "workspace_mode": "in_place",
+                "priority": "high"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created["assignee_team_id"], eng_id);
+    assert!(created["assignee_agent_id"].is_null());
+    assert_eq!(created["project_id"], project_id);
+    assert_eq!(created["blocked_by"], json!([worker_task_id]));
+    assert_eq!(created["workspace_mode"], "in_place");
+
+    // Mutual exclusivity on task_create.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Both", "assignee_agent_id": worker_id, "assignee_team_id": eng_id})
+        )
+        .await
+        .is_err()
+    );
+    // Out-of-scope team or blocker on task_create refused.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Foreign team", "assignee_team_id": peer_team["id"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Foreign blocker", "blocked_by": [peer_task_id]})
+        )
+        .await
+        .is_err()
+    );
+
+    // task_update on subordinate task succeeds and respects scope.
+    let updated: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_update",
+            json!({
+                "task_id": created["id"],
+                "title": "Team follow-up v2",
+                "priority": "urgent",
+                "assignee_agent_id": junior_id,
+                "workspace_mode": "worktree"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated["title"], "Team follow-up v2");
+    assert_eq!(updated["priority"], "urgent");
+    assert_eq!(updated["assignee_agent_id"], junior_id);
+    assert!(updated["assignee_team_id"].is_null());
+    assert_eq!(updated["workspace_mode"], "worktree");
+
+    // Done with open blocker refused on task_update.
+    let done_err = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "status": "done"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(done_err.contains("open blockers"), "{done_err}");
+
+    // Out-of-scope target, assignee, team, parent, and blocker refused on task_update.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": peer_task_id, "title": "Hijack"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "assignee_agent_id": peer_id})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "assignee_team_id": peer_team["id"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "parent_task_id": peer_task_id})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "blocked_by": [peer_task_id]})
+        )
+        .await
+        .is_err()
+    );
+    // Mutual exclusivity on task_update.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": created["id"], "assignee_agent_id": worker_id, "assignee_team_id": eng_id})
+        )
+        .await
+        .is_err()
+    );
+
+    // Blocker DAG cycle checks over MCP task_update:
+    // Currently: created -> worker_task_id.
+    // 1. Self-loop refused.
+    assert!(
+        org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": worker_task_id, "blocked_by": [worker_task_id]})
+        )
+        .await
+        .is_err()
+    );
+    // 2. Direct 2-node cycle (worker_task_id -> created) refused.
+    let err2 = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": worker_task_id, "blocked_by": [created["id"]]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err2.contains("cycle"), "{err2}");
+    // 3. Transitive 3-node cycle: set junior_task -> created (so junior_task -> created -> worker_task),
+    // then attempt worker_task -> junior_task.
+    let junior_task_id = org.member("Junior").task["id"].as_str().unwrap().to_owned();
+    org.tool(
+        "Boss",
+        "task_update",
+        json!({"task_id": junior_task_id, "blocked_by": [created["id"]]}),
+    )
+    .await
+    .unwrap();
+    let err3 = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": worker_task_id, "blocked_by": [junior_task_id]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err3.contains("cycle"), "{err3}");
+
+    // RPC tasks.update also rejects transitive blocker cycles.
+    let rpc_err = org
+        .client
+        .call(
+            "tasks.update",
+            json!({
+                "company_id": c,
+                "task_id": worker_task_id,
+                "blocked_by": [junior_task_id]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rpc_err.code,
+        zerohead_core::ErrorCode::Invalid,
+        "{rpc_err:?}"
     );
 
     org.server.stop().await;

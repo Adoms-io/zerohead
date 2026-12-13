@@ -79,6 +79,22 @@ pub(crate) fn tool_input(name: &str, input: &serde_json::Value) -> String {
         "memory_list" => &["folder"],
         "task_set_status" => &["status"],
         "task_create" | "approval_request" => &["title"],
+        "task_update" => &[
+            "title",
+            "status",
+            "assignee_agent_id",
+            "assignee_team_id",
+            "task_id",
+        ],
+        "task_list_below" => &[
+            "status",
+            "assignee_agent_id",
+            "assignee_team_id",
+            "parent_task_id",
+            "project_id",
+        ],
+        "run_list_recent" => &["agent_id", "status", "task_id"],
+        "agent_list" => &["team_id", "status"],
         _ => &[],
     };
     if let Some(text) = input.as_str() {
@@ -183,6 +199,31 @@ mod tests {
                 "mcp__zerohead__approval_request",
                 json!({"title": "Run the migration", "details": "d"}),
                 "Run the migration",
+            ),
+            (
+                "mcp__zerohead__task_update",
+                json!({"task_id": "t1", "title": "Refine spec", "priority": "high"}),
+                "Refine spec",
+            ),
+            (
+                "mcp__zerohead__task_update",
+                json!({"task_id": "t1", "status": "in_review"}),
+                "in_review",
+            ),
+            (
+                "mcp__zerohead__task_list_below",
+                json!({"status": "blocked", "limit": 10}),
+                "blocked",
+            ),
+            (
+                "mcp__zerohead__run_list_recent",
+                json!({"agent_id": "a1", "limit": 5}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__agent_list",
+                json!({"status": "active"}),
+                "active",
             ),
         ];
         for (name, input, expected) in cases {

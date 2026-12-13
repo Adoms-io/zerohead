@@ -26,7 +26,8 @@ use zerohead_core::{
 };
 
 use super::tasks::{
-    get_task, insert_activity, insert_task_bundle, insert_wakeup, update_task_inner,
+    emit_closure_wakeups, get_task, insert_activity, insert_task_bundle, insert_wakeup,
+    update_task_inner,
 };
 use super::{CompanyDb, NewTask, TaskPatch};
 use crate::db::{bad_value, get_enum, get_id, get_opt_id};
@@ -2229,13 +2230,20 @@ impl CompanyDb {
                 && !old_task.status.is_closed()
                 && old_task.checkout_run_id.is_none()
             {
-                let (_, cancelled) = update_task_inner(
+                let (before_old, cancelled) = update_task_inner(
                     &tx,
                     &old_tid,
                     TaskPatch {
                         status: Some(TaskStatus::Cancelled),
                         ..TaskPatch::default()
                     },
+                )?;
+                emit_closure_wakeups(
+                    &tx,
+                    &before_old,
+                    &cancelled,
+                    &Actor::Agent(agent.id.clone()),
+                    now,
                 )?;
                 tx.execute(
                     "UPDATE wakeups SET status = 'done', updated_at = ?2

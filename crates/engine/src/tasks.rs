@@ -47,8 +47,19 @@ impl Engine {
             db.get_task(blocker)?;
         }
         let task = match tool_run {
-            Some(run_id) => db.create_task_with_tool_activity(new, run_id)?,
-            None => db.create_task_with_side_effects(new)?,
+            Some(run_id) => {
+                db.create_task_with_tool_activity(new, run_id)
+                    .map_err(|err| match err {
+                        zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                        other => EngineError::Store(other),
+                    })?
+            }
+            None => db
+                .create_task_with_side_effects(new)
+                .map_err(|err| match err {
+                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => EngineError::Store(other),
+                })?,
         };
         self.publish(company_id, Event::TaskCreated { task: task.clone() });
         Ok(task)
@@ -73,7 +84,25 @@ impl Engine {
         patch: TaskPatch,
         run_id: &RunId,
     ) -> Result<Task> {
-        self.update_task_inner(company_id, actor, task_id, patch, Some(run_id))
+        self.update_task_inner(
+            company_id,
+            actor,
+            task_id,
+            patch,
+            Some(("task_set_status", run_id)),
+        )
+    }
+
+    pub fn update_task_for_tool_named(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        patch: TaskPatch,
+        run_id: &RunId,
+        tool_name: &str,
+    ) -> Result<Task> {
+        self.update_task_inner(company_id, actor, task_id, patch, Some((tool_name, run_id)))
     }
 
     fn update_task_inner(
@@ -82,7 +111,7 @@ impl Engine {
         actor: &Actor,
         task_id: &TaskId,
         patch: TaskPatch,
-        tool_run: Option<&RunId>,
+        tool_run: Option<(&str, &RunId)>,
     ) -> Result<Task> {
         let db = self.inner.store.company(company_id)?;
         if let Some(title) = &patch.title {
@@ -97,16 +126,33 @@ impl Engine {
         if let Some(Some(parent)) = &patch.parent_task_id {
             check_parent(&db, task_id, parent)?;
         }
-        for blocker in patch.blocked_by.iter().flatten() {
-            if blocker == task_id {
-                return Err(EngineError::Invalid("a task cannot block itself".into()));
+        if let Some(blockers) = &patch.blocked_by {
+            for blocker in blockers {
+                if blocker == task_id {
+                    return Err(EngineError::Invalid("a task cannot block itself".into()));
+                }
+                db.get_task(blocker)?;
             }
-            db.get_task(blocker)?;
+            db.check_blocker_acyclic(task_id, blockers)
+                .map_err(|err| match err {
+                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => EngineError::Store(other),
+                })?;
         }
 
         let (_before, task) = match tool_run {
-            Some(run_id) => db.update_task_with_tool_activity(task_id, patch, actor, run_id)?,
-            None => db.update_task_with_side_effects(task_id, patch, actor)?,
+            Some((tool_name, run_id)) => db
+                .update_task_with_named_tool_activity(task_id, patch, actor, run_id, tool_name)
+                .map_err(|err| match err {
+                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => EngineError::Store(other),
+                })?,
+            None => db
+                .update_task_with_side_effects(task_id, patch, actor)
+                .map_err(|err| match err {
+                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+                    other => EngineError::Store(other),
+                })?,
         };
         self.publish(company_id, Event::TaskUpdated { task: task.clone() });
         Ok(task)

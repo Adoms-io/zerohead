@@ -1,6 +1,6 @@
 //! Tasks, their blockers and their comments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
@@ -95,7 +95,7 @@ impl CompanyDb {
         let id = TaskId::new();
         let now = now_ms();
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if new.assignee_agent_id.is_some() && new.assignee_team_id.is_some() {
             return Err(StoreError::Invalid(
                 "A task goes to an agent or to a team, not both.".into(),
@@ -171,11 +171,17 @@ impl CompanyDb {
         )
     }
 
+    /// Checks that setting `task_id`'s blockers to `blocked_by` introduces no self-loop or
+    /// direct/transitive blocker cycle.
+    pub fn check_blocker_acyclic(&self, task_id: &TaskId, blocked_by: &[TaskId]) -> Result<()> {
+        check_blocker_acyclic(&self.conn(), task_id, blocked_by)
+    }
+
     /// Applies the patch in one transaction and returns the task before and after.
     /// `status_version` goes up when the status changes.
     pub fn update_task(&self, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = update_task_inner(&tx, id, patch)?;
         tx.commit()?;
         Ok(result)
@@ -198,7 +204,18 @@ impl CompanyDb {
         actor: &Actor,
         run_id: &RunId,
     ) -> Result<(Task, Task)> {
-        self.update_task_bundle(id, patch, actor, Some(run_id))
+        self.update_task_bundle(id, patch, actor, Some(("task_set_status", run_id)))
+    }
+
+    pub fn update_task_with_named_tool_activity(
+        &self,
+        id: &TaskId,
+        patch: TaskPatch,
+        actor: &Actor,
+        run_id: &RunId,
+        tool_name: &str,
+    ) -> Result<(Task, Task)> {
+        self.update_task_bundle(id, patch, actor, Some((tool_name, run_id)))
     }
 
     fn update_task_bundle(
@@ -206,7 +223,7 @@ impl CompanyDb {
         id: &TaskId,
         patch: TaskPatch,
         actor: &Actor,
-        tool_run: Option<&RunId>,
+        tool_run: Option<(&str, &RunId)>,
     ) -> Result<(Task, Task)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -240,11 +257,11 @@ impl CompanyDb {
             changes.into(),
             now,
         )?;
-        if let Some(run_id) = tool_run {
+        if let Some((tool_name, run_id)) = tool_run {
             insert_activity(
                 &tx,
                 actor,
-                "tool.task_set_status",
+                &format!("tool.{tool_name}"),
                 "task",
                 id.as_str(),
                 json!({"run_id": run_id, "ok": true, "error": null}),
@@ -259,6 +276,7 @@ impl CompanyDb {
         }
         if before.assignee_team_id != after.assignee_team_id
             && let Some(agent) = &after.asked_agent_id
+            && actor.agent_id() != Some(agent)
         {
             insert_wakeup(&tx, agent, Some(id), WakeReason::Assignment, now)?;
         }
@@ -269,6 +287,7 @@ impl CompanyDb {
         {
             insert_wakeup(&tx, agent, Some(id), WakeReason::Reopened, now)?;
         }
+        emit_closure_wakeups(&tx, &before, &after, actor, now)?;
         super::inbox::sync_task_inbox(&tx, Some(&before), &after, actor, now)?;
         tx.commit()?;
         Ok((before, after))
@@ -382,6 +401,13 @@ impl CompanyDb {
             "task",
             task_id.as_str(),
             json!({"comment_id": comment.id}),
+            now,
+        )?;
+        emit_closure_wakeups(
+            &tx,
+            &before,
+            &task,
+            &Actor::Agent(run.agent_id.clone()),
             now,
         )?;
         super::inbox::sync_task_inbox(&tx, Some(&before), &task, &Actor::System, now)?;
@@ -616,8 +642,11 @@ pub(super) fn insert_task_bundle(
     {
         insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
     }
-    // A team's task wakes the agent above once, to pick a member; nobody when there is none.
-    if let Some(agent) = &asked {
+    // A team's task wakes the agent above once, to pick a member; nobody when there is none
+    // or when that agent created the task itself.
+    if let Some(agent) = &asked
+        && new.created_by.agent_id() != Some(agent)
+    {
         insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
     }
     let created = get_task(tx, &id)?;
@@ -823,12 +852,190 @@ fn select_tasks(conn: &Connection, tail: &str, params: &[&dyn ToSql]) -> Result<
     Ok(tasks)
 }
 
-fn set_blockers(
+/// Adds a pending wakeup unless one for the same agent and task is pending already, or the
+/// agent is paused, archived, or deleted. Used for transactional closure wakeups (`Unblocked` and
+/// `ChildrenDone`) so paused/archived agents are never woken.
+const INSERT_ACTIVE_WAKEUP: &str =
+    "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?5
+     WHERE EXISTS (SELECT 1 FROM agents
+                   WHERE id = ?2
+                     AND status = 'active'
+                     AND archived_at IS NULL
+                     AND deleted_at IS NULL)
+     ON CONFLICT DO NOTHING";
+
+fn insert_active_wakeup(
     conn: &Connection,
-    id: &TaskId,
-    blocked_by: &[TaskId],
+    agent_id: &AgentId,
+    task_id: Option<&TaskId>,
+    reason: WakeReason,
     now: i64,
 ) -> rusqlite::Result<()> {
+    conn.execute(
+        INSERT_ACTIVE_WAKEUP,
+        params![
+            WakeupId::new().as_str(),
+            agent_id.as_str(),
+            task_id.map(TaskId::as_str),
+            enum_str(&reason),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+struct WakeTargetRow {
+    task_id: TaskId,
+    assignee_agent_id: Option<AgentId>,
+    assignee_team_id: Option<TeamId>,
+    asked_agent_id: Option<AgentId>,
+}
+
+impl WakeTargetRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            task_id: get_id(row, "id")?,
+            assignee_agent_id: get_opt_id(row, "assignee_agent_id")?,
+            assignee_team_id: get_opt_id(row, "assignee_team_id")?,
+            asked_agent_id: get_opt_id(row, "asked_agent_id")?,
+        })
+    }
+
+    fn target_agent(self) -> Option<(TaskId, AgentId)> {
+        let agent = self
+            .assignee_agent_id
+            .or_else(|| self.assignee_team_id.and(self.asked_agent_id))?;
+        Some((self.task_id, agent))
+    }
+}
+
+/// Emits deduplicated `WakeReason::Unblocked` and `WakeReason::ChildrenDone` wakeups inside the
+/// same `IMMEDIATE` transaction that closes an open task (`Done` or `Cancelled`).
+///
+/// Safety invariants:
+/// - Only fires on open -> closed transitions.
+/// - Never wakes closed/cancelled target tasks or chat threads.
+/// - Never wakes paused, archived, or deleted agents.
+/// - Never self-wakes the finishing actor (`actor == Actor::Agent(target_agent_id)`).
+/// - Deduplicates via `wakeups_one_pending` (`ON CONFLICT DO NOTHING`).
+pub(super) fn emit_closure_wakeups(
+    tx: &Transaction<'_>,
+    before: &Task,
+    after: &Task,
+    actor: &Actor,
+    now: i64,
+) -> Result<()> {
+    if before.status.is_closed() || !after.status.is_closed() {
+        return Ok(());
+    }
+
+    // 1. Dependents whose last open blocker just closed -> WakeReason::Unblocked.
+    let unblocked: Vec<WakeTargetRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT d.id, d.assignee_agent_id, d.assignee_team_id, d.asked_agent_id
+             FROM task_blockers tb
+             JOIN tasks d ON d.id = tb.task_id
+             WHERE tb.blocked_by_task_id = ?1
+               AND d.kind != 'chat'
+               AND d.status NOT IN ('done', 'cancelled')
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_blockers b
+                   JOIN tasks o ON o.id = b.blocked_by_task_id
+                   WHERE b.task_id = d.id
+                     AND o.status NOT IN ('done', 'cancelled')
+               )
+             ORDER BY d.id",
+        )?;
+        let rows = stmt.query_map([after.id.as_str()], WakeTargetRow::from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for row in unblocked {
+        if let Some((dep_id, target_agent)) = row.target_agent()
+            && actor.agent_id() != Some(&target_agent)
+        {
+            insert_active_wakeup(tx, &target_agent, Some(&dep_id), WakeReason::Unblocked, now)?;
+        }
+    }
+
+    // 2. Parent task whose last open child just closed -> WakeReason::ChildrenDone.
+    if let Some(parent_id) = &after.parent_task_id {
+        let parent: Option<WakeTargetRow> = tx
+            .query_row(
+                "SELECT p.id, p.assignee_agent_id, p.assignee_team_id, p.asked_agent_id
+                 FROM tasks p
+                 WHERE p.id = ?1
+                   AND p.kind != 'chat'
+                   AND p.status NOT IN ('done', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tasks c
+                       WHERE c.parent_task_id = p.id
+                         AND c.status NOT IN ('done', 'cancelled')
+                   )",
+                [parent_id.as_str()],
+                WakeTargetRow::from_row,
+            )
+            .optional()?;
+        if let Some(row) = parent
+            && let Some((p_id, target_agent)) = row.target_agent()
+            && actor.agent_id() != Some(&target_agent)
+        {
+            insert_active_wakeup(
+                tx,
+                &target_agent,
+                Some(&p_id),
+                WakeReason::ChildrenDone,
+                now,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates that setting `task_id`'s blockers to `blocked_by` introduces no self-loop or
+/// direct/transitive cycle in the `task_blockers` DAG.
+pub(super) fn check_blocker_acyclic(
+    conn: &Connection,
+    task_id: &TaskId,
+    blocked_by: &[TaskId],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for blocker in blocked_by {
+        if blocker == task_id {
+            return Err(StoreError::Invalid("a task cannot block itself".into()));
+        }
+        if !seen.insert(blocker) {
+            continue;
+        }
+        let creates_cycle: bool = conn
+            .query_row(
+                "WITH RECURSIVE reach(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT tb.blocked_by_task_id
+                     FROM task_blockers tb
+                     JOIN reach r ON tb.task_id = r.id
+                     WHERE tb.task_id != ?2
+                 )
+                 SELECT 1 FROM reach WHERE id = ?2 LIMIT 1",
+                params![blocker.as_str(), task_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if creates_cycle {
+            return Err(StoreError::Invalid(
+                "blocker cycle detected: a task cannot directly or transitively block itself"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_blockers(conn: &Connection, id: &TaskId, blocked_by: &[TaskId], now: i64) -> Result<()> {
+    check_blocker_acyclic(conn, id, blocked_by)?;
     conn.execute(
         "DELETE FROM task_blockers WHERE task_id = ?1",
         [id.as_str()],
@@ -1118,5 +1325,363 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(bodies, ["hello", "on it"]);
         assert_eq!(comments[1].author, Actor::Agent(agent.id));
+    }
+
+    #[test]
+    fn blocker_dag_rejects_self_two_node_and_transitive_cycles() {
+        let (_dir, db) = company_db();
+        let a = db.create_task(new_task("A", None)).unwrap();
+        let b = db.create_task(new_task("B", None)).unwrap();
+        let c = db.create_task(new_task("C", None)).unwrap();
+        let d = db.create_task(new_task("D", None)).unwrap();
+
+        // Self-loop rejected.
+        let err = db
+            .update_task(
+                &a.id,
+                TaskPatch {
+                    blocked_by: Some(vec![a.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+
+        // Valid edge A -> B, and B -> C, plus diamond A -> D -> C.
+        db.update_task(
+            &a.id,
+            TaskPatch {
+                blocked_by: Some(vec![b.id.clone(), d.id.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_task(
+            &b.id,
+            TaskPatch {
+                blocked_by: Some(vec![c.id.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_task(
+            &d.id,
+            TaskPatch {
+                blocked_by: Some(vec![c.id.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Direct 2-node cycle B -> A rejected (since A -> B).
+        let err = db
+            .update_task(
+                &b.id,
+                TaskPatch {
+                    blocked_by: Some(vec![a.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+
+        // Transitive 3-node cycle C -> A rejected (since A -> B -> C).
+        let err = db
+            .update_task(
+                &c.id,
+                TaskPatch {
+                    blocked_by: Some(vec![a.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+        assert!(db.get_task(&c.id).unwrap().blocked_by.is_empty());
+
+        // Replacing A's blockers to drop B allows B -> A afterward.
+        db.update_task(
+            &a.id,
+            TaskPatch {
+                blocked_by: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, b_after) = db
+            .update_task(
+                &b.id,
+                TaskPatch {
+                    blocked_by: Some(vec![a.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(b_after.blocked_by, vec![a.id]);
+    }
+
+    #[test]
+    fn multi_blocker_unblock_emits_single_wakeup_only_on_last_blocker() {
+        let (_dir, db) = company_db();
+        let worker = db.create_agent(new_agent("Worker", None)).unwrap();
+        let other = db.create_agent(new_agent("Other", None)).unwrap();
+        let b1 = db.create_task(new_task("B1", Some(&other.id))).unwrap();
+        let b2 = db.create_task(new_task("B2", Some(&other.id))).unwrap();
+        let mut dep = new_task("Dep", Some(&worker.id));
+        dep.blocked_by = vec![b1.id.clone(), b2.id.clone()];
+        let dep = db.create_task(dep).unwrap();
+        // Clear any wakeups so we strictly measure closure wakeups.
+        assert!(db.pending_wakeups().unwrap().is_empty());
+
+        // Closing 1 of 2 blockers emits no Unblocked wakeup.
+        db.update_task_with_side_effects(
+            &b1.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(other.id.clone()),
+        )
+        .unwrap();
+        assert!(db.pending_wakeups().unwrap().is_empty());
+
+        // Closing the last blocker (via Cancelled) emits exactly 1 Unblocked wakeup.
+        db.update_task_with_side_effects(
+            &b2.id,
+            TaskPatch {
+                status: Some(TaskStatus::Cancelled),
+                ..Default::default()
+            },
+            &Actor::Agent(other.id.clone()),
+        )
+        .unwrap();
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, worker.id);
+        assert_eq!(pending[0].task_id, Some(dep.id));
+        assert_eq!(pending[0].reason, WakeReason::Unblocked);
+    }
+
+    #[test]
+    fn multi_child_fan_in_emits_children_done_for_done_cancelled_and_auto_done() {
+        let (_dir, db) = company_db();
+        let manager = db.create_agent(new_agent("Manager", None)).unwrap();
+        let w1 = db.create_agent(new_agent("W1", Some(&manager.id))).unwrap();
+        let w2 = db.create_agent(new_agent("W2", Some(&manager.id))).unwrap();
+
+        // Case 1: explicit Done + Cancelled closes parent's children.
+        let parent = db
+            .create_task(new_task("Parent", Some(&manager.id)))
+            .unwrap();
+        let mut c1 = new_task("C1", Some(&w1.id));
+        c1.parent_task_id = Some(parent.id.clone());
+        let c1 = db.create_task(c1).unwrap();
+        let mut c2 = new_task("C2", Some(&w2.id));
+        c2.parent_task_id = Some(parent.id.clone());
+        let c2 = db.create_task(c2).unwrap();
+
+        db.update_task_with_side_effects(
+            &c1.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(w1.id.clone()),
+        )
+        .unwrap();
+        assert!(db.pending_wakeups().unwrap().is_empty());
+
+        db.update_task_with_side_effects(
+            &c2.id,
+            TaskPatch {
+                status: Some(TaskStatus::Cancelled),
+                ..Default::default()
+            },
+            &Actor::Agent(w2.id.clone()),
+        )
+        .unwrap();
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, manager.id);
+        assert_eq!(pending[0].task_id, Some(parent.id.clone()));
+        assert_eq!(pending[0].reason, WakeReason::ChildrenDone);
+        db.drop_wakeup(&pending[0].id).unwrap();
+
+        // Case 2: auto_done_task closing the last open child wakes the manager with ChildrenDone.
+        let parent2 = db
+            .create_task(new_task("Parent2", Some(&manager.id)))
+            .unwrap();
+        let mut child = new_task("ChildAuto", Some(&w1.id));
+        child.parent_task_id = Some(parent2.id.clone());
+        let child = db.create_task(child).unwrap();
+        db.add_wakeup(&w1.id, Some(&child.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.mark_run_running(&run.id).unwrap();
+        let finished = db
+            .finish_run(
+                &run.id,
+                crate::RunFinish {
+                    status: zerohead_core::RunStatus::Succeeded,
+                    exit_code: Some(0),
+                    error: None,
+                    result_text: Some("All done.".into()),
+                },
+            )
+            .unwrap();
+        let auto = db.auto_done_task(&finished).unwrap();
+        assert!(auto.is_some());
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, manager.id);
+        assert_eq!(pending[0].task_id, Some(parent2.id));
+        assert_eq!(pending[0].reason, WakeReason::ChildrenDone);
+    }
+
+    #[test]
+    fn closure_wakeups_respect_no_self_wake_dedup_closed_targets_and_agent_state() {
+        let (_dir, db) = company_db();
+        let active = db.create_agent(new_agent("Active", None)).unwrap();
+        let paused = db.create_agent(new_agent("Paused", None)).unwrap();
+        db.set_agent_status(&paused.id, zerohead_core::AgentStatus::Paused)
+            .unwrap();
+        let archived = db.create_agent(new_agent("Archived", None)).unwrap();
+        db.archive_agent(&archived.id).unwrap();
+        let helper = db.create_agent(new_agent("Helper", None)).unwrap();
+
+        // 1. No self-wake when target agent closes its own blocker or child.
+        let b_self = db
+            .create_task(new_task("SelfBlocker", Some(&active.id)))
+            .unwrap();
+        let mut t_self = new_task("SelfDep", Some(&active.id));
+        t_self.blocked_by = vec![b_self.id.clone()];
+        let _t_self = db.create_task(t_self).unwrap();
+        db.update_task_with_side_effects(
+            &b_self.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(active.id.clone()),
+        )
+        .unwrap();
+        assert!(
+            db.pending_wakeups().unwrap().is_empty(),
+            "must not self-wake"
+        );
+
+        // 2. Single-wakeup deduplication: existing pending wakeup is preserved without duplicate.
+        let b_dup = db
+            .create_task(new_task("DupBlocker", Some(&helper.id)))
+            .unwrap();
+        let mut t_dup = new_task("DupDep", Some(&active.id));
+        t_dup.blocked_by = vec![b_dup.id.clone()];
+        let t_dup = db.create_task(t_dup).unwrap();
+        db.add_wakeup(&active.id, Some(&t_dup.id), WakeReason::Comment)
+            .unwrap();
+        db.update_task_with_side_effects(
+            &b_dup.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(helper.id.clone()),
+        )
+        .unwrap();
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reason, WakeReason::Comment);
+        db.drop_wakeup(&pending[0].id).unwrap();
+
+        // 3. Closed/cancelled targets are never woken.
+        let b_closed = db
+            .create_task(new_task("ClosedBlocker", Some(&helper.id)))
+            .unwrap();
+        let mut t_closed = new_task("AlreadyClosed", Some(&active.id));
+        t_closed.status = TaskStatus::Cancelled;
+        t_closed.blocked_by = vec![b_closed.id.clone()];
+        db.create_task(t_closed).unwrap();
+        db.update_task_with_side_effects(
+            &b_closed.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(helper.id.clone()),
+        )
+        .unwrap();
+        assert!(db.pending_wakeups().unwrap().is_empty());
+
+        // 4. Paused and archived agents are never woken.
+        let b_paused = db
+            .create_task(new_task("PausedBlocker", Some(&helper.id)))
+            .unwrap();
+        let mut t_paused = new_task("PausedTarget", Some(&paused.id));
+        t_paused.blocked_by = vec![b_paused.id.clone()];
+        db.create_task(t_paused).unwrap();
+        let mut t_arch = new_task("ArchivedTarget", Some(&archived.id));
+        t_arch.blocked_by = vec![b_paused.id.clone()];
+        db.create_task(t_arch).unwrap();
+        db.update_task_with_side_effects(
+            &b_paused.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(helper.id),
+        )
+        .unwrap();
+        assert!(
+            db.pending_wakeups().unwrap().is_empty(),
+            "paused and archived agents must not be woken"
+        );
+
+        // 5. Team-assigned tasks: when asked_agent_id is set (active manager above team), closing
+        // the last blocker wakes that manager unless it is the finishing actor; when asked_agent_id
+        // is None (top-level team waiting for owner), nobody is woken.
+        let manager = db.create_agent(new_agent("Mgr", None)).unwrap();
+        let worker = db
+            .create_agent(new_agent("TeamWorker", Some(&manager.id)))
+            .unwrap();
+        let sub_team = db
+            .create_team(
+                "SubTeam",
+                &zerohead_core::TeamPlace {
+                    agent_id: Some(manager.id.clone()),
+                    team_id: None,
+                },
+            )
+            .unwrap();
+        let top_team = db
+            .create_team("TopTeam", &zerohead_core::TeamPlace::default())
+            .unwrap();
+        let b_team = db
+            .create_task(new_task("TeamBlocker", Some(&worker.id)))
+            .unwrap();
+        let mut sub_team_task = new_task("SubTeamDep", None);
+        sub_team_task.assignee_team_id = Some(sub_team.id.clone());
+        sub_team_task.blocked_by = vec![b_team.id.clone()];
+        let sub_team_task = db.create_task(sub_team_task).unwrap();
+        assert_eq!(sub_team_task.asked_agent_id, Some(manager.id.clone()));
+        let mut top_team_task = new_task("TopTeamDep", None);
+        top_team_task.assignee_team_id = Some(top_team.id.clone());
+        top_team_task.blocked_by = vec![b_team.id.clone()];
+        let top_team_task = db.create_task(top_team_task).unwrap();
+        assert_eq!(top_team_task.asked_agent_id, None);
+
+        db.update_task_with_side_effects(
+            &b_team.id,
+            TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+            &Actor::Agent(worker.id.clone()),
+        )
+        .unwrap();
+        let pending = db.pending_wakeups().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_id, manager.id);
+        assert_eq!(pending[0].task_id, Some(sub_team_task.id));
+        assert_eq!(pending[0].reason, WakeReason::Unblocked);
     }
 }

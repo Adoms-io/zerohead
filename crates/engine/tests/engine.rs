@@ -2792,3 +2792,125 @@ async fn a_failed_run_leaves_its_task_open() {
     assert_eq!(h.db.get_task(&task.id).unwrap().status, TaskStatus::Todo);
     assert!(auto_done_entries(&h).is_empty());
 }
+
+#[tokio::test]
+async fn blocker_cycles_are_rejected_by_engine() {
+    let h = harness(Mode::Succeed);
+    let a = h.task("A", None);
+    let b = h.task("B", None);
+    let c = h.task("C", None);
+
+    let invalid =
+        |result: zerohead_engine::Result<Task>| matches!(result, Err(EngineError::Invalid(_)));
+
+    // Self-loop
+    assert!(invalid(h.update(
+        &Actor::User,
+        &a,
+        TaskPatch {
+            blocked_by: Some(vec![a.id.clone()]),
+            ..Default::default()
+        },
+    )));
+
+    // Valid chain A -> B -> C
+    h.update(
+        &Actor::User,
+        &a,
+        TaskPatch {
+            blocked_by: Some(vec![b.id.clone()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.update(
+        &Actor::User,
+        &b,
+        TaskPatch {
+            blocked_by: Some(vec![c.id.clone()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Direct 2-node cycle B -> A
+    assert!(invalid(h.update(
+        &Actor::User,
+        &b,
+        TaskPatch {
+            blocked_by: Some(vec![a.id.clone()]),
+            ..Default::default()
+        },
+    )));
+
+    // Transitive 3-node cycle C -> A
+    assert!(invalid(h.update(
+        &Actor::User,
+        &c,
+        TaskPatch {
+            blocked_by: Some(vec![a.id.clone()]),
+            ..Default::default()
+        },
+    )));
+}
+
+#[tokio::test]
+async fn auto_done_child_wakes_manager_and_respects_budget_gate() {
+    let h = harness(Mode::Succeed);
+    let manager = h.agent("Ada");
+    let worker = h.agent("Bo");
+
+    let parent = h.task("Ship release", Some(&manager));
+    // Run Ada once so parent stays open (has open child) and consumes initial Assignment wakeup.
+    let mut child = new_task(
+        "Build binary",
+        Some(&worker),
+        Actor::Agent(manager.id.clone()),
+    );
+    child.parent_task_id = Some(parent.id.clone());
+    let child = h.engine.create_task(&h.company.id, child).unwrap();
+
+    // Drain Ada's initial assignment wakeup and run Bo on child so auto_done closes child.
+    h.run_once().await;
+    assert_eq!(h.db.get_task(&child.id).unwrap().status, TaskStatus::Done);
+    // Ada should now have a ChildrenDone wakeup for the open parent task.
+    assert_eq!(
+        h.pending(),
+        [(Some(parent.id.clone()), WakeReason::ChildrenDone)]
+    );
+
+    // Budget hard-stop gate: putting Ada over budget must prevent the ChildrenDone wakeup from running.
+    h.db.upsert_budget(
+        zerohead_core::BudgetScope::Agent,
+        Some(&manager.id),
+        None,
+        1_000,
+        80,
+        true,
+        0,
+    )
+    .unwrap();
+    let prior_runs = h.runs().len();
+    let run_id = h.runs()[0].id.clone();
+    h.db.insert_cost(&zerohead_store::NewCost {
+        run_id: &run_id,
+        agent_id: &manager.id,
+        adapter: AdapterKind::ClaudeCode,
+        model: Some("test"),
+        input_tokens: 100,
+        output_tokens: 100,
+        cost_e7: Some(5_000),
+    })
+    .unwrap();
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        prior_runs,
+        "budget-held agent must not start a run on ChildrenDone wakeup"
+    );
+    assert_eq!(
+        h.pending(),
+        [(Some(parent.id), WakeReason::ChildrenDone)],
+        "wakeup remains pending while budget-held"
+    );
+}

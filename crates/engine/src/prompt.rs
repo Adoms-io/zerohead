@@ -729,12 +729,17 @@ tools` lists them, `\"$ZEROHEAD_BIN\" agent call <tool> --json '<arguments>'` ca
 /// The tools and how to work. An agent that works on its own is told about its own memory and
 /// nothing about a team.
 fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
-    let (create, memory, hire) = if own {
-        ("create a task for yourself.", "your memory", "")
+    let (create, memory, org_tools, hire) = if own {
+        ("create a task for yourself.", "your memory", "", "")
     } else {
         (
-            "create a task for yourself or for someone who reports to you.",
+            "create a task for yourself, for someone who reports to you, or for a team below \
+you (optionally with project_id, parent_task_id, blocked_by, priority, or workspace_mode).",
             "company memory",
+            "- task_list_below: list tasks assigned to subordinate agents or teams below you \
+(filterable by status, assignee_agent_id, assignee_team_id, project_id, parent_task_id, limit).\n\
+- agent_list: list subordinate agents below you (operational metadata only).\n\
+- team_list: list teams below you and their members.\n",
             "- hire_agent: hire a new agent that reports to you (or goes in a team below you), \
 with its name, role, tool, first instructions, why you need it, and optionally any of its settings \
 (adapter_config, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
@@ -754,13 +759,17 @@ Use the zerohead tools:
 
 - task_get: read a task.
 - task_list_mine: list the tasks assigned to you.
-- task_comment: report progress or ask a question on a task.
+{org_tools}- task_comment: report progress or ask a question on a task.
 - task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
 blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
 zerohead marks it done; set in_review or blocked to keep it open. Open child tasks already keep a \
 parent task open while delegated work runs — do not mark a parent task blocked just because child \
 tasks are open.
 - task_create: {create}
+- task_update: update a task in your scope (title, description, priority, status, assignee, \
+project_id, parent_task_id, blocked_by, or workspace_mode; blockers must stay acyclic).
+- project_list: list available projects (read-only metadata).
+- run_list_recent: list recent runs in your scope (filterable by agent_id, task_id, status, limit).
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
 - memory_read: read a memory page by path.
