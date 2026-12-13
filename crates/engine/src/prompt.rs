@@ -624,6 +624,11 @@ agent can read it, and the memory tools reach only it.
 follow the same grants and approvals.
 - Use set_my_instructions when writing or updating your instructions (allowed during your \
 introduction, and at any time when the owner lets you change them).
+- Use routine_list, routine_create, routine_update, routine_pause, routine_resume, routine_delete, \
+and routine_run_now to manage your own scheduled routines.
+- Use connector_list to inspect connectors you can access, and trigger_types, trigger_list, \
+trigger_create, trigger_update, trigger_delete, and trigger_events to manage Composio triggers on \
+accessible non-CLI Composio connectors (trigger cap holds can only be released by the owner).
 - Use flag_for_owner only when owner input or a decision is genuinely needed outside this chat \
 (never for status dumps, routine briefs, or FYIs; never use kind: question unless an explicit \
 question requiring an answer is inside).
@@ -770,6 +775,15 @@ tasks are open.
 project_id, parent_task_id, blocked_by, or workspace_mode; blockers must stay acyclic).
 - project_list: list available projects (read-only metadata).
 - run_list_recent: list recent runs in your scope (filterable by agent_id, task_id, status, limit).
+- routine_list / routine_create / routine_update / routine_pause / routine_resume / routine_delete / \
+routine_run_now: manage scheduled routines for yourself (the default) or live subordinates below you \
+(daily, weekdays, or every_hours in an IANA time_zone; all rate and open-task limits apply).
+- connector_list: list enabled connectors you can access (safe metadata only, including whether each \
+Composio connector supports triggers and whether triggers are enabled on this install).
+- trigger_types / trigger_list / trigger_create / trigger_update / trigger_delete / trigger_events: \
+discover Composio trigger types, manage event triggers on accessible non-CLI Composio connectors \
+(record-only or creating tasks for yourself or a live subordinate), and inspect recent trigger \
+events. Trigger cap holds can only be released by the owner.
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
 - memory_read: read a memory page by path.

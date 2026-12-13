@@ -93,10 +93,16 @@ pub enum TriggerRecord {
 
 impl CompanyDb {
     pub fn create_trigger(&self, new: NewTrigger, now: i64) -> Result<Trigger> {
+        self.create_trigger_by(&Actor::User, new, now)
+    }
+
+    /// Like [`Self::create_trigger`], recording `actor` in the activity log.
+    pub fn create_trigger_by(&self, actor: &Actor, new: NewTrigger, now: i64) -> Result<Trigger> {
         check_caps(new.per_hour, new.per_day)?;
         let id = TriggerId::new();
-        let conn = self.conn();
-        conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO triggers (id, connector_id, slug, name, composio_trigger_id, config, rule,
                  agent_id, template, per_hour, per_day, resume, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
@@ -117,15 +123,17 @@ impl CompanyDb {
             ],
         )?;
         insert_activity(
-            &conn,
-            &Actor::User,
+            &tx,
+            actor,
             "trigger.created",
             "trigger",
             id.as_str(),
             serde_json::json!({"slug": new.slug, "rule": new.rule}),
             now,
         )?;
-        view(&conn, &id, now)
+        let trigger = view(&tx, &id, now)?;
+        tx.commit()?;
+        Ok(trigger)
     }
 
     /// Triggers, the first made first; only one connector's when `connector_id` is given.
@@ -163,6 +171,17 @@ impl CompanyDb {
     }
 
     pub fn update_trigger(&self, id: &TriggerId, patch: TriggerPatch, now: i64) -> Result<Trigger> {
+        self.update_trigger_by(&Actor::User, id, patch, now)
+    }
+
+    /// Like [`Self::update_trigger`], recording `actor` in the activity log.
+    pub fn update_trigger_by(
+        &self,
+        actor: &Actor,
+        id: &TriggerId,
+        patch: TriggerPatch,
+        now: i64,
+    ) -> Result<Trigger> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = stored(&tx, id)?;
@@ -204,7 +223,7 @@ impl CompanyDb {
         )?;
         insert_activity(
             &tx,
-            &Actor::User,
+            actor,
             if patch.release {
                 "trigger.released"
             } else {
@@ -221,6 +240,11 @@ impl CompanyDb {
     }
 
     pub fn delete_trigger(&self, id: &TriggerId, now: i64) -> Result<()> {
+        self.delete_trigger_by(&Actor::User, id, now)
+    }
+
+    /// Like [`Self::delete_trigger`], recording `actor` in the activity log.
+    pub fn delete_trigger_by(&self, actor: &Actor, id: &TriggerId, now: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute("DELETE FROM triggers WHERE id = ?1", [id.as_str()])?;
@@ -229,7 +253,7 @@ impl CompanyDb {
         }
         insert_activity(
             &tx,
-            &Actor::User,
+            actor,
             "trigger.deleted",
             "trigger",
             id.as_str(),
@@ -256,6 +280,38 @@ impl CompanyDb {
                 params![trigger_id.map(TriggerId::as_str), limit],
                 event_from_row,
             )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(events)
+    }
+
+    /// Recorded events belonging strictly to `trigger_ids`, newest first. Never returns events
+    /// with `trigger_id IS NULL` or triggers outside `trigger_ids`.
+    pub fn list_trigger_events_for_triggers(
+        &self,
+        trigger_ids: &[TriggerId],
+        limit: u32,
+    ) -> Result<Vec<TriggerEvent>> {
+        if trigger_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let placeholders = (1..=trigger_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_idx = trigger_ids.len() + 1;
+        let sql = format!(
+            "SELECT * FROM trigger_events WHERE trigger_id IN ({placeholders})
+             ORDER BY handled_at DESC, id DESC LIMIT ?{limit_idx}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mut bound: Vec<rusqlite::types::Value> = trigger_ids
+            .iter()
+            .map(|id| rusqlite::types::Value::Text(id.as_str().to_owned()))
+            .collect();
+        bound.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        let events = statement
+            .query_map(rusqlite::params_from_iter(bound), event_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(events)
     }

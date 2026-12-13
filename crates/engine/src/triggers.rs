@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 use zerohead_core::{
-    CompanyId, ConnectorId, Event, Trigger, TriggerEvent, TriggerId, TriggerRule, now_ms,
+    Actor, CompanyId, ConnectorId, Event, Trigger, TriggerEvent, TriggerId, TriggerRule, now_ms,
 };
 use zerohead_store::{IncomingTriggerEvent, NewTrigger, TriggerPatch, TriggerRecord, TriggerWords};
 
@@ -44,6 +44,15 @@ pub struct TriggerDelivery {
 
 impl Engine {
     pub fn create_trigger(&self, company_id: &CompanyId, new: NewTrigger) -> Result<Trigger> {
+        self.create_trigger_by(&Actor::User, company_id, new)
+    }
+
+    pub fn create_trigger_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        new: NewTrigger,
+    ) -> Result<Trigger> {
         let db = self.inner.store.company(company_id)?;
         check_settings(new.rule, new.agent_id.is_some(), new.per_hour, new.per_day)?;
         if let Some(template) = &new.template {
@@ -52,7 +61,7 @@ impl Engine {
         if let Some(agent_id) = &new.agent_id {
             db.get_working_agent(agent_id)?;
         }
-        let trigger = db.create_trigger(new, now_ms())?;
+        let trigger = db.create_trigger_by(actor, new, now_ms())?;
         self.publish(
             company_id,
             Event::TriggerUpdated {
@@ -82,9 +91,20 @@ impl Engine {
         patch: TriggerPatch,
         now: i64,
     ) -> Result<Trigger> {
+        self.update_trigger_by(&Actor::User, company_id, id, patch, now)
+    }
+
+    pub fn update_trigger_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        id: &TriggerId,
+        patch: TriggerPatch,
+        now: i64,
+    ) -> Result<Trigger> {
         self.check_trigger_patch(company_id, id, &patch, now)?;
         let db = self.inner.store.company(company_id)?;
-        let trigger = db.update_trigger(id, patch, now)?;
+        let trigger = db.update_trigger_by(actor, id, patch, now)?;
         self.publish(
             company_id,
             Event::TriggerUpdated {
@@ -126,8 +146,17 @@ impl Engine {
     }
 
     pub fn delete_trigger(&self, company_id: &CompanyId, id: &TriggerId) -> Result<()> {
+        self.delete_trigger_by(&Actor::User, company_id, id)
+    }
+
+    pub fn delete_trigger_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        id: &TriggerId,
+    ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
-        db.delete_trigger(id, now_ms())?;
+        db.delete_trigger_by(actor, id, now_ms())?;
         self.publish(
             company_id,
             Event::TriggerDeleted {
