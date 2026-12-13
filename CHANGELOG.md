@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
+### Added
+- Agent self-service Routines: added 7 org-tree-scoped MCP tools (`routine_list`, `routine_create`, `routine_update`, `routine_pause`, `routine_resume`, `routine_delete`, `routine_run_now`) so agents can manage scheduled routines for themselves or live subordinates below them under existing rate and open-task limits, with `Actor::Agent` activity attribution.
+- Scoped connector discovery and Composio Triggers: added `connector_list` (safe metadata only) and 6 trigger MCP tools (`trigger_types`, `trigger_list`, `trigger_create`, `trigger_update`, `trigger_delete`, `trigger_events`) enforced by org-tree scope and effective connector grants on accessible non-CLI Composio connectors, with `Actor::Agent` activity attribution and trigger cap-hold release kept owner-only.
+- Agent CLI, prompts, and docs (zero SQLite migrations, no `API_LEVEL` bump): added full `zerohead agent` CLI parity (`agent routines`, `agent routine ...`, `agent connectors`, `agent triggers`, `agent trigger ...`), runner tool summaries, built-in agent prompt guidance, and updated CLI-inside-a-run documentation.
+
 ## [0.17.1] - 2026-12-13
 
 ### Added

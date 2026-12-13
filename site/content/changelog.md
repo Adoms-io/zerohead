@@ -1,11 +1,19 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.17.1, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.18.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.18.0 — 2026-12-13
+
+### Added
+
+- **Agent self-service Routines:** Added 7 org-tree-scoped MCP tools (`routine_list`, `routine_create`, `routine_update`, `routine_pause`, `routine_resume`, `routine_delete`, `routine_run_now`) so agents can manage scheduled [Routines](/docs/using-zerohead/routines) for themselves or live subordinates below them under existing rate and open-task limits, with `Actor::Agent` activity attribution.
+- **Scoped connector discovery and Composio Triggers:** Added `connector_list` (safe metadata only) and 6 trigger MCP tools (`trigger_types`, `trigger_list`, `trigger_create`, `trigger_update`, `trigger_delete`, `trigger_events`) enforced by org-tree scope and effective connector grants on accessible non-CLI [Composio](/docs/using-zerohead/composio) connectors, with `Actor::Agent` activity attribution and trigger cap-hold release kept owner-only.
+- **Agent CLI parity and documentation:** Added matching `zerohead agent` CLI subcommands (`agent routines`, `agent routine ...`, `agent connectors`, `agent triggers`, `agent trigger ...`), runner tool summaries, updated built-in agent prompt guidance, and updated [The zerohead CLI inside a run](/docs/agents/the-cli-inside-a-run) documentation (zero SQLite migrations, no `API_LEVEL` bump).
 
 ## 0.17.1 — 2026-12-13
 
