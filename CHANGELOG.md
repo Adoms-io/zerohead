@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-13
+
+### Added
+- Spend-anomaly detection (`InboxItemKind::SpendAnomaly`, API level 47, zero SQLite migrations): detects per-agent UTC daily priced spend spikes (> 4× the prior 7 complete days' average and >= $1.00, or quiet 7-day history with >= $1.00 today) from the scheduler pass at most every 10 minutes; records at most one deduplicated to-read **Spend spike** Inbox item per agent per UTC day (never reopening dismissed items on restart), with Web Inbox (`Open spending` link to `/budgets/costs`), Chat bridge mirroring and `Mark read` button, live `"Spend spike"` push alerts, and TUI Inbox support.
+- Task **Unblocks** relations (web): task detail pages now list open tasks waiting on an open task in the relations section (sorted and deduplicated, omitted once the task is done or cancelled).
+- Weekly reflection starter routines: all three starter templates (`solo-saas-founder`, `software-eng-team`, `growth-outreach-studio`) now include a paused Friday **Weekly reflection** routine (`notify = "only_when_needed"`) to review recent runs and tasks and capture reusable lessons in memory or `skills/` via `memory_write`.
+
 ## [0.18.0] - 2026-12-13
 
 ### Added
