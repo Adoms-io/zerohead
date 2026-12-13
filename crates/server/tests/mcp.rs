@@ -223,6 +223,20 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "flag_for_owner",
             "report_up",
             "attach_media",
+            "routine_list",
+            "routine_create",
+            "routine_update",
+            "routine_pause",
+            "routine_resume",
+            "routine_delete",
+            "routine_run_now",
+            "connector_list",
+            "trigger_types",
+            "trigger_list",
+            "trigger_create",
+            "trigger_update",
+            "trigger_delete",
+            "trigger_events",
         ]
     );
     assert_eq!(
@@ -1585,6 +1599,557 @@ async fn task_create_extended_and_task_update_enforce_scope_exclusivity_and_bloc
         rpc_err.code,
         zerohead_core::ErrorCode::Invalid,
         "{rpc_err:?}"
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn agent_routines_and_connector_discovery_enforce_tree_and_grant_boundaries() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    let peer_id = org.member("Peer").id.as_str().unwrap().to_owned();
+
+    // Create an archived subordinate under Boss so archived boundaries are verified too.
+    let archived_sub_id = org
+        .client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": c,
+                "name": "ArchivedSub",
+                "title": "Former Engineer",
+                "adapter": "claude_code",
+                "reports_to": boss_id,
+                "paused": true,
+            }),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Create a routine for ArchivedSub as owner before archiving it (archiving pauses its routines).
+    let archived_routine_id = org
+        .client
+        .ok(
+            "routines.create",
+            json!({
+                "company_id": c,
+                "title": "Archived routine",
+                "instructions": "Old work",
+                "agent_id": archived_sub_id,
+                "schedule": {"kind": "daily", "at": "08:00"},
+                "time_zone": "UTC",
+            }),
+        )
+        .await["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    org.client
+        .ok(
+            "agents.archive",
+            json!({"company_id": c, "agent_id": archived_sub_id}),
+        )
+        .await;
+
+    // Owner creates a routine on Peer (outside Boss's subtree).
+    let peer_routine_id = org
+        .client
+        .ok(
+            "routines.create",
+            json!({
+                "company_id": c,
+                "title": "Peer routine",
+                "instructions": "Peer work",
+                "agent_id": peer_id,
+                "schedule": {"kind": "daily", "at": "07:00"},
+                "time_zone": "UTC",
+            }),
+        )
+        .await["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. routine_create: default self, direct subordinate, deep (2-level) subordinate.
+    let boss_self: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_create",
+            json!({
+                "title": "Morning brief",
+                "instructions": "Check priorities.",
+                "schedule": {"kind": "daily", "at": "09:00"},
+                "time_zone": "UTC",
+                "notify": "only_when_needed",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let boss_routine_id = boss_self["routine"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(boss_self["routine"]["agent_id"], boss_id);
+    assert_eq!(boss_self["routine"]["notify"], "only_when_needed");
+    assert_eq!(boss_self["routine"]["paused"], false);
+
+    let worker_routine: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_create",
+            json!({
+                "title": "Worker sync",
+                "instructions": "Review queue.",
+                "agent_id": worker_id,
+                "schedule": {"kind": "weekdays", "days": ["mon", "wed", "fri"], "at": "10:30"},
+                "time_zone": "America/New_York",
+                "paused": true,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let worker_routine_id = worker_routine["routine"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(worker_routine["routine"]["agent_id"], worker_id);
+    assert_eq!(worker_routine["routine"]["paused"], true);
+
+    let junior_routine: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_create",
+            json!({
+                "title": "Junior poll",
+                "instructions": "Check alerts.",
+                "agent_id": junior_id,
+                "schedule": {"kind": "every_hours", "hours": 4},
+                "time_zone": "UTC",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let junior_routine_id = junior_routine["routine"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(junior_routine["routine"]["agent_id"], junior_id);
+
+    // 2. routine_create authorization & validation rejections.
+    for (caller, target) in [
+        ("Boss", peer_id.as_str()),
+        ("Boss", archived_sub_id.as_str()),
+        ("Worker", boss_id.as_str()),
+        ("Worker", peer_id.as_str()),
+        ("Junior", worker_id.as_str()),
+    ] {
+        assert!(
+            org.tool(
+                caller,
+                "routine_create",
+                json!({
+                    "title": "Forbidden",
+                    "agent_id": target,
+                    "schedule": {"kind": "daily", "at": "09:00"},
+                    "time_zone": "UTC",
+                }),
+            )
+            .await
+            .is_err(),
+            "{caller} should not create routine for {target}"
+        );
+    }
+    // Engine validation enforced (bad schedule, bad time zone, empty title).
+    for bad in [
+        json!({"title": " ", "schedule": {"kind": "daily", "at": "09:00"}, "time_zone": "UTC"}),
+        json!({"title": "Bad hr", "schedule": {"kind": "every_hours", "hours": 0}, "time_zone": "UTC"}),
+        json!({"title": "Bad tz", "schedule": {"kind": "daily", "at": "09:00"}, "time_zone": "Mars/Olympus"}),
+        json!({"title": "Factory tz", "schedule": {"kind": "daily", "at": "09:00"}, "time_zone": "Factory"}),
+        json!({"title": "No days", "schedule": {"kind": "weekdays", "days": [], "at": "09:00"}, "time_zone": "UTC"}),
+    ] {
+        assert!(
+            org.tool("Boss", "routine_create", bad.clone())
+                .await
+                .is_err(),
+            "should reject {bad}"
+        );
+    }
+
+    // 3. routine_list scoping: never leaks peers, managers, or archived agents' routines.
+    let boss_list: Value =
+        serde_json::from_str(&org.tool("Boss", "routine_list", json!({})).await.unwrap()).unwrap();
+    let boss_ids: Vec<&str> = boss_list["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(boss_ids.contains(&boss_routine_id.as_str()));
+    assert!(boss_ids.contains(&worker_routine_id.as_str()));
+    assert!(boss_ids.contains(&junior_routine_id.as_str()));
+    assert!(!boss_ids.contains(&peer_routine_id.as_str()));
+    assert!(!boss_ids.contains(&archived_routine_id.as_str()));
+
+    let worker_list: Value =
+        serde_json::from_str(&org.tool("Worker", "routine_list", json!({})).await.unwrap())
+            .unwrap();
+    let worker_ids: Vec<&str> = worker_list["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(worker_ids.len(), 2);
+    assert!(worker_ids.contains(&worker_routine_id.as_str()));
+    assert!(worker_ids.contains(&junior_routine_id.as_str()));
+    assert!(!worker_ids.contains(&boss_routine_id.as_str()));
+
+    // Out-of-scope agent_id filter rejected on routine_list.
+    assert!(
+        org.tool("Worker", "routine_list", json!({"agent_id": boss_id}))
+            .await
+            .is_err()
+    );
+    assert!(
+        org.tool("Boss", "routine_list", json!({"agent_id": peer_id}))
+            .await
+            .is_err()
+    );
+    assert!(
+        org.tool("Boss", "routine_list", json!({"agent_id": archived_sub_id}))
+            .await
+            .is_err()
+    );
+
+    // 4. routine_update, routine_pause, routine_resume, routine_run_now, routine_delete.
+    let updated: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_update",
+            json!({
+                "routine_id": worker_routine_id,
+                "title": "Worker sync v2",
+                "agent_id": junior_id,
+                "notify": "never",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated["routine"]["title"], "Worker sync v2");
+    assert_eq!(updated["routine"]["agent_id"], junior_id);
+    assert_eq!(updated["routine"]["notify"], "never");
+
+    // Reject reassigning to peer / archived / manager.
+    assert!(
+        org.tool(
+            "Boss",
+            "routine_update",
+            json!({"routine_id": boss_routine_id, "agent_id": peer_id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "routine_update",
+            json!({"routine_id": boss_routine_id, "agent_id": archived_sub_id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Worker",
+            "routine_update",
+            json!({"routine_id": boss_routine_id, "title": "Hijack"}),
+        )
+        .await
+        .is_err()
+    );
+
+    // Pause, resume, run_now, and delete on in-scope routines.
+    let paused: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_pause",
+            json!({"routine_id": boss_routine_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(paused["routine"]["paused"], true);
+    let resumed: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_resume",
+            json!({"routine_id": boss_routine_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed["routine"]["paused"], false);
+
+    // routine_run_now succeeds once, then refuses while the task is still open.
+    let ran: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_run_now",
+            json!({"routine_id": boss_routine_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ran["task"]["assignee_agent_id"], boss_id);
+    let second = org
+        .tool(
+            "Boss",
+            "routine_run_now",
+            json!({"routine_id": boss_routine_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(second.contains("still open"), "{second}");
+
+    // Out-of-scope pause/resume/run_now/delete refused (peer, manager, archived).
+    for tool in [
+        "routine_pause",
+        "routine_resume",
+        "routine_run_now",
+        "routine_delete",
+    ] {
+        assert!(
+            org.tool("Boss", tool, json!({"routine_id": peer_routine_id}))
+                .await
+                .is_err(),
+            "{tool} on peer routine"
+        );
+        assert!(
+            org.tool("Boss", tool, json!({"routine_id": archived_routine_id}))
+                .await
+                .is_err(),
+            "{tool} on archived routine"
+        );
+        assert!(
+            org.tool("Worker", tool, json!({"routine_id": boss_routine_id}))
+                .await
+                .is_err(),
+            "{tool} on manager routine"
+        );
+    }
+
+    let deleted: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "routine_delete",
+            json!({"routine_id": junior_routine_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deleted["deleted"], true);
+
+    // 5. Activity log attribution: agent MCP calls attribute to agent:<boss_id>, owner RPC to user.
+    let activity = org
+        .client
+        .ok("activity.list", json!({"company_id": c, "limit": 100}))
+        .await["activity"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let find_actor = |action: &str, entity_id: &str| -> String {
+        activity
+            .iter()
+            .find(|a| a["action"] == action && a["entity_id"] == entity_id)
+            .unwrap_or_else(|| panic!("missing {action} for {entity_id}"))["actor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let boss_actor = format!("agent:{boss_id}");
+    assert_eq!(find_actor("routine.created", &peer_routine_id), "user");
+    assert_eq!(find_actor("routine.created", &boss_routine_id), boss_actor);
+    assert_eq!(find_actor("routine.paused", &boss_routine_id), boss_actor);
+    assert_eq!(find_actor("routine.resumed", &boss_routine_id), boss_actor);
+    assert_eq!(
+        find_actor("routine.task_created", &boss_routine_id),
+        boss_actor
+    );
+    assert_eq!(
+        find_actor("routine.updated", &worker_routine_id),
+        boss_actor
+    );
+    assert_eq!(
+        find_actor("routine.deleted", &junior_routine_id),
+        boss_actor
+    );
+
+    // 6. connector_list: access rules, disabled filtering, and zero secret leakage.
+    let secret_token = "super-secret-bearer-token-987654";
+    let secret_header_val = "secret-header-val-456789";
+    let conn_a = org
+        .client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "docsa",
+                "name": "Docs A",
+                "url": "https://docs-a.example/mcp",
+                "auth": {"type": "bearer"},
+                "credential": secret_token,
+                "headers": {"X-Api-Key": secret_header_val},
+                "enabled": true,
+            }),
+        )
+        .await["connector"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conn_b = org
+        .client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "docsb",
+                "name": "Docs B",
+                "url": "https://docs-b.example/mcp",
+                "auth": {"type": "none"},
+                "enabled": true,
+            }),
+        )
+        .await["connector"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conn_disabled = org
+        .client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "docsoff",
+                "name": "Docs Off",
+                "url": "https://docs-off.example/mcp",
+                "auth": {"type": "none"},
+            }),
+        )
+        .await["connector"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    org.client
+        .ok(
+            "connectors.update",
+            json!({"company_id": c, "connector_id": conn_disabled, "enabled": false}),
+        )
+        .await;
+
+    // Default (granular_connector_access = false): every live agent sees enabled connectors only.
+    let raw_list = org.tool("Boss", "connector_list", json!({})).await.unwrap();
+    assert!(!raw_list.contains(secret_token), "leaked bearer token");
+    assert!(!raw_list.contains(secret_header_val), "leaked header value");
+    assert!(!raw_list.contains("docs-a.example"), "leaked url");
+    let parsed_list: Value = serde_json::from_str(&raw_list).unwrap();
+    assert_eq!(parsed_list["triggers_enabled"], false);
+    let ids: Vec<&str> = parsed_list["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&conn_a.as_str()));
+    assert!(ids.contains(&conn_b.as_str()));
+    assert!(!ids.contains(&conn_disabled.as_str()));
+    for item in parsed_list["connectors"].as_array().unwrap() {
+        assert_eq!(item["supports_triggers"], false);
+        assert!(item.get("headers").is_none());
+        assert!(item.get("url").is_none());
+        assert!(item.get("auth").is_none());
+    }
+
+    // Turn on granular_connector_access + disable company-wide default; grant conn_a to Boss only
+    // and enable per-agent use_all_connectors on Worker.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({
+                "company_id": c,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false,
+            }),
+        )
+        .await;
+    org.client
+        .ok(
+            "connectors.grant",
+            json!({
+                "company_id": c,
+                "agent_id": boss_id,
+                "connector_id": conn_a,
+                "scope": {"type": "connector"},
+            }),
+        )
+        .await;
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "use_all_connectors": true,
+            }),
+        )
+        .await;
+
+    let boss_conns: Value =
+        serde_json::from_str(&org.tool("Boss", "connector_list", json!({})).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        boss_conns["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![conn_a.as_str()]
+    );
+    let worker_conns: Value = serde_json::from_str(
+        &org.tool("Worker", "connector_list", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(worker_conns["connectors"].as_array().unwrap().len(), 2);
+    let peer_conns: Value =
+        serde_json::from_str(&org.tool("Peer", "connector_list", json!({})).await.unwrap())
+            .unwrap();
+    assert!(peer_conns["connectors"].as_array().unwrap().is_empty());
+
+    // Non-Composio / inaccessible connector trigger calls are refused cleanly.
+    assert!(
+        org.tool("Boss", "trigger_list", json!({"connector_id": conn_b}))
+            .await
+            .is_err()
+    );
+    assert!(
+        org.tool("Boss", "trigger_types", json!({"connector_id": conn_b}))
+            .await
+            .is_err()
+    );
+    assert!(
+        org.tool("Boss", "trigger_types", json!({"connector_id": conn_a}))
+            .await
+            .is_err()
     );
 
     org.server.stop().await;

@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use zerohead_core::{
-    AgentStatus, CompanyId, Event, ROUTINE_INSTRUCTIONS_CHARS, ROUTINE_TITLE_CHARS, Routine,
+    Actor, AgentStatus, CompanyId, Event, ROUTINE_INSTRUCTIONS_CHARS, ROUTINE_TITLE_CHARS, Routine,
     RoutineId, RoutineNotify, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, Task,
     parse_clock,
 };
@@ -161,12 +161,22 @@ fn minute_of(now: i64) -> i64 {
 
 impl Engine {
     pub fn create_routine(&self, p: RoutinesCreateParams, now: i64) -> Result<Routine> {
+        self.create_routine_by(&Actor::User, p, now)
+    }
+
+    pub fn create_routine_by(
+        &self,
+        actor: &Actor,
+        p: RoutinesCreateParams,
+        now: i64,
+    ) -> Result<Routine> {
         let db = self.inner.store.company(&p.company_id)?;
         let title = check_title(&p.title)?;
         check_instructions(&p.instructions)?;
         check_schedule(&p.schedule)?;
         check_zone(&p.time_zone)?;
-        let routine = db.create_routine(
+        let routine = db.create_routine_by(
+            actor,
             NewRoutine {
                 title,
                 instructions: p.instructions,
@@ -200,6 +210,15 @@ impl Engine {
     /// have been due before is made up. The store reads the routine, checks the agent and works
     /// out the due time in one transaction.
     pub fn update_routine(&self, p: RoutinesUpdateParams, now: i64) -> Result<Routine> {
+        self.update_routine_by(&Actor::User, p, now)
+    }
+
+    pub fn update_routine_by(
+        &self,
+        actor: &Actor,
+        p: RoutinesUpdateParams,
+        now: i64,
+    ) -> Result<Routine> {
         let db = self.inner.store.company(&p.company_id)?;
         let title = p.title.as_deref().map(check_title).transpose()?;
         if let Some(text) = &p.instructions {
@@ -220,7 +239,8 @@ impl Engine {
             paused: None,
             notify: p.notify,
         };
-        let routine = db.update_routine(
+        let routine = db.update_routine_by(
+            actor,
             &p.routine_id,
             patch,
             "routine.updated",
@@ -237,7 +257,17 @@ impl Engine {
         id: &RoutineId,
         now: i64,
     ) -> Result<Routine> {
-        self.set_routine_paused(company_id, id, true, now)
+        self.pause_routine_by(&Actor::User, company_id, id, now)
+    }
+
+    pub fn pause_routine_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        id: &RoutineId,
+        now: i64,
+    ) -> Result<Routine> {
+        self.set_routine_paused(actor, company_id, id, true, now)
     }
 
     /// Resumes it from now: the next due time after now, never one that passed while paused.
@@ -247,11 +277,22 @@ impl Engine {
         id: &RoutineId,
         now: i64,
     ) -> Result<Routine> {
-        self.set_routine_paused(company_id, id, false, now)
+        self.resume_routine_by(&Actor::User, company_id, id, now)
+    }
+
+    pub fn resume_routine_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        id: &RoutineId,
+        now: i64,
+    ) -> Result<Routine> {
+        self.set_routine_paused(actor, company_id, id, false, now)
     }
 
     fn set_routine_paused(
         &self,
+        actor: &Actor,
         company_id: &CompanyId,
         id: &RoutineId,
         paused: bool,
@@ -267,16 +308,26 @@ impl Engine {
         } else {
             "routine.resumed"
         };
-        let routine = db.update_routine(id, patch, action, now, &due_after(now))?;
+        let routine = db.update_routine_by(actor, id, patch, action, now, &due_after(now))?;
         self.announce(company_id, &routine);
         Ok(routine)
     }
 
     pub fn delete_routine(&self, company_id: &CompanyId, id: &RoutineId, now: i64) -> Result<()> {
+        self.delete_routine_by(&Actor::User, company_id, id, now)
+    }
+
+    pub fn delete_routine_by(
+        &self,
+        actor: &Actor,
+        company_id: &CompanyId,
+        id: &RoutineId,
+        now: i64,
+    ) -> Result<()> {
         self.inner
             .store
             .company(company_id)?
-            .delete_routine(id, now)?;
+            .delete_routine_by(actor, id, now)?;
         self.publish(
             company_id,
             Event::RoutineDeleted {
@@ -291,6 +342,17 @@ impl Engine {
     /// does not move.
     pub fn run_routine_now(
         &self,
+        company_id: &CompanyId,
+        id: &RoutineId,
+        now: i64,
+    ) -> Result<(Routine, Task)> {
+        self.run_routine_now_by(&Actor::User, company_id, id, now)
+    }
+
+    /// Like [`Self::run_routine_now`], recording `actor` on the `routine.task_created` activity.
+    pub fn run_routine_now_by(
+        &self,
+        actor: &Actor,
         company_id: &CompanyId,
         id: &RoutineId,
         now: i64,
@@ -318,10 +380,12 @@ impl Engine {
             now,
         };
         let refused = |why: &str| EngineError::Conflict(capital(why));
-        let (routine, task) = db.run_routine_now(id, &fire).map_err(|error| match error {
-            StoreError::Conflict(why) => refused(&why),
-            other => other.into(),
-        })?;
+        let (routine, task) =
+            db.run_routine_now_by(actor, id, &fire)
+                .map_err(|error| match error {
+                    StoreError::Conflict(why) => refused(&why),
+                    other => other.into(),
+                })?;
         if let Some(why) = self.withdraw_if_blocked(company_id, &db, &routine, &task, now) {
             return Err(refused(&why));
         }

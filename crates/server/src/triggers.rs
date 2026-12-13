@@ -72,19 +72,19 @@ pub(crate) async fn dispatch(
         }
         "triggers.types" => {
             let p: TriggersTypesParams = rpc::params(raw)?;
-            rpc::result(types(state, p, cancel).await?)
+            rpc::result(list_types(state, p, cancel).await?)
         }
         "triggers.create" => {
             let p: TriggersCreateParams = rpc::params(raw)?;
-            rpc::result(create(state, p, cancel).await?)
+            rpc::result(create(state, &Actor::User, p, cancel).await?)
         }
         "triggers.update" => {
             let p: TriggersUpdateParams = rpc::params(raw)?;
-            rpc::result(update(state, p, cancel).await?)
+            rpc::result(update(state, &Actor::User, p, cancel).await?)
         }
         "triggers.delete" => {
             let p: TriggersDeleteParams = rpc::params(raw)?;
-            rpc::result(delete(state, p, cancel).await?)
+            rpc::result(delete(state, &Actor::User, p, cancel).await?)
         }
         "triggers.events" => {
             let p: TriggersEventsParams = rpc::params(raw)?;
@@ -103,11 +103,11 @@ pub(crate) async fn dispatch(
 
 /// The install's Composio status with whether this computer can take trigger events.
 pub(crate) fn with_link(state: &AppState, mut status: ComposioStatus) -> ComposioStatus {
-    status.triggers.linked = linked(state);
+    status.triggers.linked = is_linked(state);
     status
 }
 
-fn linked(state: &AppState) -> bool {
+pub(crate) fn is_linked(state: &AppState) -> bool {
     test_hooks(state).is_some() || state.connect.is_linked()
 }
 
@@ -229,7 +229,7 @@ async fn composio_connector(
     Ok((connector, composio))
 }
 
-async fn types(
+pub(crate) async fn list_types(
     state: &AppState,
     p: TriggersTypesParams,
     cancel: &CancellationToken,
@@ -260,8 +260,9 @@ async fn types(
     })
 }
 
-async fn create(
+pub(crate) async fn create(
     state: &AppState,
+    actor: &Actor,
     p: TriggersCreateParams,
     cancel: &CancellationToken,
 ) -> Outcome<TriggerResult> {
@@ -343,8 +344,8 @@ async fn create(
         per_day: p.per_day.unwrap_or(TRIGGER_DEFAULT_PER_DAY),
         resume: p.resume.unwrap_or_default(),
     };
-    let (engine, company) = (state.engine.clone(), p.company_id.clone());
-    match blocking(move || Ok(engine.create_trigger(&company, new)?)).await {
+    let (engine, company, actor) = (state.engine.clone(), p.company_id.clone(), actor.clone());
+    match blocking(move || Ok(engine.create_trigger_by(&actor, &company, new)?)).await {
         Ok(trigger) => Ok(TriggerResult { trigger }),
         Err(error) => {
             // Nothing is left at Composio for a trigger zerohead refused.
@@ -356,8 +357,9 @@ async fn create(
     }
 }
 
-async fn update(
+pub(crate) async fn update(
     state: &AppState,
+    actor: &Actor,
     p: TriggersUpdateParams,
     cancel: &CancellationToken,
 ) -> Outcome<TriggerResult> {
@@ -397,14 +399,21 @@ async fn update(
             .await
             .map_err(|failure| RpcError::conflict(composio_words(&failure)))?;
     }
-    let (engine, company, id) = (state.engine.clone(), p.company_id, p.trigger_id);
+    let (engine, company, id, actor) = (
+        state.engine.clone(),
+        p.company_id,
+        p.trigger_id,
+        actor.clone(),
+    );
     let trigger =
-        blocking(move || Ok(engine.update_trigger(&company, &id, patch, now_ms())?)).await?;
+        blocking(move || Ok(engine.update_trigger_by(&actor, &company, &id, patch, now_ms())?))
+            .await?;
     Ok(TriggerResult { trigger })
 }
 
-async fn delete(
+pub(crate) async fn delete(
     state: &AppState,
+    actor: &Actor,
     p: TriggersDeleteParams,
     cancel: &CancellationToken,
 ) -> Outcome<zerohead_core::rpc::Empty> {
@@ -428,8 +437,13 @@ async fn delete(
             .await
             .map_err(|failure| RpcError::conflict(composio_words(&failure)))?;
     }
-    let (engine, company, id) = (state.engine.clone(), p.company_id, p.trigger_id);
-    blocking(move || Ok(engine.delete_trigger(&company, &id)?)).await?;
+    let (engine, company, id, actor) = (
+        state.engine.clone(),
+        p.company_id,
+        p.trigger_id,
+        actor.clone(),
+    );
+    blocking(move || Ok(engine.delete_trigger_by(&actor, &company, &id)?)).await?;
     Ok(zerohead_core::rpc::Empty {})
 }
 

@@ -101,6 +101,17 @@ impl CompanyDb {
         now: i64,
         next_due: NextDue<'_>,
     ) -> Result<Routine> {
+        self.create_routine_by(&Actor::User, new, now, next_due)
+    }
+
+    /// Like [`Self::create_routine`], recording `actor` in the activity log.
+    pub fn create_routine_by(
+        &self,
+        actor: &Actor,
+        new: NewRoutine,
+        now: i64,
+        next_due: NextDue<'_>,
+    ) -> Result<Routine> {
         let id = RoutineId::new();
         let parts = Parts::of(&new.schedule)?;
         let mut conn = self.conn();
@@ -134,7 +145,7 @@ impl CompanyDb {
         )?;
         insert_activity(
             &tx,
-            &Actor::User,
+            actor,
             "routine.created",
             "routine",
             id.as_str(),
@@ -218,6 +229,19 @@ impl CompanyDb {
         now: i64,
         next_due: NextDue<'_>,
     ) -> Result<Routine> {
+        self.update_routine_by(&Actor::User, id, patch, action, now, next_due)
+    }
+
+    /// Like [`Self::update_routine`], recording `actor` in the activity log.
+    pub fn update_routine_by(
+        &self,
+        actor: &Actor,
+        id: &RoutineId,
+        patch: RoutinePatch,
+        action: &str,
+        now: i64,
+        next_due: NextDue<'_>,
+    ) -> Result<Routine> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = view(&tx, id)?;
@@ -271,7 +295,7 @@ impl CompanyDb {
         }
         insert_activity(
             &tx,
-            &Actor::User,
+            actor,
             action,
             "routine",
             id.as_str(),
@@ -285,6 +309,11 @@ impl CompanyDb {
 
     /// Deletes the routine. Its tasks stay; they no longer name it.
     pub fn delete_routine(&self, id: &RoutineId, now: i64) -> Result<()> {
+        self.delete_routine_by(&Actor::User, id, now)
+    }
+
+    /// Like [`Self::delete_routine`], recording `actor` in the activity log.
+    pub fn delete_routine_by(&self, actor: &Actor, id: &RoutineId, now: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute("DELETE FROM routines WHERE id = ?1", [id.as_str()])?;
@@ -294,7 +323,7 @@ impl CompanyDb {
         super::inbox::close_routine_paused_inbox(&tx, id, now)?;
         insert_activity(
             &tx,
-            &Actor::User,
+            actor,
             "routine.deleted",
             "routine",
             id.as_str(),
@@ -370,6 +399,16 @@ impl CompanyDb {
     /// Run now: makes the routine's task at once under the same rules, or refuses with why and
     /// writes nothing. Its due time does not move.
     pub fn run_routine_now(&self, id: &RoutineId, fire: &RoutineFire) -> Result<(Routine, Task)> {
+        self.run_routine_now_by(&Actor::User, id, fire)
+    }
+
+    /// Like [`Self::run_routine_now`], recording `actor` on the `routine.task_created` activity.
+    pub fn run_routine_now_by(
+        &self,
+        actor: &Actor,
+        id: &RoutineId,
+        fire: &RoutineFire,
+    ) -> Result<(Routine, Task)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = stored(&tx, id)?;
@@ -381,7 +420,7 @@ impl CompanyDb {
         match decide(&tx, &row, fire)? {
             Decision::Pause(why) | Decision::Skip(why) => Err(StoreError::Conflict(why)),
             Decision::Create => {
-                let task = create_task(&tx, &row, fire, &Actor::User)?;
+                let task = create_task(&tx, &row, fire, actor)?;
                 let routine = view(&tx, id)?;
                 tx.commit()?;
                 Ok((routine, task))
@@ -1202,5 +1241,84 @@ mod tests {
             after.last_note.as_deref(),
             Some("Skipped: Claude Code is not connected.")
         );
+    }
+
+    #[test]
+    fn routine_mutations_attribute_actor_in_activity_log() {
+        let (_dir, db) = company_db();
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let agent_actor = Actor::Agent(ada.id.clone());
+
+        // Owner create -> Actor::User
+        let owner_routine = routine_for(&db, &ada.id, false);
+        // Agent create -> Actor::Agent
+        let agent_routine = db
+            .create_routine_by(
+                &agent_actor,
+                NewRoutine {
+                    title: "Agent check".into(),
+                    instructions: "Check queue.".into(),
+                    agent_id: ada.id.clone(),
+                    schedule: RoutineSchedule::Daily { at: "09:00".into() },
+                    time_zone: "UTC".into(),
+                    paused: false,
+                    notify: RoutineNotify::EachTime,
+                    anchor_at: 0,
+                },
+                1_000,
+                &hour_on,
+            )
+            .unwrap();
+        db.update_routine_by(
+            &agent_actor,
+            &agent_routine.id,
+            RoutinePatch {
+                title: Some("Agent check v2".into()),
+                ..patch()
+            },
+            "routine.updated",
+            2_000,
+            &hour_on,
+        )
+        .unwrap();
+        db.run_routine_now_by(
+            &agent_actor,
+            &agent_routine.id,
+            &fire_for(&agent_routine, None, 3_000),
+        )
+        .unwrap_err(); // title changed -> stale fire
+        let refreshed = db.get_routine(&agent_routine.id).unwrap();
+        db.run_routine_now_by(
+            &agent_actor,
+            &refreshed.id,
+            &fire_for(&refreshed, None, 3_000),
+        )
+        .unwrap();
+        db.delete_routine_by(&agent_actor, &agent_routine.id, 4_000)
+            .unwrap();
+
+        let activity = db.list_activity(50).unwrap();
+        let find = |action: &str, entity_id: &str| {
+            activity
+                .iter()
+                .find(|a| a.action == action && a.entity_id == entity_id)
+                .unwrap_or_else(|| panic!("missing activity {action} for {entity_id}"))
+        };
+        assert_eq!(
+            find("routine.created", owner_routine.id.as_str()).actor,
+            Actor::User
+        );
+        for action in [
+            "routine.created",
+            "routine.updated",
+            "routine.task_created",
+            "routine.deleted",
+        ] {
+            assert_eq!(
+                find(action, agent_routine.id.as_str()).actor,
+                agent_actor,
+                "wrong actor for {action}"
+            );
+        }
     }
 }

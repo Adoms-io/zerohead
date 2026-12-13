@@ -857,3 +857,110 @@ async fn a_task_from_a_trigger_is_done_after_its_run_and_the_next_event_makes_a_
     rig.run_once().await;
     assert_eq!(rig.runs(), 2);
 }
+
+#[tokio::test]
+async fn trigger_mutations_record_actor_and_scoped_event_queries_filter_strictly() {
+    let rig = rig();
+    let actor = zerohead_core::Actor::Agent(rig.agent.id.clone());
+
+    let owner_trigger = rig.trigger(|_| {});
+    let agent_trigger = rig
+        .engine
+        .create_trigger_by(
+            &actor,
+            &rig.company.id,
+            NewTrigger {
+                connector_id: rig.connector.clone(),
+                slug: "GMAIL_NEW_GMAIL_MESSAGE".into(),
+                name: "New Gmail Message".into(),
+                composio_trigger_id: "ti_agent_1".into(),
+                config: json!({}),
+                rule: TriggerRule::Record,
+                agent_id: None,
+                template: None,
+                per_hour: 6,
+                per_day: 30,
+                resume: TriggerResume::Owner,
+            },
+        )
+        .unwrap();
+
+    // Deliver one event for owner_trigger, one for agent_trigger, and one unmatched lifecycle event.
+    rig.event("w_owner", mail(1), T0);
+    rig.engine
+        .handle_trigger_event(
+            &rig.company.id,
+            &TriggerDelivery {
+                webhook_id: "w_agent".into(),
+                event_type: "composio.trigger.message".into(),
+                received_at: T0 + MINUTE,
+                composio_trigger_id: Some("ti_agent_1".into()),
+                data: mail(2),
+                payload: json!({"data": mail(2)}),
+            },
+            T0 + MINUTE,
+        )
+        .unwrap();
+    rig.engine
+        .handle_trigger_event(
+            &rig.company.id,
+            &TriggerDelivery {
+                webhook_id: "w_life".into(),
+                event_type: "composio.connected_account.expired".into(),
+                received_at: T0 + 2 * MINUTE,
+                composio_trigger_id: None,
+                data: json!({}),
+                payload: json!({}),
+            },
+            T0 + 2 * MINUTE,
+        )
+        .unwrap();
+
+    let only_agent = rig
+        .db
+        .list_trigger_events_for_triggers(std::slice::from_ref(&agent_trigger.id), 10)
+        .unwrap();
+    assert_eq!(only_agent.len(), 1);
+    assert_eq!(only_agent[0].trigger_id, Some(agent_trigger.id.clone()));
+    assert!(
+        rig.db
+            .list_trigger_events_for_triggers(&[], 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    rig.engine
+        .update_trigger_by(
+            &actor,
+            &rig.company.id,
+            &agent_trigger.id,
+            TriggerPatch {
+                paused: Some(true),
+                ..Default::default()
+            },
+            T0 + 3 * MINUTE,
+        )
+        .unwrap();
+    rig.engine
+        .delete_trigger_by(&actor, &rig.company.id, &agent_trigger.id)
+        .unwrap();
+
+    let activity = rig.db.list_activity(50).unwrap();
+    let find = |action: &str, entity_id: &str| {
+        activity
+            .iter()
+            .find(|a| a.action == action && a.entity_id == entity_id)
+            .unwrap_or_else(|| panic!("missing activity {action} for {entity_id}"))
+    };
+    assert_eq!(
+        find("trigger.created", owner_trigger.id.as_str()).actor,
+        zerohead_core::Actor::User
+    );
+    for action in ["trigger.created", "trigger.updated", "trigger.deleted"] {
+        assert_eq!(
+            find(action, agent_trigger.id.as_str()).actor,
+            actor,
+            "wrong actor for {action}"
+        );
+    }
+}

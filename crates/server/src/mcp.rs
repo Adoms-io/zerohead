@@ -20,9 +20,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, AttachmentId, AttachmentKind,
-    CommentId, Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, RpcError,
-    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, WorkspaceMode,
-    enum_str, now_ms, parse_enum,
+    CommentId, ComposioAccountStatus, Connector, ConnectorGrantScope, ConnectorId, ConnectorKind,
+    Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, Routine, RoutineId,
+    RoutineNotify, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, RpcError,
+    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, Trigger,
+    TriggerId, TriggerResume, TriggerRule, TriggersCreateParams, TriggersDeleteParams,
+    TriggersTypesParams, TriggersUpdateParams, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -118,6 +121,14 @@ pub(crate) async fn handle(
                     crate::connectors::agent_run_approval(state, context, approval_id).await;
                 return success(id, tool_result(outcome)).into_response();
             }
+            if matches!(
+                name.as_str(),
+                "trigger_types" | "trigger_create" | "trigger_update" | "trigger_delete"
+            ) {
+                let arguments = params["arguments"].clone();
+                let result = call_async_trigger_tool(state, context, name, arguments).await;
+                return success(id, result).into_response();
+            }
             if !TOOLS.iter().any(|tool| tool.name == name) {
                 let message = format!("unknown tool `{name}`");
                 return failure(id, INVALID_PARAMS, &message).into_response();
@@ -166,7 +177,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 33] = [
+const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -444,6 +455,109 @@ const TOOLS: [Tool; 33] = [
         properties: r#"{"kind": {"type": "string", "enum": ["image", "video", "link"]}, "path": {"type": "string", "description": "Local file path for image or video."}, "url": {"type": "string", "description": "http:// or https:// URL for link."}, "title": {"type": "string", "description": "Short display title (max 200 chars)."}, "caption": {"type": "string", "description": "Optional caption (max 1000 chars)."}, "task_id": {"type": "string", "description": "Optional; defaults to the current run's task."}, "comment_id": {"type": "string", "description": "Optional comment on task_id to bind the attachment to."}}"#,
         required: &["kind"],
     },
+    Tool {
+        name: "routine_list",
+        description: "List routines owned by you or live subordinate agents below you in the org tree. \
+                      Optionally filter by agent_id.",
+        properties: r#"{"agent_id": {"type": "string", "description": "Optional agent ID (yourself or a live subordinate below you)."}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "routine_create",
+        description: "Create a scheduled routine for yourself (the default) or a live subordinate agent \
+                      below you. Schedule is one of daily ({kind: 'daily', at: 'HH:MM'}), weekdays \
+                      ({kind: 'weekdays', days: ['mon',...], at: 'HH:MM'}), or every_hours \
+                      ({kind: 'every_hours', hours: 1..24}) in an IANA time_zone (e.g. 'UTC' or \
+                      'America/New_York').",
+        properties: r#"{"title": {"type": "string", "description": "Short title (max 200 chars)."}, "instructions": {"type": "string", "description": "Task instructions run on each due time (max 10000 chars)."}, "agent_id": {"type": "string", "description": "Optional target agent (defaults to yourself; must be yourself or a live subordinate below you)."}, "schedule": {"type": "object", "description": "One of {\"kind\":\"daily\",\"at\":\"HH:MM\"}, {\"kind\":\"weekdays\",\"days\":[\"mon\",...],\"at\":\"HH:MM\"}, or {\"kind\":\"every_hours\",\"hours\":1..24}."}, "time_zone": {"type": "string", "description": "IANA time zone name such as UTC or America/New_York."}, "paused": {"type": "boolean", "description": "Optional; create paused so it does not run until resumed."}, "notify": {"type": "string", "enum": ["each_time", "only_when_needed", "never"], "description": "Owner notification mode (default: each_time)."}}"#,
+        required: &["title", "schedule", "time_zone"],
+    },
+    Tool {
+        name: "routine_update",
+        description: "Update a routine owned by you or a live subordinate below you. If changing agent_id, \
+                      the new agent must also be you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "agent_id": {"type": "string"}, "schedule": {"type": "object"}, "time_zone": {"type": "string"}, "notify": {"type": "string", "enum": ["each_time", "only_when_needed", "never"]}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_pause",
+        description: "Pause a routine owned by you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_resume",
+        description: "Resume a paused routine owned by you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_delete",
+        description: "Delete a routine owned by you or a live subordinate below you. Existing tasks \
+                      created by the routine remain.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_run_now",
+        description: "Run an in-scope routine immediately under all normal limits (one open task, \
+                      1-hour minimum gap, 24/day cap, agent holds and tool checks). Does not move \
+                      its next scheduled due time.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "connector_list",
+        description: "List enabled connectors you are allowed to access with safe metadata only \
+                      (never secrets, credentials, or signing keys), including whether each \
+                      Composio connector supports triggers and whether triggers are enabled on \
+                      this install.",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "trigger_types",
+        description: "List available Composio trigger types (slug, name, description, and config \
+                      JSON Schema) for an accessible, enabled, non-CLI Composio connector.",
+        properties: r#"{"connector_id": {"type": "string"}}"#,
+        required: &["connector_id"],
+    },
+    Tool {
+        name: "trigger_list",
+        description: "List Composio triggers on connectors you can access whose target is yourself, \
+                      a live subordinate below you, or record-only. Optionally filter by connector_id.",
+        properties: r#"{"connector_id": {"type": "string"}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "trigger_create",
+        description: "Create a Composio trigger on an accessible, enabled, non-CLI Composio connector. \
+                      Defaults to rule 'record' (no agent_id); when rule is 'create_task', defaults \
+                      agent_id to yourself or targets a live subordinate below you. Defaults to \
+                      6/hr and 30/day (hard ceiling 60/day).",
+        properties: r#"{"connector_id": {"type": "string"}, "slug": {"type": "string", "description": "Composio trigger type slug from trigger_types."}, "config": {"type": "object", "description": "Trigger settings object matching the type's config schema."}, "rule": {"type": "string", "enum": ["record", "create_task"]}, "agent_id": {"type": "string", "description": "Target agent for create_task (defaults to yourself; must be yourself or a live subordinate). Omit for record."}, "template": {"type": "string", "description": "Optional task title template using {field} placeholders (max 200 chars)."}, "per_hour": {"type": "integer", "minimum": 0, "maximum": 60}, "per_day": {"type": "integer", "minimum": 0, "maximum": 60}, "resume": {"type": "string", "enum": ["owner", "auto"]}}"#,
+        required: &["connector_id", "slug"],
+    },
+    Tool {
+        name: "trigger_update",
+        description: "Update an in-scope Composio trigger (pause/resume, rule, target agent, template, \
+                      hourly/daily caps, or resume mode). Agents cannot release trigger cap holds.",
+        properties: r#"{"trigger_id": {"type": "string"}, "paused": {"type": "boolean"}, "rule": {"type": "string", "enum": ["record", "create_task"]}, "agent_id": {"type": ["string", "null"]}, "template": {"type": ["string", "null"]}, "per_hour": {"type": "integer", "minimum": 0, "maximum": 60}, "per_day": {"type": "integer", "minimum": 0, "maximum": 60}, "resume": {"type": "string", "enum": ["owner", "auto"]}}"#,
+        required: &["trigger_id"],
+    },
+    Tool {
+        name: "trigger_delete",
+        description: "Delete an in-scope Composio trigger at Composio and locally.",
+        properties: r#"{"trigger_id": {"type": "string"}}"#,
+        required: &["trigger_id"],
+    },
+    Tool {
+        name: "trigger_events",
+        description: "List recent Composio trigger events for accessible, in-scope triggers \
+                      (read-only, for debugging and inspection).",
+        properties: r#"{"trigger_id": {"type": "string", "description": "Optional trigger ID (must be accessible and in your scope)."}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
+        required: &[],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -497,6 +611,9 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
     } else {
         arguments["path"].as_str().map(str::to_owned)
     };
+    let routine_id = arguments["routine_id"].as_str().map(str::to_owned);
+    let trigger_id = arguments["trigger_id"].as_str().map(str::to_owned);
+    let connector_id = arguments["connector_id"].as_str().map(str::to_owned);
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
@@ -530,14 +647,33 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "flag_for_owner" => parse(arguments).and_then(|args| caller.flag_for_owner(args)),
         "report_up" => parse(arguments).and_then(|args| caller.report_up(args)),
         "attach_media" => parse(arguments).and_then(|args| caller.attach_media(args)),
+        "routine_list" => parse(arguments).and_then(|args| caller.routine_list(args)),
+        "routine_create" => parse(arguments).and_then(|args| caller.routine_create(args)),
+        "routine_update" => parse(arguments).and_then(|args| caller.routine_update(args)),
+        "routine_pause" => parse(arguments).and_then(|args| caller.routine_pause(args)),
+        "routine_resume" => parse(arguments).and_then(|args| caller.routine_resume(args)),
+        "routine_delete" => parse(arguments).and_then(|args| caller.routine_delete(args)),
+        "routine_run_now" => parse(arguments).and_then(|args| caller.routine_run_now(args)),
+        "connector_list" => parse(arguments).and_then(|args| caller.connector_list(args)),
+        "trigger_list" => parse(arguments).and_then(|args| caller.trigger_list(args)),
+        "trigger_events" => parse(arguments).and_then(|args| caller.trigger_events(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
     // Model output is an untrusted claim, so every call is on the record, refused ones too.
-    let (entity_type, entity_id) = match (&task_id, &memory_path) {
-        (Some(task_id), _) => ("task", task_id.as_str()),
-        (None, Some(path)) => ("memory", path.as_str()),
-        (None, None) => ("agent", context.agent_id.as_str()),
+    let (entity_type, entity_id) = match (
+        &task_id,
+        &memory_path,
+        &routine_id,
+        &trigger_id,
+        &connector_id,
+    ) {
+        (Some(task_id), _, _, _, _) => ("task", task_id.as_str()),
+        (None, Some(path), _, _, _) => ("memory", path.as_str()),
+        (None, None, Some(routine_id), _, _) => ("routine", routine_id.as_str()),
+        (None, None, None, Some(trigger_id), _) => ("trigger", trigger_id.as_str()),
+        (None, None, None, None, Some(connector_id)) => ("connector", connector_id.as_str()),
+        (None, None, None, None, None) => ("agent", context.agent_id.as_str()),
     };
     let details = json!({
         "run_id": context.run_id,
@@ -568,6 +704,12 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "delete_agent"
                 | "flag_for_owner"
                 | "report_up"
+                | "routine_create"
+                | "routine_update"
+                | "routine_pause"
+                | "routine_resume"
+                | "routine_delete"
+                | "routine_run_now"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -851,6 +993,99 @@ struct AttachMediaArgs {
     caption: Option<String>,
     task_id: Option<TaskId>,
     comment_id: Option<CommentId>,
+}
+
+#[derive(Deserialize)]
+struct RoutineListArgs {
+    agent_id: Option<AgentId>,
+}
+
+#[derive(Deserialize)]
+struct RoutineCreateArgs {
+    title: String,
+    #[serde(default)]
+    instructions: String,
+    agent_id: Option<AgentId>,
+    schedule: RoutineSchedule,
+    time_zone: String,
+    paused: Option<bool>,
+    notify: Option<RoutineNotify>,
+}
+
+#[derive(Deserialize)]
+struct RoutineUpdateArgs {
+    routine_id: RoutineId,
+    title: Option<String>,
+    instructions: Option<String>,
+    agent_id: Option<AgentId>,
+    schedule: Option<RoutineSchedule>,
+    time_zone: Option<String>,
+    notify: Option<RoutineNotify>,
+}
+
+#[derive(Deserialize)]
+struct RoutineIdArgs {
+    routine_id: RoutineId,
+}
+
+#[derive(Deserialize)]
+struct TriggerTypesArgs {
+    connector_id: ConnectorId,
+}
+
+#[derive(Deserialize)]
+struct TriggerListArgs {
+    connector_id: Option<ConnectorId>,
+}
+
+#[derive(Deserialize)]
+struct TriggerCreateArgs {
+    connector_id: ConnectorId,
+    slug: String,
+    #[serde(default)]
+    config: Value,
+    #[serde(default)]
+    rule: TriggerRule,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    per_hour: Option<u32>,
+    #[serde(default)]
+    per_day: Option<u32>,
+    #[serde(default)]
+    resume: Option<TriggerResume>,
+}
+
+#[derive(Deserialize)]
+struct TriggerUpdateArgs {
+    trigger_id: TriggerId,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    rule: Option<TriggerRule>,
+    #[serde(default, deserialize_with = "patch")]
+    agent_id: Option<Option<AgentId>>,
+    #[serde(default, deserialize_with = "patch")]
+    template: Option<Option<String>>,
+    #[serde(default)]
+    per_hour: Option<u32>,
+    #[serde(default)]
+    per_day: Option<u32>,
+    #[serde(default)]
+    resume: Option<TriggerResume>,
+}
+
+#[derive(Deserialize)]
+struct TriggerIdArgs {
+    trigger_id: TriggerId,
+}
+
+#[derive(Deserialize)]
+struct TriggerEventsArgs {
+    trigger_id: Option<TriggerId>,
+    limit: Option<u32>,
 }
 
 const MAX_INSTRUCTIONS_CHARS: usize = 8000;
@@ -1393,10 +1628,262 @@ impl Caller<'_> {
         })
     }
 
-    /// The caller and every agent below it in the tree.
+    /// The caller and every live agent below it in the tree.
     fn scope(&self) -> Result<HashSet<AgentId>, String> {
-        let agents = self.db.list_agents().map_err(|error| error.to_string())?;
-        Ok(tree::subtree(&agents, &self.context.agent_id))
+        caller_scope(self.db, &self.context.agent_id)
+    }
+
+    fn routine_in_scope(&self, routine_id: &RoutineId) -> Result<Routine, String> {
+        let routine = self
+            .db
+            .get_routine(routine_id)
+            .map_err(|error| error.to_string())?;
+        if !self.scope()?.contains(&routine.agent_id) {
+            return Err(format!(
+                "routine {routine_id} does not belong to you or a live agent below you"
+            ));
+        }
+        Ok(routine)
+    }
+
+    fn routine_list(&self, args: RoutineListArgs) -> ToolOutcome {
+        let scope = self.scope()?;
+        if let Some(ref agent_id) = args.agent_id
+            && !scope.contains(agent_id)
+        {
+            return Err(format!(
+                "agent {agent_id} is not you or a live agent below you"
+            ));
+        }
+        let routines = self
+            .db
+            .list_routines(args.agent_id.as_ref())
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Routine> = routines
+            .into_iter()
+            .filter(|routine| scope.contains(&routine.agent_id))
+            .collect();
+        Ok(json!({"routines": filtered}).to_string())
+    }
+
+    fn routine_create(&self, args: RoutineCreateArgs) -> ToolOutcome {
+        let agent_id = args
+            .agent_id
+            .unwrap_or_else(|| self.context.agent_id.clone());
+        require_working_agent_in_scope(self.db, &self.context.agent_id, &agent_id)?;
+        let routine = self
+            .state
+            .engine
+            .create_routine_by(
+                &self.actor(),
+                RoutinesCreateParams {
+                    company_id: self.context.company_id.clone(),
+                    title: args.title,
+                    instructions: args.instructions,
+                    agent_id,
+                    schedule: args.schedule,
+                    time_zone: args.time_zone,
+                    paused: args.paused,
+                    notify: args.notify,
+                },
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_update(&self, args: RoutineUpdateArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        if let Some(ref agent_id) = args.agent_id {
+            require_working_agent_in_scope(self.db, &self.context.agent_id, agent_id)?;
+        }
+        let routine = self
+            .state
+            .engine
+            .update_routine_by(
+                &self.actor(),
+                RoutinesUpdateParams {
+                    company_id: self.context.company_id.clone(),
+                    routine_id: args.routine_id,
+                    title: args.title,
+                    instructions: args.instructions,
+                    agent_id: args.agent_id,
+                    schedule: args.schedule,
+                    time_zone: args.time_zone,
+                    notify: args.notify,
+                },
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_pause(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let routine = self
+            .state
+            .engine
+            .pause_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_resume(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let routine = self
+            .state
+            .engine
+            .resume_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_delete(&self, args: RoutineIdArgs) -> ToolOutcome {
+        let routine = self.routine_in_scope(&args.routine_id)?;
+        self.state
+            .engine
+            .delete_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"deleted": true, "routine_id": routine.id, "title": routine.title}).to_string())
+    }
+
+    fn routine_run_now(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let (routine, task) = self
+            .state
+            .engine
+            .run_routine_now_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine, "task": summary(&task)}).to_string())
+    }
+
+    fn connector_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let granted = accessible_connectors(self.db, &self.context.agent_id)?;
+        let connectors = self
+            .db
+            .list_connectors()
+            .map_err(|error| error.to_string())?;
+        let composio_cfg = self
+            .state
+            .store
+            .get_composio_config()
+            .map_err(|error| error.to_string())?;
+        let triggers_enabled = composio_cfg.triggers_on;
+        let triggers_linked = crate::triggers::is_linked(self.state);
+        let out: Vec<Value> = connectors
+            .into_iter()
+            .filter(|connector| connector.enabled && granted.contains_key(&connector.id))
+            .map(|connector| {
+                let is_cli = crate::composio_cli::is_cli_connector(&connector);
+                let (toolkit, account_status, supports_triggers) =
+                    if connector.kind == ConnectorKind::Composio {
+                        match &connector.composio {
+                            Some(comp) => (
+                                Some(comp.toolkit.clone()),
+                                Some(comp.account_status),
+                                !is_cli
+                                    && comp.account_status == ComposioAccountStatus::Active
+                                    && comp.account_id.is_some(),
+                            ),
+                            None => (None, None, false),
+                        }
+                    } else {
+                        (None, None, false)
+                    };
+                let mut entry = json!({
+                    "id": connector.id,
+                    "slug": connector.slug,
+                    "name": connector.name,
+                    "kind": connector.kind,
+                    "supports_triggers": supports_triggers,
+                });
+                if let Some(toolkit) = toolkit {
+                    entry["toolkit"] = Value::String(toolkit);
+                }
+                if let Some(account_status) = account_status {
+                    entry["account_status"] = json!(account_status);
+                }
+                entry
+            })
+            .collect();
+        Ok(json!({
+            "triggers_enabled": triggers_enabled,
+            "triggers_linked": triggers_linked,
+            "connectors": out,
+        })
+        .to_string())
+    }
+
+    fn trigger_list(&self, args: TriggerListArgs) -> ToolOutcome {
+        let accessible = accessible_connectors(self.db, &self.context.agent_id)?;
+        if let Some(ref connector_id) = args.connector_id
+            && !accessible.contains_key(connector_id)
+        {
+            return Err(format!(
+                "you do not have access to connector {connector_id}"
+            ));
+        }
+        let scope = self.scope()?;
+        let triggers = self
+            .db
+            .list_triggers(args.connector_id.as_ref(), now_ms())
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Trigger> = triggers
+            .into_iter()
+            .filter(|trigger| trigger_is_in_scope(&accessible, &scope, trigger))
+            .collect();
+        Ok(json!({"triggers": filtered}).to_string())
+    }
+
+    fn trigger_events(&self, args: TriggerEventsArgs) -> ToolOutcome {
+        let accessible = accessible_connectors(self.db, &self.context.agent_id)?;
+        let scope = self.scope()?;
+        let limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let events = if let Some(ref trigger_id) = args.trigger_id {
+            let trigger = self
+                .db
+                .get_trigger(trigger_id, now_ms())
+                .map_err(|error| error.to_string())?;
+            if !trigger_is_in_scope(&accessible, &scope, &trigger) {
+                return Err(format!("you do not have access to trigger {trigger_id}"));
+            }
+            self.db
+                .list_trigger_events(Some(trigger_id), limit)
+                .map_err(|error| error.to_string())?
+        } else {
+            let allowed_ids: Vec<TriggerId> = self
+                .db
+                .list_triggers(None, now_ms())
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|trigger| trigger_is_in_scope(&accessible, &scope, trigger))
+                .map(|trigger| trigger.id)
+                .collect();
+            self.db
+                .list_trigger_events_for_triggers(&allowed_ids, limit)
+                .map_err(|error| error.to_string())?
+        };
+        Ok(json!({"events": events}).to_string())
     }
 
     /// Teams strictly below the caller in the org tree.
@@ -2497,6 +2984,357 @@ impl Caller<'_> {
     }
 }
 
+/// The caller and every live (non-archived, non-deleted) agent below it in the tree.
+fn caller_scope(db: &CompanyDb, caller: &AgentId) -> Result<HashSet<AgentId>, String> {
+    let agents = db.list_agents().map_err(|error| error.to_string())?;
+    if !agents.iter().any(|agent| &agent.id == caller) {
+        return Ok(HashSet::new());
+    }
+    Ok(tree::subtree(&agents, caller))
+}
+
+/// Ensures `target` is the caller or a live subordinate below it at any depth.
+fn require_working_agent_in_scope(
+    db: &CompanyDb,
+    caller: &AgentId,
+    target: &AgentId,
+) -> Result<Agent, String> {
+    let scope = caller_scope(db, caller)?;
+    if !scope.contains(target) {
+        return Err(format!(
+            "agent {target} is not you or a live agent below you"
+        ));
+    }
+    db.get_working_agent(target)
+        .map_err(|error| error.to_string())
+}
+
+/// Enabled connectors the caller is granted access to via `effective_connector_grants`.
+fn accessible_connectors(
+    db: &CompanyDb,
+    caller: &AgentId,
+) -> Result<HashMap<ConnectorId, ConnectorGrantScope>, String> {
+    let grants = db
+        .effective_connector_grants(Some(caller))
+        .map_err(|error| error.to_string())?;
+    Ok(grants
+        .into_iter()
+        .map(|grant| (grant.connector_id, grant.scope))
+        .collect())
+}
+
+/// Ensures `connector_id` is enabled and granted to `caller`.
+fn require_accessible_connector(
+    db: &CompanyDb,
+    caller: &AgentId,
+    connector_id: &ConnectorId,
+) -> Result<Connector, String> {
+    let accessible = accessible_connectors(db, caller)?;
+    if !accessible.contains_key(connector_id) {
+        return Err(format!(
+            "you do not have access to connector {connector_id}"
+        ));
+    }
+    let connector = db
+        .get_connector(connector_id)
+        .map_err(|error| error.to_string())?;
+    if !connector.enabled {
+        return Err(format!(
+            "you do not have access to connector {connector_id}"
+        ));
+    }
+    Ok(connector)
+}
+
+/// Whether `trigger` is on an accessible connector and targets either no agent (`record`) or an
+/// agent in the caller's live subtree.
+fn trigger_is_in_scope(
+    accessible: &HashMap<ConnectorId, ConnectorGrantScope>,
+    scope: &HashSet<AgentId>,
+    trigger: &Trigger,
+) -> bool {
+    accessible.contains_key(&trigger.connector_id)
+        && trigger
+            .agent_id
+            .as_ref()
+            .is_none_or(|agent_id| scope.contains(agent_id))
+}
+
+/// Runs async Composio trigger tools (`trigger_types`, `trigger_create`, `trigger_update`,
+/// `trigger_delete`) off blocking threads while keeping activity recording and run cancellation.
+async fn call_async_trigger_tool(
+    state: AppState,
+    context: RunContext,
+    name: String,
+    arguments: Value,
+) -> Value {
+    let Some(cancel) = state.engine.run_cancel_token(&context.run_id) else {
+        return tool_result(Err("this run has already ended".into()));
+    };
+    let _done = cancel.clone().drop_guard();
+
+    let trigger_id = arguments["trigger_id"].as_str().map(str::to_owned);
+    let connector_id = arguments["connector_id"].as_str().map(str::to_owned);
+    let outcome = match name.as_str() {
+        "trigger_types" => async_trigger_types(&state, &context, arguments, &cancel).await,
+        "trigger_create" => async_trigger_create(&state, &context, arguments, &cancel).await,
+        "trigger_update" => async_trigger_update(&state, &context, arguments, &cancel).await,
+        "trigger_delete" => async_trigger_delete(&state, &context, arguments, &cancel).await,
+        _ => Err(format!("unknown tool `{name}`")),
+    };
+
+    let committed_with_mutation = outcome.is_ok()
+        && matches!(
+            name.as_str(),
+            "trigger_create" | "trigger_update" | "trigger_delete"
+        );
+    if !committed_with_mutation {
+        let state_log = state.clone();
+        let company_id = context.company_id.clone();
+        let actor = Actor::Agent(context.agent_id.clone());
+        let action = format!("tool.{name}");
+        let (entity_type, entity_id) = match (trigger_id, connector_id) {
+            (Some(tid), _) => ("trigger", tid),
+            (None, Some(cid)) => ("connector", cid),
+            (None, None) => ("agent", context.agent_id.as_str().to_owned()),
+        };
+        let details = json!({
+            "run_id": context.run_id,
+            "ok": outcome.is_ok(),
+            "error": outcome.as_ref().err(),
+        });
+        let logged = tokio::task::spawn_blocking(move || {
+            let db = state_log.store.company(&company_id)?;
+            db.add_activity(&actor, &action, entity_type, &entity_id, details)
+        })
+        .await;
+        match logged {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "could not record a trigger tool call");
+                return tool_result(Err("internal error".into()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "recording a trigger tool call panicked");
+                return tool_result(Err("internal error".into()));
+            }
+        }
+    }
+    tool_result(outcome)
+}
+
+async fn async_trigger_types(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerTypesArgs = parse(arguments)?;
+    let (store, company_id, caller, connector_id) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.connector_id.clone(),
+    );
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        require_accessible_connector(&db, &caller, &connector_id)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let result = crate::triggers::list_types(
+        state,
+        TriggersTypesParams {
+            company_id: context.company_id.clone(),
+            connector_id: args.connector_id,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"types": result.types}).to_string())
+}
+
+async fn async_trigger_create(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerCreateArgs = parse(arguments)?;
+    let (store, company_id, caller, connector_id, rule, requested_agent) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.connector_id.clone(),
+        args.rule,
+        args.agent_id.clone(),
+    );
+    let resolved_agent = tokio::task::spawn_blocking(move || -> Result<Option<AgentId>, String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        require_accessible_connector(&db, &caller, &connector_id)?;
+        match rule {
+            TriggerRule::Record => {
+                if requested_agent.is_some() {
+                    return Err("agent_id must not be set when rule is record".into());
+                }
+                Ok(None)
+            }
+            TriggerRule::CreateTask => {
+                let target = requested_agent.unwrap_or_else(|| caller.clone());
+                require_working_agent_in_scope(&db, &caller, &target)?;
+                Ok(Some(target))
+            }
+        }
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    let result = crate::triggers::create(
+        state,
+        &actor,
+        TriggersCreateParams {
+            company_id: context.company_id.clone(),
+            connector_id: args.connector_id,
+            slug: args.slug,
+            config: args.config,
+            rule: args.rule,
+            agent_id: resolved_agent,
+            template: args.template,
+            per_hour: args.per_hour,
+            per_day: args.per_day,
+            resume: args.resume,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"trigger": result.trigger}).to_string())
+}
+
+async fn async_trigger_update(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    if arguments.get("release").is_some() {
+        return Err("agents cannot release trigger cap holds; the owner must release them".into());
+    }
+    let args: TriggerUpdateArgs = parse(arguments)?;
+    let (store, company_id, caller, trigger_id, rule_patch, agent_patch) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.trigger_id.clone(),
+        args.rule,
+        args.agent_id.clone(),
+    );
+    let resolved_agent_patch =
+        tokio::task::spawn_blocking(move || -> Result<Option<Option<AgentId>>, String> {
+            let db = store.company(&company_id).map_err(|e| e.to_string())?;
+            let accessible = accessible_connectors(&db, &caller)?;
+            let scope = caller_scope(&db, &caller)?;
+            let existing = db
+                .get_trigger(&trigger_id, now_ms())
+                .map_err(|e| e.to_string())?;
+            if !trigger_is_in_scope(&accessible, &scope, &existing) {
+                return Err(format!("you do not have access to trigger {trigger_id}"));
+            }
+            let next_rule = rule_patch.unwrap_or(existing.rule);
+            match agent_patch {
+                Some(Some(target)) => {
+                    if next_rule == TriggerRule::Record {
+                        return Err("agent_id must not be set when rule is record".into());
+                    }
+                    require_working_agent_in_scope(&db, &caller, &target)?;
+                    Ok(Some(Some(target)))
+                }
+                Some(None) => Ok(Some(None)),
+                None => {
+                    if next_rule == TriggerRule::CreateTask && existing.agent_id.is_none() {
+                        require_working_agent_in_scope(&db, &caller, &caller)?;
+                        Ok(Some(Some(caller)))
+                    } else if next_rule == TriggerRule::Record && existing.agent_id.is_some() {
+                        Ok(Some(None))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    let result = crate::triggers::update(
+        state,
+        &actor,
+        TriggersUpdateParams {
+            company_id: context.company_id.clone(),
+            trigger_id: args.trigger_id,
+            paused: args.paused,
+            rule: args.rule,
+            agent_id: resolved_agent_patch,
+            template: args.template,
+            per_hour: args.per_hour,
+            per_day: args.per_day,
+            resume: args.resume,
+            release: None,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"trigger": result.trigger}).to_string())
+}
+
+async fn async_trigger_delete(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerIdArgs = parse(arguments)?;
+    let (store, company_id, caller, trigger_id) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.trigger_id.clone(),
+    );
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        let accessible = accessible_connectors(&db, &caller)?;
+        let scope = caller_scope(&db, &caller)?;
+        let existing = db
+            .get_trigger(&trigger_id, now_ms())
+            .map_err(|e| e.to_string())?;
+        if !trigger_is_in_scope(&accessible, &scope, &existing) {
+            return Err(format!("you do not have access to trigger {trigger_id}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    crate::triggers::delete(
+        state,
+        &actor,
+        TriggersDeleteParams {
+            company_id: context.company_id.clone(),
+            trigger_id: args.trigger_id.clone(),
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"deleted": true, "trigger_id": args.trigger_id}).to_string())
+}
+
 /// Checks whether a validated memory path targets the retired `handoffs/` folder,
 /// comparing the top-level folder name without regard to case.
 fn is_handoffs_path(validated_path: &str) -> bool {
@@ -2651,6 +3489,20 @@ mod tests {
                 "flag_for_owner",
                 "report_up",
                 "attach_media",
+                "routine_list",
+                "routine_create",
+                "routine_update",
+                "routine_pause",
+                "routine_resume",
+                "routine_delete",
+                "routine_run_now",
+                "connector_list",
+                "trigger_types",
+                "trigger_list",
+                "trigger_create",
+                "trigger_update",
+                "trigger_delete",
+                "trigger_events",
             ]
         );
         for tool in &tools {
