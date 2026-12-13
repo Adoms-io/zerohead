@@ -1,11 +1,22 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.16.3, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.17.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.17.0 — 2026-12-13
+
+### Added
+
+- **Manager orchestration backend:** Tree-scoped MCP read/discovery/update tool parity (`agent_list`, `team_list`, `task_list_below`, `task_update`, `project_list`, `run_list_recent`, and extended `task_create` with `blocked_by`/`project_id`), write-time blocker DAG acyclicity checks, transactional deduplicated `Unblocked` and `ChildrenDone` wakeups, API level 45, and CLI/prompt/template parity.
+- **Manager orchestration web UI:** Hairline task relations section on task pages (subtasks, blockers, and dependency picker) and interactive Team org-delegation flow view following `@zerohead/design`.
+
+### Changed
+
+- **Public website (`zerohead.app`):** Refreshed homepage with click-to-copy install block, quiet trust strip, and dark/light UI screenshots; expanded SEO/GEO structured data (JSON-LD), `/llms.txt` and `/llms-full.txt`, and use-case & comparison guides.
 
 ## 0.16.3 — 2026-12-12
 

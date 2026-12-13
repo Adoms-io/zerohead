@@ -2,6 +2,7 @@ export default defineEventHandler((event) => {
   const config = useRuntimeConfig(event)
   const site = config.public.siteUrl.replace(/\/$/, '')
   const repo = config.public.repoUrl.replace(/\/$/, '')
+  const appVersion = config.public.appVersion
   const installerReady = Boolean(config.installerReady)
   const macosWindowsReady = Boolean(config.macosWindowsReady)
 
@@ -11,7 +12,7 @@ export default defineEventHandler((event) => {
 
   const optional = [
     `- [Complete LLM documentation bundle](${site}/llms-full.txt): Single-file plain-text export of zerohead docs, use cases, architectural comparisons, changelog, and privacy policy.`,
-    `- [Changelog](${site}/changelog): Release history and shipped changes through v0.16.3.`,
+    `- [Changelog](${site}/changelog): Release history and shipped changes through v${appVersion}.`,
     `- [Build from source](${site}/docs/contributing/build-from-source): Build the Rust server and web app from source and run tests.`,
     `- [Privacy policy](${site}/privacy): What zerohead, zerohead.app, and zerohead Connect store and why.`
   ]
@@ -36,7 +37,7 @@ ${summary}
 
 zerohead is a single Rust server with an embedded web app and terminal UI (\`zerohead tui\`) that runs on your own computer. Agents work as employees in an org tree with roles, managers, teams, and instructions. They pick up tasks in finite runs that never retry by themselves, share git-backed Markdown company memory and Company Skills, surface only decisions and reviews in a calm Inbox, and stay inside the budgets, usage windows, fallback chains, and approval gates you set.
 
-- **Current release:** \`v0.16.3\` (MIT license).
+- **Current release:** \`v${appVersion}\` (MIT license).
 - **Supported systems:** Linux (\`x86_64\`), macOS on Apple Silicon (Intel Macs are not supported), and 64-bit Windows 10/11 (\`x64\`).
 - **Prerequisites:** \`git\` (Git for Windows on Windows) and at least one supported agent CLI installed and signed in.
 - **Agent adapters:** Claude Code and Antigravity (\`agy\`) are the most actively tested. Codex, OpenCode, Cursor (\`cursor-agent\`), and Pi are also built in (less tested), alongside Process scripts and HTTP services.
