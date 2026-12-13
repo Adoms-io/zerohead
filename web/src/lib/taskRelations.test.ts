@@ -269,4 +269,118 @@ describe("buildTaskRelations", () => {
     });
     expect(allResolved.blockersSummary).toBe("Blocked by · All resolved");
   });
+
+  it("lists the open tasks this task unblocks, and omits resolved dependents", () => {
+    const blocker = makeTask("t-1", 1, "Fix CI", { status: "in_progress", assignee_agent_id: ADA.id });
+    const waitingOpen = makeTask("t-2", 2, "Publish notes", {
+      status: "blocked",
+      assignee_agent_id: BO.id,
+      blocked_by: [blocker.id],
+    });
+    const waitingResolved = makeTask("t-3", 3, "Tag release", {
+      status: "todo",
+      assignee_agent_id: ADA.id,
+      blocked_by: [blocker.id],
+    });
+    const otherBlocker = makeTask("t-4", 4, "Write schema", { status: "todo", assignee_agent_id: ADA.id });
+    const waitingBoth = makeTask("t-5", 5, "Ship", {
+      status: "blocked",
+      blocked_by: [blocker.id, otherBlocker.id],
+    });
+
+    const result = buildTaskRelations({
+      task: blocker,
+      parentTask: null,
+      subtasks: [],
+      unblockees: [waitingOpen, waitingResolved, waitingBoth],
+      tasksById: new Map(
+        [blocker, waitingOpen, waitingResolved, otherBlocker, waitingBoth].map((t) => [t.id, t]),
+      ),
+      agentsById: new Map([ADA, BO].map((a) => [a.id, a])),
+      teamsById: new Map(),
+      runs: [],
+      approvals: [makeApproval(waitingOpen.id, BO.id)],
+      unseenFailed: [],
+      teamTasks: [],
+      now: NOW,
+    });
+
+    // All three name the open blocker and still wait on it.
+    expect(result.unblocksSummary).toBe("Unblocks 3 tasks");
+    // Waiting on the owner first (a pending approval), then plain open.
+    expect(result.unblocks.map((r) => [r.number, r.tone])).toEqual([
+      [2, "you"],
+      [3, "plain"],
+      [5, "plain"],
+    ]);
+
+    // A done or cancelled blocker unblocks nothing even when a dependent is still open.
+    const doneBlocker = makeTask("t-6", 6, "Old blocker", { status: "done" });
+    const cancelledBlocker = makeTask("t-8", 8, "Dropped blocker", { status: "cancelled" });
+    const openDependent = makeTask("t-7", 7, "Still open", {
+      status: "todo",
+      blocked_by: [doneBlocker.id, cancelledBlocker.id],
+    });
+    const resolvedDependent = makeTask("t-9", 9, "Resolved", {
+      status: "done",
+      blocked_by: [doneBlocker.id],
+    });
+    const afterDone = buildTaskRelations({
+      task: doneBlocker,
+      parentTask: null,
+      subtasks: [],
+      unblockees: [openDependent, resolvedDependent],
+      tasksById: new Map(
+        [doneBlocker, cancelledBlocker, openDependent, resolvedDependent].map((t) => [t.id, t]),
+      ),
+      agentsById: new Map(),
+      teamsById: new Map(),
+      runs: [],
+      approvals: [],
+      unseenFailed: [],
+      teamTasks: [],
+      now: NOW,
+    });
+    expect(afterDone.hasRelations).toBe(false);
+    expect(afterDone.unblocks).toEqual([]);
+
+    const afterCancelled = buildTaskRelations({
+      task: cancelledBlocker,
+      parentTask: null,
+      subtasks: [],
+      unblockees: [openDependent],
+      tasksById: new Map([cancelledBlocker, openDependent].map((t) => [t.id, t])),
+      agentsById: new Map(),
+      teamsById: new Map(),
+      runs: [],
+      approvals: [],
+      unseenFailed: [],
+      teamTasks: [],
+      now: NOW,
+    });
+    expect(afterCancelled.hasRelations).toBe(false);
+    expect(afterCancelled.unblocks).toEqual([]);
+  });
+
+  it("shows one unblocked task with the singular summary and deduplicates unblockees", () => {
+    const blocker = makeTask("t-1", 1, "Fix CI", { status: "in_progress" });
+    const dependent = makeTask("t-2", 2, "Publish notes", { blocked_by: [blocker.id] });
+    const result = buildTaskRelations({
+      task: blocker,
+      parentTask: null,
+      subtasks: [],
+      unblockees: [dependent, dependent],
+      tasksById: new Map([[blocker.id, blocker], [dependent.id, dependent]]),
+      agentsById: new Map(),
+      teamsById: new Map(),
+      runs: [],
+      approvals: [],
+      unseenFailed: [],
+      teamTasks: [],
+      now: NOW,
+    });
+    expect(result.unblocksSummary).toBe("Unblocks 1 task");
+    expect(result.unblocks).toHaveLength(1);
+    expect(result.hasRelations).toBe(true);
+  });
 });

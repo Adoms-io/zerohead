@@ -11,9 +11,9 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentHold, AgentId, AgentTrust, BudgetIncidentKind, BudgetScope,
-    BudgetsSetParams, Company, CostGroup, CostsSummaryParams, Event, Run, RunEvent, RunOutcome,
-    RunStatus, SPEND_FAULT_HOLD_REASON, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
-    WakeReason, now_ms,
+    BudgetsSetParams, Company, CostGroup, CostId, CostsSummaryParams, Event, InboxItem,
+    InboxItemKind, Run, RunEvent, RunId, RunOutcome, RunStatus, SPEND_FAULT_HOLD_REASON, Task,
+    TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, now_ms,
 };
 use zerohead_engine::{ApprovalAsk, Engine, EngineConfig, EngineError, Published};
 use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
@@ -2886,4 +2886,119 @@ async fn when_a_teams_people_cannot_be_read_no_run_starts() {
     company_sql(&h, "ALTER TABLE teams_gone RENAME TO teams");
     h.run_once().await;
     assert_eq!(h.runs().len(), 1);
+}
+
+/// One agent's finished run and its priced cost row on a fixed past, so the anomaly pass can read
+/// the day it sits on.
+fn seed_priced_cost(h: &Harness, agent: &Agent, cost_e7: i64, created_at: i64) -> RunId {
+    let run_id = RunId::new();
+    let conn = Connection::open(h.store.company_dir(&h.company.id).join("company.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO runs (id, agent_id, status, started_at, finished_at, created_at, updated_at)
+         VALUES (?1, ?2, 'succeeded', ?3, ?3, ?3, ?3)",
+        rusqlite::params![run_id.as_str(), agent.id.as_str(), created_at,],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO costs (id, run_id, agent_id, adapter, model, input_tokens, output_tokens,
+             cost_e7, created_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, 0, 0, ?5, ?6)",
+        rusqlite::params![
+            CostId::new().as_str(),
+            run_id.as_str(),
+            agent.id.as_str(),
+            "claude_code",
+            cost_e7,
+            created_at,
+        ],
+    )
+    .unwrap();
+    run_id
+}
+
+fn anomalies(h: &Harness, now: i64) -> Vec<InboxItem> {
+    h.db.list_inbox_items(true, now)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|item| item.kind == InboxItemKind::SpendAnomaly)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_spend_spike_becomes_one_inbox_item_per_agent_per_day() {
+    let h = harness();
+    let mut events = h.engine.subscribe();
+    let now: i64 = 1_768_478_400_000;
+    let day_start = now.div_euclid(DAY_MS) * DAY_MS;
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+
+    // Seven quiet days, then a spike today: 7 × $0.10 (1_000_000 e7) averages $0.10, and $10.00
+    // (100_000_000 e7) is 100× it.
+    for offset in 1..=7 {
+        seed_priced_cost(&h, &ada, 1_000_000, day_start - offset * DAY_MS);
+    }
+    seed_priced_cost(&h, &ada, 100_000_000, day_start + 3_600_000);
+    // Bea only has a quiet day, so the pass must leave her alone.
+    seed_priced_cost(&h, &bea, 1_000_000, day_start - DAY_MS);
+
+    h.engine.tick_at(now).await.unwrap();
+
+    let found = anomalies(&h, now);
+    assert_eq!(found.len(), 1, "only the spiking agent is an anomaly");
+    let item = &found[0];
+    assert_eq!(item.agent_id.as_ref(), Some(&ada.id));
+    assert_eq!(item.kind, zerohead_core::InboxItemKind::SpendAnomaly);
+    assert!(item.title.contains("Ada"), "title was: {}", item.title);
+    assert!(item.title.contains("$10.00"), "title was: {}", item.title);
+    assert!(item.body.contains("$0.10"), "body was: {}", item.body);
+    assert!(item.body.contains("$10.00"), "body was: {}", item.body);
+
+    let published = drain(&mut events);
+    assert!(
+        published
+            .iter()
+            .any(|published| matches!(published.event, Event::InboxUpdated { .. })),
+        "the anomaly is published"
+    );
+
+    // A second pass later on the same day (past the 10-minute check interval) dedupes to the one
+    // item and publishes nothing more.
+    h.engine.tick_at(now + 15 * 60 * 1000).await.unwrap();
+    assert_eq!(anomalies(&h, now).len(), 1);
+    assert!(drain(&mut events).is_empty());
+
+    // Once the owner marks it read, even a fresh Engine (restart) on the same day never reopens it.
+    h.db.mark_inbox_read(Some(&item.id), None, None, now + 20 * 60 * 1000)
+        .unwrap();
+    let restarted = Engine::new(h.store.clone(), EngineConfig::default());
+    let mut restarted_events = restarted.subscribe();
+    restarted.tick_at(now + 25 * 60 * 1000).await.unwrap();
+    assert!(drain(&mut restarted_events).is_empty());
+    let unread = h.db.list_inbox_items(false, now + 30 * 60 * 1000).unwrap();
+    assert_eq!(unread.unread_count, 0);
+    assert!(unread.items.is_empty());
+}
+
+#[tokio::test]
+async fn a_quiet_day_never_becomes_an_anomaly() {
+    let h = harness();
+    let now: i64 = 1_768_478_400_000;
+    let day_start = now.div_euclid(DAY_MS) * DAY_MS;
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+
+    for offset in 1..=7 {
+        seed_priced_cost(&h, &ada, 1_000_000, day_start - offset * DAY_MS);
+    }
+    seed_priced_cost(&h, &bea, 1_000_000, day_start - DAY_MS);
+
+    h.engine.tick_at(now).await.unwrap();
+
+    assert!(
+        anomalies(&h, now).is_empty(),
+        "every agent is within its own usual"
+    );
+    assert!(drain(&mut h.engine.subscribe()).is_empty());
 }

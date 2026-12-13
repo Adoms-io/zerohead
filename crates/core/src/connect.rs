@@ -117,7 +117,10 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `WakeReason::ChildrenDone` wakeups.
 /// 46: `action_needed` Inbox kind (`InboxItemKind::ActionNeeded`, `AgentFlagKind::ActionNeeded`)
 /// for standalone agent blockers and owner-only unblocks.
-pub const API_LEVEL: u32 = 46;
+/// 47: `spend_anomaly` Inbox kind (`InboxItemKind::SpendAnomaly`): one agent's spend jumped far
+/// above its own recent daily average, recorded by the scheduler's pass at most once per agent
+/// per day.
+pub const API_LEVEL: u32 = 47;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

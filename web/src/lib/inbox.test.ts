@@ -5,6 +5,7 @@ import {
   cleanInboxText,
   inboxBodyPreview,
   inboxSubtitle,
+  inboxTargetLink,
   needsAnswer,
   partitionInbox,
 } from "./inbox";
@@ -46,6 +47,27 @@ describe("action_needed inbox helpers", () => {
     expect(needsYou.map((i) => i.id)).toEqual(["act-1", "act-2"]);
     expect(toRead.map((i) => i.id)).toEqual(["note-1"]);
     expect(earlier).toEqual([]);
+  });
+
+  it("treats spend_anomaly as To read with the Spend spike label", () => {
+    expect(needsAnswer("spend_anomaly")).toBe(false);
+    expect(INBOX_KIND_LABEL.spend_anomaly).toBe("Spend spike");
+
+    const spikeItem: InboxItem = {
+      id: "spend-1",
+      kind: "spend_anomaly",
+      source: "system",
+      title: "Ada spent $10.00 today",
+      body: "Ada usually spends about $0.10 a day and has spent $10.00 today.",
+      options: [],
+      created_at: 1,
+      updated_at: 2,
+    };
+    const { needsYou, toRead, earlier } = partitionInbox([spikeItem]);
+    expect(needsYou).toEqual([]);
+    expect(toRead.map((i) => i.id)).toEqual(["spend-1"]);
+    expect(earlier).toEqual([]);
+    expect(inboxTargetLink(spikeItem)).toEqual({ to: "/budgets/costs", label: "Open spending" });
   });
 });
 

@@ -9,6 +9,29 @@ use super::CompanyDb;
 use crate::Result;
 use crate::db::{get_id, get_opt_id};
 
+/// `YYYY-MM-DD` for a UTC day's start in Unix ms, the same shape `strftime` gives the costs query.
+fn format_utc_day(day_ms: i64) -> String {
+    let days = day_ms.div_euclid(86_400_000);
+    let (year, month, day) = days_to_civil(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's `civil_from_days` (the engine keeps its own copy; this is the store's, so a
+/// day label never needs a date library here).
+fn days_to_civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_of_era = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
 /// One `Usage` event to store. A null `cost_e7` is unpriced.
 pub struct NewCost<'a> {
     pub run_id: &'a RunId,
@@ -149,6 +172,58 @@ impl CompanyDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Spend per UTC day for one agent over the last `days` complete days, oldest first
+    /// (zero for a day with no rows in it), the same spend budgets count (priced and estimated;
+    /// unpriced never is), so a spike can be compared with its own recent average.
+    pub fn daily_cost_history(
+        &self,
+        agent_id: &AgentId,
+        days: u32,
+        now: i64,
+    ) -> Result<Vec<(String, i64)>> {
+        let day_start = now.div_euclid(86_400_000) * 86_400_000;
+        let window_start = day_start - i64::from(days) * 86_400_000;
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day,
+                    COALESCE(SUM(cost_e7), 0)
+             FROM costs
+             WHERE agent_id = ?1 AND created_at >= ?2 AND created_at < ?3
+             GROUP BY day",
+        )?;
+        let rows = statement
+            .query_map(params![agent_id.as_str(), window_start, day_start], |row| {
+                Ok((row.get::<_, String>("day")?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let by_day: std::collections::HashMap<String, i64> = rows.into_iter().collect();
+        // One entry per complete day, oldest first, zero where nothing was priced.
+        let mut out = Vec::with_capacity(days as usize);
+        for offset in (1..=days).rev() {
+            let day_ms = day_start - i64::from(offset) * 86_400_000;
+            let day = format_utc_day(day_ms);
+            let spend = *by_day.get(&day).unwrap_or(&0);
+            out.push((day, spend));
+        }
+        Ok(out)
+    }
+
+    /// Spend for one agent so far on `now`'s UTC day, from the day's start until `now` (the day
+    /// being read). Priced rows and estimates count like budgets count them; unpriced usage never
+    /// does.
+    pub fn today_priced_spend(&self, agent_id: &AgentId, now: i64) -> Result<i64> {
+        let day_start = now.div_euclid(86_400_000) * 86_400_000;
+        let conn = self.conn();
+        let spend: Option<i64> = conn.query_row(
+            "SELECT SUM(CASE WHEN cost_e7 IS NOT NULL THEN cost_e7 END)
+             FROM costs
+             WHERE agent_id = ?1 AND created_at >= ?2 AND created_at <= ?3",
+            params![agent_id.as_str(), day_start, now],
+            |row| row.get(0),
+        )?;
+        Ok(spend.unwrap_or(0))
+    }
+
     /// `to` is exclusive. Priced cost and unpriced tokens stay in separate columns.
     pub fn cost_summary(
         &self,
@@ -200,5 +275,133 @@ impl CompanyDb {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RunFinish;
+    use crate::company::tasks::tests::new_task;
+    use crate::company::tests::{company_db, new_agent};
+    use zerohead_core::{AdapterKind, RunStatus, WakeReason};
+
+    /// 2026-01-15 12:00 UTC: a day the history window and today can be pinned to.
+    const NOW: i64 = 1_768_478_400_000;
+
+    fn spend_on(db: &super::super::CompanyDb, agent: &AgentId, day: i64, cost_e7: Option<i64>) {
+        let task = db.create_task(new_task("costs", Some(agent))).unwrap();
+        db.add_wakeup(agent, Some(&task.id), WakeReason::Manual)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.finish_run(
+            &run.id,
+            RunFinish {
+                status: RunStatus::Succeeded,
+                exit_code: Some(0),
+                error: None,
+                result_text: Some("done".into()),
+            },
+        )
+        .unwrap();
+        db.insert_cost(&NewCost {
+            run_id: &run.id,
+            agent_id: agent,
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_e7,
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE costs SET created_at = ?1 WHERE run_id = ?2",
+                params![day, run.id.as_str()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn daily_history_is_zero_filled_oldest_first_and_ignores_unpriced_rows() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let day = |offset: i64| NOW - offset * 86_400_000;
+        // Three priced history days ($1, $2, $3), plus unpriced rows that must be ignored.
+        for (offset, cost) in [(7, 10_000_000), (5, 20_000_000), (1, 30_000_000)] {
+            spend_on(&db, &agent.id, day(offset), Some(cost));
+        }
+        spend_on(&db, &agent.id, day(3), Some(5_000_000)); // $0.50 priced
+        spend_on(&db, &agent.id, day(3), None); // unpriced on the same day
+        spend_on(&db, &agent.id, day(2), None); // unpriced-only day stays 0
+
+        let history = db.daily_cost_history(&agent.id, 7, NOW).unwrap();
+        assert_eq!(history.len(), 7);
+        assert_eq!(history[0], (format_utc_day(day(7)), 10_000_000));
+        assert_eq!(history[1], (format_utc_day(day(6)), 0));
+        assert_eq!(history[2], (format_utc_day(day(5)), 20_000_000));
+        assert_eq!(history[4], (format_utc_day(day(3)), 5_000_000));
+        assert_eq!(history[5], (format_utc_day(day(2)), 0));
+        assert_eq!(history[6], (format_utc_day(day(1)), 30_000_000));
+        // Oldest first, and every label is a complete day before today.
+        assert!(history[0].0 < history[6].0);
+        assert!(history.iter().all(|(label, _)| label.len() == 10));
+    }
+
+    #[test]
+    fn today_priced_spend_counts_estimates_but_never_unpriced_usage() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        assert_eq!(db.today_priced_spend(&agent.id, NOW).unwrap(), 0);
+
+        let run_for = |title: &str| {
+            let task = db.create_task(new_task(title, Some(&agent.id))).unwrap();
+            db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Manual)
+                .unwrap();
+            let wakeup = db.pending_wakeups().unwrap().remove(0);
+            let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+            db.finish_run(
+                &run.id,
+                RunFinish {
+                    status: RunStatus::Succeeded,
+                    exit_code: Some(0),
+                    error: None,
+                    result_text: Some("done".into()),
+                },
+            )
+            .unwrap();
+            run
+        };
+
+        // Priced today: $1.50 (15_000_000 e7).
+        spend_on(&db, &agent.id, NOW - 3_600_000, Some(15_000_000));
+        // Priced at exact `NOW` timestamp: $0.25 (2_500_000 e7) — inclusive upper bound.
+        spend_on(&db, &agent.id, NOW, Some(2_500_000));
+        // Unpriced today: never counted.
+        spend_on(&db, &agent.id, NOW - 2_000_000, None);
+        // An estimate on a run with no usage report counts like priced spend ($0.50).
+        let estimated = run_for("estimated");
+        db.insert_estimate_if_unreported(&NewEstimate {
+            run_id: &estimated.id,
+            agent_id: &agent.id,
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            cost_e7: 5_000_000,
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE costs SET created_at = ?1 WHERE run_id = ?2",
+                params![NOW - 1_800_000, estimated.id.as_str()],
+            )
+            .unwrap();
+
+        assert_eq!(db.today_priced_spend(&agent.id, NOW).unwrap(), 22_500_000);
+        // Yesterday is not in today's figure.
+        assert_eq!(
+            db.today_priced_spend(&agent.id, NOW - 86_400_000).unwrap(),
+            0
+        );
     }
 }

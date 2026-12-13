@@ -27,6 +27,7 @@ export const INBOX_KIND_LABEL: Record<InboxItemKind, string> = {
   routine_paused: "Routine paused",
   expired_account: "Account expired",
   skill_proposal: "Skill proposal",
+  spend_anomaly: "Spend spike",
 };
 
 export interface InboxSections {
@@ -78,6 +79,7 @@ export function inboxTargetLink(
   if (item.run_id) return { to: `/runs/${item.run_id}`, label: "Open run" };
   if (item.routine_id) return { to: `/routines/${item.routine_id}`, label: "Open routine" };
   if (item.connector_id) return { to: `/connectors/${item.connector_id}`, label: "Open connector" };
+  if (item.kind === "spend_anomaly") return { to: "/budgets/costs", label: "Open spending" };
   return null;
 }
 

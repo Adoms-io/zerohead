@@ -915,6 +915,20 @@ fn inbox_summary(
             (_, InboxItemKind::InReview) if item.read_at.is_none() => {
                 to_read += 1;
             }
+            (_, InboxItemKind::SpendAnomaly) => {
+                if item.read_at.is_none() {
+                    to_read += 1;
+                }
+                let body = one_line(&item.title);
+                alerts.push(Alert {
+                    id: format!("inbox:{}", item.id),
+                    notice: Notice {
+                        title: "Spend spike".into(),
+                        body: clip(&body, 200),
+                        navigate: "/inbox".into(),
+                    },
+                });
+            }
             _ => {}
         }
     }

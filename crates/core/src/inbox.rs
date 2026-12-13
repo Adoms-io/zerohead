@@ -55,6 +55,8 @@ pub enum InboxItemKind {
     ExpiredAccount,
     /// A low-trust or approval-gated skill proposal waiting for the owner (`plan/33`).
     SkillProposal,
+    /// One agent's spend jumped far above its own recent daily average.
+    SpendAnomaly,
 }
 
 impl InboxItemKind {
@@ -1196,6 +1198,7 @@ mod tests {
             InboxItemKind::RoutineResult,
             InboxItemKind::RoutinePaused,
             InboxItemKind::ExpiredAccount,
+            InboxItemKind::SpendAnomaly,
         ] {
             assert!(!kind.needs_answer(), "{kind:?} should be to-read");
         }

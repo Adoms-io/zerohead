@@ -75,6 +75,18 @@ instructions = """
 Summarize what shipped this week, support/growth signals from Cy, and proposed next-week priorities concisely in the routine result. Update `knowledge/product.md` if product status changed. Call `flag_for_owner` only when a concrete founder decision (`kind: "decision"` with 2–4 options) or approval is needed.
 """
 
+[[routines]]
+slug = "weekly-reflection"
+title = "Weekly reflection"
+agent = "ada"
+schedule = { kind = "weekdays", days = ["fri"], at = "17:00" }
+time_zone = "local"
+notify = "only_when_needed"
+paused = false
+instructions = """
+Reflect on the week. Review this week's runs and tasks with `run_list_recent` and `task_list_below`, and skim `skills/shipping-checklist.md` and `knowledge/product.md`. Write down what worked, what did not, and one or two concrete process improvements — edit an existing memory page (`knowledge/product.md`, `skills/shipping-checklist.md`), create a focused page under `knowledge/`, or write a short skill under `skills/` with `memory_write` when a lesson is genuinely reusable. Keep the routine result to three sentences or fewer. Call `flag_for_owner` only when a concrete founder decision (`kind: "decision"` with 2–4 options) or approval is needed.
+"""
+
 [[budgets]]
 scope = "company"
 limit_dollars = 50.00
