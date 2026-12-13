@@ -35,9 +35,17 @@ esac
 wintar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe"
 [ -x "$wintar" ] || { echo "Windows' own tar.exe is missing ($wintar)" >&2; exit 1; }
 
-echo "== the web app"
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+if [ -n "${ZEROHEAD_EMBED_WEB_DIR:-}" ]; then
+  [ -f "$ZEROHEAD_EMBED_WEB_DIR/index.html" ] || {
+    echo "ZEROHEAD_EMBED_WEB_DIR ($ZEROHEAD_EMBED_WEB_DIR) has no index.html" >&2
+    exit 1
+  }
+  echo "== using prebuilt web app from $ZEROHEAD_EMBED_WEB_DIR"
+else
+  echo "== the web app"
+  pnpm --dir web install --frozen-lockfile
+  pnpm --dir web build
+fi
 
 # The same features as the Linux release, checked the same way before building
 # (scripts/check-release-features.sh, plan/10 §8).

@@ -112,64 +112,99 @@ immutable() { # immutable <local file> <key> <content type>
   s3 cp "$1" "s3://$bucket/$2" --cache-control "public, max-age=31536000, immutable" --content-type "$3"
 }
 
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+wait_all() {
+  local pid failed=0
+  for pid in "$@"; do
+    wait "$pid" || failed=1
+  done
+  [ "$failed" -eq 0 ] || exit 1
+}
+
 # What each install command reads today. None yet means this is that platform's first release.
 # Any platform already past this version stops the whole release.
+pids=()
+for p in "${platforms[@]}"; do
+  (
+    cur=""
+    if there "latest/$p"; then
+      cur="$(s3 cp "s3://$bucket/latest/$p" - | sed -n 's/^version=//p')"
+      [ -n "$cur" ] || fail "latest/$p in the bucket names no version"
+    fi
+    if [ -n "$cur" ] && later "$cur" "$version"; then
+      fail "latest/$p names $cur, later than $version; nothing uploaded"
+    fi
+    printf '%s' "$cur" >"$work/current-$p"
+  ) &
+  pids+=("$!")
+done
+wait_all "${pids[@]}"
 declare -A current
 for p in "${platforms[@]}"; do
-  current[$p]=""
-  if there "latest/$p"; then
-    current[$p]="$(s3 cp "s3://$bucket/latest/$p" - | sed -n 's/^version=//p')"
-    [ -n "${current[$p]}" ] || fail "latest/$p in the bucket names no version"
-  fi
-  if [ -n "${current[$p]}" ] && later "${current[$p]}" "$version"; then
-    fail "latest/$p names ${current[$p]}, later than $version; nothing uploaded"
-  fi
+  current[$p]="$(cat "$work/current-$p")"
 done
 
-# Each platform's files: the checksum first, then the signed statement, then the archive. A
-# platform whose archive is up already keeps what is published, and its published checksum is the
-# one latest/ will name.
-declare -A published
+# Each platform's files: the checksum first, then the signed statement, then the archive, uploaded
+# in parallel across platforms (and notes alongside them). A platform whose archive is up already
+# keeps what is published, and its published checksum is the one latest/ will name.
+pids=()
 for p in "${platforms[@]}"; do
-  key="releases/$version/${file[$p]}"
-  archive="$dist/$key"
-  if there "$key"; then
-    was="$(s3 cp "s3://$bucket/$key.sha256" - | cut -d' ' -f1)"
-    case "$was" in
-      "" | *[!0-9a-f]*) fail "$key in the bucket has no readable checksum" ;;
-    esac
-    published[$p]="$was"
-    echo "$key was uploaded before; it is kept."
-    continue
-  fi
-  immutable "$archive.sha256" "$key.sha256" "text/plain; charset=utf-8"
-  immutable "$archive.signed" "$key.signed" "text/plain; charset=utf-8"
-  immutable "$archive" "$key" "${type[$p]}"
-  published[$p]="${sum[$p]}"
+  (
+    key="releases/$version/${file[$p]}"
+    archive="$dist/$key"
+    if there "$key"; then
+      was="$(s3 cp "s3://$bucket/$key.sha256" - | cut -d' ' -f1)"
+      case "$was" in
+        "" | *[!0-9a-f]*) fail "$key in the bucket has no readable checksum" ;;
+      esac
+      printf '%s' "$was" >"$work/published-$p"
+      echo "$key was uploaded before; it is kept."
+      exit 0
+    fi
+    immutable "$archive.sha256" "$key.sha256" "text/plain; charset=utf-8"
+    immutable "$archive.signed" "$key.signed" "text/plain; charset=utf-8"
+    immutable "$archive" "$key" "${type[$p]}"
+    printf '%s' "${sum[$p]}" >"$work/published-$p"
+  ) &
+  pids+=("$!")
 done
 
 if [ "$has_notes" -eq 1 ]; then
-  notes_key="releases/$version/notes.json"
-  notes_signed_key="$notes_key.signed"
-  if there "$notes_key"; then
-    echo "$notes_key was uploaded before; it is kept."
-  else
-    immutable "$notes_signed" "$notes_signed_key" "text/plain; charset=utf-8"
-    immutable "$notes_file" "$notes_key" "application/json; charset=utf-8"
-  fi
+  (
+    notes_key="releases/$version/notes.json"
+    notes_signed_key="$notes_key.signed"
+    if there "$notes_key"; then
+      echo "$notes_key was uploaded before; it is kept."
+    else
+      immutable "$notes_signed" "$notes_signed_key" "text/plain; charset=utf-8"
+      immutable "$notes_file" "$notes_key" "application/json; charset=utf-8"
+    fi
+  ) &
+  pids+=("$!")
 fi
+wait_all "${pids[@]}"
+
+declare -A published
+for p in "${platforms[@]}"; do
+  published[$p]="$(cat "$work/published-$p")"
+done
 
 # Then latest/, for every platform, from what is published.
+pids=()
 for p in "${platforms[@]}"; do
   if [ "${current[$p]}" = "$version" ]; then
     echo "latest/$p names $version already."
   else
-    printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "${file[$p]}" "${published[$p]}" >"$dist/latest-$p-to-upload"
-    s3 cp "$dist/latest-$p-to-upload" "s3://$bucket/latest/$p" \
-      --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
-    rm -f "$dist/latest-$p-to-upload"
+    (
+      printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "${file[$p]}" "${published[$p]}" >"$work/latest-$p"
+      s3 cp "$work/latest-$p" "s3://$bucket/latest/$p" \
+        --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+    ) &
+    pids+=("$!")
   fi
 done
+[ ${#pids[@]} -eq 0 ] || wait_all "${pids[@]}"
 for p in "${platforms[@]}"; do
   printf 'sha256_%s=%s\n' "${p//-/_}" "${published[$p]}" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
 done

@@ -60,3 +60,16 @@ uuid = { version = "1", features = ["v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+[profile.release]
+# zerohead is an I/O-bound control plane (HTTP/WS, SQLite, spawning agent CLIs).
+# Third-party dependencies (rusqlite, ring, rustls, tokio, axum, serde_json, ratatui, ...)
+# are compiled at opt-level 2 and cached across releases; workspace crates use opt-level 1
+# with high codegen parallelism to cut release compile times dramatically.
+opt-level = 1
+codegen-units = 64
+debug = false
+strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = 2
