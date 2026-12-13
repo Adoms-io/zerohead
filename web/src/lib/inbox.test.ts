@@ -1,9 +1,53 @@
 import { describe, expect, it } from "vitest";
-import { cleanInboxText, inboxBodyPreview, inboxSubtitle } from "./inbox";
+import type { InboxItem } from "../api/types";
+import {
+  INBOX_KIND_LABEL,
+  cleanInboxText,
+  inboxBodyPreview,
+  inboxSubtitle,
+  needsAnswer,
+  partitionInbox,
+} from "./inbox";
 
 const AGENT_ID = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
 const TEAM_ID = "01a25e26-15df-73c0-8dac-3032b140c834";
 const TASK_ID = "01a265a0-af07-72f1-bc17-20523ccb4713";
+
+describe("action_needed inbox helpers", () => {
+  it("treats action_needed as Needs you with the Action needed label", () => {
+    expect(needsAnswer("action_needed")).toBe(true);
+    expect(needsAnswer("question")).toBe(true);
+    expect(needsAnswer("note")).toBe(false);
+    expect(INBOX_KIND_LABEL.action_needed).toBe("Action needed");
+    expect(INBOX_KIND_LABEL.question).toBe("Question");
+
+    const actionItem: InboxItem = {
+      id: "act-1",
+      kind: "action_needed",
+      source: "system",
+      title: "Start local Postgres",
+      body: "Postgres is stopped on port 5432.",
+      options: [],
+      created_at: 1,
+      updated_at: 2,
+    };
+    const readActionItem: InboxItem = {
+      ...actionItem,
+      id: "act-2",
+      read_at: 3,
+    };
+    const noteItem: InboxItem = {
+      ...actionItem,
+      id: "note-1",
+      kind: "note",
+    };
+
+    const { needsYou, toRead, earlier } = partitionInbox([actionItem, readActionItem, noteItem]);
+    expect(needsYou.map((i) => i.id)).toEqual(["act-1", "act-2"]);
+    expect(toRead.map((i) => i.id)).toEqual(["note-1"]);
+    expect(earlier).toEqual([]);
+  });
+});
 
 describe("cleanInboxText", () => {
   it("strips parenthetical UUIDs and resolves standalone known entity UUIDs", () => {

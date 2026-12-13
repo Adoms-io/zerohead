@@ -535,4 +535,56 @@ describe("Inbox screen and routine Tell me", () => {
     expect(within(toReadList).getByText("Note")).toBeInTheDocument();
     expect(screen.getByText("1 needs you, 2 to read.")).toBeInTheDocument();
   });
+
+  it("renders action_needed under Needs you with Action needed label and inline reply", async () => {
+    const user = userEvent.setup();
+    const answered: Array<Record<string, unknown>> = [];
+    let items: InboxItem[] = [
+      inboxItem({
+        id: "act-1",
+        kind: "action_needed",
+        source: "system",
+        title: "Start local Postgres",
+        body: "Docker Postgres is stopped on port 5432.",
+      }),
+    ];
+
+    await renderInShell({
+      entry: "/inbox",
+      routes: [{ path: "inbox", element: <InboxPage /> }],
+      serverApiLevel: SKILLS_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "inbox.list": () => ({
+          items,
+          unread_count: items.filter((i) => i.read_at == null && i.done_at == null).length,
+          needs_count: items.filter((i) => i.done_at == null && i.kind === "action_needed").length,
+        }),
+        "inbox.answer": (params) => {
+          answered.push(params);
+          items = items.map((i) =>
+            i.id === params.item_id ? { ...i, read_at: Date.now(), done_at: Date.now() } : i,
+          );
+          return { item: items[0] };
+        },
+      },
+    });
+
+    const needsList = await screen.findByTestId("inbox-needs-list");
+    expect(within(needsList).getByText("Action needed")).toBeInTheDocument();
+    expect(screen.queryByText("Question")).toBeNull();
+    expect(within(needsList).getByText("Start local Postgres")).toBeInTheDocument();
+
+    const input = within(needsList).getByRole("textbox", { name: "Reply to Start local Postgres" });
+    await user.type(input, "Started Postgres on 5432.");
+    await user.click(within(needsList).getByRole("button", { name: "Send" }));
+
+    await waitFor(() => {
+      expect(answered).toHaveLength(1);
+      expect(answered[0]).toMatchObject({
+        item_id: "act-1",
+        body: "Started Postgres on 5432.",
+      });
+    });
+  });
 });

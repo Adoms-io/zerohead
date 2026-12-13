@@ -220,6 +220,7 @@ pub fn ordered_items(items: &[InboxItem]) -> Vec<&InboxItem> {
 pub fn kind_label(kind: InboxItemKind) -> &'static str {
     match kind {
         InboxItemKind::Question => "Question",
+        InboxItemKind::ActionNeeded => "Action needed",
         InboxItemKind::Decision => "Decision",
         InboxItemKind::Review => "Review",
         InboxItemKind::Note => "Note",
@@ -566,7 +567,7 @@ impl InboxState {
                     return Some(InboxEffect::Handled);
                 }
                 match item.kind {
-                    InboxItemKind::Question => {
+                    InboxItemKind::Question | InboxItemKind::ActionNeeded => {
                         self.answering = Some(AnswerMode::Question {
                             item_id: item.id.clone(),
                             title: item.title.clone(),
@@ -1431,6 +1432,47 @@ mod tests {
             Some(InboxEffect::Calls(vec![InboxCall::MarkRead {
                 company_id: c,
                 item_id: InboxItemId::from("note-1"),
+            }]))
+        );
+    }
+
+    #[test]
+    fn action_needed_sorts_in_needs_you_labels_cleanly_and_answers_inline() {
+        assert_eq!(kind_label(InboxItemKind::ActionNeeded), "Action needed");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![
+                    item("note-1", InboxItemKind::Note, None, None),
+                    item("act-1", InboxItemKind::ActionNeeded, None, None),
+                ],
+                unread_count: 2,
+                needs_count: 1,
+            })),
+            Some(&c),
+        );
+
+        let ordered = ordered_items(&st.items);
+        assert_eq!(ordered[0].id.as_str(), "act-1");
+        assert_eq!(ordered[1].id.as_str(), "note-1");
+
+        // Pressing `a` on ActionNeeded opens inline reply and Enter dispatches inbox.answer.
+        let eff = st.on_key(key(KeyCode::Char('a')), &c, INBOX_API_LEVEL);
+        assert_eq!(eff, Some(InboxEffect::Handled));
+        assert!(matches!(st.answering, Some(AnswerMode::Question { .. })));
+        for ch in "Started Redis".chars() {
+            st.on_key(key(KeyCode::Char(ch)), &c, INBOX_API_LEVEL);
+        }
+        let eff = st.on_key(key(KeyCode::Enter), &c, INBOX_API_LEVEL);
+        assert_eq!(
+            eff,
+            Some(InboxEffect::Calls(vec![InboxCall::Answer {
+                company_id: c,
+                item_id: InboxItemId::from("act-1"),
+                choice: None,
+                body: Some("Started Redis".into()),
             }]))
         );
     }

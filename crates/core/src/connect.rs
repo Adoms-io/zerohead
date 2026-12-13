@@ -115,7 +115,9 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `task_list_below`, `task_update`, `project_list`, `run_list_recent`), extended `task_create`,
 /// write-time blocker DAG acyclicity, and transactional `WakeReason::Unblocked` /
 /// `WakeReason::ChildrenDone` wakeups.
-pub const API_LEVEL: u32 = 45;
+/// 46: `action_needed` Inbox kind (`InboxItemKind::ActionNeeded`, `AgentFlagKind::ActionNeeded`)
+/// for standalone agent blockers and owner-only unblocks.
+pub const API_LEVEL: u32 = 46;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
