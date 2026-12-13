@@ -300,8 +300,53 @@ svg.i {
 .hero-install {
   margin-top: 8px;
 }
+.hero-code-block {
+  position: relative;
+  max-width: 640px;
+  margin-top: 8px;
+}
+.hero-code-block:first-child {
+  margin-top: 28px;
+}
+.hero-code-block .code {
+  margin-top: 0;
+  padding-right: 104px;
+}
+.hero-copy {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  background: var(--raised);
+  color: var(--text-secondary);
+  font: 600 13.5px/1 var(--font-body);
+  cursor: pointer;
+}
+.hero-copy:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.trust-strip {
+  margin-top: 18px;
+}
+.trust-strip code {
+  font: 13px var(--font-code);
+  color: var(--text-secondary);
+}
+.trust-requires {
+  margin-top: 8px;
+}
 .other-systems {
   margin-top: 16px;
+}
+.other-systems:not([open]) > :not(summary) {
+  display: none;
 }
 .other-systems summary {
   display: inline-flex;
@@ -394,6 +439,13 @@ svg.i {
   font-size: 16px;
   color: var(--text-secondary);
   max-width: 40em;
+}
+.row-link {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+.band-links {
+  margin-top: 20px;
 }
 .agents-line {
   margin: 10px 0 0;
@@ -508,14 +560,24 @@ svg.i {
   max-width: 68ch;
   min-width: 0;
 }
-/* The privacy page: one column, the docs page's top spacing. */
+/* Editorial and legal pages: one column, the docs page's top and bottom spacing. */
 .legal {
   padding-top: 36px;
+  padding-bottom: 64px;
 }
 .crumb {
   margin: 0;
   font-size: 13.5px;
   color: var(--text-muted);
+}
+.crumb-link {
+  color: var(--text-muted);
+}
+.crumb-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+  text-decoration-color: var(--text-muted);
 }
 .article h1 {
   margin: 6px 0 0;
@@ -797,6 +859,12 @@ svg.i {
 
 /* ---------- Narrow screens (the mockup's breakpoints) ---------- */
 @media (max-width: 1000px) {
+  .bar .inner {
+    gap: 18px;
+  }
+  .links {
+    gap: 16px;
+  }
   .docs {
     grid-template-columns: 200px minmax(0, 1fr);
     gap: 36px;
@@ -853,6 +921,14 @@ svg.i {
   }
   .btn {
     height: 44px;
+  }
+  .hero-copy {
+    height: 44px;
+    padding: 0 12px;
+  }
+  .hero-code-block .code {
+    padding-right: 108px;
+    min-height: 64px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
