@@ -39,6 +39,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       <NuxtLink class="brand" to="/"><SiteMark />zerohead</NuxtLink>
       <nav class="links" aria-label="Site">
         <NuxtLink to="/docs/get-started/install" :aria-current="route.path.startsWith('/docs') ? 'page' : undefined">Docs</NuxtLink>
+        <NuxtLink to="/use-cases" :aria-current="route.path.startsWith('/use-cases') ? 'page' : undefined">Use cases</NuxtLink>
+        <NuxtLink to="/compare" :aria-current="route.path.startsWith('/compare') ? 'page' : undefined">Compare</NuxtLink>
+        <NuxtLink to="/changelog" :aria-current="route.path === '/changelog' ? 'page' : undefined">Changelog</NuxtLink>
         <a v-if="repoUrl" :href="repoUrl">GitHub</a>
       </nav>
       <div class="bar-end">
@@ -64,6 +67,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     <div class="inner">
       <button class="row-link" type="button" @click="openSearch(true)">Search the docs</button>
       <NuxtLink to="/docs/get-started/install">Get started</NuxtLink>
+      <NuxtLink to="/use-cases">Use cases</NuxtLink>
+      <NuxtLink to="/compare">Compare</NuxtLink>
+      <NuxtLink to="/changelog">Changelog</NuxtLink>
       <a v-if="repoUrl" :href="repoUrl">GitHub</a>
       <DocsTree :groups="groups" id-prefix="menu" />
     </div>

@@ -10,7 +10,12 @@ start:
       note: "Requires Git for Windows. Agents run with your Windows user's permissions with no built-in sandbox by default (Claude Code has no sandbox on Windows; use a Docker or SSH project sandbox if you need isolation)."
       systems: [windows]
   others: Other systems
-  requires: "Free, MIT-licensed. Requires git (for company memory) and at least one supported agent CLI installed and signed in."
+  scripts:
+    - label: install.sh
+      href: /install.sh
+    - label: install.ps1
+      href: /install.ps1
+  requires: "Requires git (for company memory) and at least one supported agent CLI installed and signed in."
   text: This installs zerohead for your user, starts it in the background, and prints a link to pair your browser.
   note: On Linux (x86_64), macOS (Apple Silicon; Intel Macs are not supported), and Windows 10/11 (x64).
   link:

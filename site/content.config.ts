@@ -1,10 +1,16 @@
 import { defineCollection, defineContentConfig, z } from '@nuxt/content'
 import { installPage, installWords } from './installer'
 
+const link = z.object({
+  label: z.string(),
+  to: z.string()
+})
+
 const row = z.object({
   title: z.string(),
   text: z.string(),
-  note: z.string().optional()
+  note: z.string().optional(),
+  link: link.optional()
 })
 
 export default defineContentConfig({
@@ -23,6 +29,9 @@ export default defineContentConfig({
     }),
     // The privacy policy at /privacy (app/pages/privacy.vue). Every sentence must be true of the code.
     privacy: defineCollection({ type: 'page', source: 'privacy.md' }),
+    changelog: defineCollection({ type: 'page', source: 'changelog.md' }),
+    useCases: defineCollection({ type: 'page', source: 'use-cases/**' }),
+    compare: defineCollection({ type: 'page', source: 'compare/**' }),
     // The words of the home page that do not depend on whether the source is public. Edit
     // content/home.yml; the page's layout is in app/pages/index.vue. Every sentence must be true of
     // the code today (PRODUCT.md, "Evidence on Hand"). The file holds no comments, because saving it
@@ -36,11 +45,17 @@ export default defineContentConfig({
         lede: z.string(),
         primary: z.object({ label: z.string(), to: z.string() }),
         secondary: z.object({ label: z.string(), to: z.string() }),
-        shot: z.object({ src: z.string(), alt: z.string(), caption: z.string() }),
+        shot: z.object({
+          src: z.string(),
+          lightSrc: z.string().optional(),
+          alt: z.string(),
+          caption: z.string()
+        }),
         sections: z.array(z.object({
           title: z.string(),
           intro: z.string().optional(),
-          rows: z.array(row)
+          rows: z.array(row),
+          links: z.array(link).optional()
         }))
       })
     }),
@@ -61,6 +76,7 @@ export default defineContentConfig({
           commands: z.array(z.object({ label: z.string(), code: z.string(), note: z.string().optional(), systems: z.array(z.enum(['linux', 'macos', 'windows'])).optional() })).optional(),
           // The words of the fold that holds the other systems' commands.
           others: z.string().optional(),
+          scripts: z.array(z.object({ label: z.string(), href: z.string() })).optional(),
           requires: z.string().optional(),
           text: z.string(),
           note: z.string().optional(),

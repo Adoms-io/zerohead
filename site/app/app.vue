@@ -41,8 +41,11 @@ watch(searchOpen, async (open) => {
       <footer class="foot">
         <div class="inner">
           <span class="brand">zerohead</span>
-          <NuxtLink v-if="route.path.startsWith('/docs')" to="/">Home</NuxtLink>
-          <NuxtLink v-else to="/docs/get-started/install">Docs</NuxtLink>
+          <NuxtLink v-if="route.path !== '/'" to="/">Home</NuxtLink>
+          <NuxtLink to="/docs/get-started/install">Docs</NuxtLink>
+          <NuxtLink to="/use-cases">Use cases</NuxtLink>
+          <NuxtLink to="/compare">Compare</NuxtLink>
+          <NuxtLink to="/changelog">Changelog</NuxtLink>
           <a v-if="repoUrl" :href="repoUrl">GitHub</a>
           <NuxtLink to="/privacy">Privacy</NuxtLink>
           <span>MIT license</span>
