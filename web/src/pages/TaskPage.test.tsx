@@ -460,8 +460,9 @@ describe("One task", () => {
     await user.click(within(side).getByRole("button", { name: "Links · 1" }));
     expect(within(side).getByRole("button", { name: "Links · 1" })).toHaveAttribute("aria-expanded", "true");
 
-    await user.click(mainEl.querySelector("details.task-details > summary")!);
-    await user.click(within(mainEl).getByRole("link", { name: /#15 Follow-up task/ }));
+    const detailsEl = mainEl.querySelector<HTMLElement>("details.task-details")!;
+    await user.click(detailsEl.querySelector("summary")!);
+    await user.click(within(detailsEl).getByRole("link", { name: /#15 Follow-up task/ }));
 
     await screen.findByRole("heading", { level: 1, name: "Follow-up task" });
     expect(await screen.findByRole("button", { name: "History · 1 round" })).toHaveAttribute("aria-expanded", "false");
@@ -965,8 +966,9 @@ describe("One task", () => {
 
     // Switch to task 15 while task 14's comment RPC is still in flight.
     const mainEl = screen.getByRole("main");
-    await user.click(mainEl.querySelector("details.task-details > summary")!);
-    await user.click(within(mainEl).getByRole("link", { name: /#15 Other task/ }));
+    const detailsEl = mainEl.querySelector<HTMLElement>("details.task-details")!;
+    await user.click(detailsEl.querySelector("summary")!);
+    await user.click(within(detailsEl).getByRole("link", { name: /#15 Other task/ }));
     await screen.findByRole("heading", { level: 1, name: "Other task" });
 
     // Resolve task 14's comment: task 14 must still reopen on the server without clobbering task 15's box.
