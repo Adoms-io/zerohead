@@ -77,7 +77,14 @@ async fn nothing_is_connected_after_an_update_and_an_unconnected_harness_starts_
         rows.iter()
             .map(|row| row["harness"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["claude_code", "codex", "cursor", "opencode", "pi"]
+        [
+            "claude_code",
+            "codex",
+            "cursor",
+            "opencode",
+            "pi",
+            "antigravity"
+        ]
     );
     for row in rows {
         assert_ne!(row["state"], "connected", "{row}");

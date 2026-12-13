@@ -211,6 +211,7 @@ impl Engine {
         // Before the companies' runs, and whatever room there is for runs: a routine's task only
         // makes a wakeup, which the pass below plans under every rule.
         self.run_routines(now, false);
+        self.detect_spend_anomalies(now);
         let active = lock(&self.inner.active).len();
         let mut free = self.inner.config.max_runs.saturating_sub(active);
         let mut planned = Vec::new();

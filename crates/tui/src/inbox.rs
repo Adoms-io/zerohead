@@ -232,6 +232,7 @@ pub fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::RoutinePaused => "Routine paused",
         InboxItemKind::ExpiredAccount => "Account expired",
         InboxItemKind::SkillProposal => "Skill proposal",
+        InboxItemKind::SpendAnomaly => "Spend spike",
     }
 }
 
@@ -1434,6 +1435,28 @@ mod tests {
                 item_id: InboxItemId::from("note-1"),
             }]))
         );
+    }
+
+    #[test]
+    fn spend_anomaly_is_a_to_read_label_with_no_inline_answer() {
+        assert_eq!(kind_label(InboxItemKind::SpendAnomaly), "Spend spike");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        let mut it = item("spend-1", InboxItemKind::SpendAnomaly, None, None);
+        it.source = InboxItemSource::System;
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![it],
+                unread_count: 1,
+                needs_count: 0,
+            })),
+            Some(&c),
+        );
+
+        // Enter on it is a no-op: a spend spike has nothing to answer.
+        let eff = st.on_key(key(KeyCode::Enter), &c, INBOX_API_LEVEL);
+        assert_eq!(eff, Some(InboxEffect::Handled));
     }
 
     #[test]

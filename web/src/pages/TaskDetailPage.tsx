@@ -370,6 +370,7 @@ export function TaskDetailPage() {
     task,
     parentTask,
     subtasks,
+    unblockees: allTasks.filter((t) => t.id !== task.id && t.blocked_by.includes(task.id)),
     tasksById,
     agentsById,
     teamsById,

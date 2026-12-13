@@ -27,8 +27,15 @@ function agent(id: string, adapter: Agent["adapter"], status: Agent["status"] = 
 }
 
 describe("agent tools", () => {
-  it("only five adapters run through a tool", () => {
-    for (const a of ["claude_code", "codex", "cursor", "opencode", "pi"] as const) {
+  it("only the connected tools run through one", () => {
+    for (const a of [
+      "claude_code",
+      "codex",
+      "cursor",
+      "opencode",
+      "pi",
+      "antigravity",
+    ] as const) {
       expect(isHarnessAdapter(a)).toBe(true);
     }
     expect(isHarnessAdapter("http")).toBe(false);

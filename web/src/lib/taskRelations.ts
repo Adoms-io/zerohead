@@ -28,12 +28,17 @@ export interface TaskRelationsModel {
   subtasksSummary: string | null;
   blockers: TaskRelationRow[];
   blockersSummary: string | null;
+  /** Tasks that wait on this one (it lists them: what unblocks when this task closes). */
+  unblocks: TaskRelationRow[];
+  unblocksSummary: string | null;
 }
 
 export interface TaskRelationsInput {
-  task: Pick<Task, "id" | "blocked_by">;
+  task: Pick<Task, "id" | "status" | "blocked_by">;
   parentTask: Task | null;
   subtasks: readonly Task[];
+  /** The tasks that name this task in their `blocked_by`, closed ones included. */
+  unblockees?: readonly Task[];
   tasksById: ReadonlyMap<TaskId, Task>;
   agentsById: ReadonlyMap<string, Agent>;
   teamsById: ReadonlyMap<string, Team>;
@@ -56,6 +61,7 @@ export function buildTaskRelations(input: TaskRelationsInput): TaskRelationsMode
     task,
     parentTask,
     subtasks,
+    unblockees = [],
     tasksById,
     agentsById,
     teamsById,
@@ -67,7 +73,30 @@ export function buildTaskRelations(input: TaskRelationsInput): TaskRelationsMode
   } = input;
 
   const uniqueBlockerIds = [...new Set(task.blocked_by)];
-  if (!parentTask && subtasks.length === 0 && uniqueBlockerIds.length === 0) {
+  // Only an open task can still unblock anything; closed tasks have already finished blocking
+  // their dependents, and closed dependents have nothing left to unblock.
+  const waitingUnblockees: Task[] = [];
+  if (isOpenTask(task)) {
+    const seenUnblockees = new Set<TaskId>();
+    for (const other of unblockees) {
+      if (
+        other.id === task.id ||
+        seenUnblockees.has(other.id) ||
+        !isOpenTask(other) ||
+        !other.blocked_by.includes(task.id)
+      ) {
+        continue;
+      }
+      seenUnblockees.add(other.id);
+      waitingUnblockees.push(other);
+    }
+  }
+  if (
+    !parentTask &&
+    subtasks.length === 0 &&
+    uniqueBlockerIds.length === 0 &&
+    waitingUnblockees.length === 0
+  ) {
     return {
       hasRelations: false,
       parent: null,
@@ -75,6 +104,8 @@ export function buildTaskRelations(input: TaskRelationsInput): TaskRelationsMode
       subtasksSummary: null,
       blockers: [],
       blockersSummary: null,
+      unblocks: [],
+      unblocksSummary: null,
     };
   }
 
@@ -184,6 +215,16 @@ export function buildTaskRelations(input: TaskRelationsInput): TaskRelationsMode
       openBlockers > 0 ? `Blocked by · ${openBlockers} open` : "Blocked by · All resolved";
   }
 
+  const unblockRows: TaskRelationRow[] = waitingUnblockees
+    .map(toRow)
+    .sort((a, b) => relationRank(a) - relationRank(b) || (a.number ?? 0) - (b.number ?? 0));
+
+  let unblocksSummary: string | null = null;
+  if (unblockRows.length > 0) {
+    unblocksSummary =
+      unblockRows.length === 1 ? "Unblocks 1 task" : `Unblocks ${unblockRows.length} tasks`;
+  }
+
   return {
     hasRelations: true,
     parent,
@@ -191,5 +232,7 @@ export function buildTaskRelations(input: TaskRelationsInput): TaskRelationsMode
     subtasksSummary,
     blockers: blockerRows,
     blockersSummary,
+    unblocks: unblockRows,
+    unblocksSummary,
   };
 }

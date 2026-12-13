@@ -1866,6 +1866,51 @@ impl CompanyDb {
         Ok(item)
     }
 
+    /// Records or refreshes the deduplicated `spend_anomaly:<agent>:<UTC day>` Inbox item when one
+    /// agent's spend jumped far above its own recent daily average. Returns `Ok(None)` when the
+    /// owner has already read/closed today's anomaly for that agent, so a restart never reopens
+    /// a dismissed spend spike.
+    pub fn upsert_spend_anomaly_inbox(
+        &self,
+        agent_id: &AgentId,
+        day: &str,
+        title: &str,
+        body: &str,
+        now: i64,
+    ) -> Result<Option<InboxItem>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cause_key = format!("spend_anomaly:{agent_id}:{day}");
+        let existing_done_at: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT done_at FROM inbox_items WHERE cause_key = ?1",
+                [cause_key.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(existing_done_at, Some(Some(_))) {
+            return Ok(None);
+        }
+        let item = upsert_system_item(
+            &tx,
+            SystemInboxDraft {
+                cause_key,
+                kind: InboxItemKind::SpendAnomaly,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                agent_id: Some(agent_id.clone()),
+                task_id: None,
+                run_id: None,
+                routine_id: None,
+                approval_id: None,
+                connector_id: None,
+            },
+            now,
+        )?;
+        tx.commit()?;
+        Ok(Some(item))
+    }
+
     /// Closes the deduplicated `adapter_auth:<adapter>` Inbox item once the adapter reconnects or a
     /// run on it succeeds (`plan/32`).
     pub fn close_adapter_auth_inbox(
@@ -2483,6 +2528,90 @@ mod tests {
             refreshed.done_at.is_none(),
             "mark_all_inbox_read must never close pending skill_proposal items"
         );
+    }
+
+    #[test]
+    fn spend_anomaly_inbox_items_are_one_per_agent_per_day_and_never_need_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Engineer".into(),
+                reports_to: None,
+                adapter: AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                trust: AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                independent: false,
+                paused: false,
+            })
+            .unwrap();
+
+        let first = db
+            .upsert_spend_anomaly_inbox(
+                &agent.id,
+                "2026-01-01",
+                "Ada spent $5.00 today",
+                "Ada usually spends about $1.00 a day and has spent $5.00 today (5× its usual).",
+                100,
+            )
+            .unwrap()
+            .expect("first anomaly item created");
+        assert_eq!(first.kind, InboxItemKind::SpendAnomaly);
+        assert!(!first.kind.needs_answer());
+        assert_eq!(first.agent_id, Some(agent.id.clone()));
+
+        // A second item on the same day refreshes the first rather than duplicating it.
+        let second = db
+            .upsert_spend_anomaly_inbox(
+                &agent.id,
+                "2026-01-01",
+                "Ada spent $9.00 today",
+                "Ada usually spends about $1.00 a day and has spent $9.00 today (9× its usual).",
+                200,
+            )
+            .unwrap()
+            .expect("open anomaly item refreshed");
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.title, "Ada spent $9.00 today");
+        let listed = db.list_inbox_items(false, 300).unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.needs_count, 0);
+        assert_eq!(listed.unread_count, 1);
+
+        // Once the owner marks it read (which closes it), the same day never reopens it.
+        db.mark_inbox_read(Some(&first.id), None, None, 350)
+            .unwrap();
+        let after_read = db
+            .upsert_spend_anomaly_inbox(
+                &agent.id,
+                "2026-01-01",
+                "Ada spent $12.00 today",
+                "body",
+                360,
+            )
+            .unwrap();
+        assert!(after_read.is_none());
+        let listed_after = db.list_inbox_items(false, 370).unwrap();
+        assert_eq!(listed_after.unread_count, 0);
+        assert!(listed_after.items.is_empty());
+
+        // A different day is its own item.
+        let next = db
+            .upsert_spend_anomaly_inbox(
+                &agent.id,
+                "2026-01-02",
+                "Ada spent $5.00 today",
+                "body",
+                400,
+            )
+            .unwrap()
+            .expect("next day creates a new item");
+        assert_ne!(next.id, first.id);
     }
 
     #[test]

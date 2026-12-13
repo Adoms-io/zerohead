@@ -112,6 +112,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::InReview => "In review",
         InboxItemKind::Note => "Note",
         InboxItemKind::SkillProposal => "Skill proposal",
+        InboxItemKind::SpendAnomaly => "Spend spike",
     }
 }
 
@@ -155,7 +156,8 @@ pub(crate) fn should_mirror_inbox_item(
         | InboxItemKind::RoutinePaused
         | InboxItemKind::FailedRun
         | InboxItemKind::ExpiredAccount
-        | InboxItemKind::SkillProposal => true,
+        | InboxItemKind::SkillProposal
+        | InboxItemKind::SpendAnomaly => true,
     }
 }
 
@@ -315,7 +317,8 @@ pub(crate) fn format_inbox_outbound(
         | InboxItemKind::FailedRun
         | InboxItemKind::ExpiredAccount
         | InboxItemKind::InReview
-        | InboxItemKind::SkillProposal => {
+        | InboxItemKind::SkillProposal
+        | InboxItemKind::SpendAnomaly => {
             if let Some(tok) = make_cb("mark_read", item.id.as_str(), json!({})) {
                 buttons.push(InlineButton {
                     label: "Mark read".into(),
@@ -1558,6 +1561,7 @@ mod tests {
     fn kind_labels_never_mislabel_non_questions_as_question() {
         assert_eq!(kind_label(InboxItemKind::Question), "Question");
         assert_eq!(kind_label(InboxItemKind::ActionNeeded), "Action needed");
+        assert_eq!(kind_label(InboxItemKind::SpendAnomaly), "Spend spike");
         for kind in [
             InboxItemKind::ActionNeeded,
             InboxItemKind::Decision,
@@ -1571,6 +1575,7 @@ mod tests {
             InboxItemKind::RoutinePaused,
             InboxItemKind::ExpiredAccount,
             InboxItemKind::SkillProposal,
+            InboxItemKind::SpendAnomaly,
         ] {
             assert_ne!(kind_label(kind), "Question", "{kind:?} mislabeled");
         }

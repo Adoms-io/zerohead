@@ -253,4 +253,35 @@ describe("TaskDetailPage quiet hairline relations section", () => {
     expect(link).toHaveAttribute("data-done", "true");
     expect(link.querySelector('.dot[data-tone="done"]')).not.toBeNull();
   });
+
+  it("renders the Unblocks list on an open task", async () => {
+    const blocker = makeTask("task-2", 2, "Fix CI", { status: "in_progress", assignee_agent_id: ADA.id });
+    const dependent = makeTask("task-10", 10, "Ship onboarding", {
+      status: "blocked",
+      assignee_agent_id: BO.id,
+      blocked_by: [blocker.id],
+    });
+    await openTask(blocker, {
+      "tasks.list": () => ({ tasks: [blocker, dependent] }),
+    });
+    const region = await screen.findByRole("region", { name: "Related tasks" });
+    const unblocksList = within(region).getByRole("list", { name: "Unblocks 1 task" });
+    const link = within(unblocksList).getByRole("link", { name: /#10 Ship onboarding/ });
+    expect(link).toHaveAttribute("href", "/tasks/task-10");
+    expect(link).toHaveTextContent("Bo");
+  });
+
+  it("omits the Unblocks list once the task is done, even if a dependent is still open", async () => {
+    const doneBlocker = makeTask("task-2", 2, "Fix CI", { status: "done", assignee_agent_id: ADA.id });
+    const openDependent = makeTask("task-10", 10, "Ship onboarding", {
+      status: "todo",
+      assignee_agent_id: BO.id,
+      blocked_by: [doneBlocker.id],
+    });
+    await openTask(doneBlocker, {
+      "tasks.list": () => ({ tasks: [doneBlocker, openDependent] }),
+    });
+    await screen.findByRole("heading", { level: 1, name: "Fix CI" });
+    expect(screen.queryByRole("region", { name: "Related tasks" })).toBeNull();
+  });
 });

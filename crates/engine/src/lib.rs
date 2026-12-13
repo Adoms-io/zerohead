@@ -4,6 +4,7 @@
 //! [`Engine::start`] and [`Engine::shutdown`].
 
 pub mod agent_config;
+mod anomaly;
 mod approvals;
 mod archive;
 mod budgets;
@@ -219,6 +220,13 @@ struct Inner {
     project_git_locks: Mutex<HashMap<zerohead_core::ProjectId, Arc<Mutex<()>>>>,
     /// Last timestamp (Unix ms) the periodic worktree retention sweep ran.
     last_worktree_sweep_ms: Mutex<i64>,
+    /// The `spend_anomaly:<agent>:<UTC day>` Inbox items already recorded in this process, so
+    /// every scheduler pass does not read every agent's costs again. Past days are pruned on each
+    /// pass; restarting forgets it and the store's `cause_key` dedupe still prevents duplicates.
+    announced_anomalies: Mutex<HashSet<(zerohead_core::CompanyId, zerohead_core::AgentId, String)>>,
+    /// The `now` of the last spend-anomaly detection pass (Unix ms), so the pass runs at most
+    /// once every `anomaly::CHECK_INTERVAL_MS`.
+    last_anomaly_check_ms: Mutex<Option<i64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -247,6 +255,8 @@ impl Engine {
                 own_actions: Mutex::default(),
                 project_git_locks: Mutex::default(),
                 last_worktree_sweep_ms: Mutex::new(0),
+                announced_anomalies: Mutex::default(),
+                last_anomaly_check_ms: Mutex::new(None),
             }),
         }
     }

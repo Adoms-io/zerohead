@@ -49,8 +49,8 @@ function RelationRow({ row }: { row: TaskRelationRow }) {
 }
 
 /**
- * Quiet hairline parent, subtasks, and blockers section on a task page.
- * Omitted completely when the task has no parent, no subtasks, and no blockers.
+ * Quiet hairline parent, subtasks, blockers, and what this task unblocks section on a task page.
+ * Omitted completely when the task has none of them.
  */
 export function TaskRelationsSection({ relations }: TaskRelationsSectionProps) {
   if (!relations.hasRelations) return null;
@@ -88,6 +88,19 @@ export function TaskRelationsSection({ relations }: TaskRelationsSectionProps) {
           </h2>
           <ul className="rel-list" aria-labelledby="task-rel-blockers">
             {relations.blockers.map((row) => (
+              <RelationRow key={row.id} row={row} />
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {relations.unblocks.length > 0 && relations.unblocksSummary ? (
+        <div className="rel-group">
+          <h2 className="rel-heading" id="task-rel-unblocks">
+            {relations.unblocksSummary}
+          </h2>
+          <ul className="rel-list" aria-labelledby="task-rel-unblocks">
+            {relations.unblocks.map((row) => (
               <RelationRow key={row.id} row={row} />
             ))}
           </ul>
