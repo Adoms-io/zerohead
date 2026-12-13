@@ -347,7 +347,8 @@ async fn non_question_or_delegated_blocked_tasks_do_not_send_question_alerts() {
         .unwrap();
     let agent_actor = zerohead_core::Actor::Agent(zerohead_core::AgentId::from(ada.as_str()));
 
-    // 1. Non-question status blocker.
+    // 1. Standalone non-question blocker emits an ActionNeeded Inbox item and pushes once
+    //    (never as a Question).
     let t_status = client
         .ok(
             "tasks.create",
@@ -380,8 +381,16 @@ async fn non_question_or_delegated_blocked_tasks_do_not_send_question_alerts() {
             task: blocked_status,
         },
     );
+    wait_until("standalone action_needed push", || recorder.count() == 1).await;
+    let status_items = db.list_inbox_items(false, now_ms()).unwrap().items;
+    assert_eq!(status_items.len(), 1);
+    assert_eq!(
+        status_items[0].kind,
+        zerohead_core::InboxItemKind::ActionNeeded,
+        "standalone blocked task without `?` must emit ActionNeeded, never Question"
+    );
 
-    // 2. Delegated parent blocked while child task is open.
+    // 2. Delegated parent blocked while child task is open sends NO push and NO Inbox item.
     let t_parent = client
         .ok(
             "tasks.create",
@@ -425,8 +434,15 @@ async fn non_question_or_delegated_blocked_tasks_do_not_send_question_alerts() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         recorder.count(),
-        0,
-        "non-question and delegated blocked tasks must never push a Question alert"
+        1,
+        "delegated blocked parent must never push (only the standalone ActionNeeded task pushed)"
+    );
+    let all_items = db.list_inbox_items(false, now_ms()).unwrap().items;
+    assert!(
+        all_items
+            .iter()
+            .all(|i| i.task_id.as_ref() != Some(&t_parent_id)),
+        "delegated blocked parent must emit neither Question nor ActionNeeded"
     );
     server.stop().await;
 }

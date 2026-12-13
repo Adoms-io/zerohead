@@ -29,8 +29,10 @@ pub const INBOX_MAX_OPTIONS: usize = 4;
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum InboxItemKind {
-    /// A question for the owner (from a blocked task or `flag_for_owner`).
+    /// A question for the owner (from a blocked task with `?` or `flag_for_owner`).
     Question,
+    /// An owner-only action or external unblock (from a standalone blocked task without `?` or `flag_for_owner`).
+    ActionNeeded,
     /// A choice with 2 to 4 options (from `flag_for_owner`).
     Decision,
     /// Work to check before it goes on (from `flag_for_owner`).
@@ -61,7 +63,12 @@ impl InboxItemKind {
     pub fn needs_answer(self) -> bool {
         matches!(
             self,
-            Self::Question | Self::Decision | Self::Approval | Self::TeamTask | Self::SkillProposal
+            Self::Question
+                | Self::ActionNeeded
+                | Self::Decision
+                | Self::Approval
+                | Self::TeamTask
+                | Self::SkillProposal
         )
     }
 }
@@ -77,12 +84,13 @@ pub enum InboxItemSource {
     SkillProposal,
 }
 
-/// The four kinds an agent may pass to `flag_for_owner` or `report_up`.
+/// The five kinds an agent may pass to `flag_for_owner` or `report_up`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum AgentFlagKind {
     Question,
+    ActionNeeded,
     Decision,
     Review,
     Note,
@@ -92,6 +100,7 @@ impl From<AgentFlagKind> for InboxItemKind {
     fn from(kind: AgentFlagKind) -> Self {
         match kind {
             AgentFlagKind::Question => Self::Question,
+            AgentFlagKind::ActionNeeded => Self::ActionNeeded,
             AgentFlagKind::Decision => Self::Decision,
             AgentFlagKind::Review => Self::Review,
             AgentFlagKind::Note => Self::Note,
@@ -1171,9 +1180,11 @@ mod tests {
     fn kinds_split_into_needs_answer_and_to_read() {
         for kind in [
             InboxItemKind::Question,
+            InboxItemKind::ActionNeeded,
             InboxItemKind::Decision,
             InboxItemKind::Approval,
             InboxItemKind::TeamTask,
+            InboxItemKind::SkillProposal,
         ] {
             assert!(kind.needs_answer(), "{kind:?} should need an answer");
         }

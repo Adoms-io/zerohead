@@ -5,6 +5,7 @@ import type { InboxItem, InboxItemKind } from "../api/types";
 export function needsAnswer(kind: InboxItemKind): boolean {
   return (
     kind === "question" ||
+    kind === "action_needed" ||
     kind === "decision" ||
     kind === "approval" ||
     kind === "team_task" ||
@@ -14,6 +15,7 @@ export function needsAnswer(kind: InboxItemKind): boolean {
 
 export const INBOX_KIND_LABEL: Record<InboxItemKind, string> = {
   question: "Question",
+  action_needed: "Action needed",
   decision: "Decision",
   review: "Review",
   note: "Note",

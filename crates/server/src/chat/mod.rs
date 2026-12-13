@@ -862,7 +862,7 @@ async fn sync_company_inbox(state: &AppState, company_id: &CompanyId) {
                     approval_footer(&ap)
                 } else if matches!(
                     delivery.kind.as_str(),
-                    "question" | "decision" | "team_task"
+                    "question" | "action_needed" | "decision" | "team_task"
                 ) {
                     "✓ Answered"
                 } else {
