@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-14
+
+### Fixed
+- Web app: wrapped long unbreakable strings (such as URLs) in page titles and subtitles (`.say`, `.sub`) so task titles no longer overflow into the right sidebar on task detail pages.
+
 ## [0.19.0] - 2026-12-13
 
 ### Added
