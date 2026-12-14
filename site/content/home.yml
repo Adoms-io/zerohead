@@ -111,5 +111,5 @@ sections:
         to: /compare/local-control-plane-vs-cloud-agent-platforms
       - label: Zerohead vs. terminal tabs and cron scripts
         to: /compare/zerohead-vs-terminal-tabs-and-cron-scripts
-      - label: Changelog (v0.19.1)
+      - label: Changelog (v0.20.0)
         to: /changelog

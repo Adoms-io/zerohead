@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+- **Mark as done split button & transactional subtask cascade (`include_subtasks`, API level 48, zero SQLite migrations):** Added opt-in `include_subtasks` support to `tasks.update`, MCP `task_set_status` / `task_update`, and `zerohead agent task {status,update} --include-subtasks`, executing recursive descendant completion atomically inside a single SQLite transaction (skipping already-closed and chat tasks, allowing internal subtree blockers while rejecting external open blockers with blocking task details, enforcing org-tree scope for agent calls, preserving active run checkout state, recording per-task activity/Inbox/live events, and emitting deduplicated external `Unblocked`/`ChildrenDone` wakeups). Added a calm hairline **Mark as done** split button on Web task detail pages (`MarkDoneSplitButton`, gated on API level 48) showing the recursive open subtask count (`Mark this and N subtasks as done`) when open descendants exist.
+
+### Changed
+- **Documentation & repository maintenance:** Aligned adapter and CLI reference documentation (`zerohead.app` docs) with current shipped behavior, and added GitHub Sponsors funding configuration (`.github/FUNDING.yml`).
+
 ## [0.19.1] - 2026-12-14
 
 ### Fixed
