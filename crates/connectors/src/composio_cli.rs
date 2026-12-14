@@ -1048,8 +1048,8 @@ mod tests {
     #[ignore = "requires local pinned composio CLI binary"]
     async fn real_composio_cli_supports_every_invoked_subcommand_and_flag() {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let program = locate(home.as_deref())
-            .expect("composio CLI not found on PATH or ~/.local/bin");
+        let program =
+            locate(home.as_deref()).expect("composio CLI not found on PATH or ~/.local/bin");
         let cli = Cli::new(program);
         let cancel = CancellationToken::new();
         let version = cli.version(&cancel).await.unwrap();
