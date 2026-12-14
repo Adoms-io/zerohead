@@ -14,13 +14,12 @@ const { data: words } = await useAsyncData('source', () => queryCollection('sour
 if (!words.value) throw createError({ statusCode: 500, statusMessage: 'content/source/ is missing', fatal: true })
 const description = computed(() => words.value!.description)
 const status = computed(() => words.value!.status)
+const trustSource = computed(() => words.value!.trustSource)
 
 // The words that depend on whether the installer is out (content/install/, one file per build).
 const { data: install } = await useAsyncData('install', () => queryCollection('install').first())
 if (!install.value) throw createError({ statusCode: 500, statusMessage: 'content/install/ is missing', fatal: true })
 const start = computed(() => install.value!.start)
-// With a command to give (the installer is out), the commands are the hero's call to action and
-// the install section at the end is not drawn; without one, the buttons and that section stay.
 const commands = computed<InstallCommand[]>(() =>
   start.value.commands ?? (start.value.code ? [{ label: '', code: start.value.code }] : [])
 )
@@ -84,6 +83,14 @@ onBeforeUnmount(() => {
   if (copyTimer) clearTimeout(copyTimer)
 })
 
+const faqItems = computed(() => [
+  ...home.value!.faq.items,
+  {
+    question: home.value!.faq.licenseQuestion,
+    answer: words.value!.faqLicense
+  }
+])
+
 useSeoMeta({
   title: () => home.value!.title,
   ogTitle: () => home.value!.title,
@@ -137,18 +144,32 @@ const structuredData = computed(() => {
     image: `${siteUrl}/og.png`,
     featureList: [
       'Single local Rust server with embedded web app and keyboard-driven terminal UI (zerohead tui)',
-      'Org tree of AI agents with roles, managers, nested teams, and instant task dispatch',
+      'Org tree of AI agents with roles, managers, nested teams, subtasks with transactional completion, blockers, and instant task dispatch',
       'Finite runs with plain-English summaries, raw logs, inline media attachments, and no automatic retry loops',
       'Git-backed Markdown company memory and Company Skills with commit history, undo, and run-feedback learning loop',
-      'Decision-only owner Inbox with manager report_up escalation',
+      'Decision-only owner Inbox with manager report_up escalation and automatic spend-anomaly alerts',
       'Fail-closed monthly dollar budgets, subscription usage windows, automatic fallback model chains, and per-call tool approvals',
-      'Built-in adapters for Claude Code and Antigravity (most tested), plus Codex, OpenCode, Cursor, Pi, Process scripts, and HTTP services',
+      'Built-in adapters for Claude Code, Antigravity, Codex, OpenCode, Cursor, Pi, Process scripts, and HTTP services',
+      'Scheduled Routines and Composio event Triggers with per-tool enable switches and per-call owner approvals',
       'Per-task Git worktrees with diff review, merge, and pull request actions, plus optional Docker or SSH project sandboxes',
       'Personal Assistants with private memory and Standalone Chat (/chat) with optional read-only company context',
       'Built-in starter templates and secret-stripped portable company export and paused-first import',
       'Optional end-to-end encrypted phone access via zerohead Connect and single-owner Telegram, Slack, or WhatsApp Chat bridge'
     ],
     publisher: { '@id': `${siteUrl}/#organization` }
+  }
+
+  const faqPage = {
+    '@type': 'FAQPage',
+    '@id': `${siteUrl}/#faq`,
+    mainEntity: faqItems.value.map(item => ({
+      '@type': 'Question',
+      name: item.question,
+      acceptedAnswer: {
+        '@type': 'Answer',
+        text: item.answer
+      }
+    }))
   }
 
   return {
@@ -164,7 +185,8 @@ const structuredData = computed(() => {
         publisher: { '@id': `${siteUrl}/#organization` }
       },
       organization,
-      software
+      software,
+      faqPage
     ]
   }
 })
@@ -202,7 +224,7 @@ useHead({
           </div>
           <p v-if="lead!.note" class="agents-line">{{ lead!.note }}</p>
           <details v-if="others.length" class="other-systems">
-            <summary><UIcon name="i-lucide-chevron-right" class="i" />{{ start.others ?? 'Other systems' }}</summary>
+            <summary><UIcon name="i-lucide-chevron-right" class="i" aria-hidden="true" />{{ start.others ?? 'Other systems' }}</summary>
             <template v-for="command in others" :key="command.label">
               <p v-if="command.label" class="code-label">{{ command.label }}</p>
               <div class="hero-code-block">
@@ -220,8 +242,19 @@ useHead({
               <p v-if="command.note" class="agents-line">{{ command.note }}</p>
             </template>
           </details>
+          <div class="hero-explore-row">
+            <a class="hero-action-link" :href="home.explore.to">
+              <span>{{ home.explore.label }}</span>
+              <UIcon name="i-lucide-arrow-down" class="i" aria-hidden="true" />
+            </a>
+            <NuxtLink class="hero-action-link" :to="home.installGuide.to">
+              <span>{{ home.installGuide.label }}</span>
+              <UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" />
+            </NuxtLink>
+          </div>
           <p class="status trust-strip">
-            No <code>sudo</code> required — installs for your user. MIT-licensed<template v-if="repoUrl"> (<a class="prose-link" :href="repoUrl">source on GitHub</a>)</template>.<template v-if="start.scripts?.length">
+            No <code>sudo</code> required — installs for your user.
+            {{ trustSource }}<template v-if="repoUrl"> (<a class="prose-link" :href="repoUrl">source on GitHub</a>)</template><template v-if="!trustSource.endsWith('.')">.</template><template v-if="start.scripts?.length">
               Inspect
               <template v-for="(script, idx) in start.scripts" :key="script.href">
                 <template v-if="idx > 0"> or </template><a class="prose-link" :href="script.href">{{ script.label }}</a>
@@ -233,51 +266,101 @@ useHead({
           </p>
           <p v-if="start.requires" class="status trust-requires">
             {{ start.requires }}
-            <NuxtLink class="prose-link" :to="start.link.to">{{ start.link.label }}</NuxtLink>.
           </p>
           <span class="sr-only" aria-live="polite">{{ copiedLabel }}</span>
         </div>
         <div v-else class="acts">
-          <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>
-          <NuxtLink class="btn" :to="home.secondary.to">{{ home.secondary.label }}</NuxtLink>
+          <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" /></NuxtLink>
+          <a class="btn" :href="home.secondary.to">{{ home.secondary.label }}</a>
         </div>
         <p v-if="!hasCommand" class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
       </section>
 
-      <figure class="shot">
-        <picture>
-          <source v-if="home.shot.lightSrc" :srcset="home.shot.lightSrc" media="(prefers-color-scheme: light)">
-          <img :src="home.shot.src" :alt="home.shot.alt" width="1280" height="800">
-        </picture>
-        <figcaption>{{ home.shot.caption }}</figcaption>
-      </figure>
-
-      <section v-for="section in home.sections" :key="section.title" class="band">
-        <h2>{{ section.title }}</h2>
-        <p v-if="section.intro" class="intro">{{ section.intro }}</p>
-        <dl class="rows">
-          <div v-for="row in section.rows" :key="row.title" class="row">
-            <dt>{{ row.title }}</dt>
-            <dd>
-              {{ row.text }}
-              <p v-if="row.note" class="agents-line">{{ row.note }}</p>
-              <p v-if="row.link" class="row-link">
-                <NuxtLink class="prose-link" :to="row.link.to">{{ row.link.label }}</NuxtLink>
-              </p>
-            </dd>
-          </div>
-        </dl>
-        <p v-if="section.links?.length" class="more band-links">
-          <template v-for="(item, idx) in section.links" :key="item.to">
-            <template v-if="idx > 0"> · </template><NuxtLink :to="item.to">{{ item.label }}</NuxtLink>
-          </template>
-        </p>
+      <section id="stage" class="stage-section" aria-label="Interactive Fieldnotes workspace">
+        <HomeWorkspaceStage />
+        <p class="stage-caption">{{ home.stageCaption }}</p>
       </section>
 
-      <section v-if="!hasCommand" class="band">
-        <h2>{{ start.title }}</h2>
-        <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
-        <p v-if="start.note" class="more">{{ start.note }}</p>
+      <section
+        v-for="(chapter, idx) in home.chapters"
+        :id="chapter.id"
+        :key="chapter.id"
+        class="chapter"
+        :class="{ 'chapter-flip': idx % 2 === 1 }"
+      >
+        <div class="chapter-copy">
+          <h2>{{ chapter.headline }}</h2>
+          <p class="chapter-text">{{ chapter.copy }}</p>
+          <p class="chapter-links">
+            <NuxtLink v-for="link in chapter.links" :key="link.to" class="prose-link" :to="link.to">{{ link.label }}</NuxtLink>
+          </p>
+        </div>
+        <div class="chapter-visual">
+          <HomeChapterDemo :chapter-id="chapter.id" />
+        </div>
+      </section>
+
+      <section id="faq" class="faq-section">
+        <h2>{{ home.faq.title }}</h2>
+        <div class="faq-list">
+          <details v-for="item in faqItems" :key="item.question" class="faq-item">
+            <summary>
+              <span>{{ item.question }}</span>
+              <UIcon name="i-lucide-chevron-down" class="i faq-chevron" aria-hidden="true" />
+            </summary>
+            <p class="faq-answer">{{ item.answer }}</p>
+          </details>
+        </div>
+      </section>
+
+      <section class="momentum-section" aria-label="Recent releases and guides">
+        <p class="momentum-lead">
+          Actively shipped — <b>v{{ appVersion }}</b> {{ home.momentum.summary }}
+        </p>
+        <div class="momentum-rails">
+          <p class="momentum-rail">
+            <NuxtLink class="prose-link" to="/changelog">Changelog (v{{ appVersion }})</NuxtLink>
+            <template v-for="item in home.momentum.useCases" :key="item.to">
+              · <NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
+            </template>
+          </p>
+          <p class="momentum-rail">
+            <template v-for="(item, idx) in home.momentum.comparisons" :key="item.to">
+              <template v-if="idx > 0"> · </template><NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
+            </template>
+          </p>
+        </div>
+      </section>
+
+      <section class="closing-section">
+        <h2>{{ home.closing.headline }}</h2>
+        <p class="closing-sub">{{ home.closing.subcopy }}</p>
+        <template v-if="hasCommand">
+          <div class="hero-code-block closing-code">
+            <pre class="code">{{ lead!.code }}</pre>
+            <button
+              class="hero-copy"
+              type="button"
+              :aria-label="copyAriaLabel(lead!, copiedCode === lead!.code)"
+              @click="copyCommand(lead!.code)"
+            >
+              <UIcon :name="copiedCode === lead!.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
+              <span>{{ copiedCode === lead!.code ? 'Copied' : 'Copy' }}</span>
+            </button>
+          </div>
+          <div class="acts closing-acts">
+            <NuxtLink class="btn main" :to="home.closing.primary.to">
+              {{ home.closing.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" />
+            </NuxtLink>
+            <NuxtLink class="btn" :to="home.closing.secondary.to">
+              {{ home.closing.secondary.label }}
+            </NuxtLink>
+          </div>
+        </template>
+        <template v-else>
+          <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
+          <p v-if="start.note" class="more">{{ start.note }}</p>
+        </template>
       </section>
     </main>
   </div>

@@ -45,8 +45,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <a v-if="repoUrl" :href="repoUrl">GitHub</a>
       </nav>
       <div class="bar-end">
-        <button class="search" type="button" @click="openSearch()">
-          <UIcon name="i-lucide-search" class="i" />Search the docs<kbd>Ctrl K</kbd>
+        <button class="search" type="button" aria-label="Search the docs" @click="openSearch()">
+          <UIcon name="i-lucide-search" class="i" aria-hidden="true" /><span>Search</span><kbd>Ctrl K</kbd>
         </button>
         <NuxtLink class="btn main small" to="/docs/get-started/install">Get started</NuxtLink>
         <button

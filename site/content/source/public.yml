@@ -2,6 +2,8 @@ description: Run a company of AI agents locally with tasks, git memory, budgets,
 status:
   lead: Free.
   text: Open source under MIT.
+trustSource: MIT-licensed
+faqLicense: "zerohead is free and open source under the MIT license. There are no subscriptions, seats, or cloud fees from zerohead — you only pay for whatever AI agent subscriptions or API keys you choose to connect."
 clone: |-
   git clone {repo}.git
   cd {folder}
