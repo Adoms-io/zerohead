@@ -1197,6 +1197,7 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
         parent_task_id: None,
         blocked_by: None,
         workspace_mode: None,
+        include_subtasks: false,
     };
     let title = draft.title.trim().to_owned();
     if title != task.title {

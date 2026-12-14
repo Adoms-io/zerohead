@@ -208,9 +208,11 @@ const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_set_status",
         description: "Change a task's status. A task with open blockers cannot be set to done. \
-                      Open child tasks already keep a parent task open while delegated work runs — \
-                      do not mark a parent task blocked just because child tasks are open.",
-        properties: r#"{"task_id": {"type": "string", "description": "ID of the task to update."}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"], "description": "New status. Do not set a parent task to blocked while waiting on open child tasks; open child tasks already keep it open."}}"#,
+                      Pass include_subtasks: true with status \"done\" to atomically mark open \
+                      in-scope descendant subtasks done as well. Open child tasks already keep a \
+                      parent task open while delegated work runs — do not mark a parent task \
+                      blocked just because child tasks are open.",
+        properties: r#"{"task_id": {"type": "string", "description": "ID of the task to update."}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"], "description": "New status. Do not set a parent task to blocked while waiting on open child tasks; open child tasks already keep it open."}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
         required: &["task_id", "status"],
     },
     Tool {
@@ -225,9 +227,11 @@ const TOOLS: [Tool; 47] = [
         name: "task_update",
         description: "Update a task strictly within your scope (yours, a subordinate's, or a team \
                       below you). Supports title, description, priority, status, assignee_agent_id, \
-                      assignee_team_id, project_id, parent_task_id, blocked_by, and workspace_mode. \
-                      Reassignments, parents, and blockers must remain within your scope and acyclic.",
-        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}}"#,
+                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, and \
+                      include_subtasks (with status \"done\" to atomically mark open in-scope \
+                      subtasks done). Reassignments, parents, and blockers must remain within your \
+                      scope and acyclic.",
+        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
         required: &["task_id"],
     },
     Tool {
@@ -755,6 +759,8 @@ struct TaskComment {
 struct TaskSetStatus {
     task_id: TaskId,
     status: String,
+    #[serde(default)]
+    include_subtasks: bool,
 }
 
 #[derive(Deserialize)]
@@ -803,6 +809,8 @@ struct TaskUpdateArgs {
     blocked_by: Option<Vec<TaskId>>,
     #[serde(default, deserialize_with = "patch")]
     workspace_mode: Option<Option<String>>,
+    #[serde(default)]
+    include_subtasks: bool,
 }
 
 #[derive(Deserialize)]
@@ -2265,6 +2273,9 @@ impl Caller<'_> {
 
     fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
         let status = parse_status(&args.status)?;
+        if args.include_subtasks && status != TaskStatus::Done {
+            return Err("include_subtasks can only be used when marking a task done".into());
+        }
         let task = self.task_in_scope(&args.task_id)?;
         if task.kind == TaskKind::Chat {
             return Err(
@@ -2280,7 +2291,7 @@ impl Caller<'_> {
                 task.number
             ));
         }
-        if status == TaskStatus::Done {
+        if status == TaskStatus::Done && !args.include_subtasks {
             let blockers = self
                 .db
                 .blockers_of(&task.id)
@@ -2300,23 +2311,35 @@ impl Caller<'_> {
         }
         let patch = TaskPatch {
             status: Some(status),
+            include_subtasks: args.include_subtasks,
             ..TaskPatch::default()
         };
         let engine = &self.state.engine;
-        engine
-            .update_task_for_tool(
+        let outcome = engine
+            .update_task_for_tool_outcome(
                 &self.context.company_id,
                 &self.actor(),
                 &task.id,
                 patch,
                 &self.context.run_id,
+                "task_set_status",
             )
             .map_err(|error| error.to_string())?;
-        Ok(format!(
-            "Task #{} is now {}.",
-            task.number,
-            enum_str(&status)
-        ))
+        if outcome.cascaded.is_empty() {
+            Ok(format!(
+                "Task #{} is now {}.",
+                task.number,
+                enum_str(&status)
+            ))
+        } else {
+            let n = outcome.cascaded.len();
+            let noun = if n == 1 { "subtask" } else { "subtasks" };
+            Ok(format!(
+                "Task #{} and {n} {noun} are now {}.",
+                task.number,
+                enum_str(&status)
+            ))
+        }
     }
 
     fn task_create(&self, args: TaskCreate) -> ToolOutcome {
@@ -2466,7 +2489,10 @@ impl Caller<'_> {
             None => None,
         };
         let status = args.status.as_deref().map(parse_status).transpose()?;
-        if status == Some(TaskStatus::Done) {
+        if args.include_subtasks && status != Some(TaskStatus::Done) {
+            return Err("include_subtasks can only be used when marking a task done".into());
+        }
+        if status == Some(TaskStatus::Done) && !args.include_subtasks {
             let effective_blockers = match &blocked_by {
                 Some(ids) => ids
                     .iter()
@@ -2511,6 +2537,7 @@ impl Caller<'_> {
             parent_task_id: args.parent_task_id,
             blocked_by,
             workspace_mode,
+            include_subtasks: args.include_subtasks,
         };
         let updated = self
             .state

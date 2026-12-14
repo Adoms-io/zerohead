@@ -35,7 +35,7 @@ pub use company::{
     NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
     ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch,
     RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment, StoredConnector,
-    TaskFilter, TaskPatch, TeamsChanged, UpsertTaskWorktree,
+    TaskFilter, TaskPatch, TaskUpdateOutcome, TeamsChanged, UpsertTaskWorktree,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

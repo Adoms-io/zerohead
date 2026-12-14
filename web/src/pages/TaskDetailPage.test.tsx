@@ -342,4 +342,244 @@ describe("TaskDetailPage", () => {
       "/memory/page/handoffs/task-1.md",
     );
   });
+
+  it("hides Mark as done when the task is already done or cancelled", async () => {
+    for (const closedStatus of ["done", "cancelled"] as const) {
+      const closedTask: Task = { ...TASK_1, status: closedStatus };
+      const { sockets } = renderTaskDetail("task-1", (frame, ws) => {
+        switch (frame.method) {
+          case "auth.login":
+            ws.replyOk(frame.id, {
+              device: SAMPLE_DEVICE,
+              server: { version: "0.19.1", api_level: 48, min_app_level: 1 },
+            });
+            break;
+          case "events.subscribe":
+            ws.replyOk(frame.id, {});
+            break;
+          case "tasks.get":
+            ws.replyOk(frame.id, { task: closedTask });
+            break;
+          case "tasks.list":
+            ws.replyOk(frame.id, { tasks: [closedTask] });
+            break;
+          case "agents.list":
+            ws.replyOk(frame.id, { agents: [ADA] });
+            break;
+          case "projects.list":
+            ws.replyOk(frame.id, { projects: [PROJECT] });
+            break;
+          case "tasks.comments":
+            ws.replyOk(frame.id, { comments: [] });
+            break;
+          case "runs.list":
+            ws.replyOk(frame.id, { runs: [] });
+            break;
+        }
+      });
+
+      await act(async () => {
+        sockets[0]!.triggerOpen();
+      });
+
+      await screen.findByRole("heading", { name: "Original title" });
+      expect(screen.queryByRole("button", { name: "Mark as done" })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "More mark as done options" }),
+      ).not.toBeInTheDocument();
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("shows a single Mark as done button when there are 0 open subtasks or server api_level < 48", async () => {
+    const openChild: Task = {
+      ...TASK_1,
+      id: "task-2",
+      number: 2,
+      title: "Open child",
+      parent_task_id: "task-1",
+    };
+
+    // Case 1: api_level 47 with an open child -> single button, no split chevron.
+    const { sockets } = renderTaskDetail("task-1", (frame, ws) => {
+      switch (frame.method) {
+        case "auth.login":
+          ws.replyOk(frame.id, {
+            device: SAMPLE_DEVICE,
+            server: { version: "0.19.1", api_level: 47, min_app_level: 1 },
+          });
+          break;
+        case "events.subscribe":
+          ws.replyOk(frame.id, {});
+          break;
+        case "tasks.get":
+          ws.replyOk(frame.id, { task: TASK_1 });
+          break;
+        case "tasks.list":
+          ws.replyOk(frame.id, { tasks: [TASK_1, openChild] });
+          break;
+        case "agents.list":
+          ws.replyOk(frame.id, { agents: [ADA] });
+          break;
+        case "projects.list":
+          ws.replyOk(frame.id, { projects: [PROJECT] });
+          break;
+        case "tasks.comments":
+          ws.replyOk(frame.id, { comments: [] });
+          break;
+        case "runs.list":
+          ws.replyOk(frame.id, { runs: [] });
+          break;
+      }
+    });
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    expect(await screen.findByRole("button", { name: "Mark as done" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "More mark as done options" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders split Mark as done with recursive open subtask count, handles primary vs cascade RPC, pending state, and inline errors", async () => {
+    const user = userEvent.setup();
+    const childOpen: Task = {
+      ...TASK_1,
+      id: "task-2",
+      number: 2,
+      title: "Child open",
+      parent_task_id: "task-1",
+      status: "in_progress",
+    };
+    const grandchildOpen: Task = {
+      ...TASK_1,
+      id: "task-3",
+      number: 3,
+      title: "Grandchild open",
+      parent_task_id: "task-2",
+      status: "todo",
+    };
+    const childDone: Task = {
+      ...TASK_1,
+      id: "task-4",
+      number: 4,
+      title: "Child done",
+      parent_task_id: "task-1",
+      status: "done",
+    };
+    const openUnderDone: Task = {
+      ...TASK_1,
+      id: "task-5",
+      number: 5,
+      title: "Open under done",
+      parent_task_id: "task-4",
+      status: "blocked",
+    };
+    const childCancelled: Task = {
+      ...TASK_1,
+      id: "task-6",
+      number: 6,
+      title: "Child cancelled",
+      parent_task_id: "task-1",
+      status: "cancelled",
+    };
+
+    const allTasks = [TASK_1, childOpen, grandchildOpen, childDone, openUnderDone, childCancelled];
+    const updates: Array<Record<string, unknown> | undefined> = [];
+    let pendingReply: (() => void) | null = null;
+    let mode: "error" | "hold" | "ok" = "error";
+
+    const { sockets } = renderTaskDetail("task-1", (frame, ws) => {
+      switch (frame.method) {
+        case "auth.login":
+          ws.replyOk(frame.id, {
+            device: SAMPLE_DEVICE,
+            server: { version: "0.19.1", api_level: 48, min_app_level: 1 },
+          });
+          break;
+        case "events.subscribe":
+          ws.replyOk(frame.id, {});
+          break;
+        case "tasks.get":
+          ws.replyOk(frame.id, { task: TASK_1 });
+          break;
+        case "tasks.list":
+          ws.replyOk(frame.id, { tasks: allTasks });
+          break;
+        case "agents.list":
+          ws.replyOk(frame.id, { agents: [ADA] });
+          break;
+        case "projects.list":
+          ws.replyOk(frame.id, { projects: [PROJECT] });
+          break;
+        case "tasks.comments":
+          ws.replyOk(frame.id, { comments: [] });
+          break;
+        case "runs.list":
+          ws.replyOk(frame.id, { runs: [] });
+          break;
+        case "tasks.update": {
+          updates.push(frame.params);
+          if (mode === "error") {
+            ws.replyError(
+              frame.id,
+              "conflict",
+              "task #1 cannot be marked done with its subtasks while blocked by open task: #9 External blocker",
+            );
+          } else if (mode === "hold") {
+            pendingReply = () => ws.replyOk(frame.id, { task: { ...TASK_1, status: "done" } });
+          } else {
+            ws.replyOk(frame.id, { task: { ...TASK_1, status: "done" } });
+          }
+          break;
+        }
+      }
+    });
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    const trigger = await screen.findByRole("button", { name: "More mark as done options" });
+
+    // Open menu -> counts childOpen, grandchildOpen, openUnderDone = 3 recursive open subtasks.
+    await user.click(trigger);
+    const cascadeItem = screen.getByRole("menuitem", {
+      name: "Mark this and 3 subtasks as done",
+    });
+    await user.click(cascadeItem);
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("#9 External blocker");
+    });
+    expect(updates[0]).toEqual({
+      company_id: "comp-1",
+      task_id: "task-1",
+      status: "done",
+      include_subtasks: true,
+    });
+
+    // Primary button marks only the current task done (without include_subtasks) and disables while in flight.
+    mode = "hold";
+    await user.click(screen.getByRole("button", { name: "Mark as done" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Mark as done" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "More mark as done options" })).toBeDisabled();
+    });
+    expect(updates[1]).toEqual({
+      company_id: "comp-1",
+      task_id: "task-1",
+      status: "done",
+    });
+    expect(updates[1]).not.toHaveProperty("include_subtasks");
+
+    await act(async () => {
+      pendingReply?.();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Mark as done" })).not.toBeInTheDocument();
+    });
+  });
 });

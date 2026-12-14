@@ -2914,3 +2914,109 @@ async fn auto_done_child_wakes_manager_and_respects_budget_gate() {
         "wakeup remains pending while budget-held"
     );
 }
+
+#[tokio::test]
+async fn cascade_done_emits_task_updated_for_every_transitioned_task_and_handles_active_runs() {
+    let h = harness(Mode::Succeed);
+    let manager = h.agent("Ada");
+    let worker = h.agent("Bo");
+    let junior = h.agent("Cy");
+
+    // Pause manager and junior initially so only worker runs on child_running.
+    h.db.set_agent_status(&manager.id, AgentStatus::Paused)
+        .unwrap();
+    h.db.set_agent_status(&junior.id, AgentStatus::Paused)
+        .unwrap();
+
+    let root = h.task("Root epic", Some(&manager));
+    let mut child_running = new_task("Active subtask", Some(&worker), Actor::User);
+    child_running.parent_task_id = Some(root.id.clone());
+    let child_running = h.engine.create_task(&h.company.id, child_running).unwrap();
+
+    let mut child_pending = new_task("Pending subtask", Some(&junior), Actor::User);
+    child_pending.parent_task_id = Some(root.id.clone());
+    let child_pending = h.engine.create_task(&h.company.id, child_pending).unwrap();
+
+    let mut child_done = new_task("Already done subtask", Some(&junior), Actor::User);
+    child_done.parent_task_id = Some(root.id.clone());
+    child_done.status = TaskStatus::Done;
+    let child_done = h.engine.create_task(&h.company.id, child_done).unwrap();
+
+    let mut rx = h.engine.subscribe();
+    let (engine, company_id, root_id, child_running_id) = (
+        h.engine.clone(),
+        h.company.id.clone(),
+        root.id.clone(),
+        child_running.id.clone(),
+    );
+    let observed_checkout = Arc::new(std::sync::Mutex::new(None::<Option<RunId>>));
+    let observed_checkout_in_run = observed_checkout.clone();
+    let db_in_run = h.db.clone();
+    *h.stub.during_run.lock().unwrap() = Some(Arc::new(move |spec| {
+        // Trigger cascade while `child_running` is actively checked out by this live run.
+        assert_eq!(spec.task_id.as_deref(), Some(child_running_id.as_str()));
+        engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &root_id,
+                TaskPatch {
+                    status: Some(TaskStatus::Done),
+                    include_subtasks: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let during = db_in_run.get_task(&child_running_id).unwrap();
+        assert_eq!(during.status, TaskStatus::Done);
+        *observed_checkout_in_run.lock().unwrap() = Some(during.checkout_run_id);
+    }));
+
+    h.run_once().await;
+
+    // 1. While the run was active, checkout_run_id remained intact so checkout ownership was preserved.
+    let run = &h.runs()[0];
+    assert_eq!(
+        *observed_checkout.lock().unwrap(),
+        Some(Some(run.id.clone())),
+        "active run keeps checkout_run_id until it finishes"
+    );
+
+    // 2. Once the run finished as Succeeded, checkout_run_id was cleanly released and auto_done did NOT double-fire.
+    let child_running_after = h.db.get_task(&child_running.id).unwrap();
+    assert_eq!(child_running_after.status, TaskStatus::Done);
+    assert_eq!(child_running_after.checkout_run_id, None);
+    assert!(
+        auto_done_entries(&h).is_empty(),
+        "already-done cascaded subtask must not trigger task.auto_done"
+    );
+    assert!(
+        h.comments(&child_running).is_empty(),
+        "already-done cascaded subtask must not receive AUTO_DONE_NOTE"
+    );
+
+    // 3. Pending wakeup for child_pending was dropped; unpausing junior and ticking starts no new run.
+    assert!(h.pending().is_empty());
+    h.db.set_agent_status(&junior.id, AgentStatus::Active)
+        .unwrap();
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "closed subtask must not launch a new run"
+    );
+
+    // 4. Event::TaskUpdated was emitted for root, child_running, and child_pending — never child_done.
+    let mut updated_ids: Vec<TaskId> = Vec::new();
+    while let Ok(published) = rx.try_recv() {
+        if let Event::TaskUpdated { task } = published.event
+            && task.status == TaskStatus::Done
+        {
+            updated_ids.push(task.id);
+        }
+    }
+    assert!(updated_ids.contains(&root.id), "{updated_ids:?}");
+    assert!(updated_ids.contains(&child_running.id), "{updated_ids:?}");
+    assert!(updated_ids.contains(&child_pending.id), "{updated_ids:?}");
+    assert!(!updated_ids.contains(&child_done.id), "{updated_ids:?}");
+}

@@ -1310,6 +1310,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
         workspace_mode: p.workspace_mode,
+        include_subtasks: p.include_subtasks,
     };
     let task = state
         .engine

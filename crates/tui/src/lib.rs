@@ -918,6 +918,7 @@ pub(crate) fn spawn_browse_call(
                                 parent_task_id: None,
                                 blocked_by: None,
                                 workspace_mode: None,
+                                include_subtasks: false,
                             };
                             Some(c.update_task(&patch).await.map_err(|err| {
                                 format!(

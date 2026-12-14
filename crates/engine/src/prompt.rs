@@ -765,14 +765,16 @@ Use the zerohead tools:
 - task_get: read a task.
 - task_list_mine: list the tasks assigned to you.
 {org_tools}- task_comment: report progress or ask a question on a task.
-- task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
-blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
-zerohead marks it done; set in_review or blocked to keep it open. Open child tasks already keep a \
-parent task open while delegated work runs — do not mark a parent task blocked just because child \
-tasks are open.
+- task_set_status: move a task to in_progress, in_review, blocked or done (optional \
+`include_subtasks: true` with `status: done` atomically marks open in-scope subtasks done too). A \
+task with open blockers cannot be set to done. When your run finishes and nothing is pending on \
+your task, zerohead marks it done; set in_review or blocked to keep it open. Open child tasks \
+already keep a parent task open while delegated work runs — do not mark a parent task blocked just \
+because child tasks are open.
 - task_create: {create}
 - task_update: update a task in your scope (title, description, priority, status, assignee, \
-project_id, parent_task_id, blocked_by, or workspace_mode; blockers must stay acyclic).
+project_id, parent_task_id, blocked_by, workspace_mode, or `include_subtasks: true` with \
+`status: done`; blockers must stay acyclic).
 - project_list: list available projects (read-only metadata).
 - run_list_recent: list recent runs in your scope (filterable by agent_id, task_id, status, limit).
 - routine_list / routine_create / routine_update / routine_pause / routine_resume / routine_delete / \

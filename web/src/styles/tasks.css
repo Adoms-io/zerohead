@@ -217,9 +217,91 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-/* Stop: plain, at the right end of the line of facts. */
+/* Stop & Mark as done: at the right end of the line of facts. */
 .meta-end {
   margin-left: auto;
+}
+.task-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.task-done-single,
+.split-btn-main {
+  gap: 6px;
+}
+.task-done-icon {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+  flex-shrink: 0;
+}
+.split-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+.split-btn-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.split-btn-toggle {
+  padding: 0 9px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+}
+.split-btn .btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+.task-done-single:disabled,
+.split-btn .btn:disabled,
+.split-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.task-done-single:disabled:hover,
+.split-btn .btn:disabled:hover {
+  background: transparent;
+}
+.split-btn-chevron {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+.split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  min-width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+}
+.split-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: calc(var(--rounded-control) - 2px);
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.split-menu-item:hover,
+.split-menu-item:focus-visible {
+  background: var(--hover);
 }
 .who {
   display: inline-flex;
@@ -852,6 +934,13 @@ details[open] > summary > .fold-icon {
   }
 }
 @media (max-width: 599.98px) {
+  .task-head-actions .btn {
+    height: 44px;
+  }
+  .split-menu-item {
+    min-height: 44px;
+    white-space: normal;
+  }
   .round {
     min-height: 44px;
   }

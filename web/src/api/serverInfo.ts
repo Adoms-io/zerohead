@@ -483,3 +483,15 @@ export const ATTACHMENTS_API_LEVEL = 44;
 export function hasAttachments(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ATTACHMENTS_API_LEVEL;
 }
+
+/**
+ * From this level `tasks.update` accepts `include_subtasks: true` alongside `status: "done"` to
+ * atomically mark open non-chat descendant subtasks done in the same transaction. Below it, the
+ * task header offers only the single-task Mark as done button.
+ */
+export const TASK_CASCADE_DONE_API_LEVEL = 48;
+
+/** Whether the computer supports cascading Mark as done to open subtasks in one transaction. */
+export function hasTaskCascadeDone(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TASK_CASCADE_DONE_API_LEVEL;
+}

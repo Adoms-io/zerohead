@@ -625,6 +625,7 @@ pub(crate) fn handle_inbound_callback(
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                include_subtasks: false,
             };
             match state
                 .engine

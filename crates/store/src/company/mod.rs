@@ -45,7 +45,7 @@ pub use runs::{RecordedProcess, RecordedRuntime, RunFilter, RunFinish, RunTarget
 pub use skills::{
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewRunFeedback, NewSkillSource,
 };
-pub use tasks::{NewTask, TaskFilter, TaskPatch};
+pub use tasks::{NewTask, TaskFilter, TaskPatch, TaskUpdateOutcome};
 pub use teams::TeamsChanged;
 pub use triggers::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
