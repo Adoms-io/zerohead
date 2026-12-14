@@ -1,115 +1,90 @@
 title: zerohead — Local control plane for AI agents
-headline: Run a company of AI agents on your own computer.
-lede: Give your agents roles, tasks and a shared memory. They work in short runs that always end, and stay inside the budgets and approvals you set.
+headline: Run a company of AI agents.
+lede: Organize your coding and ops agents into teams with tasks, git memory, and hard monthly budgets. Runs locally on Linux, Apple Silicon Mac, or Windows — nothing leaves your computer unless you turn it on.
 primary:
   label: Get started
   to: /docs/get-started/install
 secondary:
-  label: Read the docs
+  label: Explore the workspace
+  to: "#stage"
+explore:
+  label: Explore the live workspace
+  to: "#stage"
+installGuide:
+  label: Read the install guide
   to: /docs/get-started/install
-shot:
-  src: /home-needs.png
-  lightSrc: /home-needs-light.png
-  alt: "zerohead Home screen: two concise decision and approval items waiting on the owner under Needs you, one agent running with a water status indicator, and a sidebar listing each agent and what it is doing."
-  caption: Home surfaces only what needs your decision or review, alongside what each agent is doing right now.
-sections:
-  - title: Agents work as employees.
-    rows:
-      - title: Hire them
-        text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it, or organize into nested teams.
-        note: Built-in adapters for Claude Code and Antigravity (most actively tested), plus Codex, OpenCode, Cursor, Pi, or any script or HTTP service.
-        link:
-          label: Companies and agents
-          to: /docs/using-zerohead/companies-and-agents
-      - title: Hand them tasks
-        text: Agents work in finite runs that always end. Each task tells what happened in plain sentences, renders attached images, videos and rich links inline, and keeps the raw log one click away.
-        link:
-          label: Tasks, runs and media attachments
-          to: /docs/using-zerohead/media-attachments
-      - title: Isolated Git worktrees and sandboxes
-        text: Give each coding task its own Git branch and worktree so parallel agents never collide, with built-in diff review, squash merge and pull request actions. Add an optional Docker container or SSH sandbox per project when you need stronger isolation.
-        note: By default zerohead adds no OS sandbox around agent processes on any platform (Claude Code has no built-in sandbox on Windows).
-        link:
-          label: Worktrees and sandboxes
-          to: /docs/using-zerohead/worktrees
-      - title: Shared memory and Company Skills
-        text: "What agents learn goes into company memory and reusable Company Skills: Markdown pages in a git repository where every change is a commit you can undo, improved through a thumbs-up/down learning loop."
-        link:
-          label: Company Skills
-          to: /docs/using-zerohead/skills
-      - title: One calm, decision-only Inbox
-        text: Only questions, decisions, approvals, reviews and failed runs rise to your Inbox, with concise previews and full detail tucked away. Employees report up to their manager first so routine updates never interrupt you.
-        link:
-          label: Inbox and reporting up
-          to: /docs/using-zerohead/inbox
-  - title: Built so it cannot run away with your money.
-    intro: Every run spends your subscription or your API budget, so these rules hold everywhere in the code.
-    rows:
-      - title: Nothing retries by itself
-        text: A failed run stays failed until you decide. Notifications and reports never wake an agent.
-      - title: No check, no run
-        text: When a monthly dollar budget or subscription usage limit cannot be checked, the run does not start.
-      - title: Automatic fallback models
-        text: When a primary tool hits a usage window, signs out or returns a transient rate limit, zerohead runs on your ordered backup model chain and returns to the primary automatically — still inside your budgets.
-        link:
-          label: Fallback models
-          to: /docs/using-zerohead/fallback-models
-      - title: You approve what matters
-        text: An agent stops and asks before a risky step, and outside MCP or Composio connectors can wait for your approval on every call with per-tool enable and disable switches.
-        link:
-          label: Budgets and approvals
-          to: /docs/using-zerohead/budgets-and-approvals
-      - title: Unknown is never free
-        text: Usage with an unknown price is never counted as $0, and spend that cannot be recorded stops that company until you acknowledge it.
-  - title: Yours, from desk, terminal or phone.
-    rows:
-      - title: Web app, terminal UI and direct chat
-        text: A single Rust program with an embedded web app and a keyboard-driven terminal UI (zerohead tui). Talk 1-on-1 with Personal Assistants in private memory, or open Standalone Chat (/chat) with no company required.
-        link:
-          label: Standalone Chat and Personal Assistants
-          to: /docs/using-zerohead/chat
-      - title: Phone access and Chat bridge
-        text: Reach your computer from anywhere through zerohead Connect's end-to-end encrypted relay at connect.zerohead.app, or opt in to the Chat bridge for Telegram, Slack or WhatsApp approvals, replies, quick tasks and optional Telegram voice notes under a strict single-owner allowlist.
-        note: Unlike Connect, Chat bridge messages pass through Telegram, Slack or WhatsApp servers without end-to-end encryption; turn on Titles only to omit body snippets.
-        link:
-          label: Chat bridge and remote access
-          to: /docs/using-zerohead/chat-bridge
-      - title: Templates and portable bundles
-        text: Start from built-in starter templates or export any company to a secret-stripped archive and import it paused-first on another machine with zero spend.
-        link:
-          label: Templates and Export
-          to: /docs/using-zerohead/templates
-      - title: Local SQLite and git storage
-        text: Each company lives in its own SQLite file and git repository in your data folder. Nothing leaves your computer unless you turn it on.
-  - title: Where zerohead fits.
-    intro: Concrete setups and honest architectural tradeoffs before you install.
-    rows:
-      - title: Solo founders
-        text: Run a small team of agents for engineering, research and operations from one computer without managing cloud infrastructure.
-        link:
-          label: Solo founders guide
-          to: /use-cases/solo-founders
-      - title: Coding teams with Git worktrees
-        text: Keep parallel coding tasks on isolated branches with built-in diff review, clean merges and optional Docker or SSH sandboxes.
-        link:
-          label: Git worktrees guide
-          to: /use-cases/coding-teams-with-git-worktrees
-      - title: Phone and Telegram approvals
-        text: Answer questions, decide approvals and send quick tasks from your phone through Connect or a single-owner Chat bridge.
-        link:
-          label: Phone and Telegram approvals guide
-          to: /use-cases/phone-and-telegram-approvals
-      - title: Budget-safe agent runs
-        text: Bound subscription windows and API spend with finite runs, fail-closed monthly budgets, per-call approvals and fallback chains.
-        link:
-          label: Budget-safe agent runs guide
-          to: /use-cases/budget-safe-agent-runs
+stageCaption: "Click through a live Fieldnotes workspace: decide what needs you, watch isolated runs finish, and inspect how teams delegate."
+chapters:
+  - id: teams
+    headline: Delegate to teams. Keep every lesson in git.
+    copy: Organize agents into nested teams with clear managers, subtasks, and blockers so employees coordinate before escalating to you. Every decision and reusable Company Skill is committed to a local Markdown git repository you can inspect or undo.
     links:
-      - label: All use cases
-        to: /use-cases
-      - label: Local control plane vs. cloud agent platforms
-        to: /compare/local-control-plane-vs-cloud-agent-platforms
-      - label: Zerohead vs. terminal tabs and cron scripts
-        to: /compare/zerohead-vs-terminal-tabs-and-cron-scripts
-      - label: Changelog (v0.20.2)
-        to: /changelog
+      - label: Teams and reporting lines
+        to: /docs/using-zerohead/teams
+      - label: Company memory and Skills
+        to: /docs/using-zerohead/skills
+  - id: guardrails
+    headline: Cap spend at the server. Approve before anything leaves.
+    copy: Monthly budgets fail closed when limits cannot be verified, failed runs never retry by themselves, and fallback model chains keep work moving inside your cap. Everything stays in local SQLite and git, with approvals pausing sensitive calls until you decide.
+    links:
+      - label: Budgets and approvals
+        to: /docs/using-zerohead/budgets-and-approvals
+      - label: Budget-safe agent runs
+        to: /use-cases/budget-safe-agent-runs
+  - id: local
+    headline: Bring your own agents. Control them from desk, terminal, or phone.
+    copy: Run one local binary on Linux, Apple Silicon Mac, or Windows to drive Claude Code, Antigravity, Codex, OpenCode, Cursor, Pi, scripts, or HTTP services without vendor lock-in. Switch freely between the web app, keyboard-driven zerohead tui, Standalone Chat (/chat), and end-to-end encrypted phone access.
+    links:
+      - label: Install and supported agents
+        to: /docs/get-started/install
+      - label: Encrypted remote access
+        to: /docs/using-zerohead/remote-access
+  - id: integrations
+    headline: Wire real tools and schedules. Review every outward action.
+    copy: Connect MCP servers and Composio apps with per-tool enable switches and per-call approvals, and wake agents automatically with scheduled Routines or Composio event Triggers. Handle approvals or send quick tasks from Telegram, Slack, or WhatsApp over a single-owner Chat bridge.
+    links:
+      - label: Connectors and Composio triggers
+        to: /docs/using-zerohead/composio
+      - label: Routines and Chat bridge
+        to: /docs/using-zerohead/chat-bridge
+faq:
+  title: Common questions.
+  items:
+    - question: Where do my code, company memory, and credentials live?
+      answer: Everything stays on your own computer. Each company lives in its own local SQLite database and git repository in your data folder, and connector keys are sealed locally on disk. Nothing leaves your machine unless you explicitly enable an outside connector, remote access, or the Chat bridge.
+    - question: Which AI agents work with zerohead, and do I pay for models separately?
+      answer: zerohead includes built-in adapters for Claude Code, Antigravity, Codex, OpenCode, Cursor, Pi, local Process scripts, and HTTP services. You use your own agent CLIs, subscriptions, or API keys (including OpenRouter) — zerohead orchestrates the tools you already have with zero vendor lock-in.
+    - question: How does zerohead stop runaway loops and surprise bills?
+      answer: Every agent run is finite and never retries automatically after a failure. Monthly dollar caps and subscription usage limits fail closed — if a budget cannot be checked or spend cannot be recorded, runs stop until you intervene — and outside tool calls wait for your approval by default.
+    - question: Can I monitor runs and approve actions from my phone without opening ports?
+      answer: Yes. zerohead Connect pairs your phone to your computer through an outbound, end-to-end encrypted relay at connect.zerohead.app with no open firewall ports. You can also opt in to a single-owner Chat bridge for Telegram, Slack, or WhatsApp (those messages pass through the messaging provider's servers; enable Titles only to hide body snippets).
+  licenseQuestion: What does zerohead cost, and what is the license?
+momentum:
+  summary: includes spend-anomaly alerts, transactional subtask completion, and agent-managed Routines & Triggers.
+  useCases:
+    - label: Solo founders
+      to: /use-cases/solo-founders
+    - label: Coding teams with Git worktrees
+      to: /use-cases/coding-teams-with-git-worktrees
+    - label: Phone and Telegram approvals
+      to: /use-cases/phone-and-telegram-approvals
+    - label: Budget-safe agent runs
+      to: /use-cases/budget-safe-agent-runs
+    - label: All use cases
+      to: /use-cases
+  comparisons:
+    - label: Local control plane vs. cloud agent platforms
+      to: /compare/local-control-plane-vs-cloud-agent-platforms
+    - label: Zerohead vs. terminal tabs and cron scripts
+      to: /compare/zerohead-vs-terminal-tabs-and-cron-scripts
+    - label: All comparisons
+      to: /compare
+closing:
+  headline: Run your first agent today.
+  subcopy: Install locally on Linux, Apple Silicon Mac, or Windows, pair your browser, and keep every run inside your budgets and approvals.
+  primary:
+    label: Get started
+    to: /docs/get-started/install
+  secondary:
+    label: Run your first task
+    to: /docs/get-started/your-first-task

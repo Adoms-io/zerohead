@@ -6,11 +6,16 @@ const link = z.object({
   to: z.string()
 })
 
-const row = z.object({
-  title: z.string(),
-  text: z.string(),
-  note: z.string().optional(),
-  link: link.optional()
+const chapter = z.object({
+  id: z.enum(['teams', 'guardrails', 'local', 'integrations']),
+  headline: z.string(),
+  copy: z.string(),
+  links: z.array(link)
+})
+
+const faqItem = z.object({
+  question: z.string(),
+  answer: z.string()
 })
 
 export default defineContentConfig({
@@ -43,20 +48,28 @@ export default defineContentConfig({
         title: z.string(),
         headline: z.string(),
         lede: z.string(),
-        primary: z.object({ label: z.string(), to: z.string() }),
-        secondary: z.object({ label: z.string(), to: z.string() }),
-        shot: z.object({
-          src: z.string(),
-          lightSrc: z.string().optional(),
-          alt: z.string(),
-          caption: z.string()
-        }),
-        sections: z.array(z.object({
+        primary: link,
+        secondary: link,
+        explore: link,
+        installGuide: link,
+        stageCaption: z.string(),
+        chapters: z.array(chapter),
+        faq: z.object({
           title: z.string(),
-          intro: z.string().optional(),
-          rows: z.array(row),
-          links: z.array(link).optional()
-        }))
+          items: z.array(faqItem),
+          licenseQuestion: z.string()
+        }),
+        momentum: z.object({
+          summary: z.string(),
+          useCases: z.array(link),
+          comparisons: z.array(link)
+        }),
+        closing: z.object({
+          headline: z.string(),
+          subcopy: z.string(),
+          primary: link,
+          secondary: link
+        })
       })
     }),
     // The words that depend on whether the installer is out: the end of the status line and the
@@ -94,6 +107,8 @@ export default defineContentConfig({
         // The page's description and the start of the status line under the buttons.
         description: z.string(),
         status: z.object({ lead: z.string(), text: z.string() }),
+        trustSource: z.string(),
+        faqLicense: z.string(),
         // A notice at the top of every docs page (private only).
         docsNotice: z.string().optional(),
         // `::clone-command` in the docs: {repo} is the repository address, {folder} its last part (public only).

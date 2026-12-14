@@ -40,7 +40,7 @@ zerohead is a single Rust server with an embedded web app and terminal UI (\`zer
 - **Current release:** \`v${appVersion}\` (MIT license).
 - **Supported systems:** Linux (\`x86_64\`), macOS on Apple Silicon (Intel Macs are not supported), and 64-bit Windows 10/11 (\`x64\`).
 - **Prerequisites:** \`git\` (Git for Windows on Windows) and at least one supported agent CLI installed and signed in.
-- **Agent adapters:** Claude Code and Antigravity (\`agy\`) are the most actively tested. Codex, OpenCode, Cursor (\`cursor-agent\`), and Pi are also built in (less tested), alongside Process scripts and HTTP services.
+- **Agent adapters:** Built-in adapters for Claude Code, Antigravity (\`agy\`), Codex, OpenCode, Cursor (\`cursor-agent\`), Pi, local Process scripts, and HTTP services.
 - **Sandboxing:** zerohead adds no OS sandbox around agent processes by default (Claude Code has no built-in sandbox on Windows). Optional per-project Docker container and SSH sandboxes are supported, plus adapter-level sandbox flags where available (Codex, Antigravity).
 - **Local storage & remote access:** Each company is stored locally in SQLite and a git repository in your data folder. Optional end-to-end encrypted remote access is available via zerohead Connect (\`https://connect.zerohead.app\`). Optional Chat bridge (Telegram, Slack, WhatsApp) uses those third-party chat servers without end-to-end encryption (with a **Titles only** mode to omit body snippets).
 
@@ -67,12 +67,12 @@ zerohead is a single Rust server with an embedded web app and terminal UI (\`zer
 
 ## Agent adapters
 
-- [Claude Code](${site}/docs/agents/claude-code): Actively tested adapter for Claude Code CLI with permission modes, tool allow/block lists, and 5-hour/7-day usage windows.
-- [Antigravity](${site}/docs/agents/antigravity): Actively tested adapter for Google Antigravity CLI (\`agy\`) with model discovery, effort levels, and optional \`--sandbox\`.
-- [Codex](${site}/docs/agents/codex): Built-in adapter (less tested) for Codex CLI with workspace-write sandbox settings.
-- [OpenCode](${site}/docs/agents/opencode): Built-in adapter (less tested) for OpenCode CLI with provider/model discovery and OpenRouter support.
-- [Cursor](${site}/docs/agents/cursor): Built-in adapter (less tested) for \`cursor-agent\` and how zerohead configures its MCP entry.
-- [Pi](${site}/docs/agents/pi): Built-in adapter (less tested) for Pi CLI signed in via provider API keys or OpenRouter.
+- [Claude Code](${site}/docs/agents/claude-code): Built-in adapter for Claude Code CLI with permission modes, tool allow/block lists, and 5-hour/7-day usage windows.
+- [Antigravity](${site}/docs/agents/antigravity): Built-in adapter for Google Antigravity CLI (\`agy\`) with model discovery, effort levels, and optional \`--sandbox\`.
+- [Codex](${site}/docs/agents/codex): Built-in adapter for Codex CLI with workspace-write sandbox settings.
+- [OpenCode](${site}/docs/agents/opencode): Built-in adapter for OpenCode CLI with provider/model discovery and OpenRouter support.
+- [Cursor](${site}/docs/agents/cursor): Built-in adapter for \`cursor-agent\` and how zerohead configures its MCP entry.
+- [Pi](${site}/docs/agents/pi): Built-in adapter for Pi CLI signed in via provider API keys or OpenRouter.
 - [Scripts and HTTP](${site}/docs/agents/scripts-and-http): Use any local script, program, or HTTP service as a zerohead agent.
 - [The zerohead CLI inside a run](${site}/docs/agents/the-cli-inside-a-run): Call zerohead task, memory, and approval tools from a shell inside a run.
 

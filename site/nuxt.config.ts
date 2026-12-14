@@ -66,9 +66,10 @@ export default defineNuxtConfig({
       // Icons Nuxt UI picks by name at run time (search, code blocks, callouts).
       icons: [
         'lucide:search', 'lucide:x', 'lucide:copy', 'lucide:copy-check', 'lucide:check',
-        'lucide:chevron-right', 'lucide:chevron-left', 'lucide:arrow-left', 'lucide:arrow-right',
-        'lucide:file', 'lucide:file-text', 'lucide:hash', 'lucide:info', 'lucide:loader-circle',
-        'lucide:menu', 'lucide:corner-down-left', 'lucide:terminal', 'lucide:square-terminal'
+        'lucide:chevron-right', 'lucide:chevron-left', 'lucide:chevron-down', 'lucide:arrow-left',
+        'lucide:arrow-right', 'lucide:arrow-down', 'lucide:file', 'lucide:file-text', 'lucide:hash',
+        'lucide:info', 'lucide:loader-circle', 'lucide:menu', 'lucide:corner-down-left',
+        'lucide:terminal', 'lucide:square-terminal'
       ]
     }
   },
