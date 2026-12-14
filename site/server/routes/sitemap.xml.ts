@@ -10,6 +10,7 @@ export default defineEventHandler(async (event) => {
   const paths = [
     '/',
     '/changelog',
+    '/stats',
     '/use-cases',
     ...useCases.map(p => p.path).filter(p => p !== '/use-cases'),
     '/compare',

@@ -165,3 +165,128 @@ test('anything else is left to the static files', async () => {
   const res = await get('/docs')
   assert.equal(await res.text(), 'static file')
 })
+
+function makeFakeDb() {
+  const rows = new Map()
+  return {
+    rows,
+    broken: false,
+    prepare(sql) {
+      return {
+        sql,
+        args: [],
+        bind(...args) {
+          this.args = args
+          return this
+        },
+        async run() {
+          if (this.broken) throw new Error('db fault')
+          const [day, kind, version, platform, country] = this.args
+          const k = `${day}|${kind}|${version}|${platform}|${country}`
+          const prev = rows.get(k) ?? { day, kind, version, platform, country, count: 0 }
+          prev.count += 1
+          rows.set(k, prev)
+          return { success: true }
+        }
+      }
+    },
+    async batch(stmts) {
+      if (this.broken) throw new Error('db fault')
+      const all = [...rows.values()]
+      const group = (keyFn) => {
+        const map = new Map()
+        for (const r of all) {
+          const k = keyFn(r)
+          const cur = map.get(k) ?? { total: 0, installs: 0, updates: 0 }
+          cur.total += r.count
+          if (r.kind === 'install') cur.installs += r.count
+          if (r.kind === 'update') cur.updates += r.count
+          map.set(k, cur)
+        }
+        return map
+      }
+      return stmts.map((s) => {
+        if (s.sql.includes('GROUP BY kind')) {
+          const m = group(r => r.kind)
+          return { results: [...m.entries()].map(([kind, v]) => ({ kind, total: v.total })) }
+        }
+        if (s.sql.includes('GROUP BY platform')) {
+          const m = group(r => r.platform)
+          return { results: [...m.entries()].map(([platform, v]) => ({ platform, ...v })).sort((a, b) => b.total - a.total) }
+        }
+        if (s.sql.includes('GROUP BY country')) {
+          const m = group(r => r.country)
+          return { results: [...m.entries()].map(([country, v]) => ({ country, ...v })).sort((a, b) => b.total - a.total) }
+        }
+        if (s.sql.includes('GROUP BY version')) {
+          const m = group(r => r.version)
+          return { results: [...m.entries()].map(([version, v]) => ({ version, ...v })) }
+        }
+        if (s.sql.includes('GROUP BY day')) {
+          const m = group(r => r.day)
+          return { results: [...m.entries()].map(([day, v]) => ({ day, ...v })).sort((a, b) => b.day.localeCompare(a.day)) }
+        }
+        return { results: [] }
+      })
+    }
+  }
+}
+
+function reqWithCf(path, init = {}, cf = {}) {
+  const req = new Request(`https://zerohead.app${path}`, init)
+  Object.defineProperty(req, 'cf', { value: cf })
+  return req
+}
+
+test('download stats: records installs and updates, ignores metadata, HEAD, mid-range, and CI checks', async () => {
+  const db = makeFakeDb()
+  const statsEnv = { DOWNLOADS: bucket, ASSETS: assets, STATS_DB: db }
+  const pending = []
+  const ctx = { waitUntil: p => pending.push(p) }
+
+  // 1. Fresh curl install from MY
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz', { headers: { 'user-agent': 'curl/8.18.0' } }, { country: 'MY' }), statsEnv, ctx)
+  // 2. Auto-update from US
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-macos-aarch64.tar.gz', { headers: { 'user-agent': 'zerohead/0.1.0' } }, { country: 'US' }), statsEnv, ctx)
+  // 3. Windows install with range starting at 0 (counts)
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-windows-x86_64.zip', { headers: { range: 'bytes=0-1' } }, { country: 'DE' }), statsEnv, ctx)
+  // 4. Should NOT count: HEAD, .sha256, .signed, latest/, mid-file 206, x-zerohead-check
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz', { method: 'HEAD' }, { country: 'GB' }), statsEnv, ctx)
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256', {}, { country: 'GB' }), statsEnv, ctx)
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed', {}, { country: 'GB' }), statsEnv, ctx)
+  await worker.fetch(reqWithCf('/download/latest/linux-x86_64', {}, { country: 'GB' }), statsEnv, ctx)
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz', { headers: { range: 'bytes=2-5' } }, { country: 'GB' }), statsEnv, ctx)
+  await worker.fetch(reqWithCf('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz', { headers: { 'x-zerohead-check': '1' } }, { country: 'GB' }), statsEnv, ctx)
+
+  await Promise.all(pending)
+
+  const res = await worker.fetch(new Request('https://zerohead.app/api/stats'), statsEnv)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=300')
+  const data = await res.json()
+  assert.equal(data.total, 3)
+  assert.equal(data.installs, 2)
+  assert.equal(data.updates, 1)
+  assert.equal(data.countries, 3)
+  assert.equal(data.by_platform.length, 3)
+  assert.equal(data.by_country.length, 3)
+  assert.equal(data.by_version[0].version, '0.1.0')
+  assert.equal(data.by_version[0].total, 3)
+})
+
+test('/api/stats: graceful empty response without DB or on DB fault, 405 on POST', async () => {
+  const empty = await get('/api/stats')
+  assert.equal(empty.status, 200)
+  assert.equal(empty.headers.get('cache-control'), 'no-store')
+  assert.equal((await empty.json()).total, 0)
+
+  const db = makeFakeDb()
+  db.broken = true
+  const fault = await worker.fetch(new Request('https://zerohead.app/api/stats'), { DOWNLOADS: bucket, ASSETS: assets, STATS_DB: db })
+  assert.equal(fault.status, 200)
+  assert.equal((await fault.json()).total, 0)
+
+  const post = await get('/api/stats', { method: 'POST' })
+  assert.equal(post.status, 405)
+  assert.equal(post.headers.get('allow'), 'GET, HEAD')
+})

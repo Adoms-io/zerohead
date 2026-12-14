@@ -41,7 +41,7 @@ fi
 echo "live: this build's policy on six requests in a row"
 
 # The checks after it are asked up to four times: one bad answer must not fail a good deploy.
-ask() { curl -sS --max-time 20 --retry 3 --retry-all-errors "$@"; }
+ask() { curl -sS --max-time 20 --retry 3 --retry-all-errors -H 'x-zerohead-check: 1' "$@"; }
 
 if grep -q '^ready: true' content/installer.yml; then
   ask -f "$site/install.sh" | cmp -s - public/install.sh || {
@@ -83,3 +83,10 @@ case "$code" in
     exit 1
     ;;
 esac
+
+code="$(ask -o /dev/null -w '%{http_code}' "$site/api/stats")"
+[ "$code" = 200 ] || {
+  echo "$site/api/stats answers $code" >&2
+  exit 1
+}
+echo "live: /api/stats answers (200)"
