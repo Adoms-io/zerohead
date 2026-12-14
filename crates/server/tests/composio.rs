@@ -1470,13 +1470,7 @@ async fn import_from_composio_adds_project_accounts_is_idempotent_executes_and_m
     assert_eq!(gmail_1["composio"]["imported"], true);
     assert_eq!(gmail_1["composio"]["user_id"], "owner-personal");
     assert_eq!(gmail_1["name"], "Gmail (alice@example.com)");
-    assert!(
-        gmail_2["name"].as_str().unwrap().starts_with("Gmail (")
-            && (gmail_2["name"].as_str().unwrap().contains("mail_2")
-                || gmail_2["name"].as_str().unwrap().contains("ca_gmail_2")),
-        "expected labeled second gmail name, got {}",
-        gmail_2["name"]
-    );
+    assert_eq!(gmail_2["name"], "Gmail (2)");
     assert_eq!(slack_1["name"], "Slack");
     assert_eq!(slack_1["composio"]["imported"], true);
     assert_eq!(slack_1["composio"]["user_id"], "team-user");
