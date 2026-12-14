@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-14
+
+### Fixed
+- **Composio CLI (`0.6.6`) compatibility:** Updated `zerohead-connectors` to invoke `@composio/cli@0.6.6`'s actual subcommands and flags (`dev toolkits list --limit 100 [--query]`, `tools list <slug> --limit 1000 [--query]`, `connections list`, `connections remove <id> --yes`, `logout -y`, and `link <slug> --no-browser --no-wait`), parsed `connections list`'s toolkit-keyed JSON output (including `{}` when empty), added redacted `tracing::warn!` logging on non-zero CLI exits, and added an offline real-binary contract test.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added

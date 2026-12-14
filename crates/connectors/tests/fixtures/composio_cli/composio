@@ -79,22 +79,76 @@ Then run this command to complete login:
     printf '%s\n' "{\"status\":\"pending\",\"message\":\"Complete authorization by opening the URL\",\"connected_account_id\":\"ca_test\",\"redirect_url\":\"https://connect.composio.dev/link/test\",\"toolkit\":\"${toolkit}\",\"project_type\":\"CONSUMER\"}"
     exit 0
     ;;
-  toolkits)
-    printf '%s\n' "{\"items\":[{\"slug\":\"gmail\",\"name\":\"Gmail\",\"description\":\"Email\",\"auth_schemes\":[\"OAUTH2\"],\"managed_auth_schemes\":[\"OAUTH2\"],\"latest_version\":\"20251201\"},{\"slug\":\"slack\",\"name\":\"Slack\",\"description\":\"Chat\",\"auth_schemes\":[\"OAUTH2\"],\"managed_auth_schemes\":[\"OAUTH2\"],\"latest_version\":\"20251201\"}]}"
-    exit 0
+  dev)
+    sub="${1:-}"
+    shift || true
+    if [ "$sub" = "toolkits" ] && [ "${1:-}" = "list" ]; then
+      shift || true
+      query=""
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--query" ]; then
+          query="$arg"
+        fi
+        prev="$arg"
+      done
+      case "$query" in
+        *gmail*|*Gmail*)
+          printf '%s\n' "[{\"slug\":\"gmail\",\"name\":\"Gmail\",\"description\":\"Email\",\"latest_version\":null,\"tools_count\":61,\"triggers_count\":2,\"is_no_auth\":false,\"enabled\":true,\"connected\":null}]"
+          ;;
+        *slack*|*Slack*)
+          printf '%s\n' "[{\"slug\":\"slack\",\"name\":\"Slack\",\"description\":\"Chat\",\"latest_version\":null,\"tools_count\":40,\"triggers_count\":1,\"is_no_auth\":false,\"enabled\":true,\"connected\":null}]"
+          ;;
+        "")
+          printf '%s\n' "[{\"slug\":\"gmail\",\"name\":\"Gmail\",\"description\":\"Email\",\"latest_version\":null,\"tools_count\":61,\"triggers_count\":2,\"is_no_auth\":false,\"enabled\":true,\"connected\":null},{\"slug\":\"slack\",\"name\":\"Slack\",\"description\":\"Chat\",\"latest_version\":null,\"tools_count\":40,\"triggers_count\":1,\"is_no_auth\":false,\"enabled\":true,\"connected\":null}]"
+          ;;
+        *)
+          printf '%s\n' "[]"
+          ;;
+      esac
+      exit 0
+    fi
+    printf '%s\n' "unknown dev subcommand" >&2
+    exit 1
     ;;
   tools)
+    if [ "${1:-}" != "list" ]; then
+      printf '%s\n' "unsupported tools subcommand" >&2
+      exit 1
+    fi
+    shift || true
+    for arg in "$@"; do
+      if [ "$arg" = "--toolkit" ]; then
+        printf '%s\n' "unknown flag --toolkit" >&2
+        exit 1
+      fi
+    done
     printf '%s\n' "[{\"slug\":\"GMAIL_SEND_EMAIL\",\"name\":\"Send email\",\"description\":\"Send an email\",\"tags\":[],\"input_parameters\":{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\"}}}}]"
     exit 0
     ;;
-  connected-accounts)
+  connections)
     sub="${1:-list}"
-    if [ "$sub" = "delete" ] || [ "$sub" = "remove" ]; then
+    shift || true
+    if [ "$sub" = "remove" ]; then
+      has_yes=0
+      for arg in "$@"; do
+        if [ "$arg" = "--yes" ] || [ "$arg" = "-y" ]; then
+          has_yes=1
+        fi
+      done
+      if [ "$has_yes" -ne 1 ]; then
+        printf '%s\n' "composio connections remove needs --yes when not running interactively." >&2
+        exit 1
+      fi
       printf '%s\n' "deleted" > "$state/deleted"
       exit 0
     fi
-    printf '%s\n' "{\"items\":[{\"id\":\"ca_test\",\"user_id\":\"composio-cli\",\"toolkit_slug\":\"gmail\",\"status\":\"ACTIVE\"}]}"
-    exit 0
+    if [ "$sub" = "list" ]; then
+      printf '%s\n' "{\"gmail\":[{\"id\":\"ca_test\",\"status\":\"ACTIVE\",\"display_name\":\"ada@example.com\",\"word_id\":\"castle\",\"permission_group\":null}]}"
+      exit 0
+    fi
+    printf '%s\n' "unknown connections subcommand" >&2
+    exit 1
     ;;
   execute)
     slug="${1:-TOOL}"

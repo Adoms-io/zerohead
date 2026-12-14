@@ -1,11 +1,17 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.20.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.20.1, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.20.1 — 2026-12-14
+
+### Fixed
+
+- **Composio CLI (`0.6.6`) subcommands and parsing:** Fixed [Composio](/docs/using-zerohead/composio) app browsing, tool listing, account listing, and account removal when signed in through the pinned `@composio/cli@0.6.6` binary (`dev toolkits list`, `tools list <slug>`, `connections list`, `connections remove --yes`, `logout -y`, and `link --no-browser --no-wait`), updated connection parsing for `0.6.6`'s toolkit-keyed JSON output, and added redacted failure logging plus an offline real-binary contract test.
 
 ## 0.20.0 — 2026-12-14
 
