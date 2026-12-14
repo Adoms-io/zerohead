@@ -46,6 +46,7 @@ watch(searchOpen, async (open) => {
           <NuxtLink to="/use-cases">Use cases</NuxtLink>
           <NuxtLink to="/compare">Compare</NuxtLink>
           <NuxtLink to="/changelog">Changelog</NuxtLink>
+          <NuxtLink to="/stats">Downloads</NuxtLink>
           <a v-if="repoUrl" :href="repoUrl">GitHub</a>
           <NuxtLink to="/privacy">Privacy</NuxtLink>
           <span>MIT license</span>

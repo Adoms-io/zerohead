@@ -110,7 +110,7 @@ export default defineNuxtConfig({
       failOnError: true,
       // Write /docs/x as docs/x.html, so the address has no trailing slash.
       autoSubfolderIndex: false,
-      routes: ['/', '/sitemap.xml', '/robots.txt', '/llms.txt', '/llms-full.txt', '/search.json', '/changelog', '/use-cases', '/compare']
+      routes: ['/', '/sitemap.xml', '/robots.txt', '/llms.txt', '/llms-full.txt', '/search.json', '/changelog', '/use-cases', '/compare', '/stats']
     }
   },
 

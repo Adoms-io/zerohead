@@ -73,6 +73,13 @@ async function copyCommand(code: string) {
   }
 }
 
+const { stats: downloadStats } = useDownloadStats()
+const downloadCountLabel = computed(() => {
+  const total = downloadStats.value?.total ?? 0
+  if (total <= 0) return ''
+  return `${new Intl.NumberFormat('en-US').format(total)} ${total === 1 ? 'download' : 'downloads'}`
+})
+
 onBeforeUnmount(() => {
   if (copyTimer) clearTimeout(copyTimer)
 })
@@ -220,6 +227,8 @@ useHead({
                 <template v-if="idx > 0"> or </template><a class="prose-link" :href="script.href">{{ script.label }}</a>
               </template>
               before running.
+            </template><template v-if="downloadCountLabel">
+              · <NuxtLink class="prose-link" to="/stats">{{ downloadCountLabel }}</NuxtLink>
             </template>
           </p>
           <p v-if="start.requires" class="status trust-requires">
