@@ -37,6 +37,7 @@ import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
+import { MarkDoneSplitButton } from "../components/task/MarkDoneSplitButton";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
 import { TaskRelationsSection } from "../components/task/TaskRelationsSection";
 import { TaskRunsCard } from "../components/task/TaskRunsCard";
@@ -63,7 +64,7 @@ import { taskLinks } from "../lib/taskLinks";
 import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
 import {
   needsFromYou,
@@ -348,6 +349,10 @@ export function TaskDetailPage() {
   const assigneePaused = liveAssignee?.status === "paused";
   const isDone = task.status === "done";
   const isCancelled = task.status === "cancelled";
+  const isClosed = isDone || isCancelled;
+  const openSubtaskCount = allTasks.filter(
+    (t) => t.id !== task.id && descendants.has(t.id) && t.kind !== "chat" && isOpenTask(t),
+  ).length;
   const willReopen = isDone && liveAssignee !== null;
   const handoffPath = `handoffs/task-${task.number}.md`;
   const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);
@@ -440,6 +445,12 @@ export function TaskDetailPage() {
 
   async function handleUpdateBlockers(nextBlockers: TaskId[]): Promise<boolean> {
     return patch({ blocked_by: nextBlockers });
+  }
+
+  async function handleMarkDone(includeSubtasks: boolean): Promise<boolean> {
+    return patch(
+      includeSubtasks ? { status: "done", include_subtasks: true } : { status: "done" },
+    );
   }
 
   async function handleRunAssignee(agent: Agent) {
@@ -716,10 +727,23 @@ export function TaskDetailPage() {
                 <span className="who-words">{pageState.text}</span>
               </span>
               <span>{facts}</span>
-              {going ? (
-                <button type="button" className="btn btn-plain meta-end" onClick={() => setStopping(going)}>
-                  Stop
-                </button>
+              {going || !isClosed ? (
+                <div className="task-head-actions meta-end">
+                  {going ? (
+                    <button type="button" className="btn btn-plain" onClick={() => setStopping(going)}>
+                      Stop
+                    </button>
+                  ) : null}
+                  {!isClosed ? (
+                    <MarkDoneSplitButton
+                      openSubtaskCount={openSubtaskCount}
+                      cascadeSupported={hasTaskCascadeDone(connection.server)}
+                      pending={updateTask.isPending}
+                      onMarkDone={() => void handleMarkDone(false)}
+                      onMarkDoneWithSubtasks={() => void handleMarkDone(true)}
+                    />
+                  ) : null}
+                </div>
               ) : null}
             </div>
             {decided ? (

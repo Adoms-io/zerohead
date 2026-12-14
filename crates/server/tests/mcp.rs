@@ -2154,3 +2154,150 @@ async fn agent_routines_and_connector_discovery_enforce_tree_and_grant_boundarie
 
     org.server.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_cascade_done_enforces_org_tree_scope_and_blockers_atomically() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    let peer_id = org.member("Peer").id.as_str().unwrap().to_owned();
+
+    // Create a subtree under Boss: root (Boss) -> child (Worker) -> grandchild (Junior),
+    // plus an out-of-scope subtask assigned to Peer.
+    let root = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Boss root", "assignee_agent_id": boss_id}),
+        )
+        .await["task"]
+        .clone();
+    let child = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Worker child",
+                "assignee_agent_id": worker_id,
+                "parent_task_id": root["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+    let grandchild = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Junior grandchild",
+                "assignee_agent_id": junior_id,
+                "parent_task_id": child["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+    let peer_subtask = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Peer out-of-scope subtask",
+                "assignee_agent_id": peer_id,
+                "parent_task_id": root["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+
+    // 1. Non-done status with include_subtasks rejected cleanly.
+    let bad_status = org
+        .tool(
+            "Boss",
+            "task_set_status",
+            json!({"task_id": root["id"], "status": "in_progress", "include_subtasks": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_status.contains("include_subtasks"), "{bad_status}");
+
+    // 2. Out-of-scope open descendant (Peer) causes atomic failure with zero partial mutations.
+    let out_of_scope = org
+        .tool(
+            "Boss",
+            "task_set_status",
+            json!({"task_id": root["id"], "status": "done", "include_subtasks": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        out_of_scope.contains("Peer out-of-scope subtask")
+            && out_of_scope.contains("not assigned to you"),
+        "{out_of_scope}"
+    );
+    for id in [
+        &root["id"],
+        &child["id"],
+        &grandchild["id"],
+        &peer_subtask["id"],
+    ] {
+        let t = org
+            .client
+            .ok("tasks.get", json!({"company_id": c, "task_id": id}))
+            .await["task"]
+            .clone();
+        assert_eq!(t["status"], "todo", "zero partial mutations for {id}");
+    }
+
+    // 3. Reassign peer_subtask to Done (already closed -> skipped), and make root internally
+    // blocked by child. Boss cascades via task_update with include_subtasks=true -> succeeds!
+    org.client
+        .ok(
+            "tasks.update",
+            json!({"company_id": c, "task_id": peer_subtask["id"], "status": "done"}),
+        )
+        .await;
+    org.client
+        .ok(
+            "tasks.update",
+            json!({"company_id": c, "task_id": root["id"], "blocked_by": [child["id"]]}),
+        )
+        .await;
+
+    // Single-task task_set_status without include_subtasks is still rejected by the open blocker.
+    let single_blocked = org
+        .tool(
+            "Boss",
+            "task_set_status",
+            json!({"task_id": root["id"], "status": "done"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(single_blocked.contains("open blockers"), "{single_blocked}");
+
+    // Cascade via task_update succeeds and closes root, child, and grandchild atomically.
+    let updated = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": root["id"], "status": "done", "include_subtasks": true}),
+        )
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(parsed["status"], "done");
+    for id in [&root["id"], &child["id"], &grandchild["id"]] {
+        let t = org
+            .client
+            .ok("tasks.get", json!({"company_id": c, "task_id": id}))
+            .await["task"]
+            .clone();
+        assert_eq!(t["status"], "done");
+    }
+
+    org.server.stop().await;
+}

@@ -126,7 +126,13 @@ pub(crate) enum TaskAction {
     /// Comment on a task (`task_comment`).
     Comment { task_id: String, text: String },
     /// Change a task's status (`task_set_status`).
-    Status { task_id: String, status: String },
+    Status {
+        task_id: String,
+        status: String,
+        /// When set with `done`, atomically marks all open in-scope subtasks done too.
+        #[arg(long = "include-subtasks")]
+        include_subtasks: bool,
+    },
     /// Give a task that was given to a team under you to one of its people (`task_assign`).
     Assign { task_id: String, agent_id: String },
     /// Create a task (`task_create`).
@@ -210,6 +216,9 @@ pub(crate) enum TaskAction {
         workspace_mode: Option<String>,
         #[arg(long = "clear-workspace-mode")]
         clear_workspace_mode: bool,
+        /// When set with `--status done`, atomically marks all open in-scope subtasks done too.
+        #[arg(long = "include-subtasks")]
+        include_subtasks: bool,
     },
 }
 
@@ -478,10 +487,17 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 "task_comment".into(),
                 json!({"task_id": task_id, "body": text}),
             ),
-            TaskAction::Status { task_id, status } => (
-                "task_set_status".into(),
-                json!({"task_id": task_id, "status": status}),
-            ),
+            TaskAction::Status {
+                task_id,
+                status,
+                include_subtasks,
+            } => {
+                let mut arguments = json!({"task_id": task_id, "status": status});
+                if include_subtasks {
+                    arguments["include_subtasks"] = json!(true);
+                }
+                ("task_set_status".into(), arguments)
+            }
             TaskAction::Assign { task_id, agent_id } => (
                 "task_assign".into(),
                 json!({"task_id": task_id, "agent_id": agent_id}),
@@ -548,6 +564,7 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 clear_blocked_by,
                 workspace_mode,
                 clear_workspace_mode,
+                include_subtasks,
             } => {
                 let mut arguments = object([
                     ("task_id", Some(task_id)),
@@ -574,6 +591,9 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 }
                 if clear_workspace_mode {
                     arguments["workspace_mode"] = Value::Null;
+                }
+                if include_subtasks {
+                    arguments["include_subtasks"] = json!(true);
                 }
                 ("task_update".into(), arguments)
             }

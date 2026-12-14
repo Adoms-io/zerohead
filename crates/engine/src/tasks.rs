@@ -4,10 +4,10 @@
 
 use serde_json::json;
 use zerohead_core::{
-    Actor, AgentId, AgentStatus, CompanyId, Event, RunId, Task, TaskComment, TaskId, WakeReason,
-    now_ms,
+    Actor, AgentId, AgentStatus, CompanyId, Event, RunId, Task, TaskComment, TaskId, TaskStatus,
+    WakeReason, now_ms,
 };
-use zerohead_store::{CompanyDb, NewTask, TaskPatch};
+use zerohead_store::{CompanyDb, NewTask, TaskPatch, TaskUpdateOutcome};
 
 use crate::{Engine, EngineError, Result};
 
@@ -73,7 +73,9 @@ impl Engine {
         task_id: &TaskId,
         patch: TaskPatch,
     ) -> Result<Task> {
-        self.update_task_inner(company_id, actor, task_id, patch, None)
+        Ok(self
+            .update_task_inner(company_id, actor, task_id, patch, None)?
+            .task)
     }
 
     pub fn update_task_for_tool(
@@ -84,13 +86,27 @@ impl Engine {
         patch: TaskPatch,
         run_id: &RunId,
     ) -> Result<Task> {
-        self.update_task_inner(
-            company_id,
-            actor,
-            task_id,
-            patch,
-            Some(("task_set_status", run_id)),
-        )
+        Ok(self
+            .update_task_inner(
+                company_id,
+                actor,
+                task_id,
+                patch,
+                Some(("task_set_status", run_id)),
+            )?
+            .task)
+    }
+
+    pub fn update_task_for_tool_outcome(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        patch: TaskPatch,
+        run_id: &RunId,
+        tool_name: &str,
+    ) -> Result<TaskUpdateOutcome> {
+        self.update_task_inner(company_id, actor, task_id, patch, Some((tool_name, run_id)))
     }
 
     pub fn update_task_for_tool_named(
@@ -102,7 +118,9 @@ impl Engine {
         run_id: &RunId,
         tool_name: &str,
     ) -> Result<Task> {
-        self.update_task_inner(company_id, actor, task_id, patch, Some((tool_name, run_id)))
+        Ok(self
+            .update_task_inner(company_id, actor, task_id, patch, Some((tool_name, run_id)))?
+            .task)
     }
 
     fn update_task_inner(
@@ -112,7 +130,12 @@ impl Engine {
         task_id: &TaskId,
         patch: TaskPatch,
         tool_run: Option<(&str, &RunId)>,
-    ) -> Result<Task> {
+    ) -> Result<TaskUpdateOutcome> {
+        if patch.include_subtasks && patch.status != Some(TaskStatus::Done) {
+            return Err(EngineError::Invalid(
+                "include_subtasks can only be used when marking a task done".into(),
+            ));
+        }
         let db = self.inner.store.company(company_id)?;
         if let Some(title) = &patch.title {
             check_title(title)?;
@@ -140,22 +163,38 @@ impl Engine {
                 })?;
         }
 
-        let (_before, task) = match tool_run {
-            Some((tool_name, run_id)) => db
-                .update_task_with_named_tool_activity(task_id, patch, actor, run_id, tool_name)
-                .map_err(|err| match err {
-                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
-                    other => EngineError::Store(other),
-                })?,
-            None => db
-                .update_task_with_side_effects(task_id, patch, actor)
-                .map_err(|err| match err {
-                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
-                    other => EngineError::Store(other),
-                })?,
+        let map_store_err = |err: zerohead_store::StoreError| match err {
+            zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+            zerohead_store::StoreError::Conflict(msg) => EngineError::Conflict(msg),
+            other => EngineError::Store(other),
         };
-        self.publish(company_id, Event::TaskUpdated { task: task.clone() });
-        Ok(task)
+        let outcome = match tool_run {
+            Some((tool_name, run_id)) => db
+                .update_task_cascade_with_named_tool_activity(
+                    task_id, patch, actor, run_id, tool_name,
+                )
+                .map_err(map_store_err)?,
+            None => db
+                .update_task_cascade_with_side_effects(task_id, patch, actor)
+                .map_err(map_store_err)?,
+        };
+        if outcome.root_changed {
+            self.publish(
+                company_id,
+                Event::TaskUpdated {
+                    task: outcome.task.clone(),
+                },
+            );
+        }
+        for subtask in &outcome.cascaded {
+            self.publish(
+                company_id,
+                Event::TaskUpdated {
+                    task: subtask.clone(),
+                },
+            );
+        }
+        Ok(outcome)
     }
 
     /// Adds a comment and wakes the task's assignee, unless the assignee wrote it or zerohead

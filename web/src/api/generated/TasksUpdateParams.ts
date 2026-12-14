@@ -26,4 +26,9 @@ blocked_by?: Array<TaskId>,
  * Per-task workspace mode override, or `null` to follow the agent/project (`plan/34`).
  * Locked once a worktree is created.
  */
-workspace_mode?: WorkspaceMode | null, };
+workspace_mode?: WorkspaceMode | null, 
+/**
+ * When `true` alongside `status: "done"`, atomically marks all open non-chat descendant
+ * subtasks `done` in the same transaction (API level 48). Defaults to `false`.
+ */
+include_subtasks?: boolean, };
