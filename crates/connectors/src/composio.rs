@@ -1140,13 +1140,20 @@ fn parse_account(raw: &Value) -> Option<ComposioAccountInfo> {
         .as_str()
         .map(str::to_owned);
     let label = [
+        raw["display_name"].as_str(),
+        raw["alias"].as_str(),
         raw["label"].as_str(),
         raw["account_label"].as_str(),
         raw["email"].as_str(),
+        raw["data"]["email"].as_str(),
         raw["params"]["email"].as_str(),
         raw["connection"]["state"]["val"]["email"].as_str(),
         raw["state"]["val"]["email"].as_str(),
         raw["meta"]["email"].as_str(),
+        raw["state"]["val"]["username"].as_str(),
+        raw["connection"]["state"]["val"]["username"].as_str(),
+        raw["state"]["val"]["name"].as_str(),
+        raw["word_id"].as_str(),
     ]
     .into_iter()
     .flatten()

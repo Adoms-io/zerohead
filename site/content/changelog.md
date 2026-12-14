@@ -1,11 +1,18 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.20.1, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.20.2, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.20.2 — 2026-12-14
+
+### Improved
+
+- **Dense full-width Connectors grid and inline rename:** Upgraded [Connectors](/docs/using-zerohead/connectors) to a full-width responsive multi-column grid (up to 5 columns on wide displays) with compact cards, a quick filter when more than 6 connectors exist, and inline renaming directly on each card and on connector detail pages.
+- **Cleaner Composio account names:** Extracted human labels (`display_name`, `alias`, email, username, `word_id`) from Composio accounts and replaced raw 12-character account IDs with clean numbered fallbacks (`Gmail (2)`, `Gmail (3)`, …) on import.
 
 ## 0.20.1 — 2026-12-14
 

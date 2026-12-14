@@ -274,6 +274,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
     location.pathname === "/settings" ||
     location.pathname.startsWith("/settings/") ||
     location.pathname === "/agents" ||
+    location.pathname === "/connectors" ||
     location.pathname === "/routines" ||
     location.pathname.startsWith("/routines/") ||
     (location.pathname.startsWith("/agents/") && memoryScreen === null) ||

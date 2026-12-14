@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-14
+
+### Improved
+- **Connectors page layout & inline rename:** Switched `/connectors` to a full-width, denser responsive multi-column grid (up to 5 columns on wide screens) with a quick filter box when more than 6 connectors are present, and added inline renaming directly on connector cards and on connector detail pages (`connectors.update`).
+- **Composio imported account naming:** Extended Composio account label extraction (`display_name`, `alias`, `data.email`, `username`, `name`, `word_id`) and replaced raw 12-character Composio account ID suffixes with clean numbered fallbacks (`Gmail (2)`, `Gmail (3)`, …) when no label is returned.
+
 ## [0.20.1] - 2026-12-14
 
 ### Fixed

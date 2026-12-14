@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { Plug, Plus } from "lucide-react";
+import { Check, Pencil, Plug, Plus, Search, X } from "lucide-react";
 import {
   useAgents,
   useCompanySettings,
@@ -10,6 +10,7 @@ import {
   useConnectorPresets,
   useConnectors,
   useImportComposio,
+  useUpdateConnector,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
@@ -18,6 +19,7 @@ import {
   hasComposioDirect,
   hasConnectorToolControls,
 } from "../api/serverInfo";
+import type { CompanyId, Connector } from "../api/types";
 import { AddConnectorForm } from "../components/connectors/AddConnectorForm";
 import { Sheet } from "../components/Sheet";
 import {
@@ -25,6 +27,7 @@ import {
   EmptyState,
   ErrorState,
   InlineAlert,
+  Input,
   LoadingState,
   OfflineState,
   PageHeader,
@@ -46,10 +49,15 @@ export function ConnectorsPage() {
   const composioStatus = useComposioStatus();
   const composioAccounts = useComposioAccounts(activeCompanyId);
   const importComposio = useImportComposio();
+  const updateConnector = useUpdateConnector();
   const agentsQuery = useAgents(activeCompanyId);
   const settingsQuery = useCompanySettings(activeCompanyId);
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -73,6 +81,53 @@ export function ConnectorsPage() {
   const agents = agentsQuery.data ?? [];
 
   const connectors = connectorsQuery.data ?? [];
+  const filteredConnectors = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return connectors;
+    return connectors.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.slug.toLowerCase().includes(q) ||
+        (c.composio?.toolkit.toLowerCase().includes(q) ?? false) ||
+        c.url.toLowerCase().includes(q),
+    );
+  }, [connectors, filter]);
+
+  function startRename(connector: Connector) {
+    setRenameError(null);
+    setEditingId(connector.id);
+    setDraftName(connector.name);
+  }
+
+  function cancelRename() {
+    setEditingId(null);
+    setDraftName("");
+    setRenameError(null);
+  }
+
+  async function saveRename(companyId: CompanyId, connector: Connector) {
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      setRenameError("Name cannot be empty.");
+      return;
+    }
+    if (trimmed === connector.name) {
+      cancelRename();
+      return;
+    }
+    setRenameError(null);
+    try {
+      await updateConnector.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        name: trimmed,
+      });
+      setEditingId(null);
+      setDraftName("");
+    } catch (err) {
+      setRenameError(formatErrorMessage(err, "Could not rename connector."));
+    }
+  }
   const offline =
     connectorsQuery.data === undefined &&
     !connectorsQuery.isError &&
@@ -100,12 +155,27 @@ export function ConnectorsPage() {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="w-full space-y-4 px-4 py-5 sm:px-6">
       <PageHeader
         title="Connectors"
         subtitle="Outside services your agents can use, only where you allow it."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {connectors.length > 6 ? (
+              <div className="relative w-48 sm:w-56">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+                  aria-hidden="true"
+                />
+                <Input
+                  aria-label="Filter connectors"
+                  placeholder="Filter connectors…"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  className="h-8 pl-8 text-xs"
+                />
+              </div>
+            ) : null}
             {canImport ? (
               <Button
                 variant="secondary"
@@ -131,6 +201,7 @@ export function ConnectorsPage() {
 
       {importError ? <InlineAlert>{importError}</InlineAlert> : null}
       {importNotice ? <InlineAlert tone="success">{importNotice}</InlineAlert> : null}
+      {renameError ? <InlineAlert>{renameError}</InlineAlert> : null}
 
       {showMonthlyCalls && composioAccounts.data ? (
         <p className="text-xs text-[var(--text-secondary)] tabular-nums" data-testid="composio-monthly-calls">
@@ -158,9 +229,11 @@ export function ConnectorsPage() {
             </Button>
           }
         />
+      ) : filteredConnectors.length === 0 ? (
+        <p className="text-xs text-[var(--text-muted)]">No connectors match “{filter.trim()}”.</p>
       ) : (
-        <ul className="space-y-2.5">
-          {connectors.map((connector) => {
+        <ul className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+          {filteredConnectors.map((connector) => {
             const explicitSet = explicitByConnector.get(connector.id);
             const granted = explicitSet?.size ?? 0;
             const disabledCount = connector.disabled_tools?.length ?? 0;
@@ -192,77 +265,143 @@ export function ConnectorsPage() {
                 : `${effective} agent${effective === 1 ? "" : "s"} may use it`;
             })();
             const composio = connector.kind === "composio" ? connector.composio : undefined;
+            const isEditing = editingId === connector.id;
             return (
               <li
                 key={connector.id}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5"
+                className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 transition-colors hover:border-[var(--border-strong,var(--border))]"
               >
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]">
-                    x_{connector.slug}_
-                  </span>
-                  {composio ? (
-                    <>
-                      <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)]">
-                        Composio
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 font-semibold ${
-                          composio.account_status === "active"
-                            ? "bg-[var(--success-soft)] text-[var(--success)]"
-                            : composio.account_status === "expired"
-                              ? "bg-[var(--warning-soft)] text-[var(--warning)]"
-                              : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
-                        }`}
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    {isEditing && activeCompanyId ? (
+                      <form
+                        className="flex min-w-0 flex-1 items-center gap-1"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void saveRename(activeCompanyId, connector);
+                        }}
                       >
-                        {describeAccountStatus(composio.account_status)}
+                        <input
+                          aria-label={`Rename ${connector.name}`}
+                          value={draftName}
+                          onChange={(e) => setDraftName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename();
+                            }
+                          }}
+                          autoFocus
+                          maxLength={120}
+                          disabled={updateConnector.isPending}
+                          className="h-7 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--page)] px-2 text-sm font-semibold text-[var(--text)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save name"
+                          disabled={updateConnector.isPending}
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--success)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                        >
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Cancel rename"
+                          disabled={updateConnector.isPending}
+                          onClick={cancelRename}
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex min-w-0 flex-1 items-center gap-1">
+                        <Link
+                          to={`/connectors/${connector.id}`}
+                          title={connector.name}
+                          className="min-w-0 truncate text-sm font-semibold leading-snug text-[var(--text)] hover:text-[var(--accent-text)]"
+                        >
+                          {connector.name}
+                        </Link>
+                        {activeCompanyId ? (
+                          <button
+                            type="button"
+                            aria-label={`Rename ${connector.name}`}
+                            title="Rename connector"
+                            onClick={() => startRename(connector)}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--surface-hover)] hover:text-[var(--text)] focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
+                    <div className="flex shrink-0 items-center gap-1 text-[11px]">
+                      {composio ? (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-semibold ${
+                            composio.account_status === "active"
+                              ? "bg-[var(--success-soft)] text-[var(--success)]"
+                              : composio.account_status === "expired"
+                                ? "bg-[var(--warning-soft)] text-[var(--warning)]"
+                                : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          {describeAccountStatus(composio.account_status)}
+                        </span>
+                      ) : connector.preset ? (
+                        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                          preset
+                        </span>
+                      ) : null}
+                      {!connector.enabled ? (
+                        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-secondary)]">
+                          Off
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]">
+                      x_{connector.slug}_
+                    </span>
+                    {composio ? (
+                      <>
+                        <span>Composio</span>
+                        <span>·</span>
+                        <span className="truncate font-mono" title={`Toolkit ${composio.toolkit} · pinned ${composio.version}`}>
+                          {composio.toolkit}@{composio.version}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="min-w-0 truncate" title={connector.url}>
+                        {connector.url}
                       </span>
-                    </>
-                  ) : connector.preset ? (
-                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)]">
-                      preset
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] pt-2 text-[11px] text-[var(--text-secondary)]">
+                  {composio ? (
+                    <span className="truncate">{accessText ?? ""}</span>
+                  ) : (
+                    <span className="truncate">
+                      {describeAuth(connector.auth)}
+                      {connector.auth.type !== "none"
+                        ? connector.credential_set
+                          ? " · credential set"
+                          : " · no credential"
+                        : ""}
+                      {accessText ? ` · ${accessText}` : ""}
                     </span>
-                  ) : null}
-                  {!connector.enabled ? (
-                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-secondary)]">
-                      Off
-                    </span>
-                  ) : null}
+                  )}
                   {disabledCount > 0 ? (
-                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)] tabular-nums">
+                    <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)] tabular-nums">
                       {disabledCount} {disabledCount === 1 ? "tool" : "tools"} disabled
                     </span>
                   ) : null}
                 </div>
-                <Link
-                  to={`/connectors/${connector.id}`}
-                  className="mt-1 flex min-h-11 items-center text-sm font-semibold break-words text-[var(--text)] hover:text-[var(--accent-text)]"
-                >
-                  {connector.name}
-                </Link>
-                {composio ? (
-                  <p className="text-xs text-[var(--text-muted)]">
-                    Toolkit <span className="font-mono">{composio.toolkit}</span> · pinned{" "}
-                    <span className="font-mono">{composio.version}</span>
-                  </p>
-                ) : (
-                  <p className="text-xs break-all text-[var(--text-muted)]">{connector.url}</p>
-                )}
-                {composio ? (
-                  accessText ? (
-                    <p className="mt-1 text-xs text-[var(--text-secondary)]">{accessText}</p>
-                  ) : null
-                ) : (
-                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    {describeAuth(connector.auth)}
-                    {connector.auth.type !== "none"
-                      ? connector.credential_set
-                        ? " · credential set"
-                        : " · no credential"
-                      : ""}
-                    {accessText ? ` · ${accessText}` : ""}
-                  </p>
-                )}
               </li>
             );
           })}

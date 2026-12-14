@@ -1452,16 +1452,11 @@ async fn import_rpc(
     import_companies(state, p.company_id.as_ref(), true, cancel).await
 }
 
-fn account_suffix(id: &str, label: Option<&str>) -> String {
+fn account_suffix(label: Option<&str>, index: usize) -> String {
     if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
         return lbl.to_owned();
     }
-    let stripped = id.strip_prefix("ca_").unwrap_or(id);
-    if stripped.chars().count() <= 12 {
-        return stripped.to_owned();
-    }
-    let chars: Vec<char> = stripped.chars().collect();
-    chars[chars.len().saturating_sub(8)..].iter().collect()
+    index.to_string()
 }
 
 fn toolkit_version(tk: &zc::ComposioToolkitInfo) -> Option<String> {
@@ -1750,9 +1745,13 @@ async fn import_companies(
                     .filter_map(|c| c.composio.as_ref()?.account_id.clone())
                     .collect();
                 let mut toolkit_counts: HashMap<String, usize> = HashMap::new();
+                let mut existing_toolkit_counts: HashMap<String, usize> = HashMap::new();
                 for conn in &current {
                     if let Some(comp) = conn.composio.as_ref() {
                         *toolkit_counts.entry(comp.toolkit.clone()).or_default() += 1;
+                        *existing_toolkit_counts
+                            .entry(comp.toolkit.clone())
+                            .or_default() += 1;
                     }
                 }
                 let mut pending = Vec::with_capacity(ready.len());
@@ -1768,17 +1767,23 @@ async fn import_companies(
 
                 let mut created = Vec::with_capacity(pending.len());
                 let mut batch_err: Option<Failure> = None;
+                let mut toolkit_seen = existing_toolkit_counts;
                 for item in pending {
                     if current_account_ids.contains(&item.account_id) {
                         skipped += 1;
                         continue;
                     }
                     let count = toolkit_counts.get(&item.toolkit_slug).copied().unwrap_or(1);
+                    let next_index = {
+                        let entry = toolkit_seen.entry(item.toolkit_slug.clone()).or_default();
+                        *entry += 1;
+                        *entry
+                    };
                     let display_name = if count > 1 {
                         format!(
                             "{} ({})",
                             item.toolkit_name,
-                            account_suffix(&item.account_id, item.label.as_deref())
+                            account_suffix(item.label.as_deref(), next_index)
                         )
                     } else {
                         item.toolkit_name.clone()
