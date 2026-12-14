@@ -16,16 +16,16 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 
 ## Agents it can drive
 
-| Agent | How | Status |
-|---|---|---|
-| Claude Code | its command-line tool, with your sign-in | Actively tested |
-| Antigravity | its command-line tool (`agy`), with your Google sign-in | Actively tested |
-| Codex | its command-line tool, with your sign-in | Built in (less tested) |
-| OpenCode | its command-line tool | Built in (less tested) |
-| Cursor | its command-line tool, with your sign-in | Built in (less tested) |
-| Pi | its command-line tool, with API keys | Built in (less tested) |
-| Any script or program | started as a process; the prompt arrives on its input | Built in |
-| Any HTTP service | called at an address you give | Built in |
+| Agent | How |
+|---|---|
+| Claude Code | its command-line tool, with your sign-in |
+| Codex | its command-line tool, with your sign-in |
+| OpenCode | its command-line tool |
+| Cursor | its command-line tool, with your sign-in |
+| Pi | its command-line tool, with API keys |
+| Antigravity | its command-line tool, with your sign-in |
+| Any script or program | started as a process; the prompt arrives on its input |
+| Any HTTP service | called at an address you give |
 
 ## Install
 
