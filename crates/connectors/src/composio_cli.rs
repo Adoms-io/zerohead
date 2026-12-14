@@ -295,7 +295,12 @@ impl Cli {
 
     pub async fn logout(&self, cancel: &CancellationToken) -> Result<(), CliError> {
         let _ = self
-            .run(&["logout".to_owned()], None, COMMAND_TIME, cancel)
+            .run(
+                &["logout".to_owned(), "-y".to_owned()],
+                None,
+                COMMAND_TIME,
+                cancel,
+            )
             .await?;
         Ok(())
     }
@@ -310,6 +315,7 @@ impl Cli {
                 &[
                     "link".to_owned(),
                     toolkit.to_owned(),
+                    "--no-browser".to_owned(),
                     "--no-wait".to_owned(),
                 ],
                 None,
@@ -328,27 +334,22 @@ impl Cli {
         search: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<ComposioToolkitInfo>, CliError> {
-        let ran = self
-            .run(
-                &["toolkits".to_owned(), "list".to_owned()],
-                None,
-                COMMAND_TIME,
-                cancel,
-            )
-            .await?;
+        let mut args = vec![
+            "dev".to_owned(),
+            "toolkits".to_owned(),
+            "list".to_owned(),
+            "--limit".to_owned(),
+            "100".to_owned(),
+        ];
+        if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--query".to_owned());
+            args.push(s.to_owned());
+        }
+        let ran = self.run(&args, None, COMMAND_TIME, cancel).await?;
         if !ran.success {
             return Err(CliError::unreachable());
         }
-        let mut items = parse_toolkits(&ran.stdout).ok_or_else(CliError::unreachable)?;
-        if let Some(search) = search.map(str::trim).filter(|s| !s.is_empty()) {
-            let needle = search.to_ascii_lowercase();
-            items.retain(|item| {
-                item.slug.to_ascii_lowercase().contains(&needle)
-                    || item.name.to_ascii_lowercase().contains(&needle)
-                    || item.description.to_ascii_lowercase().contains(&needle)
-            });
-        }
-        Ok(items)
+        parse_toolkits(&ran.stdout).ok_or_else(CliError::unreachable)
     }
 
     pub async fn toolkit(
@@ -356,7 +357,7 @@ impl Cli {
         slug: &str,
         cancel: &CancellationToken,
     ) -> Result<ComposioToolkitInfo, CliError> {
-        let items = self.toolkits(None, cancel).await?;
+        let items = self.toolkits(Some(slug), cancel).await?;
         items
             .into_iter()
             .find(|item| item.slug.eq_ignore_ascii_case(slug))
@@ -370,36 +371,22 @@ impl Cli {
         search: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Value>, CliError> {
-        let ran = self
-            .run(
-                &[
-                    "tools".to_owned(),
-                    "list".to_owned(),
-                    "--toolkit".to_owned(),
-                    toolkit.to_owned(),
-                ],
-                None,
-                COMMAND_TIME,
-                cancel,
-            )
-            .await?;
+        let mut args = vec![
+            "tools".to_owned(),
+            "list".to_owned(),
+            toolkit.to_owned(),
+            "--limit".to_owned(),
+            "1000".to_owned(),
+        ];
+        if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--query".to_owned());
+            args.push(s.to_owned());
+        }
+        let ran = self.run(&args, None, COMMAND_TIME, cancel).await?;
         if !ran.success {
             return Err(CliError::unreachable());
         }
-        let mut items = parse_tools(&ran.stdout).ok_or_else(CliError::unreachable)?;
-        if let Some(search) = search.map(str::trim).filter(|s| !s.is_empty()) {
-            let needle = search.to_ascii_lowercase();
-            items.retain(|item| {
-                let slug = item["slug"].as_str().unwrap_or("").to_ascii_lowercase();
-                let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
-                let description = item["description"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                slug.contains(&needle) || name.contains(&needle) || description.contains(&needle)
-            });
-        }
-        Ok(items)
+        parse_tools(&ran.stdout).ok_or_else(CliError::unreachable)
     }
 
     pub async fn accounts(
@@ -408,7 +395,7 @@ impl Cli {
     ) -> Result<Vec<ComposioAccountInfo>, CliError> {
         let ran = self
             .run(
-                &["connected-accounts".to_owned(), "list".to_owned()],
+                &["connections".to_owned(), "list".to_owned()],
                 None,
                 COMMAND_TIME,
                 cancel,
@@ -460,9 +447,10 @@ impl Cli {
         let ran = self
             .run(
                 &[
-                    "connected-accounts".to_owned(),
-                    "delete".to_owned(),
+                    "connections".to_owned(),
+                    "remove".to_owned(),
                     account_id.to_owned(),
+                    "--yes".to_owned(),
                 ],
                 None,
                 COMMAND_TIME,
@@ -527,13 +515,29 @@ impl Cli {
             return Err(CliError::unreachable());
         }
         let status = child.wait().await.map_err(|_| CliError::unreachable())?;
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        if !status.success() {
+            let cmd = args.first().map(String::as_str).unwrap_or("");
+            let first_line = stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| redact(line).chars().take(200).collect::<String>())
+                .unwrap_or_default();
+            tracing::warn!(
+                subcommand = cmd,
+                code = status.code(),
+                stderr = %first_line,
+                "composio CLI command failed"
+            );
+        }
         // stdout is parsed for the fields zerohead needs. Errors never quote it, so a key the
         // CLI printed cannot land in a log line built from an error.
         Ok(Ran {
             success: status.success(),
             cancelled: false,
             stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).into_owned(),
+            stderr,
         })
     }
 }
@@ -699,49 +703,94 @@ pub fn parse_tools(text: &str) -> Option<Vec<Value>> {
 }
 
 pub fn parse_accounts(text: &str) -> Option<Vec<ComposioAccountInfo>> {
-    let items = json_items(text)?;
+    // 0.6.6 `composio connections list` prints a JSON object keyed by toolkit slug:
+    // `{ "gmail": [ { "id": "ca_...", "status": "ACTIVE", "display_name": ... } ] }` (or `{}`).
+    // Also accept a flat array or `{ "items": [...] }`.
     let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = obj.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if id.is_empty() {
-            continue;
+    let mut parsed_any = false;
+    for value in json_values(text) {
+        if let Some(items) = value.as_array() {
+            parsed_any = true;
+            for item in items {
+                if let Some(acc) = parse_account_item(item, None) {
+                    out.push(acc);
+                }
+            }
+            break;
         }
-        let toolkit = obj
-            .get("toolkit_slug")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                obj.get("toolkit")
-                    .and_then(|toolkit| toolkit.get("slug"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("")
-            .to_owned();
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("ACTIVE")
-            .to_owned();
-        let user_id = obj
-            .get("user_id")
-            .and_then(Value::as_str)
-            .unwrap_or(CLI_USER_ID)
-            .to_owned();
-        out.push(ComposioAccountInfo {
-            id: id.to_owned(),
-            user_id,
-            toolkit_slug: toolkit,
-            status,
-            auth_config_id: None,
-            auth_scheme: None,
-            label: obj.get("label").and_then(Value::as_str).map(str::to_owned),
-        });
+        let Some(obj) = value.as_object() else {
+            continue;
+        };
+        if let Some(items) = obj.get("items").and_then(Value::as_array) {
+            parsed_any = true;
+            for item in items {
+                if let Some(acc) = parse_account_item(item, None) {
+                    out.push(acc);
+                }
+            }
+            break;
+        }
+        if obj.is_empty() || obj.values().all(Value::is_array) {
+            parsed_any = true;
+            for (toolkit_slug, arr) in obj {
+                if let Some(items) = arr.as_array() {
+                    for item in items {
+                        if let Some(acc) = parse_account_item(item, Some(toolkit_slug)) {
+                            out.push(acc);
+                        }
+                    }
+                }
+            }
+            break;
+        }
     }
-    Some(out)
+    parsed_any.then_some(out)
+}
+
+fn parse_account_item(item: &Value, default_toolkit: Option<&str>) -> Option<ComposioAccountInfo> {
+    let obj = item.as_object()?;
+    let id = obj.get("id").and_then(Value::as_str)?;
+    if id.is_empty() {
+        return None;
+    }
+    let toolkit = obj
+        .get("toolkit_slug")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("toolkit")
+                .and_then(|toolkit| toolkit.get("slug"))
+                .and_then(Value::as_str)
+        })
+        .or(default_toolkit)
+        .unwrap_or("")
+        .to_owned();
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ACTIVE")
+        .to_owned();
+    let user_id = obj
+        .get("user_id")
+        .and_then(Value::as_str)
+        .unwrap_or(CLI_USER_ID)
+        .to_owned();
+    let label = obj
+        .get("display_name")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("alias").and_then(Value::as_str))
+        .or_else(|| obj.get("label").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ComposioAccountInfo {
+        id: id.to_owned(),
+        user_id,
+        toolkit_slug: toolkit,
+        status,
+        auth_config_id: None,
+        auth_scheme: None,
+        label,
+    })
 }
 
 /// The MCP-shaped result [`crate::catalog`] reads, from the CLI's execute JSON.
@@ -890,6 +939,21 @@ mod tests {
 
         let failed = parse_execute(r#"{"successful":false,"data":null,"error":"nope"}"#).unwrap();
         assert_eq!(failed["isError"], true);
+
+        let empty_accounts = parse_accounts("{}").unwrap();
+        assert!(empty_accounts.is_empty());
+
+        let grouped_accounts = parse_accounts(
+            r#"{"gmail":[{"id":"ca_1","status":"ACTIVE","display_name":"ada@example.com","word_id":"castle"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(grouped_accounts.len(), 1);
+        assert_eq!(grouped_accounts[0].id, "ca_1");
+        assert_eq!(grouped_accounts[0].toolkit_slug, "gmail");
+        assert_eq!(
+            grouped_accounts[0].label.as_deref(),
+            Some("ada@example.com")
+        );
     }
 
     #[test]
@@ -952,8 +1016,17 @@ mod tests {
             .unwrap();
         let who = cli.whoami(&cancel).await.unwrap().unwrap();
         assert_eq!(who.email.as_deref(), Some("ada@example.com"));
+        let toolkits = cli.toolkits(None, &cancel).await.unwrap();
+        assert!(toolkits.iter().any(|t| t.slug == "gmail"));
+        let gmail_only = cli.toolkits(Some("gmail"), &cancel).await.unwrap();
+        assert_eq!(gmail_only.len(), 1);
+        assert_eq!(gmail_only[0].slug, "gmail");
         let link = cli.link("gmail", &cancel).await.unwrap();
         assert_eq!(link.connected_account_id, "ca_test");
+        let accounts = cli.accounts(&cancel).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "ca_test");
+        assert_eq!(accounts[0].toolkit_slug, "gmail");
         let tools = cli.tools("gmail", Some("send"), &cancel).await.unwrap();
         assert_eq!(tools[0]["slug"], "GMAIL_SEND_EMAIL");
         let mut args = Map::new();
@@ -964,5 +1037,61 @@ mod tests {
             .unwrap();
         assert_eq!(out["structuredContent"]["ok"], true);
         assert!(!out.to_string().contains("uak_"));
+        cli.delete_account("ca_test", &cancel).await.unwrap();
+        cli.logout(&cancel).await.unwrap();
+    }
+
+    /// Offline contract check against the real pinned `composio` binary (zero network calls).
+    /// Run after bumping `PINNED_CLI_VERSION` or changing any CLI subcommand/flag:
+    /// `cargo test -p zerohead-connectors real_composio_cli_supports_every_invoked_subcommand_and_flag -- --ignored`
+    #[tokio::test]
+    #[ignore = "requires local pinned composio CLI binary"]
+    async fn real_composio_cli_supports_every_invoked_subcommand_and_flag() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let program = locate(home.as_deref())
+            .expect("composio CLI not found on PATH or ~/.local/bin");
+        let cli = Cli::new(program);
+        let cancel = CancellationToken::new();
+        let version = cli.version(&cancel).await.unwrap();
+        assert!(
+            version_ok(&version),
+            "expected composio {PINNED_CLI_VERSION}, found {version}"
+        );
+
+        let checks: &[(&[&str], &[&str])] = &[
+            (&["whoami", "--help"], &[]),
+            (
+                &["login", "--help"],
+                &["--no-wait", "-y", "--no-skill-install", "--key"],
+            ),
+            (&["logout", "--help"], &["-y"]),
+            (&["link", "--help"], &["--no-browser", "--no-wait"]),
+            (
+                &["dev", "toolkits", "list", "--help"],
+                &["--limit", "--query"],
+            ),
+            (&["tools", "list", "--help"], &["--limit", "--query"]),
+            (&["connections", "list", "--help"], &[]),
+            (&["connections", "remove", "--help"], &["--yes"]),
+            (&["execute", "--help"], &["--account", "-d"]),
+        ];
+
+        for (cmd, expected_flags) in checks {
+            let args: Vec<String> = cmd.iter().map(|s| (*s).to_owned()).collect();
+            let ran = cli.run(&args, None, VERSION_TIME, &cancel).await.unwrap();
+            let combined = format!("{}\n{}", ran.stdout, ran.stderr);
+            assert!(
+                ran.success,
+                "`composio {}` failed:\n{combined}",
+                cmd.join(" ")
+            );
+            for flag in *expected_flags {
+                assert!(
+                    combined.contains(flag),
+                    "`composio {}` help missing flag `{flag}`:\n{combined}",
+                    cmd.join(" ")
+                );
+            }
+        }
     }
 }
