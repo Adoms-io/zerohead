@@ -3,9 +3,15 @@
 // Nuxt Studio (the in-browser editor) is loaded only by `nuxt dev`, or by a build with STUDIO=1
 // for an editing deployment (README.md). The public static build never contains it.
 
+import { readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { installerReady, macosWindowsReady } from './installer'
+import { installPage, installerReady, macosWindowsReady } from './installer'
+
+const cargoToml = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8')
+const workspacePackage = cargoToml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/)?.[1] ?? ''
+const appVersion = workspacePackage.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1]
+if (!appVersion) throw new Error('Could not read [workspace.package] version from ../Cargo.toml')
 
 const studio = process.env.NODE_ENV === 'development' || process.env.STUDIO === '1'
 
@@ -26,7 +32,11 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
+    installerReady,
+    macosWindowsReady,
+    installPage,
     public: {
+      appVersion,
       // NUXT_PUBLIC_SITE_URL: the site's own address, for canonical links, the sitemap and social tags.
       siteUrl: 'https://zerohead.app',
       // NUXT_PUBLIC_REPO_URL: the GitHub repository, e.g. https://github.com/<owner>/<repo>.
@@ -100,7 +110,7 @@ export default defineNuxtConfig({
       failOnError: true,
       // Write /docs/x as docs/x.html, so the address has no trailing slash.
       autoSubfolderIndex: false,
-      routes: ['/', '/sitemap.xml', '/robots.txt', '/search.json']
+      routes: ['/', '/sitemap.xml', '/robots.txt', '/llms.txt', '/llms-full.txt', '/search.json', '/changelog', '/use-cases', '/compare', '/stats']
     }
   },
 

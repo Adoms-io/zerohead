@@ -7,6 +7,7 @@ import {
   Ellipsis,
   FolderGit2,
   ListChecks,
+  MessageSquare,
   Monitor,
   Plug,
   Plus,
@@ -17,7 +18,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasRemotes, hasRoutines } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes, hasRoutines, hasStandaloneChat } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -46,11 +47,13 @@ export function isMorePath(pathname: string): boolean {
  */
 export function MoreMenu({
   variant,
+  hasCompanies = true,
   setupLeft = 0,
   onOpenSetup,
   onAddComputer,
 }: {
   variant: "side" | "tab";
+  hasCompanies?: boolean;
   setupLeft?: number;
   onOpenSetup?: () => void;
   onAddComputer?: () => void;
@@ -61,11 +64,17 @@ export function MoreMenu({
   const routinesOn = hasRoutines(connection.server);
   const inboxOn = hasInbox(connection.server);
   const assistantsOn = hasAssistants(connection.server);
+  const standaloneChatOn = hasStandaloneChat(connection.server);
   const { confirmLeave } = useUnsavedGuard();
-  const memoryInMore = variant === "tab" && inboxOn;
-  const teamInMore = variant === "tab" && assistantsOn;
+  const memoryInMore = hasCompanies && variant === "tab" && inboxOn;
+  const teamInMore = hasCompanies && variant === "tab" && assistantsOn;
+  const assistantsInMore = hasCompanies && variant === "tab" && assistantsOn && standaloneChatOn;
+  const visibleMoreItems = hasCompanies
+    ? MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines")
+    : MORE_ITEMS.filter((item) => item.to === "/settings");
   const current =
     isMorePath(pathname) ||
+    (assistantsInMore && (pathname === "/assistants" || pathname.startsWith("/assistants/"))) ||
     (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/"))) ||
     (teamInMore && (pathname === "/agents" || pathname.startsWith("/agents/")));
 
@@ -106,6 +115,27 @@ export function MoreMenu({
           sideOffset={8}
           collisionPadding={8}
         >
+          {assistantsInMore ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/assistants"
+                className="menu-item"
+                data-current={
+                  pathname === "/assistants" || pathname.startsWith("/assistants/")
+                    ? "true"
+                    : undefined
+                }
+                aria-current={
+                  pathname === "/assistants" || pathname.startsWith("/assistants/")
+                    ? "page"
+                    : undefined
+                }
+              >
+                <MessageSquare className="icon" aria-hidden="true" />
+                Assistants
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
           {teamInMore ? (
             <DropdownMenu.Item asChild>
               <Link
@@ -132,7 +162,20 @@ export function MoreMenu({
               </Link>
             </DropdownMenu.Item>
           ) : null}
-          {MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines").map(({ to, label, icon: Icon, match }) => {
+          {!hasCompanies ? (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/"
+                className="menu-item"
+                data-current={pathname === "/" ? "true" : undefined}
+                aria-current={pathname === "/" ? "page" : undefined}
+              >
+                <Plus className="icon" aria-hidden="true" />
+                Create company
+              </Link>
+            </DropdownMenu.Item>
+          ) : null}
+          {visibleMoreItems.map(({ to, label, icon: Icon, match }) => {
             const here = match.some((m) => pathname === m || pathname.startsWith(`${m}/`));
             return (
               <DropdownMenu.Item key={to} asChild>

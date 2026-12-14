@@ -124,8 +124,8 @@ describe("Plan 32: fallback models", () => {
 
   it("hides fallback controls and makes zero fallback.* calls below API level 34", async () => {
     const { calls } = await renderInShell({
-      entry: "/settings",
-      routes: [{ path: "/settings", element: <SettingsPage /> }],
+      entry: "/settings/company",
+      routes: [{ path: "/settings/:section", element: <SettingsPage /> }],
       serverApiLevel: 33,
       handlers: {
         "companies.list": () => ({ companies: [COMPANY] }),

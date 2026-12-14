@@ -405,13 +405,13 @@ export async function rpc<T = Record<string, unknown>>(
 }
 
 /**
- * Opens the new-task form on the Tasks screen, as the owner does: Enter in the box at the bottom
- * (a title typed there is carried into the form; empty, the form opens empty).
+ * Opens the new-task form on the Tasks screen via "Add details" (a title typed in the dock
+ * is carried into the form; empty, the form opens empty).
  */
 export async function openNewTaskForm(page: Page, title = ""): Promise<void> {
   const box = page.getByLabel("New task");
   await box.fill(title);
-  await box.press("Enter");
+  await page.getByRole("button", { name: "Add details" }).click();
   await expect(page.getByRole("dialog", { name: "New task" })).toBeVisible();
 }
 

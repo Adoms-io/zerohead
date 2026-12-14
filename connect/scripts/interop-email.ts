@@ -272,7 +272,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await computerPage.getByRole("button", { name: "Create company" }).click();
     }
     await computerPage.getByRole("link", { name: /Home/ }).first().waitFor({ timeout: 30_000 });
-    await computerPage.goto("/settings");
+    await computerPage.goto("/settings/devices");
     const card = computerPage.getByTestId("pair-device");
     const sentBefore = resend.calls.length;
 

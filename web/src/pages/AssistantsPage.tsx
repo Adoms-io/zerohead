@@ -28,6 +28,7 @@ import {
   useRuns,
   useSendAssistantMessage,
   useTask,
+  useTaskAttachments,
   useTaskComments,
   useTeams,
   useUpdateAssistantThread,
@@ -37,6 +38,7 @@ import { hasAssistants } from "../api/serverInfo";
 import type {
   Agent,
   Approval,
+  Attachment,
   ChatThreadSummary,
   CompanyId,
   Run,
@@ -48,6 +50,7 @@ import { AgentFace } from "../components/AgentFace";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { Sheet } from "../components/Sheet";
 import { Button, InlineAlert, Input, Select, Textarea } from "../components/ui";
 import { agoWords } from "../lib/agentsState";
@@ -79,12 +82,14 @@ function AssistantRunTurn({
   companyId,
   agent,
   run,
+  attachments,
   now,
   onPromote,
 }: {
   companyId: CompanyId;
   agent: Agent;
   run: Run;
+  attachments: Attachment[];
   now: number;
   onPromote: (text: string) => void;
 }) {
@@ -152,6 +157,10 @@ function AssistantRunTurn({
         <div className="assistants-turn-markdown">
           <SafeMarkdown content={replyText} />
         </div>
+      ) : null}
+
+      {attachments.length > 0 ? (
+        <AttachmentGallery attachments={attachments} scope={{ companyId }} />
       ) : null}
 
       {run.status === "failed" || run.status === "timed_out" ? (
@@ -283,6 +292,15 @@ export function AssistantsPage() {
 
   const taskQuery = useTask(activeCompanyId, selectedThreadId);
   const commentsQuery = useTaskComments(activeCompanyId, selectedThreadId);
+  const attachmentsQuery = useTaskAttachments(activeCompanyId, selectedThreadId);
+  const threadAttachments = useMemo(
+    () => attachmentsQuery.data ?? [],
+    [attachmentsQuery.data],
+  );
+  const unattachedThreadMedia = useMemo(
+    () => threadAttachments.filter((a) => !a.run_id && !a.comment_id),
+    [threadAttachments],
+  );
   const runsQuery = useRuns(
     activeCompanyId,
     selectedThreadId ? { task_id: selectedThreadId, limit: 100 } : undefined,
@@ -866,6 +884,12 @@ export function AssistantsPage() {
                           </button>
                         </div>
                         <div className="assistants-turn-body">{entry.comment.body}</div>
+                        <AttachmentGallery
+                          attachments={threadAttachments.filter(
+                            (a) => a.comment_id === entry.comment.id,
+                          )}
+                          scope={{ companyId: activeCompanyId }}
+                        />
                       </div>
                     ) : (
                       <AssistantRunTurn
@@ -873,12 +897,22 @@ export function AssistantsPage() {
                         companyId={activeCompanyId}
                         agent={selectedAgent}
                         run={entry.run}
+                        attachments={threadAttachments.filter(
+                          (a) => a.run_id === entry.run.id && !a.comment_id,
+                        )}
                         now={now}
                         onPromote={openPromote}
                       />
                     ),
                   )
                 )}
+
+                {selectedThreadId && unattachedThreadMedia.length > 0 ? (
+                  <AttachmentGallery
+                    attachments={unattachedThreadMedia}
+                    scope={{ companyId: activeCompanyId }}
+                  />
+                ) : null}
 
                 {threadApprovals.map((approval) => (
                   <div key={approval.id} className="assistants-approval-card">

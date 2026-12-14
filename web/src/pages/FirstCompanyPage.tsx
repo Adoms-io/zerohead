@@ -1,7 +1,7 @@
-import { ArrowLeft, Building2 } from "lucide-react";
-import { useLocation, useNavigate } from "react-router";
+import { ArrowLeft, ArrowRight, Building2 } from "lucide-react";
+import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasTemplates } from "../api/serverInfo";
+import { hasStandaloneChat, hasTemplates } from "../api/serverInfo";
 import { NewCompanyFlow } from "../components/NewCompanyFlow";
 import { Button, Card } from "../components/ui";
 import { listRouteForDetailPath } from "../lib/routes";
@@ -57,6 +57,18 @@ export function FirstCompanyPage() {
 
           <NewCompanyFlow onCreated={(id) => setActiveCompanyId(id)} />
         </Card>
+
+        {hasStandaloneChat(connection.server) ? (
+          <div className="flex justify-center">
+            <Link
+              to="/chat"
+              className="inline-flex items-center gap-1.5 text-sm text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"
+            >
+              Just chat without a company
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        ) : null}
 
         {isRemote ? (
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">

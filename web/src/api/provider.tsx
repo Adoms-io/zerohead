@@ -9,8 +9,18 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { applyEventToQueryCache, invalidateCompanyQueries, queryKeys } from "./events";
+import {
+  applyEventToQueryCache,
+  applyStandaloneChatAttachmentCreated,
+  applyStandaloneChatAttachmentDeleted,
+  applyStandaloneChatDeleted,
+  applyStandaloneChatDelta,
+  applyStandaloneChatUpdated,
+  invalidateCompanyQueries,
+  queryKeys,
+} from "./events";
 import { pairDevice } from "./http";
+import { clearAttachmentMediaCache } from "../lib/useAttachmentMedia";
 import { hasRemotes } from "./serverInfo";
 import {
   clearStoredActiveComputer,
@@ -188,6 +198,7 @@ export function ApiProvider({
       if (nextRemoteId !== null && !hasRemotes(localConnectionRef.current.server)) {
         return;
       }
+      clearAttachmentMediaCache();
 
       switchGenRef.current += 1;
 
@@ -368,6 +379,7 @@ export function ApiProvider({
   // Disconnect any open remote client when ApiProvider unmounts.
   useEffect(() => {
     return () => {
+      clearAttachmentMediaCache();
       if (remoteClientRef.current) {
         remoteClientRef.current.disconnect("disconnected");
         remoteClientRef.current = null;
@@ -421,6 +433,29 @@ export function ApiProvider({
       }
       if (frame.event === "chat.changed") {
         queryClient.setQueryData(queryKeys.chatBridgeStatus(), frame.data.status);
+      }
+      if (frame.event === "standalone_chat.updated") {
+        applyStandaloneChatUpdated(queryClient, frame.data.chat, frame.data.message);
+      }
+      if (frame.event === "standalone_chat.delta") {
+        applyStandaloneChatDelta(queryClient, frame.data);
+      }
+      if (frame.event === "standalone_chat.deleted") {
+        applyStandaloneChatDeleted(queryClient, frame.data.chat_id);
+      }
+      if (frame.event === "standalone_chat.attachment_created") {
+        applyStandaloneChatAttachmentCreated(
+          queryClient,
+          frame.data.chat_id,
+          frame.data.attachment,
+        );
+      }
+      if (frame.event === "standalone_chat.attachment_deleted") {
+        applyStandaloneChatAttachmentDeleted(
+          queryClient,
+          frame.data.chat_id,
+          frame.data.attachment_id,
+        );
       }
     });
 
@@ -508,6 +543,7 @@ export function ApiProvider({
 
   const unpairLocal = useCallback(() => {
     switchGenRef.current += 1;
+    clearAttachmentMediaCache();
     if (remoteClientRef.current) {
       remoteClientRef.current.disconnect("unpaired");
       remoteClientRef.current = null;

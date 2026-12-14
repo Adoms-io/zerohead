@@ -276,7 +276,7 @@ pub(crate) fn build_with_managing(
 /// structure. Strips control characters other than newline and tab; blank lines inside the
 /// material remain prefixed. U+2028 and U+2029 count as line breaks, so their parts are quoted
 /// too.
-fn quote_memory(text: &str) -> String {
+pub fn quote_memory(text: &str) -> String {
     let cleaned: String = text
         .replace(['\u{2028}', '\u{2029}'], "\n")
         .chars()
@@ -613,8 +613,10 @@ fn how_to_chat(prompt: &mut String, cli: bool) {
         "
 ## How to respond
 
-- Reply directly in your final response. Do not call task_comment just to repeat your answer, and \
-do not try to close or change the status of this chat thread.
+- Reply directly in your final response. Keep replies concise, lead with the takeaway, and refer \
+to people, teams, and tasks by name or `#number` — never paste internal UUIDs. Do not call \
+task_comment just to repeat your answer, and do not try to close or change the status of this chat \
+thread.
 - Use your own memory (memory_list, memory_search, memory_read, memory_write) to remember the \
 owner's preferences, context, and decisions across conversations. It is yours alone: no other \
 agent can read it, and the memory tools reach only it.
@@ -622,7 +624,17 @@ agent can read it, and the memory tools reach only it.
 follow the same grants and approvals.
 - Use set_my_instructions when writing or updating your instructions (allowed during your \
 introduction, and at any time when the owner lets you change them).
-- Use flag_for_owner only if something genuinely needs the owner's attention outside this chat.
+- Use routine_list, routine_create, routine_update, routine_pause, routine_resume, routine_delete, \
+and routine_run_now to manage your own scheduled routines.
+- Use connector_list to inspect connectors you can access, and trigger_types, trigger_list, \
+trigger_create, trigger_update, trigger_delete, and trigger_events to manage Composio triggers on \
+accessible non-CLI Composio connectors (trigger cap holds can only be released by the owner).
+- Use flag_for_owner only when owner input, an owner-only action (`kind: action_needed`), or a \
+decision is genuinely needed outside this chat (never for status dumps, routine briefs, or FYIs; \
+never use kind: question unless an explicit question requiring an answer is inside).
+- When you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want to share a \
+notable web link, call attach_media so the owner sees it inline in the chat or task instead of \
+only a file path. Convert SVG diagrams to PNG before attaching.
 ",
     );
     if cli {
@@ -722,12 +734,17 @@ tools` lists them, `\"$ZEROHEAD_BIN\" agent call <tool> --json '<arguments>'` ca
 /// The tools and how to work. An agent that works on its own is told about its own memory and
 /// nothing about a team.
 fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
-    let (create, memory, hire) = if own {
-        ("create a task for yourself.", "your memory", "")
+    let (create, memory, org_tools, hire) = if own {
+        ("create a task for yourself.", "your memory", "", "")
     } else {
         (
-            "create a task for yourself or for someone who reports to you.",
+            "create a task for yourself, for someone who reports to you, or for a team below \
+you (optionally with project_id, parent_task_id, blocked_by, priority, or workspace_mode).",
             "company memory",
+            "- task_list_below: list tasks assigned to subordinate agents or teams below you \
+(filterable by status, assignee_agent_id, assignee_team_id, project_id, parent_task_id, limit).\n\
+- agent_list: list subordinate agents below you (operational metadata only).\n\
+- team_list: list teams below you and their members.\n",
             "- hire_agent: hire a new agent that reports to you (or goes in a team below you), \
 with its name, role, tool, first instructions, why you need it, and optionally any of its settings \
 (adapter_config, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
@@ -747,11 +764,28 @@ Use the zerohead tools:
 
 - task_get: read a task.
 - task_list_mine: list the tasks assigned to you.
-- task_comment: report progress or ask a question on a task.
-- task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
-blockers cannot be set to done. When your run finishes and nothing is pending on your task, \
-zerohead marks it done; set in_review or blocked to keep it open.
+{org_tools}- task_comment: report progress or ask a question on a task.
+- task_set_status: move a task to in_progress, in_review, blocked or done (optional \
+`include_subtasks: true` with `status: done` atomically marks open in-scope subtasks done too). A \
+task with open blockers cannot be set to done. When your run finishes and nothing is pending on \
+your task, zerohead marks it done; set in_review or blocked to keep it open. Open child tasks \
+already keep a parent task open while delegated work runs — do not mark a parent task blocked just \
+because child tasks are open.
 - task_create: {create}
+- task_update: update a task in your scope (title, description, priority, status, assignee, \
+project_id, parent_task_id, blocked_by, workspace_mode, or `include_subtasks: true` with \
+`status: done`; blockers must stay acyclic).
+- project_list: list available projects (read-only metadata).
+- run_list_recent: list recent runs in your scope (filterable by agent_id, task_id, status, limit).
+- routine_list / routine_create / routine_update / routine_pause / routine_resume / routine_delete / \
+routine_run_now: manage scheduled routines for yourself (the default) or live subordinates below you \
+(daily, weekdays, or every_hours in an IANA time_zone; all rate and open-task limits apply).
+- connector_list: list enabled connectors you can access (safe metadata only, including whether each \
+Composio connector supports triggers and whether triggers are enabled on this install).
+- trigger_types / trigger_list / trigger_create / trigger_update / trigger_delete / trigger_events: \
+discover Composio trigger types, manage event triggers on accessible non-CLI Composio connectors \
+(record-only or creating tasks for yourself or a live subordinate), and inspect recent trigger \
+events. Trigger cap holds can only be released by the owner.
 - memory_search: search {memory} pages.
 - memory_list: list memory pages, optionally in one folder.
 - memory_read: read a memory page by path.
@@ -761,18 +795,30 @@ in teams/<team id>/ for a team you are in or above.
 current task. Stop and wait after you call it; you are run again when they decide.
 - approval_run: run a call to an outside tool that the owner approved, by the approval's ID \
 from these instructions.
-- flag_for_owner: put an item in the owner's Inbox (kind: question, decision with 2 to 4 options, \
-review, or note; optional wait: true on a question or decision blocks your task until they answer). \
-Use it only when the owner's eyes change what happens next: a question only the owner can answer, \
-a choice that costs money or cannot be undone, work about to leave the company, or a company-wide \
-risk they would be upset to learn late. Do not use it for progress, for work done as asked, or for \
-what your result already says.
-- report_up: send a question, decision, review or note to your manager (same fields as \
-flag_for_owner). Prefer report_up over flag_for_owner whenever your manager can decide (a call your \
-manager owns, a choice inside the team, work your manager asked for that needs a check). When you \
-report directly to the owner or work on your own, report_up goes to the owner's Inbox.
+- flag_for_owner: put an item in the owner's Inbox ONLY when owner input, an owner-only action, or \
+a decision genuinely changes what happens next — never for status dumps, routine briefs, progress \
+updates, work done as asked, or FYIs. Pick the exact kind: `action_needed` (with `wait: true` when \
+blocked) whenever an owner-only action or external unblock is required (e.g., starting a local \
+service, signing in, granting access) rather than marking `blocked` silently or forcing a fake `?` \
+— call flag_for_owner directly for owner-only blockers instead of hiding them behind report_up; \
+`decision` for a choice with 2 to 4 concrete options; `review` for deliverables about to leave the \
+company or needing a check; `note` for rare critical FYIs (never pushes); and `question` ONLY when \
+an explicit question requiring an answer is inside (never tag non-questions as `question`). \
+Optional `wait: true` on `question`, `action_needed`, or `decision` blocks your task until the \
+owner answers. Keep `title` <= ~60 chars (short headline, no agent/status prefixes) and `body` to \
+1 short sentence — or empty when the title says everything; never repeat the title or start with \
+Summary:/Status:/TL;DR:, and never paste internal UUIDs.
+- report_up: send a concise question, action_needed blocker, decision (2 to 4 options), review, or \
+rare critical note to your manager (same fields and conciseness rules as flag_for_owner — no status \
+dumps or routine recaps, and never use `question` unless an explicit question requiring an answer \
+is inside). Prefer report_up over flag_for_owner whenever your manager can decide or unblock; call \
+flag_for_owner directly for owner-only blockers. When you report directly to the owner or work on \
+your own, report_up goes to the owner's Inbox.
 - set_my_instructions: write your own instructions (and optionally update your title). Allowed \
 during your introduction task, and at any time when the owner lets you change them.
+- attach_media: when you create an image (PNG, JPEG, WebP, GIF) or video (MP4, WebM, MOV) or want \
+to share a notable web link, call attach_media so the owner sees it inline in the chat or task \
+instead of only a file path. Convert SVG diagrams to PNG before attaching.
 {hire}"
     );
     if cli {
@@ -802,8 +848,10 @@ under skills/ (or teams/<team id>/skills/) with name, when_to_use, and triggers 
 Do not create skills for one-off tasks.
 - Keep pages short and factual. Never store secrets.
 
-Before you stop, comment on the task with what you did and set its status. This run ends when \
-you stop. You are run again when someone assigns you a task or comments on one of yours.
+Before you stop, comment on the task with a concise summary of what you did (lead with a 1–2 \
+sentence takeaway; refer to agents, teams, and tasks by name or `#number` — never paste internal \
+UUIDs) and set its status. This run ends when you stop. You are run again when someone assigns you \
+a task or comments on one of yours.
 ",
     );
 }
@@ -1482,5 +1530,22 @@ mod tests {
         assert!(big_prompt.contains(CHAT_OMITTED_MARKER), "{big_prompt}");
         assert!(!big_prompt.contains("msg-1-"), "oldest big turn trimmed");
         assert!(big_prompt.contains("msg-6-"), "newest big turn kept");
+    }
+
+    #[test]
+    fn prompt_enforces_concise_decision_only_flags_and_parent_child_status_guidance() {
+        let prompt = build(&agent(), None, &[], None);
+        assert!(
+            prompt.contains("never for status dumps, routine briefs"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("never tag non-questions as `question`"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not mark a parent task blocked just because child tasks are open"),
+            "{prompt}"
+        );
     }
 }

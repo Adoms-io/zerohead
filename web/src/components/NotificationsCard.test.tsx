@@ -88,7 +88,7 @@ function mount(
     <QueryClientProvider client={queryClient}>
       <ApiProvider client={client}>
         <MemoryRouter>
-          {ui === "card" ? <NotificationsCard browser={browser} /> : <SettingsPage />}
+          {ui === "card" ? <NotificationsCard browser={browser} /> : <SettingsPage section="notifications" />}
         </MemoryRouter>
       </ApiProvider>
     </QueryClientProvider>,

@@ -60,7 +60,7 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Review open tasks, recent runs, and unresolved blockers. Post a concise morning brief via `flag_for_owner` with today's top three priorities and any decisions needed from the founder.
+Review open tasks (`task_list_below`), recent runs (`run_list_recent`), and unresolved blockers. Put today's top three priorities concisely in the routine result. Call `flag_for_owner` only if an owner decision (`kind: "decision"` with 2–4 options) or approval is genuinely needed — never use `flag_for_owner` for routine recaps or status dumps, and never use `kind: "question"` unless asking an explicit question.
 """
 
 [[routines]]
@@ -72,7 +72,19 @@ time_zone = "local"
 notify = "each_time"
 paused = false
 instructions = """
-Summarize what shipped this week, support/growth signals from Cy, and proposed next-week priorities. Update `knowledge/product.md` if product status changed and escalate key calls with `flag_for_owner`.
+Summarize what shipped this week, support/growth signals from Cy, and proposed next-week priorities concisely in the routine result. Update `knowledge/product.md` if product status changed. Call `flag_for_owner` only when a concrete founder decision (`kind: "decision"` with 2–4 options) or approval is needed.
+"""
+
+[[routines]]
+slug = "weekly-reflection"
+title = "Weekly reflection"
+agent = "ada"
+schedule = { kind = "weekdays", days = ["fri"], at = "17:00" }
+time_zone = "local"
+notify = "only_when_needed"
+paused = false
+instructions = """
+Reflect on the week. Review this week's runs and tasks with `run_list_recent` and `task_list_below`, and skim `skills/shipping-checklist.md` and `knowledge/product.md`. Write down what worked, what did not, and one or two concrete process improvements — edit an existing memory page (`knowledge/product.md`, `skills/shipping-checklist.md`), create a focused page under `knowledge/`, or write a short skill under `skills/` with `memory_write` when a lesson is genuinely reusable. Keep the routine result to three sentences or fewer. Call `flag_for_owner` only when a concrete founder decision (`kind: "decision"` with 2–4 options) or approval is needed.
 """
 
 [[budgets]]

@@ -1,7 +1,7 @@
 import { heldTriggerSentence } from "../lib/triggers";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { AlertTriangle, ChevronDown, ChevronRight, CornerDownLeft, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, X } from "lucide-react";
 import {
   useAcknowledgeSpendFault,
   useAssistantThreads,
@@ -34,6 +34,7 @@ import { ReleaseNotesView } from "../components/ReleaseNotesView";
 import { Sheet } from "../components/Sheet";
 import { BudgetForm } from "../components/spending/BudgetForm";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskDockComposer } from "../components/TaskDockComposer";
 import { Button, InlineAlert } from "../components/ui";
 import {
   agoWords,
@@ -72,7 +73,7 @@ type Dialog =
   | { type: "budget"; scope: "agent"; agent: Agent }
   | { type: "budget"; scope: "team"; team: Team; budget: Budget }
   | { type: "acknowledge"; fault: SpendFault }
-  | { type: "task"; title: string }
+  | { type: "task"; title: string; assigneeId: string }
   | null;
 
 /**
@@ -100,6 +101,7 @@ export function HomePage() {
   const [showAll, setShowAll] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [draft, setDraft] = useState("");
+  const [createdTask, setCreatedTask] = useState<Task | null>(null);
   // What the owner's last decision on Home did, said until they leave Home.
   const [decided, setDecided] = useState<string | null>(null);
 
@@ -588,32 +590,20 @@ export function HomePage() {
         </div>
       </div>
 
-      <div className="home-dock">
-        <div className="col">
-          <form
-            className="write"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setDialog({ type: "task", title: draft.trim() });
-            }}
-          >
-            <label className="sr-only" htmlFor="home-new-task">
-              New task
-            </label>
-            <input
-              id="home-new-task"
-              type="text"
-              placeholder="Write a task for your company"
-              autoComplete="off"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-            />
-            <button type="submit" className="icon-btn" aria-label="Create the task">
-              <CornerDownLeft className="icon" aria-hidden="true" />
-            </button>
-          </form>
-        </div>
-      </div>
+      <TaskDockComposer
+        companyId={companyId}
+        inputId="home-new-task"
+        label="New task"
+        placeholder="Write a task for your company"
+        draft={draft}
+        onDraftChange={setDraft}
+        agents={state.agents}
+        teams={taskTeams}
+        createdTask={createdTask}
+        isPending={createTask.isPending}
+        onCreateTask={(params) => createTask.mutateAsync(params)}
+        onOpenDetails={({ title, assigneeId }) => setDialog({ type: "task", title, assigneeId })}
+      />
 
       {dialog?.type === "approve" ? (
         <ApproveSheet
@@ -687,11 +677,13 @@ export function HomePage() {
             projects={projectsQuery.data ?? []}
             tasks={tasksQuery.data ?? []}
             defaultTitle={dialog.title}
+            defaultAssigneeId={dialog.assigneeId}
             submitting={createTask.isPending}
             onSubmit={async (params) => {
-              await createTask.mutateAsync(params);
+              const task = await createTask.mutateAsync(params);
               setDraft("");
               close();
+              setCreatedTask(task);
             }}
             onCancel={close}
           />

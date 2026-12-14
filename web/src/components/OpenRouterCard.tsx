@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router";
+import { useRef, useState } from "react";
+import { Link } from "react-router";
 import { KeyRound, Route } from "lucide-react";
 import {
   useHarnesses,
@@ -31,7 +31,6 @@ export function OpenRouterCard() {
   const setKey = useSetOpenRouterKey();
   const removeKey = useRemoveOpenRouterKey();
   const testKey = useTestOpenRouterKey();
-  const location = useLocation();
 
   const [apiKey, setApiKey] = useState("");
   const [replacing, setReplacing] = useState(false);
@@ -41,11 +40,6 @@ export function OpenRouterCard() {
   const lock = useRef(false);
 
   const shown = hasOpenRouter(connection.server);
-  // Home's "Add key" opens /settings#openrouter: bring the card into view.
-  useEffect(() => {
-    if (shown && location.hash === "#openrouter") document.getElementById("openrouter")?.scrollIntoView?.({ block: "start" });
-  }, [shown, location.hash]);
-
   if (!shown) return null;
 
   const status = statusQuery.data;

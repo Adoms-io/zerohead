@@ -224,7 +224,7 @@ export function PairDeviceCard() {
 
   if (connection.server && !hasPairing(connection.server)) {
     return (
-      <Card className="space-y-2.5 p-4" data-testid="pair-device">
+      <Card id="pair-device" className="space-y-2.5 p-4" data-testid="pair-device">
         {heading}
         <p className="text-sm text-[var(--text-secondary)]">
           This computer runs a version of zerohead that cannot show a pairing code. Update it, then
@@ -236,7 +236,7 @@ export function PairDeviceCard() {
 
   if (!status) {
     return (
-      <Card className="space-y-2.5 p-4" data-testid="pair-device">
+      <Card id="pair-device" className="space-y-2.5 p-4" data-testid="pair-device">
         {heading}
         {statusQuery.isError ? (
           <ErrorState
@@ -257,7 +257,7 @@ export function PairDeviceCard() {
     : undefined;
 
   return (
-    <Card className="space-y-3 p-4" data-testid="pair-device">
+    <Card id="pair-device" className="space-y-3 p-4" data-testid="pair-device">
       {heading}
 
       {!status.linked ? (

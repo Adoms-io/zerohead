@@ -199,6 +199,21 @@ impl Session {
                     &self.note_tx,
                     &mut self.gate,
                 );
+                if app.screen == crate::state::Screen::StandaloneChat
+                    && self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+                {
+                    let calls = app.standalone_chat.reload_calls();
+                    for call in calls {
+                        crate::spawn_browse_call(
+                            &self.client,
+                            &self.control,
+                            crate::browse::Call::StandaloneChat(call),
+                            &self.action_tx,
+                            &self.note_tx,
+                            self.generation,
+                        );
+                    }
+                }
             }
             Err(Reconnect::Words(message)) => {
                 self.events = None;

@@ -3,6 +3,7 @@
  * belonging to the previous company or computer is never looked up on the next one.
  */
 export function listRouteForDetailPath(pathname: string): string | null {
+  if (pathname.startsWith("/chat/")) return "/chat";
   if (pathname.startsWith("/assistants/")) return "/assistants";
   if (pathname.startsWith("/tasks/")) return "/tasks";
   if (pathname.startsWith("/agents/")) return "/agents";

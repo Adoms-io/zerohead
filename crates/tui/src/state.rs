@@ -204,10 +204,11 @@ pub enum Screen {
     Settings,
     Inbox,
     Assistants,
+    StandaloneChat,
 }
 
 impl Screen {
-    pub const MORE: [Screen; 9] = [
+    pub const MORE: [Screen; 10] = [
         Screen::Runs,
         Screen::Projects,
         Screen::Spending,
@@ -217,6 +218,7 @@ impl Screen {
         Screen::Settings,
         Screen::Inbox,
         Screen::Assistants,
+        Screen::StandaloneChat,
     ];
 
     pub fn label(self) -> &'static str {
@@ -234,6 +236,7 @@ impl Screen {
             Screen::Settings => "Settings",
             Screen::Inbox => "Inbox",
             Screen::Assistants => "Assistants",
+            Screen::StandaloneChat => "Chat",
         }
     }
 
@@ -252,6 +255,7 @@ impl Screen {
             Screen::Settings => ",",
             Screen::Inbox => "I",
             Screen::Assistants => "A",
+            Screen::StandaloneChat => "H",
         }
     }
 
@@ -310,6 +314,9 @@ pub struct CompanyData {
     /// The company's "Every agent can use every connector" (`companies.settings`, API level 26).
     /// `None` below that level or when the call failed.
     pub use_all_connectors_company: Option<bool>,
+    /// The company's "Granular connector control" (`companies.settings`, API level 41).
+    /// `None` below that level or when the call failed.
+    pub granular_connector_access_company: Option<bool>,
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
@@ -377,6 +384,7 @@ impl Default for CompanyData {
             triggers: Vec::new(),
             own_instructions_company: None,
             use_all_connectors_company: None,
+            granular_connector_access_company: None,
             outside_calls_need_approval_company: None,
             default_fallback_chain: Vec::new(),
             projects_known: false,
@@ -427,6 +435,7 @@ pub struct AppState {
     pub api_level: u32,
     pub browse: browse::Browse,
     pub worktrees: crate::worktrees::WorktreeState,
+    pub attachments_overlay: crate::attachments::AttachmentOverlay,
     pub follow: follow::Follow,
     pub team: crate::team::Team,
     pub memory: crate::memory::Memory,
@@ -435,6 +444,7 @@ pub struct AppState {
     pub activity: crate::activity::ActivityState,
     pub inbox: crate::inbox::InboxState,
     pub assistants: crate::assistants::AssistantsState,
+    pub standalone_chat: crate::standalone_chat::StandaloneChatState,
     pub settings: crate::settings::Settings,
     pub computers: crate::computers::Computers,
     /// This terminal's own device on the computer on show (to mark it in the devices list).
@@ -474,7 +484,9 @@ pub enum ActionResult {
     CreateTask(Result<Task, String>),
     Comment {
         company_id: CompanyId,
+        task_id: TaskId,
         result: Result<TaskComment, String>,
+        reopened: Option<Result<Task, String>>,
     },
     WorktreeDiff {
         company_id: CompanyId,
@@ -509,6 +521,11 @@ pub enum ActionResult {
         task_id: TaskId,
         result: Result<Vec<TaskComment>, ()>,
     },
+    Attachments {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Vec<zerohead_core::Attachment>, ()>,
+    },
     CancelRun {
         company_id: CompanyId,
         result: Result<(), String>,
@@ -538,6 +555,14 @@ pub enum ActionResult {
     UpdateProject {
         company_id: CompanyId,
         result: Result<Project, String>,
+    },
+    ListDirs {
+        request_id: u64,
+        result: Result<zerohead_core::FsListDirsResult, String>,
+    },
+    CreateDir {
+        request_id: u64,
+        result: Result<zerohead_core::FsCreateDirResult, String>,
     },
     MemoryPageRead {
         company_id: CompanyId,
@@ -610,6 +635,7 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: crate::assistants::AssistantsResult,
     },
+    StandaloneChat(Box<crate::standalone_chat::StandaloneChatResult>),
     Settings(Box<crate::settings::SettingsResult>),
     Computers(Box<crate::settings::ComputersResult>),
 }
@@ -624,11 +650,15 @@ pub enum ActionPostEffect {
     SwitchComputer(Option<zerohead_core::RemoteId>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventSideEffect {
     None,
     RefreshCompanySummary,
     LoadRunLog,
+    LoadTaskAttachments {
+        company_id: CompanyId,
+        task_id: TaskId,
+    },
     RefreshHarnessModels(zerohead_core::AdapterKind),
     RefreshOpenRouterModels,
 }
@@ -669,6 +699,7 @@ impl Default for AppState {
             api_level: 0,
             browse: browse::Browse::default(),
             worktrees: crate::worktrees::WorktreeState::default(),
+            attachments_overlay: crate::attachments::AttachmentOverlay::default(),
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
             memory: crate::memory::Memory::default(),
@@ -677,6 +708,7 @@ impl Default for AppState {
             activity: crate::activity::ActivityState::default(),
             inbox: crate::inbox::InboxState::default(),
             assistants: crate::assistants::AssistantsState::default(),
+            standalone_chat: crate::standalone_chat::StandaloneChatState::default(),
             settings: crate::settings::Settings::default(),
             computers: crate::computers::Computers::default(),
             device_id: None,
@@ -1887,7 +1919,9 @@ fn run_view<'a>(
 
 impl AppState {
     pub fn is_first_company(&self) -> bool {
-        matches!(self.connection, ConnectionStatus::Connected) && self.companies.is_empty()
+        matches!(self.connection, ConnectionStatus::Connected)
+            && self.companies.is_empty()
+            && self.screen != Screen::StandaloneChat
     }
 
     pub fn apply_action_result(&mut self, result: ActionResult) -> ActionPostEffect {
@@ -2107,9 +2141,27 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
-            ActionResult::Comment { company_id, result } => {
+            ActionResult::Comment {
+                company_id,
+                task_id,
+                result,
+                reopened,
+            } => {
                 if self.same_company(&company_id) {
-                    browse::comment_finished(&mut self.browse, result);
+                    let reopen_error = match reopened {
+                        Some(Ok(task)) => {
+                            upsert_by_id(
+                                &mut self.company_data.tasks,
+                                task,
+                                |task| &task.id,
+                                false,
+                            );
+                            None
+                        }
+                        Some(Err(message)) => Some(message),
+                        None => None,
+                    };
+                    browse::comment_finished(&mut self.browse, &task_id, result, reopen_error);
                 }
                 ActionPostEffect::None
             }
@@ -2190,6 +2242,25 @@ impl AppState {
             } => {
                 if self.same_company(&company_id) {
                     browse::comments_loaded(&mut self.browse, &task_id, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Attachments {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    browse::attachments_loaded(&mut self.browse, &task_id, result.clone());
+                    if self.assistants.active_thread_id() == Some(&task_id)
+                        && let Ok(list) = result
+                    {
+                        self.assistants.attachments = list;
+                    }
+                    let count = self.active_attachments().len();
+                    if self.attachments_overlay.open {
+                        self.attachments_overlay.clamp_selection(count);
+                    }
                 }
                 ActionPostEffect::None
             }
@@ -2328,6 +2399,24 @@ impl AppState {
                     }
                 }
                 ActionPostEffect::None
+            }
+            ActionResult::ListDirs { request_id, result } => {
+                if let Some(call) =
+                    crate::team::folder_picker_loaded(&mut self.team, request_id, result)
+                {
+                    ActionPostEffect::Calls(vec![call])
+                } else {
+                    ActionPostEffect::None
+                }
+            }
+            ActionResult::CreateDir { request_id, result } => {
+                if let Some(call) =
+                    crate::team::folder_picker_created(&mut self.team, request_id, result)
+                {
+                    ActionPostEffect::Calls(vec![call])
+                } else {
+                    ActionPostEffect::None
+                }
             }
             ActionResult::MemoryPageRead {
                 company_id,
@@ -2499,6 +2588,18 @@ impl AppState {
                     composio: self.settings.composio.data.as_ref(),
                 };
                 let applied = crate::connectors::apply(&mut self.connectors, &page, result);
+                if let Some(settings) = applied.settings {
+                    if self.api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
+                        self.company_data.use_all_connectors_company =
+                            Some(settings.agents_use_all_connectors);
+                    }
+                    if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                        self.company_data.granular_connector_access_company =
+                            Some(settings.granular_connector_access);
+                        self.connectors.hide_grants = !settings.granular_connector_access;
+                        self.connectors.clamp_rows();
+                    }
+                }
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
@@ -2558,6 +2659,16 @@ impl AppState {
                                 call,
                             })
                             .collect(),
+                    )
+                }
+            }
+            ActionResult::StandaloneChat(result) => {
+                let follow_up = self.standalone_chat.apply(*result);
+                if follow_up.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(
+                        follow_up.into_iter().map(Call::StandaloneChat).collect(),
                     )
                 }
             }
@@ -2677,7 +2788,12 @@ impl AppState {
             | InstallEvent::UpdateChanged { .. }
             | InstallEvent::ComposioChanged { .. }
             | InstallEvent::OpenRouterChanged { .. }
-            | InstallEvent::ChatChanged { .. } => false,
+            | InstallEvent::ChatChanged { .. }
+            | InstallEvent::StandaloneChatUpdated { .. }
+            | InstallEvent::StandaloneChatDelta { .. }
+            | InstallEvent::StandaloneChatDeleted { .. }
+            | InstallEvent::StandaloneChatAttachmentCreated { .. }
+            | InstallEvent::StandaloneChatAttachmentDeleted { .. } => false,
         }
     }
 
@@ -2863,8 +2979,16 @@ impl AppState {
             return self.blocked_key(key);
         }
 
-        // First company screen owns all input until a company exists.
+        // First company screen owns all input until a company exists (except `Ctrl+H` for Standalone Chat).
         if self.is_first_company() {
+            if matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+            {
+                self.screen = Screen::StandaloneChat;
+                let calls = self.standalone_chat.ensure_loaded(self.api_level);
+                return calls_action(calls.into_iter().map(Call::StandaloneChat).collect());
+            }
             // Esc leaves a computer that has no company to this one, or opens the switcher.
             if key.code == KeyCode::Esc && self.computers.switcher_visible() {
                 self.computers.open_picker();
@@ -2938,6 +3062,17 @@ impl AppState {
             return KeyAction::None;
         }
 
+        if self.attachments_overlay.open {
+            let attachments = self.active_attachments().to_vec();
+            let is_remote = self.computers.is_remote();
+            if self
+                .attachments_overlay
+                .on_key(key, &attachments, is_remote)
+            {
+                return KeyAction::None;
+            }
+        }
+
         // Company switcher overlay.
         if self.company_picker_open {
             match key.code {
@@ -2981,25 +3116,29 @@ impl AppState {
 
         // More menu overlay.
         if self.more_open {
+            let items = self.visible_more_screens();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('m') => self.more_open = false,
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.more_index = (self.more_index + 1) % Screen::MORE.len();
+                    if !items.is_empty() {
+                        self.more_index = (self.more_index + 1) % items.len();
+                    }
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    self.more_index = self
-                        .more_index
-                        .checked_sub(1)
-                        .unwrap_or(Screen::MORE.len() - 1);
+                    if !items.is_empty() {
+                        self.more_index = self.more_index.checked_sub(1).unwrap_or(items.len() - 1);
+                    }
                 }
                 KeyCode::Enter => {
-                    let screen = Screen::MORE[self.more_index];
+                    if let Some(&screen) = items.get(self.more_index) {
+                        self.more_open = false;
+                        return self.go_screen(screen);
+                    }
                     self.more_open = false;
-                    return self.go_screen(screen);
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 code => {
-                    if let Some(screen) = screen_for_shortcut(code) {
+                    if let Some(screen) = screen_for_shortcut(code, self.api_level) {
                         self.more_open = false;
                         return self.go_screen(screen);
                     }
@@ -3060,6 +3199,11 @@ impl AppState {
         }
         if self.screen == Screen::Assistants
             && let Some(action) = self.assistants_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::StandaloneChat
+            && let Some(action) = self.standalone_chat_key(key)
         {
             return action;
         }
@@ -3240,7 +3384,7 @@ impl AppState {
                 KeyAction::None
             }
             code => {
-                if let Some(screen) = screen_for_shortcut(code) {
+                if let Some(screen) = screen_for_shortcut(code, self.api_level) {
                     self.go_screen(screen)
                 } else {
                     KeyAction::None
@@ -3432,6 +3576,18 @@ impl AppState {
                 Some(rpc) => KeyAction::Calls(vec![browse::Call::Worktree(rpc)]),
                 None => KeyAction::None,
             });
+        }
+        if self.browse.overlay.is_none()
+            && !self.browse.comment_armed
+            && !self.worktrees.is_open()
+            && key.code == KeyCode::Char('v')
+            && self.browse.open_id.is_some()
+        {
+            let count = self.active_attachments().len();
+            if count > 0 {
+                self.attachments_overlay.toggle(count);
+                return Some(KeyAction::None);
+            }
         }
         if self.browse.overlay.is_none()
             && !self.browse.comment_armed
@@ -3793,7 +3949,10 @@ impl AppState {
         if screen != Screen::Projects
             && matches!(
                 self.team.overlay,
-                Some(crate::team::TeamOverlay::ProjectForm(_))
+                Some(
+                    crate::team::TeamOverlay::ProjectForm(_)
+                        | crate::team::TeamOverlay::FolderPicker(_)
+                )
             )
         {
             self.team.close_overlay();
@@ -3918,6 +4077,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                is_remote: self.computers.is_remote(),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
         };
@@ -3943,6 +4103,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                is_remote: self.computers.is_remote(),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
         };
@@ -4076,6 +4237,8 @@ impl AppState {
                 known: &known,
                 api_level: self.api_level,
                 composio: self.settings.composio.data.as_ref(),
+                granular_connector_access: self.company_data.granular_connector_access_company,
+                use_all_connectors: self.company_data.use_all_connectors_company,
             };
             crate::connectors::on_key(&mut self.connectors, key, &view)?
         };
@@ -4152,6 +4315,15 @@ impl AppState {
 
     fn assistants_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
+        if !self.assistants.is_capturing_text()
+            && self.assistants.active_thread_id().is_some()
+            && key.code == KeyCode::Char('v')
+            && !self.assistants.attachments.is_empty()
+        {
+            self.attachments_overlay
+                .toggle(self.assistants.attachments.len());
+            return Some(KeyAction::None);
+        }
         let effect =
             self.assistants
                 .on_key(key, &company_id, &self.company_data.agents, self.api_level)?;
@@ -4166,6 +4338,69 @@ impl AppState {
                     })
                     .collect(),
             ),
+        })
+    }
+
+    /// Returns the attachment list for whichever detail/chat view is currently active.
+    pub fn active_attachments(&self) -> &[zerohead_core::Attachment] {
+        match self.screen {
+            Screen::Tasks => self
+                .browse
+                .open_id
+                .as_deref()
+                .and_then(|id| self.browse.attachments.get(id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            Screen::Assistants if self.assistants.active_thread_id().is_some() => {
+                &self.assistants.attachments
+            }
+            Screen::StandaloneChat
+                if matches!(
+                    self.standalone_chat.view,
+                    crate::standalone_chat::StandaloneChatView::Chat { .. }
+                ) =>
+            {
+                &self.standalone_chat.attachments
+            }
+            _ => &[],
+        }
+    }
+
+    pub fn visible_more_screens(&self) -> Vec<Screen> {
+        Screen::MORE
+            .iter()
+            .copied()
+            .filter(|screen| {
+                *screen != Screen::StandaloneChat
+                    || self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+            })
+            .collect()
+    }
+
+    fn standalone_chat_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        if matches!(
+            self.standalone_chat.view,
+            crate::standalone_chat::StandaloneChatView::Chat { .. }
+        ) && key.code == KeyCode::Char('v')
+            && !self.standalone_chat.attachments.is_empty()
+        {
+            self.attachments_overlay
+                .toggle(self.standalone_chat.attachments.len());
+            return Some(KeyAction::None);
+        }
+        let connected = crate::standalone_chat::connected_chat_adapters(self);
+        let effect = self.standalone_chat.on_key(
+            key,
+            &self.companies,
+            &connected,
+            &self.model_catalogs,
+            self.api_level,
+        )?;
+        Some(match effect {
+            crate::standalone_chat::StandaloneChatEffect::Handled => KeyAction::None,
+            crate::standalone_chat::StandaloneChatEffect::Calls(calls) => {
+                calls_action(calls.into_iter().map(Call::StandaloneChat).collect())
+            }
         })
     }
 
@@ -4209,6 +4444,10 @@ impl AppState {
             let section = self.settings.section;
             let calls = self.settings.open_calls(section, &view);
             return calls_action(calls.into_iter().map(Call::Settings).collect());
+        }
+        if screen == Screen::StandaloneChat {
+            let calls = self.standalone_chat.ensure_loaded(self.api_level);
+            return calls_action(calls.into_iter().map(Call::StandaloneChat).collect());
         }
         let Some(company_id) = self.active_company_id.clone() else {
             return KeyAction::None;
@@ -4458,6 +4697,12 @@ impl AppState {
                     self.company_data.use_all_connectors_company =
                         Some(settings.agents_use_all_connectors);
                 }
+                if self.api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                    self.company_data.granular_connector_access_company =
+                        Some(settings.granular_connector_access);
+                    self.connectors.hide_grants = !settings.granular_connector_access;
+                    self.connectors.clamp_rows();
+                }
                 if self.api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
@@ -4481,6 +4726,40 @@ impl AppState {
                     .find(|t| &t.id == task_id)
                 {
                     task.worktree = Some(worktree.clone());
+                }
+                EventSideEffect::None
+            }
+            Event::AttachmentCreated { attachment } => {
+                let task_id = attachment.task_id.clone();
+                browse::upsert_attachment(&mut self.browse, (**attachment).clone());
+                self.assistants.on_attachment_created(attachment);
+                if !self.computers.is_remote()
+                    && self.api_level >= crate::attachments::ATTACHMENTS_API_LEVEL
+                    && let Some(task_id) = task_id
+                {
+                    let is_open_task = self.browse.open_id.as_deref() == Some(task_id.as_str());
+                    let is_open_assistant = self.assistants.active_thread_id() == Some(&task_id);
+                    if (is_open_task || is_open_assistant)
+                        && let Some(company_id) = self.active_company_id.clone()
+                    {
+                        return EventSideEffect::LoadTaskAttachments {
+                            company_id,
+                            task_id,
+                        };
+                    }
+                }
+                EventSideEffect::None
+            }
+            Event::AttachmentDeleted {
+                attachment_id,
+                task_id,
+            } => {
+                browse::remove_attachment(&mut self.browse, task_id, attachment_id);
+                self.assistants
+                    .on_attachment_deleted(task_id, attachment_id);
+                if self.attachments_overlay.open {
+                    let count = self.active_attachments().len();
+                    self.attachments_overlay.clamp_selection(count);
                 }
                 EventSideEffect::None
             }
@@ -4717,12 +4996,41 @@ impl AppState {
             InstallEvent::ChatChanged { status } => {
                 self.settings.note_chat_status(status);
             }
+            InstallEvent::StandaloneChatUpdated { .. }
+            | InstallEvent::StandaloneChatDelta { .. }
+            | InstallEvent::StandaloneChatDeleted { .. } => {
+                self.standalone_chat.apply_install_event(&frame.event);
+            }
+            InstallEvent::StandaloneChatAttachmentCreated { chat_id, .. } => {
+                self.standalone_chat.apply_install_event(&frame.event);
+                if !self.computers.is_remote()
+                    && self.api_level >= crate::attachments::ATTACHMENTS_API_LEVEL
+                    && self
+                        .standalone_chat
+                        .active_chat
+                        .as_ref()
+                        .is_some_and(|c| c.id == *chat_id)
+                {
+                    return vec![Call::StandaloneChat(
+                        crate::standalone_chat::StandaloneChatCall::LoadAttachments {
+                            chat_id: chat_id.clone(),
+                        },
+                    )];
+                }
+            }
+            InstallEvent::StandaloneChatAttachmentDeleted { .. } => {
+                self.standalone_chat.apply_install_event(&frame.event);
+                if self.attachments_overlay.open {
+                    let count = self.active_attachments().len();
+                    self.attachments_overlay.clamp_selection(count);
+                }
+            }
         }
         Vec::new()
     }
 }
 
-fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
+fn screen_for_shortcut(code: KeyCode, api_level: u32) -> Option<Screen> {
     match code {
         KeyCode::Char('1') => Some(Screen::Home),
         KeyCode::Char('2') => Some(Screen::Tasks),
@@ -4737,6 +5045,9 @@ fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
         KeyCode::Char(',') => Some(Screen::Settings),
         KeyCode::Char('I') => Some(Screen::Inbox),
         KeyCode::Char('A') => Some(Screen::Assistants),
+        KeyCode::Char('H') if api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL => {
+            Some(Screen::StandaloneChat)
+        }
         _ => None,
     }
 }
@@ -7943,6 +8254,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: false,
             composio: None,
@@ -8157,6 +8469,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: true,
             composio: None,
@@ -8436,5 +8749,24 @@ mod tests {
         assert!(!app.settings.export_strict);
         press(&mut app, KeyCode::Char('s'));
         assert!(app.settings.export_strict);
+    }
+
+    #[test]
+    fn first_company_form_types_capital_h_and_opens_chat_on_ctrl_h() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::standalone_chat::STANDALONE_CHAT_API_LEVEL,
+            ..Default::default()
+        };
+        assert!(app.is_first_company());
+
+        for ch in "Hello HQ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(app.first_company.name, "Hello HQ");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.screen, Screen::StandaloneChat);
     }
 }

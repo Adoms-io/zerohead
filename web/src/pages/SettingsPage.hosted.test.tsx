@@ -19,7 +19,7 @@ describe("Settings through Connect", () => {
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({ marketing: { status: "off", changed_at: null, can_send: true } }));
-    const view = mountHosted(<SettingsPage />);
+    const view = mountHosted(<SettingsPage section="devices" />);
     await view.open();
     expect(await screen.findByText("Studio Mac through https://connect.test")).toBeInTheDocument();
     expect(screen.getByText("v0.1.0")).toBeInTheDocument();
@@ -27,28 +27,26 @@ describe("Settings through Connect", () => {
     expect(await screen.findByTestId("relay-state")).toHaveTextContent("Online");
     expect(screen.queryByText(/zerohead pair/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Sign out locally/ })).toBeNull();
-    // `/api/health` is plain HTTP: nothing about the computer may be asked that way. The one
-    // request is to the service, about the account's own choice.
-    await screen.findByTestId("news-by-email");
-    expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual(["/v1/me/marketing"]);
+    // `/api/health` is plain HTTP: nothing about the computer may be asked that way.
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("shows News by email to a signed-in account, with the choice the service holds", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       Response.json({ marketing: { status: "pending", changed_at: 5, can_send: true } }),
     );
-    const view = mountHosted(<SettingsPage />);
+    const view = mountHosted(<SettingsPage section="general" />);
     await view.open();
     const card = await screen.findByTestId("news-by-email");
     expect(await within(card).findByRole("checkbox", { name: "Email me news about zerohead" })).toBeChecked();
     expect(within(card).getByText("Check your email to confirm.")).toBeInTheDocument();
+    expect(fetchSpy.mock.calls.map(([url]) => url)).toEqual(["/v1/me/marketing"]);
   });
 
   it("shows no News by email to a device paired with a code, and asks the service nothing", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const view = mountHosted(<SettingsPage />, { session: { account: null } });
+    const view = mountHosted(<SettingsPage section="general" />, { session: { account: null } });
     await view.open();
-    expect(await screen.findByText(/Paired with a code/)).toBeInTheDocument();
     // Long enough for a card that is loaded apart to have come.
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(screen.queryByTestId("news-by-email")).toBeNull();
@@ -56,8 +54,15 @@ describe("Settings through Connect", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("shows code-paired device notice in Devices & remote without account actions", async () => {
+    const view = mountHosted(<SettingsPage section="devices" />, { session: { account: null } });
+    await view.open();
+    expect(await screen.findByText(/Paired with a code/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+  });
+
   it("explains that revoking a Connect device also refuses it, and that only Allow brings it back", async () => {
-    const view = mountHosted(<SettingsPage />);
+    const view = mountHosted(<SettingsPage section="devices" />);
     await view.open();
     const note = await screen.findByTestId("connect-revoke-note");
     expect(note).toHaveTextContent(/also refused when you revoke it/);
@@ -71,7 +76,7 @@ describe("Settings through Connect", () => {
   });
 
   it("revoking the device in use warns that it ends the session, and does not pretend to pair again", async () => {
-    const view = mountHosted(<SettingsPage />, {
+    const view = mountHosted(<SettingsPage section="devices" />, {
       respond: (method) => (method === "devices.revoke" ? {} : undefined),
     });
     await view.open();
@@ -89,7 +94,7 @@ describe("Settings through Connect", () => {
     const signOut = vi.fn(async () => undefined);
     const switchComputer = vi.fn();
     const forgetDevice = vi.fn(async () => undefined);
-    const view = mountHosted(<SettingsPage />, { session: { signOut, switchComputer, forgetDevice } });
+    const view = mountHosted(<SettingsPage section="devices" />, { session: { signOut, switchComputer, forgetDevice } });
     await view.open();
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Sign out" }));
@@ -103,7 +108,7 @@ describe("Settings through Connect", () => {
   });
 
   it("says when signing out failed", async () => {
-    const view = mountHosted(<SettingsPage />, {
+    const view = mountHosted(<SettingsPage section="devices" />, {
       session: { signOut: async () => Promise.reject(new Error("The service did not answer.")) },
     });
     await view.open();
@@ -112,7 +117,7 @@ describe("Settings through Connect", () => {
   });
 
   it("stays usable while the relay is replaced: the Remote access state follows the event", async () => {
-    const view = mountHosted(<SettingsPage />);
+    const view = mountHosted(<SettingsPage section="devices" />);
     await view.open();
     expect(await screen.findByTestId("relay-state")).toHaveTextContent("Online");
     await act(async () => {

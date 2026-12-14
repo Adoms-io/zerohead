@@ -393,7 +393,8 @@ describe("One task", () => {
     expect(fold().querySelectorAll(":scope > ol.story > li").length).toBeGreaterThan(40);
   });
 
-  it("lists the links the agent wrote under the map, a pull request first, and none of the owner's", async () => {
+  it("lists the links the agent wrote under the map, collapsed by default, a pull request first, and none of the owner's", async () => {
+    const user = userEvent.setup();
     const comments: TaskComment[] = [
       { id: "c1", task_id: TASK.id, author: "user", body: "Like https://example.com/mine", created_at: NOW - 25 * MIN },
       { id: "c2", task_id: TASK.id, author: `agent:${ADA.id}`, body: "Notes: https://zerohead.app/docs.", created_at: NOW - 10 * MIN },
@@ -404,12 +405,70 @@ describe("One task", () => {
       "runs.log": () => ({ entries: entries([{ type: "text", text: "Working on it." }]) }),
     });
     const side = await screen.findByRole("complementary", { name: "Links" });
+    const toggle = within(side).getByRole("button", { name: "Links · 2" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(side).not.toHaveAttribute("data-open");
+    expect(within(side).queryAllByRole("link")).toEqual([]);
+    expect(side.closest(".task-side")).not.toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveAttribute("aria-controls", "task-links-list");
+    expect(side).toHaveAttribute("data-open", "true");
+    expect(side.querySelector("#task-links-list")).not.toBeNull();
     const found = within(side).getAllByRole("link");
     expect(found.map((a) => a.textContent)).toEqual(["Pull request Adoms-io/zerohead #93", "zerohead.app/docs"]);
     expect(found[0]).toHaveAttribute("href", "https://github.com/Adoms-io/zerohead/pull/93");
     expect(found[0]).toHaveAttribute("target", "_blank");
     expect(found[0]).toHaveAttribute("rel", "noopener noreferrer");
-    expect(side.closest(".task-side")).not.toBeNull();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(side).not.toHaveAttribute("data-open");
+    expect(within(side).queryAllByRole("link")).toEqual([]);
+  });
+
+  it("keeps header, side rail, and centre in DOM order and resets History and Links when switching tasks", async () => {
+    const user = userEvent.setup();
+    const subtask: Task = { ...TASK, id: "task-15", number: 15, title: "Follow-up task", parent_task_id: TASK.id };
+    await page({
+      "tasks.get": (p) => ({ task: p.task_id === "task-15" ? subtask : TASK }),
+      "tasks.list": () => ({ tasks: [TASK, subtask] }),
+      "runs.list": (p) => ({
+        runs: [
+          run(p.task_id === "task-15" ? "run-15" : "run-14", "succeeded", {
+            task_id: p.task_id as string,
+            result_text: "See https://zerohead.app/docs",
+          }),
+        ],
+      }),
+      "runs.log": () => ({ entries: entries([{ type: "text", text: "Done." }]) }),
+    });
+
+    const mainEl = screen.getByRole("main");
+    await screen.findByRole("heading", { level: 1, name: TASK.title });
+    const gridChildren = Array.from(mainEl.querySelectorAll(".task-grid > *")).map((el) => el.className);
+    expect(gridChildren).toEqual(["task-head", "task-side", "task-centre"]);
+
+    const histBtn = await screen.findByRole("button", { name: "History · 1 round" });
+    await user.click(histBtn);
+    expect(histBtn).toHaveAttribute("aria-expanded", "true");
+
+    const side = await screen.findByRole("complementary", { name: "Links" });
+    await user.click(within(side).getByRole("button", { name: "Links · 1" }));
+    expect(within(side).getByRole("button", { name: "Links · 1" })).toHaveAttribute("aria-expanded", "true");
+
+    const detailsEl = mainEl.querySelector<HTMLElement>("details.task-details")!;
+    await user.click(detailsEl.querySelector("summary")!);
+    await user.click(within(detailsEl).getByRole("link", { name: /#15 Follow-up task/ }));
+
+    await screen.findByRole("heading", { level: 1, name: "Follow-up task" });
+    expect(await screen.findByRole("button", { name: "History · 1 round" })).toHaveAttribute("aria-expanded", "false");
+    const nextSide = await screen.findByRole("complementary", { name: "Links" });
+    expect(within(nextSide).getByRole("button", { name: "Links · 1" })).toHaveAttribute("aria-expanded", "false");
+    expect(within(nextSide).queryAllByRole("link")).toEqual([]);
   });
 
   it("has no Links when the agent wrote none", async () => {
@@ -663,6 +722,28 @@ describe("One task", () => {
       expect(within(card).getByLabelText("Reply to Ada")).toBeInTheDocument();
       expect(meta()).toHaveTextContent("Blocked, waiting on you");
     });
+
+    it("does not say waiting on you when the blocked parent has open subtasks", async () => {
+      const childTask = {
+        ...TASK,
+        id: "t-child",
+        number: 2,
+        title: "Build binary",
+        status: "in_progress" as const,
+        parent_task_id: TASK.id,
+      };
+      await page({
+        "tasks.get": () => ({ task: { ...TASK, status: "blocked" } }),
+        "tasks.list": () => ({ tasks: [{ ...TASK, status: "blocked" }, childTask] }),
+        "runs.list": () => ({
+          runs: [run("run-1", "succeeded", { result_text: "Delegated to Bo; waiting on child task." })],
+        }),
+      });
+      await screen.findByRole("heading", { level: 1, name: "Fix the login redirect" });
+      await waitFor(() => expect(answer()).toHaveTextContent("Delegated to Bo"));
+      expect(meta()).not.toHaveTextContent("Blocked, waiting on you");
+      expect(screen.queryByRole("region", { name: "What Ada needs from you" })).toBeNull();
+    });
   });
 
   it("does not call a failed run not yet opened when the computer has no seen mark", async () => {
@@ -704,7 +785,227 @@ describe("One task", () => {
     await user.click(screen.getByRole("button", { name: "Send to Ada" }));
     await waitFor(() => expect(sent).toEqual([expect.objectContaining({ task_id: "task-14", body: "Please add a test." })]));
     await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Sent to Ada.");
     expect(calls.filter((c) => c.method === "agents.run_now")).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("reopens a Done task after saving the comment when continuing with a live assignee", async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    const { calls } = await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "runs.list": () => ({ runs: [run("run-1", "succeeded", { result_text: "Fixed." })] }),
+      "tasks.comment": (p) => {
+        order.push(`comment:${String(p.body)}`);
+        return {
+          comment: { id: "c-follow", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        };
+      },
+      "tasks.update": (p) => {
+        order.push(`update:${String(p.status)}`);
+        return { task: { ...TASK, status: String(p.status) as Task["status"] } };
+      },
+    });
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    expect(screen.getByText("Sending this reopens the task and wakes Ada.")).toBeInTheDocument();
+
+    await user.type(box, "Please also wire up the second account.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    await waitFor(() => expect(order).toEqual(["comment:Please also wire up the second account.", "update:todo"]));
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Reopened and sent to Ada.");
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(1);
+  });
+
+  it("clears the draft and shows a clear error when comment succeeds but reopening a Done task fails", async () => {
+    const user = userEvent.setup();
+    await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-follow", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+      "tasks.update": () => {
+        throw new Error("Reopen denied");
+      },
+    });
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    await user.type(box, "Continue please.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Comment saved, but could not reopen the task: Reopen denied Open Details to reopen it.",
+    );
+  });
+
+  it("does not silently reopen a Cancelled task and states clearly that sending will not wake the agent", async () => {
+    const user = userEvent.setup();
+    const { calls } = await page({
+      "tasks.get": () => ({ task: { ...TASK, status: "cancelled" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-note", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+    });
+    const box = await screen.findByLabelText("Write a comment on this task");
+    expect(screen.getByText("This task is cancelled. Sending adds a note without waking Ada.")).toBeInTheDocument();
+
+    await user.type(box, "For the record.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getByRole("status")).toHaveTextContent("Comment added.");
+    expect(calls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("shows honest dock hints for paused, archived, deleted, and unassigned Done tasks", async () => {
+    const user = userEvent.setup();
+    // Paused assignee on Done task: still reopens, says paused
+    const pausedAda = { ...ADA, status: "paused" as const };
+    const { calls: pausedCalls } = await page({
+      "agents.list": () => ({ agents: [pausedAda] }),
+      "tasks.get": () => ({ task: { ...TASK, status: "done" } }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-p", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+      "tasks.update": () => ({ task: { ...TASK, status: "todo" } }),
+    });
+    expect(
+      await screen.findByText("Sending this reopens the task. Ada is paused and will run when resumed."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write to Ada about this task"), "Queue this.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Reopened for Ada (paused)."));
+    expect(pausedCalls.filter((c) => c.method === "tasks.update")).toHaveLength(1);
+    cleanup();
+
+    // Archived assignee on Done task: honest hint, does not reopen
+    const archivedAda = { ...ADA, id: "agent-arch", name: "Ada", archived_at: NOW - MIN };
+    const { calls: archCalls } = await page(
+      {
+        "agents.list": (p) => ({ agents: p.archived ? [archivedAda] : [] }),
+        "tasks.get": () => ({ task: { ...TASK, status: "done", assignee_agent_id: archivedAda.id } }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c-a", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      9,
+    );
+    expect(
+      await screen.findByText("Ada is archived. Sending adds a note without waking it."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write a comment on this task"), "Archived note.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(archCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+    cleanup();
+
+    // Deleted assignee on Done task: no duplicate "deleted", does not reopen
+    const deletedBo = { ...ADA, id: "agent-bo", name: "Bo", deleted_at: NOW - MIN };
+    const { calls: delCalls } = await page(
+      {
+        "agents.list": (p) => ({ agents: p.deleted ? [deletedBo] : [] }),
+        "tasks.get": () => ({ task: { ...TASK, status: "done", assignee_agent_id: deletedBo.id } }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c-d", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      9,
+    );
+    expect(
+      await screen.findByText("Bo was deleted. Sending adds a note without waking it."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Write a comment on this task"), "Archival note.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(delCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+    cleanup();
+
+    // Team-assigned Done task (no assignee_agent_id): does not silently reopen
+    const { calls: teamCalls } = await page({
+      "tasks.get": () => ({
+        task: { ...TASK, status: "done", assignee_agent_id: null, assignee_team_id: "team-1" },
+      }),
+      "tasks.comment": (p) => ({
+        comment: { id: "c-t", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+      }),
+    });
+    await user.type(await screen.findByLabelText("Write a comment on this task"), "Note for team.");
+    await user.click(screen.getByRole("button", { name: "Send the comment" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Comment added."));
+    expect(teamCalls.filter((c) => c.method === "tasks.update")).toHaveLength(0);
+  });
+
+  it("still completes reopening a Done task on the server if the user switches tasks mid-flight", async () => {
+    const user = userEvent.setup();
+    const subtask: Task = { ...TASK, id: "task-15", number: 15, title: "Other task", parent_task_id: TASK.id };
+    const reopenedIds: string[] = [];
+    const { sockets } = await page({
+      "tasks.get": (p) => ({
+        task: p.task_id === "task-15" ? subtask : { ...TASK, status: "done" },
+      }),
+      "tasks.list": () => ({ tasks: [{ ...TASK, status: "done" }, subtask] }),
+      "tasks.comment": () => NEVER_ANSWERED,
+      "tasks.update": (p) => {
+        reopenedIds.push(`${String(p.task_id)}:${String(p.status)}`);
+        return { task: { ...TASK, status: "todo" } };
+      },
+    });
+
+    const box = await screen.findByLabelText("Write to Ada about this task");
+    await user.type(box, "Continue on task 14.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+
+    let commentReqId: string | undefined;
+    await waitFor(() => {
+      const sent = sockets[0]!.sent.find((m) => m.method === "tasks.comment");
+      expect(sent?.id).toBeTruthy();
+      commentReqId = sent!.id;
+    });
+
+    // Switch to task 15 while task 14's comment RPC is still in flight.
+    const mainEl = screen.getByRole("main");
+    const detailsEl = mainEl.querySelector<HTMLElement>("details.task-details")!;
+    await user.click(detailsEl.querySelector("summary")!);
+    await user.click(within(detailsEl).getByRole("link", { name: /#15 Other task/ }));
+    await screen.findByRole("heading", { level: 1, name: "Other task" });
+
+    // Resolve task 14's comment: task 14 must still reopen on the server without clobbering task 15's box.
+    sockets[0]!.replyOk(commentReqId!, {
+      comment: { id: "c-14", task_id: TASK.id, author: "user", body: "Continue on task 14.", created_at: NOW },
+    });
+    await waitFor(() => expect(reopenedIds).toEqual(["task-14:todo"]));
+    expect(screen.queryByText("Reopened and sent to Ada.")).toBeNull();
+  });
+
+  it("jumps back to the newest round when sending a comment while viewing an older round", async () => {
+    const user = userEvent.setup();
+    const t1 = NOW - 40 * MIN;
+    const t2 = NOW - 15 * MIN;
+    await page(
+      {
+        "tasks.comments": () => ({
+          comments: [{ id: "c1", task_id: TASK.id, author: "user", body: "Second round request.", created_at: t2 }],
+        }),
+        "runs.list": () => ({
+          runs: [
+            run("run-2", "succeeded", { created_at: t2 + 10_000, started_at: t2 + 10_000, finished_at: t2 + 60_000, result_text: "Second answer." }),
+            run("run-1", "succeeded", { created_at: t1, started_at: t1, finished_at: t1 + 60_000, result_text: "First answer." }),
+          ],
+        }),
+        "tasks.comment": (p) => ({
+          comment: { id: "c2", task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW },
+        }),
+      },
+      undefined,
+      "/tasks/task-14?round=1",
+    );
+    expect(await screen.findByText("Round 1 of 2")).toBeInTheDocument();
+    const box = screen.getByLabelText("Write to Ada about this task");
+    await user.type(box, "Keep going.");
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+    await waitFor(() => expect(screen.queryByText("Round 1 of 2")).toBeNull());
   });
 
   describe("the box that writes to the agent", () => {

@@ -761,6 +761,27 @@ pub async fn execute_computers(control: &RpcClient, call: ComputersCall) -> Comp
 // ---- State ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGroup {
+    General,
+    Company,
+    Tools,
+    Notifications,
+    Devices,
+}
+
+impl SettingsGroup {
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsGroup::General => "General",
+            SettingsGroup::Company => "Company",
+            SettingsGroup::Tools => "Tools & integrations",
+            SettingsGroup::Notifications => "Notifications & bridge",
+            SettingsGroup::Devices => "Devices & remote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Overview,
     Device,
@@ -789,6 +810,18 @@ impl Section {
             Section::Composio => "Composio",
             Section::Export => "Company bundle",
             Section::ChatBridge => "Chat bridge",
+        }
+    }
+
+    pub fn group(self) -> SettingsGroup {
+        match self {
+            Section::Overview | Section::Updates => SettingsGroup::General,
+            Section::Export => SettingsGroup::Company,
+            Section::Tools | Section::OpenRouter | Section::Composio => SettingsGroup::Tools,
+            Section::ChatBridge => SettingsGroup::Notifications,
+            Section::Device | Section::Access | Section::Pair | Section::Computers => {
+                SettingsGroup::Devices
+            }
         }
     }
 }
@@ -1001,18 +1034,21 @@ impl Default for Settings {
     }
 }
 
-/// The rows of the overview, as (section, key) in order.
+/// The rows of the overview, as (section, key) grouped to match the web Settings sections
+/// (`plan/45`): General, Company, Tools & integrations, Notifications & bridge, Devices & remote.
 pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
-    let mut rows = vec![(Section::Device, 'd'), (Section::Access, 'a')];
-    rows.push((Section::Pair, 'p'));
-    if view.local_api_level >= crate::computers::REMOTES_API_LEVEL {
-        rows.push((Section::Computers, 'o'));
-    }
-    if view.api_level >= HARNESS_API_LEVEL {
-        rows.push((Section::Tools, 't'));
-    }
+    let mut rows = Vec::new();
+    // General
     if view.api_level >= UPDATE_API_LEVEL {
         rows.push((Section::Updates, 'u'));
+    }
+    // Company
+    if view.api_level >= crate::actions::TEMPLATES_API_LEVEL {
+        rows.push((Section::Export, 'b'));
+    }
+    // Tools & integrations
+    if view.api_level >= HARNESS_API_LEVEL {
+        rows.push((Section::Tools, 't'));
     }
     if view.api_level >= OPENROUTER_API_LEVEL {
         // Not `k`: `walk` takes it as Up.
@@ -1022,11 +1058,16 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
         // Not `c` (the company picker) nor `k` (Up): compos`i`o.
         rows.push((Section::Composio, 'i'));
     }
-    if view.api_level >= crate::actions::TEMPLATES_API_LEVEL {
-        rows.push((Section::Export, 'b'));
-    }
+    // Notifications & bridge
     if view.api_level >= CHAT_BRIDGE_API_LEVEL {
         rows.push((Section::ChatBridge, 'g'));
+    }
+    // Devices & remote
+    rows.push((Section::Device, 'd'));
+    rows.push((Section::Access, 'a'));
+    rows.push((Section::Pair, 'p'));
+    if view.local_api_level >= crate::computers::REMOTES_API_LEVEL {
+        rows.push((Section::Computers, 'o'));
     }
     rows
 }
@@ -4520,5 +4561,29 @@ mod tests {
             confirm_calls,
             vec![SettingsCall::ChatUnpair(ChatPlatform::Telegram)]
         );
+    }
+
+    #[test]
+    fn overview_rows_are_grouped_to_match_settings_sections() {
+        let v = view_at(CHAT_BRIDGE_API_LEVEL, false);
+        let rows = overview_rows(&v);
+        let groups: Vec<SettingsGroup> = rows.iter().map(|(s, _)| s.group()).collect();
+        assert_eq!(
+            groups,
+            vec![
+                SettingsGroup::General,
+                SettingsGroup::Company,
+                SettingsGroup::Tools,
+                SettingsGroup::Tools,
+                SettingsGroup::Tools,
+                SettingsGroup::Notifications,
+                SettingsGroup::Devices,
+                SettingsGroup::Devices,
+                SettingsGroup::Devices,
+                SettingsGroup::Devices,
+            ]
+        );
+        let keys: HashSet<char> = rows.iter().map(|(_, k)| *k).collect();
+        assert_eq!(keys.len(), rows.len());
     }
 }

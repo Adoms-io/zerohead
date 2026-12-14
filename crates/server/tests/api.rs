@@ -588,6 +588,8 @@ async fn every_method_in_the_design_is_implemented() {
                 | "fallback.cooldowns"
                 | "templates.list"
                 | "chat.status"
+                | "standalone_chat.list"
+                | "fs.list_dirs"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -611,7 +613,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 165);
+    assert_eq!(METHODS.len(), 178);
     server.stop().await;
 }
 
@@ -1188,6 +1190,170 @@ async fn tasks_can_be_created_listed_updated_and_commented_on() {
             "{method}"
         );
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tasks_update_cascade_closes_subtasks_emits_events_and_enforces_external_blockers() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    let ext_blocker = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "External dependency"}),
+        )
+        .await["task"]
+        .clone();
+    let root = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Parent task"}),
+        )
+        .await["task"]
+        .clone();
+    let child = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Child task",
+                "parent_task_id": root["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+    let grandchild = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Grandchild task",
+                "parent_task_id": child["id"],
+                "blocked_by": [ext_blocker["id"]],
+            }),
+        )
+        .await["task"]
+        .clone();
+    let already_done = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Already done child",
+                "parent_task_id": root["id"],
+                "status": "done",
+            }),
+        )
+        .await["task"]
+        .clone();
+    // Drain task.created events.
+    for _ in 0..5 {
+        client.event_named("task.created").await;
+    }
+
+    // 1. Invalid: include_subtasks without status=done.
+    let bad = client
+        .call(
+            "tasks.update",
+            json!({
+                "company_id": company_id,
+                "task_id": root["id"],
+                "status": "in_progress",
+                "include_subtasks": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, zerohead_core::ErrorCode::Invalid);
+
+    // 2. External open blocker on grandchild rejects entire cascade with Conflict naming #N <title>.
+    let blocked = client
+        .call(
+            "tasks.update",
+            json!({
+                "company_id": company_id,
+                "task_id": root["id"],
+                "status": "done",
+                "include_subtasks": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, zerohead_core::ErrorCode::Conflict);
+    let expected_name = format!(
+        "#{} {}",
+        ext_blocker["number"].as_i64().unwrap(),
+        ext_blocker["title"].as_str().unwrap()
+    );
+    assert!(
+        blocked.message.contains(&expected_name),
+        "expected {expected_name} in {}",
+        blocked.message
+    );
+    // Verify zero partial mutations.
+    for id in [&root["id"], &child["id"], &grandchild["id"]] {
+        let fetched = client
+            .ok(
+                "tasks.get",
+                json!({"company_id": company_id, "task_id": id}),
+            )
+            .await["task"]
+            .clone();
+        assert_eq!(fetched["status"], "todo");
+    }
+
+    // 3. Close external blocker, add an internal blocker (root blocked by child), and cascade.
+    client
+        .ok(
+            "tasks.update",
+            json!({
+                "company_id": company_id,
+                "task_id": ext_blocker["id"],
+                "status": "done",
+            }),
+        )
+        .await;
+    client.event_named("task.updated").await;
+    client
+        .ok(
+            "tasks.update",
+            json!({
+                "company_id": company_id,
+                "task_id": root["id"],
+                "blocked_by": [child["id"]],
+            }),
+        )
+        .await;
+    client.event_named("task.updated").await;
+
+    let result = client
+        .ok(
+            "tasks.update",
+            json!({
+                "company_id": company_id,
+                "task_id": root["id"],
+                "status": "done",
+                "include_subtasks": true,
+            }),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(result["id"], root["id"]);
+    assert_eq!(result["status"], "done");
+
+    // Expect Event::TaskUpdated for root, child, and grandchild (3 events).
+    let mut event_ids = std::collections::HashSet::new();
+    for _ in 0..3 {
+        let ev = client.event_named("task.updated").await;
+        assert_eq!(ev["data"]["task"]["status"], "done");
+        event_ids.insert(ev["data"]["task"]["id"].as_str().unwrap().to_owned());
+    }
+    assert!(event_ids.contains(root["id"].as_str().unwrap()));
+    assert!(event_ids.contains(child["id"].as_str().unwrap()));
+    assert!(event_ids.contains(grandchild["id"].as_str().unwrap()));
+    assert!(!event_ids.contains(already_done["id"].as_str().unwrap()));
+
     server.stop().await;
 }
 
@@ -2569,6 +2735,35 @@ async fn approving_a_stale_proposal_over_ws_is_a_conflict_and_the_proposal_stays
         .await["proposals"]
         .clone();
     assert_eq!(names(&listed, "id"), [stale.id.as_str()]);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fs_picker_lists_and_creates_directories_over_ws() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("alpha")).unwrap();
+
+    let listed = client
+        .ok(
+            "fs.list_dirs",
+            json!({"path": root.to_string_lossy(), "show_hidden": false}),
+        )
+        .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["name"], "alpha");
+
+    let created = client
+        .ok(
+            "fs.create_dir",
+            json!({"parent": root.to_string_lossy(), "name": "beta"}),
+        )
+        .await;
+    assert_eq!(created["entry"]["name"], "beta");
+    assert!(root.join("beta").is_dir());
 
     server.stop().await;
 }

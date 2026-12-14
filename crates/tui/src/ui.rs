@@ -562,6 +562,10 @@ fn render_main(
         crate::assistants::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::StandaloneChat {
+        crate::standalone_chat::render(frame, inner, app, now_ms, palette);
+        return;
+    }
 
     render_home(frame, inner, app, result, now_ms, palette);
 }
@@ -1423,14 +1427,20 @@ fn render_company_form_card(
 }
 
 fn render_first_company_keybar(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let text = if app.api_level >= crate::actions::TEMPLATES_API_LEVEL
+    let mut parts: Vec<&str> = Vec::new();
+    if app.api_level >= crate::actions::TEMPLATES_API_LEVEL
         && !app.first_company.templates.is_empty()
     {
-        "Tab/↑/↓ Template  Enter Create  Ctrl-U Clear  Ctrl-C Quit"
+        parts.extend(["Tab/↑/↓ Template", "Enter Create"]);
     } else {
-        "Enter Create company  Ctrl-U Clear  Ctrl-C Quit"
-    };
-    let bar = Paragraph::new(truncate(text, area.width as usize))
+        parts.push("Enter Create company");
+    }
+    if app.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL {
+        parts.push("Ctrl-H Chat");
+    }
+    parts.extend(["Ctrl-U Clear", "Ctrl-C Quit"]);
+    let text = parts.join("  ");
+    let bar = Paragraph::new(truncate(&text, area.width as usize))
         .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
     frame.render_widget(bar, area);
 }
@@ -1504,7 +1514,11 @@ fn render_keybar(
         parts.join("  ")
     } else if app.screen == Screen::Tasks {
         let bar = crate::screens::tasks_keybar(app);
-        if app.browse.overlay.is_some() || app.browse.comment_armed || app.worktrees.is_open() {
+        if app.browse.overlay.is_some()
+            || app.browse.comment_armed
+            || app.worktrees.is_open()
+            || app.attachments_overlay.open
+        {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")
@@ -1557,6 +1571,12 @@ fn render_keybar(
             crate::assistants::keybar(app).to_owned()
         } else {
             format!("{}  q Quit", crate::assistants::keybar(app))
+        }
+    } else if app.screen == Screen::StandaloneChat {
+        if app.standalone_chat.is_capturing_text() {
+            crate::standalone_chat::keybar(app).to_owned()
+        } else {
+            format!("{}  q Quit", crate::standalone_chat::keybar(app))
         }
     } else if app.screen == Screen::Settings {
         let bar = crate::settings_ui::keybar(app);
@@ -2397,7 +2417,9 @@ fn button_span(label: &str, focused: bool, palette: &Palette) -> Span<'static> {
 }
 
 fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let popup = centered_rect(30, 11, area);
+    let items = app.visible_more_screens();
+    let height = (items.len() as u16 + 2).min(area.height);
+    let popup = centered_rect(30, height, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(" More ")
@@ -2407,7 +2429,7 @@ fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines: Vec<Line<'static>> = Screen::MORE
+    let lines: Vec<Line<'static>> = items
         .iter()
         .enumerate()
         .map(|(i, screen)| {
@@ -3797,6 +3819,7 @@ mod tests {
                 tasks: &app.company_data.tasks,
                 zone: None,
                 model_catalogs: None,
+                is_remote: false,
             };
             crate::team::archive_question(&app.company_data.agents[0], &view, 1_796_126_400_000)
         };
@@ -5104,6 +5127,7 @@ mod tests {
             headers: Default::default(),
             enabled: true,
             approval: ConnectorApproval::Always,
+            disabled_tools: Default::default(),
             preset: None,
             credential_set: true,
             composio: None,
@@ -5323,6 +5347,8 @@ mod tests {
             known: &agents,
             api_level: 13,
             composio: None,
+            granular_connector_access: None,
+            use_all_connectors: None,
         };
         let press = |c: &mut crate::connectors::Connectors, code: KeyCode| {
             crate::connectors::on_key(c, KeyEvent::new(code, KeyModifiers::NONE), &view)
@@ -5912,7 +5938,8 @@ mod tests {
             "Sign-in expired",
             "Your sign-in for Gmail expired.",
             "i Reconnect",
-            "list_emails  Read-only",
+            "Read tools",
+            "list_emails",
             "Triggers",
             "New email",
             "Reached its limit of 30 tasks today.",
@@ -6755,5 +6782,35 @@ mod tests {
             .find(|line| line.contains("Assignee"))
             .unwrap_or_default();
         assert!(assignee.contains("Bo, deleted"), "{big}");
+    }
+
+    #[test]
+    fn more_overlay_shows_h_chat_at_api_42_and_hides_at_41() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: CompanyId::from("c1"),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(CompanyId::from("c1")),
+            more_open: true,
+            ..AppState::default()
+        };
+
+        app.api_level = 42;
+        let at_42 = render_text_at(&app, 100, 30, NOW_2026);
+        assert!(
+            at_42.contains("H Chat"),
+            "expected `H Chat` to be visible in More overlay at API 42:\n{at_42}"
+        );
+
+        app.api_level = 41;
+        let at_41 = render_text_at(&app, 100, 30, NOW_2026);
+        assert!(
+            !at_41.contains("H Chat"),
+            "expected `H Chat` to be hidden in More overlay at API 41:\n{at_41}"
+        );
     }
 }

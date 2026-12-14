@@ -408,6 +408,20 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
         ConnectorApproval::AllExcept(tools) if tools.contains("echo") && tools.len() == 1
     ));
 
+    // Granting while granular control is off shows the guard notice instead of GrantForm.
+    assert_eq!(press(&mut app, KeyCode::Char('g')), KeyAction::None);
+    assert!(frame_text(&app).contains("Press G on Connectors"));
+    assert!(app.connectors.overlay.is_none());
+
+    // Return to Connectors list, toggle Granular connector control on, and reopen detail.
+    assert_eq!(press(&mut app, KeyCode::Esc), KeyAction::None);
+    let enable_granular = calls(press(&mut app, KeyCode::Char('G')));
+    assert_eq!(enable_granular.len(), 1);
+    run(&client, &mut app, enable_granular).await;
+    if let KeyAction::Calls(open) = press(&mut app, KeyCode::Enter) {
+        run(&client, &mut app, open).await;
+    }
+
     // Grant the agent, then take it away.
     assert_eq!(press(&mut app, KeyCode::Char('g')), KeyAction::None);
     // No agent is chosen until the owner picks one: Give access first says so.

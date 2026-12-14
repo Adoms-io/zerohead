@@ -213,7 +213,7 @@ describe("the app shell", () => {
       "/agents",
       "/tasks",
       "/memory/new",
-      "/settings",
+      "/settings/notifications",
     ]);
     await user.click(within(dialog).getByRole("button", { name: "Not now" }));
     expect(within(dialog).getByText("Turn on notifications in this browser").closest("li")).toHaveTextContent("Done");

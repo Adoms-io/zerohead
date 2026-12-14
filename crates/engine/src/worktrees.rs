@@ -1424,13 +1424,13 @@ mod tests {
                 workspace_mode: None,
             })
             .unwrap();
-        let wt = engine
+        let _wt = engine
             .prepare_task_worktree(&company.id, &project, &task)
             .unwrap();
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&outside, Path::new(&wt.path).join("escape.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, Path::new(&_wt.path).join("escape.txt")).unwrap();
             let err = engine
                 .worktree_file_diff(&company.id, &task.id, "escape.txt")
                 .unwrap_err();

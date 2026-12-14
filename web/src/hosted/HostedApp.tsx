@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
 import { setStoredCompanyId } from "../api/storage";
+import { clearAttachmentMediaCache } from "../lib/useAttachmentMedia";
 import { ZeroheadClient } from "../api/ws";
 import { Button, ErrorState, LoadingState } from "../components/ui";
 import { HostedContext, type HostedSession } from "./context";
@@ -218,6 +219,7 @@ function HostedSessionApp() {
     const deviceId = deviceIdRef.current;
     await dropBrowserPushSubscription(deviceId ? () => removePushSubscription(deviceId) : undefined);
     await signOutAtService();
+    clearAttachmentMediaCache();
     queryClient.clear();
     writeLastComputer(null);
     setStoredCompanyId(null);
@@ -230,6 +232,7 @@ function HostedSessionApp() {
       await dropBrowserPushSubscription();
       await forgetDeviceAtService(deviceId, pairedRef.current);
       deviceClientRef.current = createDeviceClient();
+      clearAttachmentMediaCache();
       queryClient.clear();
       writeLastComputer(null);
       setStoredCompanyId(null);
@@ -244,6 +247,7 @@ function HostedSessionApp() {
       setPhase((current) => {
         if (current.kind !== "computers") return current;
         writeLastComputer(computer.id);
+        clearAttachmentMediaCache();
         queryClient.clear();
         return { kind: "open", account: current.account, device: current.device, computer };
       });

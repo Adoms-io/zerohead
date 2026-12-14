@@ -3,4 +3,4 @@
 /**
  * What kind of thing is in the Inbox.
  */
-export type InboxItemKind = "question" | "decision" | "review" | "note" | "approval" | "team_task" | "in_review" | "failed_run" | "routine_result" | "routine_paused" | "expired_account" | "skill_proposal";
+export type InboxItemKind = "question" | "action_needed" | "decision" | "review" | "note" | "approval" | "team_task" | "in_review" | "failed_run" | "routine_result" | "routine_paused" | "expired_account" | "skill_proposal" | "spend_anomaly";

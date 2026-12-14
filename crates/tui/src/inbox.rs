@@ -3,6 +3,8 @@
 //! plus Earlier (read/done items kept 30 days). `r` marks the selected item read, `R` marks all
 //! read, and `a` answers an open question or decision.
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,7 +14,7 @@ use zerohead_core::{
     CompanyId, InboxAnswerParams, InboxAnswerResult, InboxItem, InboxItemId, InboxItemKind,
     InboxListParams, InboxListResult, InboxMarkAllReadParams, InboxMarkAllReadResult,
     InboxMarkReadParams, InboxMarkReadResult, RunFeedbackRating, RunId, SkillsFeedbackParams,
-    SkillsFeedbackResult,
+    SkillsFeedbackResult, inbox_body_preview, step_markdown_fence,
 };
 
 use crate::client::RpcClient;
@@ -20,7 +22,7 @@ use crate::memory_ui::{
     bold, clean, fit, into_view, muted_line, muted_style, paint, secondary_style, text_line,
     text_style,
 };
-use crate::spending_ui::paint_split;
+use crate::screens::wrapped_line_count;
 use crate::state::{AppState, ConnectionStatus, ago_words};
 use crate::theme::Palette;
 
@@ -62,6 +64,8 @@ pub struct InboxState {
     pub index: usize,
     pub answering: Option<AnswerMode>,
     pub latch: Option<KeyCode>,
+    pub expanded_id: Option<InboxItemId>,
+    pub detail_scroll: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +220,7 @@ pub fn ordered_items(items: &[InboxItem]) -> Vec<&InboxItem> {
 pub fn kind_label(kind: InboxItemKind) -> &'static str {
     match kind {
         InboxItemKind::Question => "Question",
+        InboxItemKind::ActionNeeded => "Action needed",
         InboxItemKind::Decision => "Decision",
         InboxItemKind::Review => "Review",
         InboxItemKind::Note => "Note",
@@ -227,6 +232,7 @@ pub fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::RoutinePaused => "Routine paused",
         InboxItemKind::ExpiredAccount => "Account expired",
         InboxItemKind::SkillProposal => "Skill proposal",
+        InboxItemKind::SpendAnomaly => "Spend spike",
     }
 }
 
@@ -257,7 +263,11 @@ impl InboxState {
                         self.needs_count = list.needs_count;
                         self.loaded = true;
                         self.error = None;
+                        let prev_idx = self.index;
                         self.index = self.index.min(self.items.len().saturating_sub(1));
+                        if self.index != prev_idx {
+                            self.detail_scroll = 0;
+                        }
                     }
                     Err(msg) => {
                         self.error = Some(if msg.trim().is_empty() {
@@ -474,19 +484,50 @@ impl InboxState {
         let len = ordered.len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                self.index = (self.index + 1).min(len.saturating_sub(1));
+                let next = (self.index + 1).min(len.saturating_sub(1));
+                if next != self.index {
+                    self.index = next;
+                    self.detail_scroll = 0;
+                }
                 Some(InboxEffect::Handled)
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.index = self.index.saturating_sub(1);
+                let next = self.index.saturating_sub(1);
+                if next != self.index {
+                    self.index = next;
+                    self.detail_scroll = 0;
+                }
                 Some(InboxEffect::Handled)
             }
             KeyCode::Char('g') | KeyCode::Home => {
-                self.index = 0;
+                if self.index != 0 {
+                    self.index = 0;
+                    self.detail_scroll = 0;
+                }
                 Some(InboxEffect::Handled)
             }
             KeyCode::Char('G') | KeyCode::End => {
-                self.index = len.saturating_sub(1);
+                let next = len.saturating_sub(1);
+                if self.index != next {
+                    self.index = next;
+                    self.detail_scroll = 0;
+                }
+                Some(InboxEffect::Handled)
+            }
+            KeyCode::Char('J') => {
+                self.detail_scroll = self.detail_scroll.saturating_add(1);
+                Some(InboxEffect::Handled)
+            }
+            KeyCode::Char('K') => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                Some(InboxEffect::Handled)
+            }
+            KeyCode::PageDown => {
+                self.detail_scroll = self.detail_scroll.saturating_add(6);
+                Some(InboxEffect::Handled)
+            }
+            KeyCode::PageUp => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(6);
                 Some(InboxEffect::Handled)
             }
             KeyCode::Char('r') => {
@@ -527,7 +568,7 @@ impl InboxState {
                     return Some(InboxEffect::Handled);
                 }
                 match item.kind {
-                    InboxItemKind::Question => {
+                    InboxItemKind::Question | InboxItemKind::ActionNeeded => {
                         self.answering = Some(AnswerMode::Question {
                             item_id: item.id.clone(),
                             title: item.title.clone(),
@@ -578,6 +619,17 @@ impl InboxState {
                 });
                 Some(InboxEffect::Handled)
             }
+            KeyCode::Char('e') => {
+                if let Some(item) = ordered.get(self.index) {
+                    if self.expanded_id.as_ref() == Some(&item.id) {
+                        self.expanded_id = None;
+                    } else {
+                        self.expanded_id = Some(item.id.clone());
+                    }
+                    self.detail_scroll = 0;
+                }
+                Some(InboxEffect::Handled)
+            }
             KeyCode::Char('f') => {
                 if self.loading {
                     return Some(InboxEffect::Handled);
@@ -600,11 +652,41 @@ pub fn keybar(app: &AppState) -> String {
             }
         };
     }
-    if app.api_level >= SKILLS_API_LEVEL {
-        "j/k Move  r Mark read  R Mark all  a Answer  +/- Rate run  f Refresh".into()
-    } else {
-        "j/k Move  r Mark read  R Mark all read  a Answer  f Refresh".into()
+    let ordered = ordered_items(&app.inbox.items);
+    let selected = ordered.get(app.inbox.index.min(ordered.len().saturating_sub(1)));
+    let (selected_truncated, selected_expanded) = match selected {
+        Some(item) if !item.body.trim().is_empty() => {
+            let names = entity_names_from_app(app);
+            let display_title = clean_inbox_text(&item.title, &names, true);
+            let display_body = clean_inbox_text(&item.body, &names, false);
+            let (_, truncated) = body_preview(
+                &display_body,
+                &display_title,
+                item.done_at.is_none() && item.kind.needs_answer(),
+            );
+            let expanded = truncated && app.inbox.expanded_id.as_ref() == Some(&item.id);
+            (truncated, expanded)
+        }
+        _ => (false, false),
+    };
+    let mut parts = vec!["j/k Move"];
+    if selected_expanded {
+        parts.push("e Less");
+        parts.push("J/K Scroll");
+    } else if selected_truncated {
+        parts.push("e More");
     }
+    parts.push("r Read");
+    parts.push("R All");
+    parts.push("a Answer");
+    if app.api_level >= SKILLS_API_LEVEL {
+        parts.push("+/- Rate");
+    }
+    // Keep total width <= 72 so ui.rs appending `  q Quit` stays within 80 columns.
+    if !selected_expanded || app.api_level < SKILLS_API_LEVEL {
+        parts.push("f Refresh");
+    }
+    parts.join("  ")
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
@@ -644,6 +726,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     let ordered = ordered_items(&app.inbox.items);
     let selected_idx = app.inbox.index.min(ordered.len().saturating_sub(1));
+    let names = entity_names_from_app(app);
 
     let mut left = Vec::new();
     left.push(bold("Inbox", palette));
@@ -703,7 +786,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         } else {
             "  "
         };
-        let label = format!("{marker}[{}] {}", kind_label(item.kind), clean(&item.title));
+        let display_title = clean_inbox_text(&item.title, &names, true);
+        let label = format!(
+            "{marker}[{}] {}",
+            kind_label(item.kind),
+            clean(&display_title)
+        );
         let row_style = if selected {
             text_style(palette)
                 .bg(palette.current_bg)
@@ -718,7 +806,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     let mut right = Vec::new();
     if let Some(item) = ordered.get(selected_idx) {
-        right.push(bold(&clean(&item.title), palette));
+        let display_title = clean_inbox_text(&item.title, &names, true);
+        let display_body = clean_inbox_text(&item.body, &names, false);
+        right.push(bold(&clean(&display_title), palette));
         let who = item
             .agent_id
             .as_ref()
@@ -733,19 +823,54 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         );
         right.push(muted_line(&meta, palette));
         right.push(Line::raw(""));
-        if !item.body.trim().is_empty() {
-            for line in item.body.lines() {
-                right.push(Line::from(Span::styled(
-                    clean(line),
-                    secondary_style(palette),
-                )));
+        if !display_body.trim().is_empty() {
+            let expanded = app.inbox.expanded_id.as_ref() == Some(&item.id);
+            let (preview, truncated) = body_preview(
+                &display_body,
+                &display_title,
+                item.done_at.is_none() && item.kind.needs_answer(),
+            );
+            if !preview.is_empty() || truncated {
+                if truncated && !expanded {
+                    right.push(Line::from(Span::styled(
+                        clean(&preview),
+                        secondary_style(palette),
+                    )));
+                    right.push(muted_line("Press e to show full update.", palette));
+                } else {
+                    for line in display_body.lines() {
+                        right.push(Line::from(Span::styled(
+                            clean(line),
+                            secondary_style(palette),
+                        )));
+                    }
+                    if truncated {
+                        right.push(muted_line(
+                            "Press J/K or PgUp/PgDn to scroll, e to show less.",
+                            palette,
+                        ));
+                    }
+                }
+                right.push(Line::raw(""));
             }
-            right.push(Line::raw(""));
         }
         if !item.options.is_empty() {
-            right.push(muted_line("Options:", palette));
+            let label = if item.done_at.is_none() {
+                "Options (press a to pick):"
+            } else {
+                "Options:"
+            };
+            let style = if item.done_at.is_none() {
+                Style::default()
+                    .fg(palette.light)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                muted_style(palette)
+            };
+            right.push(Line::from(Span::styled(label, style)));
             for opt in &item.options {
-                right.push(text_line(format!("  • {}", clean(opt)), palette));
+                let display_opt = clean_inbox_text(opt, &names, true);
+                right.push(text_line(format!("  • {}", clean(&display_opt)), palette));
             }
             right.push(Line::raw(""));
         }
@@ -774,7 +899,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
                     } else {
                         muted_style(palette)
                     };
-                    spans.push(Span::styled(format!("[{}]", clean(opt)), style));
+                    let display_opt = clean_inbox_text(opt, &names, true);
+                    spans.push(Span::styled(format!("[{}]", clean(&display_opt)), style));
                 }
                 right.push(Line::from(spans));
             }
@@ -784,12 +910,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
                 draft,
                 ..
             } => {
+                let display_title = clean_inbox_text(title, &names, true);
                 let label = match rating {
                     RunFeedbackRating::Up => {
-                        format!("👍 Good run ({}): optional note", clean(title))
+                        format!("👍 Good run ({}): optional note", clean(&display_title))
                     }
                     RunFeedbackRating::Down => {
-                        format!("👎 Needs work ({}): optional note", clean(title))
+                        format!("👎 Needs work ({}): optional note", clean(&display_title))
                     }
                 };
                 right.push(bold(&label, palette));
@@ -798,8 +925,426 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         }
     }
 
-    let offset = into_view(selected_row_line, area.height, left.len());
-    paint_split(frame, area, left, right, offset, palette);
+    let max_list_h = if area.height <= 6 {
+        (area.height / 2).max(1)
+    } else {
+        ((area.height * 2) / 5)
+            .max(5)
+            .min(area.height.saturating_sub(5))
+    };
+    let list_h = u16::try_from(left.len())
+        .unwrap_or(u16::MAX)
+        .min(max_list_h);
+    let list_scroll = into_view(selected_row_line, list_h, 1);
+    paint(
+        frame,
+        Rect::new(area.x, area.y, area.width, list_h),
+        left,
+        list_scroll,
+        palette,
+    );
+
+    let remaining_y = area.y + list_h;
+    let remaining_h = area.height.saturating_sub(list_h);
+    if remaining_h > 1 {
+        let sep = Line::from(Span::styled(
+            "─".repeat(usize::from(area.width)),
+            muted_style(palette),
+        ));
+        paint(
+            frame,
+            Rect::new(area.x, remaining_y, area.width, 1),
+            vec![sep],
+            0,
+            palette,
+        );
+        let detail_area = Rect::new(area.x, remaining_y + 1, area.width, remaining_h - 1);
+        let wrapped_rows = wrapped_line_count(&right, detail_area.width);
+        let max_scroll =
+            u16::try_from(wrapped_rows.saturating_sub(usize::from(detail_area.height)))
+                .unwrap_or(u16::MAX);
+        let detail_scroll = if app.inbox.answering.is_some() {
+            max_scroll
+        } else {
+            app.inbox.detail_scroll.min(max_scroll)
+        };
+        paint(frame, detail_area, right, detail_scroll, palette);
+    } else if remaining_h == 1 {
+        paint(
+            frame,
+            Rect::new(area.x, remaining_y, area.width, 1),
+            right,
+            0,
+            palette,
+        );
+    }
+}
+
+fn entity_names_from_app(app: &AppState) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for agent in app.company_data.known() {
+        let trimmed = agent.name.trim();
+        if !trimmed.is_empty() {
+            names.insert(agent.id.as_str().to_ascii_lowercase(), trimmed.to_owned());
+        }
+    }
+    for team in &app.company_data.teams {
+        let trimmed = team.name.trim();
+        if !trimmed.is_empty() {
+            names.insert(team.id.as_str().to_ascii_lowercase(), trimmed.to_owned());
+        }
+    }
+    for task in &app.company_data.tasks {
+        names.insert(
+            task.id.as_str().to_ascii_lowercase(),
+            format!("#{}", task.number),
+        );
+    }
+    for project in &app.company_data.projects {
+        let trimmed = project.name.trim();
+        if !trimmed.is_empty() {
+            names.insert(project.id.as_str().to_ascii_lowercase(), trimmed.to_owned());
+        }
+    }
+    for connector in &app.company_data.connectors {
+        let trimmed = connector.name.trim();
+        if !trimmed.is_empty() {
+            names.insert(
+                connector.id.as_str().to_ascii_lowercase(),
+                trimmed.to_owned(),
+            );
+        }
+    }
+    names
+}
+
+fn is_uuid_bytes(b: &[u8]) -> bool {
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_uuid_v7_bytes(b: &[u8]) -> bool {
+    is_uuid_bytes(b) && b[14] == b'7' && matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+}
+
+fn contains_uuid(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 36 {
+        return false;
+    }
+    for i in 0..=b.len() - 36 {
+        if b[i + 8] == b'-' && is_uuid_bytes(&b[i..i + 36]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ident_boundary(b: &[u8], idx: usize) -> bool {
+    match b.get(idx) {
+        None => true,
+        Some(&c) => !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b'/'),
+    }
+}
+
+fn scan_url(line: &str, start: usize) -> usize {
+    let b = line.as_bytes();
+    let mut i = start;
+    let mut paren_depth = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() || matches!(c, b']' | b'>' | b'"' | b'\'' | b'`') {
+            break;
+        }
+        if c == b'(' {
+            paren_depth += 1;
+            i += 1;
+        } else if c == b')' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn find_matching_paren(line: &str, open_idx: usize) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if i + 1 < b.len() => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let b = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if (b[i..].starts_with(b"http://") || b[i..].starts_with(b"https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            i = scan_url(inner, i);
+            continue;
+        }
+        match b[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if paren_depth == 0 => {
+                parts.push(&inner[seg_start..i]);
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&inner[seg_start..]);
+    parts
+}
+
+fn uuid_from_only_segment(seg: &str) -> Option<String> {
+    let mut s = seg.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for prefix in [
+        "agent_id",
+        "team_id",
+        "task_id",
+        "run_id",
+        "approval_id",
+        "connector_id",
+        "routine_id",
+        "project_id",
+        "proposal_id",
+        "agent",
+        "team",
+        "task",
+        "run",
+        "approval",
+        "connector",
+        "routine",
+        "project",
+        "id",
+    ] {
+        if s.len() > prefix.len()
+            && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let rest = &s[prefix.len()..];
+            if let Some(after) = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('='))
+                .or_else(|| rest.strip_prefix(' '))
+            {
+                s = after.trim();
+                break;
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        s = inner.trim();
+    }
+    if is_uuid_bytes(s.as_bytes()) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn ends_with_markdown_prefix(out: &str) -> bool {
+    let Some(without_space) = out.strip_suffix(' ') else {
+        return false;
+    };
+    let trimmed = without_space.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || matches!(trimmed, "-" | "*" | "+" | ">") {
+        return true;
+    }
+    if trimmed.bytes().all(|c| c == b'#') && trimmed.len() <= 6 {
+        return true;
+    }
+    if let Some(digits) = trimmed
+        .strip_suffix('.')
+        .or_else(|| trimmed.strip_suffix(')'))
+        && !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn clean_inbox_line(line: &str, names: &HashMap<String, String>) -> String {
+    if !contains_uuid(line) {
+        return line.to_owned();
+    }
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'('
+            && i > 0
+            && b[i - 1] == b']'
+            && let Some(end) = find_matching_paren(line, i)
+        {
+            out.push_str(&line[i..=end]);
+            i = end + 1;
+            continue;
+        }
+        if (b[i..].starts_with(b"http://") || b[i..].starts_with(b"https://"))
+            && (i == 0 || is_ident_boundary(b, i - 1))
+        {
+            let end = scan_url(line, i);
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        if b[i] == b'('
+            && let Some(end) = find_matching_paren(line, i)
+        {
+            let inner = &line[i + 1..end];
+            let trimmed_inner = inner.trim();
+            let starts_with_url = trimmed_inner.starts_with("http://")
+                || trimmed_inner.starts_with("https://")
+                || trimmed_inner.starts_with("<http://")
+                || trimmed_inner.starts_with("<https://");
+            if !starts_with_url && contains_uuid(inner) {
+                let mut changed = false;
+                let mut kept = Vec::new();
+                for seg in split_top_level_commas(inner) {
+                    if let Some(uuid) = uuid_from_only_segment(seg)
+                        && (names.contains_key(&uuid) || is_uuid_v7_bytes(uuid.as_bytes()))
+                    {
+                        changed = true;
+                        continue;
+                    }
+                    let trimmed_seg = seg.trim();
+                    let cleaned = clean_inbox_line(trimmed_seg, names);
+                    if cleaned != trimmed_seg {
+                        changed = true;
+                    }
+                    if !cleaned.is_empty() {
+                        kept.push(cleaned);
+                    }
+                }
+                if changed {
+                    if kept.is_empty() {
+                        if out.ends_with(' ') && !ends_with_markdown_prefix(&out) {
+                            out.pop();
+                        } else if b.get(end + 1) == Some(&b' ') {
+                            i = end + 2;
+                            continue;
+                        }
+                    } else {
+                        out.push('(');
+                        out.push_str(&kept.join(", "));
+                        out.push(')');
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if b[i] == b'`'
+            && i + 38 <= b.len()
+            && b[i + 37] == b'`'
+            && is_uuid_bytes(&b[i + 1..i + 37])
+        {
+            let key = line[i + 1..i + 37].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 38;
+                continue;
+            }
+        }
+        if i + 36 <= b.len()
+            && is_uuid_bytes(&b[i..i + 36])
+            && (i == 0 || is_ident_boundary(b, i - 1))
+            && is_ident_boundary(b, i + 36)
+        {
+            let key = line[i..i + 36].to_ascii_lowercase();
+            if let Some(name) = names.get(&key) {
+                out.push_str(name);
+                i += 36;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_inbox_text(
+    text: &str,
+    names: &HashMap<String, String>,
+    fallback_if_empty: bool,
+) -> String {
+    if !contains_uuid(text) {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            result.push('\n');
+        }
+        let (in_fence, _) = step_markdown_fence(line, &mut fence);
+        if in_fence || !contains_uuid(line) {
+            result.push_str(line);
+            continue;
+        }
+        result.push_str(&clean_inbox_line(line, names));
+    }
+    if fallback_if_empty && result.trim().is_empty() {
+        text.to_owned()
+    } else {
+        result
+    }
+}
+
+/// Builds a concise opening preview for a long or structured Inbox body in the TUI detail pane.
+fn body_preview(body: &str, title: &str, needs_answer: bool) -> (String, bool) {
+    inbox_body_preview(body, title, needs_answer)
 }
 
 #[cfg(test)]
@@ -893,6 +1438,69 @@ mod tests {
     }
 
     #[test]
+    fn spend_anomaly_is_a_to_read_label_with_no_inline_answer() {
+        assert_eq!(kind_label(InboxItemKind::SpendAnomaly), "Spend spike");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        let mut it = item("spend-1", InboxItemKind::SpendAnomaly, None, None);
+        it.source = InboxItemSource::System;
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![it],
+                unread_count: 1,
+                needs_count: 0,
+            })),
+            Some(&c),
+        );
+
+        // Enter on it is a no-op: a spend spike has nothing to answer.
+        let eff = st.on_key(key(KeyCode::Enter), &c, INBOX_API_LEVEL);
+        assert_eq!(eff, Some(InboxEffect::Handled));
+    }
+
+    #[test]
+    fn action_needed_sorts_in_needs_you_labels_cleanly_and_answers_inline() {
+        assert_eq!(kind_label(InboxItemKind::ActionNeeded), "Action needed");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![
+                    item("note-1", InboxItemKind::Note, None, None),
+                    item("act-1", InboxItemKind::ActionNeeded, None, None),
+                ],
+                unread_count: 2,
+                needs_count: 1,
+            })),
+            Some(&c),
+        );
+
+        let ordered = ordered_items(&st.items);
+        assert_eq!(ordered[0].id.as_str(), "act-1");
+        assert_eq!(ordered[1].id.as_str(), "note-1");
+
+        // Pressing `a` on ActionNeeded opens inline reply and Enter dispatches inbox.answer.
+        let eff = st.on_key(key(KeyCode::Char('a')), &c, INBOX_API_LEVEL);
+        assert_eq!(eff, Some(InboxEffect::Handled));
+        assert!(matches!(st.answering, Some(AnswerMode::Question { .. })));
+        for ch in "Started Redis".chars() {
+            st.on_key(key(KeyCode::Char(ch)), &c, INBOX_API_LEVEL);
+        }
+        let eff = st.on_key(key(KeyCode::Enter), &c, INBOX_API_LEVEL);
+        assert_eq!(
+            eff,
+            Some(InboxEffect::Calls(vec![InboxCall::Answer {
+                company_id: c,
+                item_id: InboxItemId::from("act-1"),
+                choice: None,
+                body: Some("Started Redis".into()),
+            }]))
+        );
+    }
+
+    #[test]
     fn skill_proposal_label_and_plus_minus_run_feedback_are_gated_at_skills_api_level() {
         assert_eq!(kind_label(InboxItemKind::SkillProposal), "Skill proposal");
 
@@ -935,5 +1543,323 @@ mod tests {
                 note: "ok".into(),
             }]))
         );
+    }
+
+    #[test]
+    fn body_preview_collapses_verbose_updates_and_e_toggles_expansion() {
+        let short = body_preview("Ready to review.", "Task title", false);
+        assert_eq!(short, ("Ready to review.".into(), false));
+
+        let long = "**Shipped the doc fixes.**\n\n### Details\n- Updated README.\n\n```diff\n+Antigravity\n```";
+        let (preview, truncated) = body_preview(long, "Doc fixes", false);
+        assert!(truncated);
+        assert_eq!(preview, "Shipped the doc fixes.");
+
+        let c = CompanyId::from("c1");
+        let mut st = InboxState::default();
+        let mut it = item("long-1", InboxItemKind::InReview, None, None);
+        it.body = long.into();
+        st.apply(
+            InboxResult::Listed(Ok(InboxListResult {
+                items: vec![it],
+                unread_count: 1,
+                needs_count: 0,
+            })),
+            Some(&c),
+        );
+        assert!(st.expanded_id.is_none());
+        st.on_key(key(KeyCode::Char('e')), &c, INBOX_API_LEVEL);
+        assert_eq!(st.expanded_id, Some(InboxItemId::from("long-1")));
+        st.on_key(key(KeyCode::Char('J')), &c, INBOX_API_LEVEL);
+        assert_eq!(st.detail_scroll, 1);
+        st.on_key(key(KeyCode::PageDown), &c, INBOX_API_LEVEL);
+        assert_eq!(st.detail_scroll, 7);
+        st.on_key(key(KeyCode::Char('K')), &c, INBOX_API_LEVEL);
+        assert_eq!(st.detail_scroll, 6);
+        st.on_key(key(KeyCode::Char('e')), &c, INBOX_API_LEVEL);
+        assert!(st.expanded_id.is_none());
+        assert_eq!(st.detail_scroll, 0);
+    }
+
+    #[test]
+    fn body_preview_handles_headings_needs_answer_fences_and_inline_markdown() {
+        // Heading-only body strips the heading marker and allows expanding.
+        assert_eq!(
+            body_preview("### Ready to deploy", "", false),
+            ("Ready to deploy".into(), true)
+        );
+
+        // Needs-answer keeps the question visible past a leading heading and short intro.
+        let decision = "### Pricing decision\n\nWe compared two launch tiers.\n\nShould we launch at $29 or $49?\n\n### Background\n- Option A\n- Option B";
+        let (preview, truncated) = body_preview(decision, "", true);
+        assert!(truncated);
+        assert!(preview.contains("Pricing decision"));
+        assert!(preview.contains("Should we launch at $29 or $49?"));
+        assert!(!preview.contains("Option A"));
+
+        // Fence-only bodies summarize cleanly instead of leaking raw fence syntax.
+        assert_eq!(
+            body_preview("```json\n{\"ok\":true}\n```", "", false),
+            ("Code snippet".into(), true)
+        );
+        assert_eq!(
+            body_preview("```diff\ndiff --git a/a b/a\n+x\n```", "", false),
+            ("Diff".into(), true)
+        );
+
+        // Nested emphasis, images, balanced-paren links, and table dividers strip cleanly.
+        let md = "***Urgent*** **check *now*** with _notes_, ~~old~~, ![Logo](https://ex.com/a_(1).png), and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)).\n\n| Col | Val |\n| --- | --- |\n| a | b |";
+        let (preview, truncated) = body_preview(md, "", false);
+        assert!(truncated);
+        assert_eq!(preview, "Urgent check now with notes, old, Logo, and Rust.");
+
+        // Title-body deduplication, boilerplate stripping, and 120/180 char sentence limits.
+        assert_eq!(
+            body_preview("**Check launch post.**", "Check launch post", false),
+            (String::new(), false)
+        );
+        assert_eq!(
+            body_preview(
+                "### Pricing decision\n\nShould we launch at $29 or $49?\n\n### Background\n- Competitor A",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview("TL;DR: Fixed the auth race.", "Auth race", false),
+            ("Fixed the auth race.".into(), true)
+        );
+        assert_eq!(
+            body_preview("TL; DR: Fixed the auth race.", "Auth race", false),
+            ("Fixed the auth race.".into(), true)
+        );
+        for phrase in [
+            "Note-taking app is ready.",
+            "Status-check workflow passed.",
+            "Result-driven plan approved.",
+            "Update-only migration finished.",
+        ] {
+            assert_eq!(
+                body_preview(phrase, "Update", false),
+                (phrase.into(), false)
+            );
+        }
+        // 2-line needs_answer heading dedup without trailing section, spaced dash, and title prefix.
+        assert_eq!(
+            body_preview(
+                "### Pricing decision\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "### Pricing decision — Q4\n\nShould we launch at $29 or $49?",
+                "Pricing decision",
+                true
+            ),
+            ("Should we launch at $29 or $49?".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Auth fix: Rolled out cleanly.\n\nLogs attached.",
+                "Auth fix",
+                false
+            ),
+            ("Rolled out cleanly.".into(), true)
+        );
+        assert_eq!(
+            body_preview(
+                "Hi! Quick update on launch. More details are attached below for review.",
+                "Launch",
+                false
+            ),
+            ("Hi! Quick update on launch.".into(), true)
+        );
+        // Multi-byte UTF-8 title prefix and clipping safety.
+        assert_eq!(
+            body_preview("Café fix: Déjà vu 🚀 shipped cleanly.", "Café fix", false),
+            ("Déjà vu 🚀 shipped cleanly.".into(), true)
+        );
+        let emojis = vec!["🚀"; 130].join(" ");
+        let (emoji_preview, emoji_trunc) = body_preview(&emojis, "Emojis", false);
+        assert!(emoji_trunc);
+        assert!(emoji_preview.ends_with('…'));
+        assert_eq!(
+            body_preview(
+                "Released v0.15.2 for Linux and macOS. Smoke tests passed.",
+                "Release",
+                false
+            ),
+            ("Released v0.15.2 for Linux and macOS.".into(), true)
+        );
+        let long_lead = vec!["word"; 80].join(" ");
+        let (clipped, clipped_trunc) = body_preview(&long_lead, "Report", false);
+        assert!(clipped_trunc);
+        assert!(clipped.chars().count() <= 121);
+        assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn tui_render_scrolls_list_and_detail_independently_and_fits_80_col_keybar() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = AppState {
+            api_level: SKILLS_API_LEVEL,
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        app.inbox.loaded = true;
+
+        let uuid = "01a26593-a2bb-76c1-a163-b9a4dd632a28";
+        let mut items = Vec::new();
+        for i in 0..12 {
+            let mut it = item(&format!("n-{i}"), InboxItemKind::Note, None, None);
+            it.title = format!("Notice {i}");
+            it.body = "Short note.".into();
+            items.push(it);
+        }
+        let mut dec = item("dec-long", InboxItemKind::Decision, None, None);
+        dec.title = format!("Pick owner ({uuid})");
+        dec.options = vec![format!("Assign Ada ({uuid})"), "Skip".into()];
+        dec.body = (0..25)
+            .map(|i| format!("Detail line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        items.push(dec);
+
+        app.inbox.items = items;
+        app.inbox.unread_count = 13;
+        app.inbox.needs_count = 1;
+
+        // Keybar + `  q Quit` fits within 80 columns in collapsed, expanded, and non-truncated states.
+        app.inbox.index = 0; // Needs you (`dec-long`, truncated & collapsed)
+        let collapsed_bar = format!("{}  q Quit", keybar(&app));
+        assert!(
+            collapsed_bar.chars().count() <= 80,
+            "collapsed bar too wide ({}): {collapsed_bar}",
+            collapsed_bar.chars().count()
+        );
+        assert!(collapsed_bar.contains("e More"));
+
+        app.inbox.expanded_id = Some(InboxItemId::from("dec-long"));
+        let expanded_bar = format!("{}  q Quit", keybar(&app));
+        assert!(
+            expanded_bar.chars().count() <= 80,
+            "expanded bar too wide ({}): {expanded_bar}",
+            expanded_bar.chars().count()
+        );
+        assert!(expanded_bar.contains("e Less"));
+        assert!(expanded_bar.contains("J/K Scroll"));
+
+        // Render with detail scrolled to the bottom (clamped) so later lines and cleaned options appear.
+        app.inbox.detail_scroll = 100;
+        let palette = Palette::for_state(crate::theme::ColorMode::Plain, None);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..24 {
+            for x in 0..80 {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            !rendered.contains(uuid),
+            "UUID leaked in TUI render:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Detail line 20"),
+            "detail scroll failed:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Assign Ada"),
+            "cleaned option label missing:\n{rendered}"
+        );
+
+        // Selecting a lower list item (index 10) must NOT scroll the detail pane's title off-screen.
+        app.inbox.index = 10;
+        app.inbox.expanded_id = None;
+        app.inbox.detail_scroll = 0;
+        let short_bar = format!("{}  q Quit", keybar(&app));
+        assert!(short_bar.chars().count() <= 80);
+        assert!(!short_bar.contains("e More"));
+
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered2 = String::new();
+        for y in 0..24 {
+            for x in 0..80 {
+                rendered2.push_str(buf[(x, y)].symbol());
+            }
+            rendered2.push('\n');
+        }
+        assert!(
+            rendered2.contains("Short note."),
+            "detail pane clipped:\n{rendered2}"
+        );
+    }
+
+    #[test]
+    fn tui_render_omits_duplicate_body_and_shows_stripped_boilerplate_preview() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = AppState {
+            api_level: SKILLS_API_LEVEL,
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        app.inbox.loaded = true;
+
+        let mut dup = item("dup-1", InboxItemKind::InReview, None, None);
+        dup.title = "Launch checklist".into();
+        dup.body = "Launch checklist.".into();
+
+        let mut tldr = item("tldr-1", InboxItemKind::Note, None, None);
+        tldr.title = "Auth race".into();
+        tldr.body = "TL;DR: Fixed the auth race.".into();
+
+        app.inbox.items = vec![dup, tldr];
+        app.inbox.unread_count = 2;
+
+        let palette = Palette::for_state(crate::theme::ColorMode::Plain, None);
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+
+        // Duplicate body is omitted from the detail pane.
+        app.inbox.index = 0;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out0 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out0.push_str(buf[(x, y)].symbol());
+            }
+            out0.push('\n');
+        }
+        assert!(!out0.contains("Launch checklist."));
+
+        // Stripped boilerplate prefix renders the concise preview when collapsed.
+        app.inbox.index = 1;
+        term.draw(|frame| render(frame, frame.area(), &app, 10_000, &palette))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out1 = String::new();
+        for y in 0..20 {
+            for x in 0..80 {
+                out1.push_str(buf[(x, y)].symbol());
+            }
+            out1.push('\n');
+        }
+        assert!(out1.contains("Fixed the auth race."));
+        assert!(!out1.contains("TL;DR:"));
+        assert!(out1.contains("Press e to show full update."));
     }
 }

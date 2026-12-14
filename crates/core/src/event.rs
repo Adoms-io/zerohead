@@ -169,6 +169,17 @@ pub enum Event {
         task_id: TaskId,
         worktree: crate::worktrees::TaskWorktree,
     },
+    /// An agent attached an image, video, or link to a task or assistant turn (`plan/44`, API level 44).
+    #[serde(rename = "attachment.created")]
+    AttachmentCreated {
+        attachment: Box<crate::attachments::Attachment>,
+    },
+    /// An attachment was deleted from a task or assistant turn (`plan/44`, API level 44).
+    #[serde(rename = "attachment.deleted")]
+    AttachmentDeleted {
+        attachment_id: AttachmentId,
+        task_id: TaskId,
+    },
 }
 
 impl Event {

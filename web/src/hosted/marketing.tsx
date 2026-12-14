@@ -46,6 +46,13 @@ export function NewsByEmailCard() {
     void load();
   }, [load]);
 
+  // If this lazy chunk finishes loading after SettingsPage's initial hash scroll, bring it into view.
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.location.hash === "#news-by-email") {
+      document.getElementById("news-by-email")?.scrollIntoView?.({ block: "start" });
+    }
+  }, []);
+
   async function once(work: () => Promise<void>) {
     if (calling.current) return;
     calling.current = true;
@@ -84,7 +91,7 @@ export function NewsByEmailCard() {
     });
 
   return (
-    <Card className="space-y-3 p-4" data-testid="news-by-email">
+    <Card id="news-by-email" className="space-y-3 p-4" data-testid="news-by-email">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Mail className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         News by email

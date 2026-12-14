@@ -721,3 +721,335 @@ async fn routine_notify_modes_and_failed_run_seen_sync() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn action_needed_flag_report_up_and_standalone_blocked_tasks_push_and_unblock() {
+    let recorder = Recorder::new();
+    let push = recorder.clone();
+    let mut handle = None;
+    let server = TestServer::start_with(|config| {
+        config.push = Some(push);
+        handle = Some(ControlledAdapter::install(config));
+    })
+    .await;
+    let (adapter, mut specs) = handle.unwrap();
+    let mut client = server.client().await;
+    subscribe(&mut client, false).await;
+
+    let c = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": c}))
+        .await;
+
+    let boss = client
+        .ok(
+            "agents.create",
+            json!({"company_id": c, "name": "Boss", "title": "Lead", "adapter": "claude_code"}),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let emp = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": c,
+                "name": "Emp",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "reports_to": boss
+            }),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. flag_for_owner(kind: "action_needed", wait: true) rejects options, blocks task, pushes,
+    //    stays open after mark_read, and unblocks/wakes on inbox.answer.
+    let t1 = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Run local e2e", "assignee_agent_id": boss}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let boss_run = next_spec(&mut specs).await;
+    let url = server.url("/mcp");
+    let boss_token = boss_run.mcp.as_ref().unwrap().token.clone();
+
+    let err = tool(
+        &url,
+        &boss_token,
+        "flag_for_owner",
+        json!({
+            "kind": "action_needed",
+            "title": "Start Postgres",
+            "options": ["Now", "Later"],
+            "wait": true
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("options is only for a decision"), "{err}");
+
+    let ok = tool(
+        &url,
+        &boss_token,
+        "flag_for_owner",
+        json!({
+            "kind": "action_needed",
+            "title": "Start local Postgres",
+            "body": "Docker Postgres is stopped on port 5432.",
+            "wait": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ok.contains("blocked"), "{ok}");
+
+    let task_after = client
+        .ok("tasks.get", json!({"company_id": c, "task_id": t1}))
+        .await["task"]
+        .clone();
+    assert_eq!(task_after["status"], "blocked");
+
+    let list = client.ok("inbox.list", json!({"company_id": c})).await;
+    assert_eq!(list["unread_count"], 1);
+    assert_eq!(list["needs_count"], 1);
+    assert_eq!(list["items"][0]["kind"], "action_needed");
+    let item_id = list["items"][0]["id"].as_str().unwrap().to_owned();
+
+    wait_until("action_needed flag push", || recorder.count() >= 1).await;
+
+    // Marking read leaves ActionNeeded open under Needs you.
+    client
+        .ok(
+            "inbox.mark_read",
+            json!({"company_id": c, "item_id": item_id}),
+        )
+        .await;
+    let list = client.ok("inbox.list", json!({"company_id": c})).await;
+    assert_eq!(list["unread_count"], 0);
+    assert_eq!(list["needs_count"], 1);
+    assert!(list["items"][0]["done_at"].is_null());
+
+    // Finish boss_run before answering so boss wakes on the owner's reply.
+    adapter.finish(
+        &boss_run.run_id,
+        RunOutcome::Succeeded,
+        Some("Waiting on Postgres."),
+        None,
+    );
+
+    let answered = client
+        .ok(
+            "inbox.answer",
+            json!({"company_id": c, "item_id": item_id, "body": "Started Postgres."}),
+        )
+        .await;
+    assert!(answered["item"]["done_at"].is_i64());
+    assert_eq!(answered["comment"]["body"], "Started Postgres.");
+    assert_eq!(answered["task"]["status"], "todo");
+
+    let boss_run_2 = next_spec(&mut specs).await;
+    assert_eq!(boss_run_2.task_id.as_ref().unwrap().as_str(), t1);
+    adapter.finish(
+        &boss_run_2.run_id,
+        RunOutcome::Succeeded,
+        Some("Done"),
+        None,
+    );
+
+    // 2. report_up(kind: "action_needed", wait: true) from Emp to Boss blocks Emp's task,
+    //    creates a manager task without cluttering owner Inbox, and unblocks/wakes Emp on reply.
+    let emp_task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Configure cache", "assignee_agent_id": emp}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let emp_run = next_spec(&mut specs).await;
+    let emp_token = emp_run.mcp.as_ref().unwrap().token.clone();
+
+    let rep = tool(
+        &url,
+        &emp_token,
+        "report_up",
+        json!({
+            "kind": "action_needed",
+            "title": "Rotate staging Redis password",
+            "body": "Staging Redis credentials expired.",
+            "wait": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(rep.contains("Reported to Boss"), "{rep}");
+
+    let emp_blocked = client
+        .ok("tasks.get", json!({"company_id": c, "task_id": emp_task}))
+        .await["task"]
+        .clone();
+    assert_eq!(emp_blocked["status"], "blocked");
+    let inbox_now = client.ok("inbox.list", json!({"company_id": c})).await;
+    assert_eq!(inbox_now["needs_count"], 0);
+
+    let boss_report_run = next_spec(&mut specs).await;
+    let boss_report_task = boss_report_run
+        .task_id
+        .as_ref()
+        .unwrap()
+        .as_str()
+        .to_owned();
+    let boss_report_token = boss_report_run.mcp.as_ref().unwrap().token.clone();
+    let boss_report_detail = client
+        .ok(
+            "tasks.get",
+            json!({"company_id": c, "task_id": boss_report_task}),
+        )
+        .await["task"]
+        .clone();
+    assert!(
+        boss_report_detail["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Action needed from Emp."),
+        "{boss_report_detail:?}"
+    );
+
+    adapter.finish(
+        &emp_run.run_id,
+        RunOutcome::Succeeded,
+        Some("Waiting on manager."),
+        None,
+    );
+
+    tool(
+        &url,
+        &boss_report_token,
+        "task_comment",
+        json!({"task_id": boss_report_task, "body": "Rotated credentials."}),
+    )
+    .await
+    .unwrap();
+    adapter.finish(
+        &boss_report_run.run_id,
+        RunOutcome::Succeeded,
+        Some("Done"),
+        None,
+    );
+
+    let emp_unblocked = client
+        .ok("tasks.get", json!({"company_id": c, "task_id": emp_task}))
+        .await["task"]
+        .clone();
+    assert_eq!(emp_unblocked["status"], "todo");
+    let emp_run_2 = next_spec(&mut specs).await;
+    assert_eq!(emp_run_2.task_id.as_ref().unwrap().as_str(), emp_task);
+    adapter.finish(&emp_run_2.run_id, RunOutcome::Succeeded, Some("Done"), None);
+
+    // 3. Standalone blocked task WITHOUT `?` emits system `action_needed` and pushes.
+    let before_sys_push = recorder.count();
+    let t_sys = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Start local daemon", "assignee_agent_id": boss}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sys_run = loop {
+        let spec = next_spec(&mut specs).await;
+        if spec.task_id.as_deref() == Some(t_sys.as_str()) {
+            break spec;
+        }
+        adapter.finish(&spec.run_id, RunOutcome::Succeeded, Some("Done"), None);
+    };
+    let sys_token = sys_run.mcp.as_ref().unwrap().token.clone();
+    tool(
+        &url,
+        &sys_token,
+        "task_set_status",
+        json!({"task_id": t_sys, "status": "blocked"}),
+    )
+    .await
+    .unwrap();
+    adapter.finish(
+        &sys_run.run_id,
+        RunOutcome::Succeeded,
+        Some("Please start the local Redis daemon on port 6379."),
+        None,
+    );
+
+    wait_until("system action_needed push", || {
+        recorder.count() > before_sys_push
+    })
+    .await;
+    let inbox_sys = client.ok("inbox.list", json!({"company_id": c})).await;
+    let sys_item = inbox_sys["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["task_id"] == t_sys && i["done_at"].is_null())
+        .expect("open action_needed item for standalone blocked task");
+    assert_eq!(sys_item["kind"], "action_needed");
+    assert_eq!(sys_item["source"], "system");
+
+    // 4. Standalone blocked task WITH `?` still emits system `question` and pushes (preserving PR #167).
+    let before_q_push = recorder.count();
+    let t_q = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Pick release date", "assignee_agent_id": boss}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let q_run = loop {
+        let spec = next_spec(&mut specs).await;
+        if spec.task_id.as_deref() == Some(t_q.as_str()) {
+            break spec;
+        }
+        adapter.finish(&spec.run_id, RunOutcome::Succeeded, Some("Done"), None);
+    };
+    let q_token = q_run.mcp.as_ref().unwrap().token.clone();
+    tool(
+        &url,
+        &q_token,
+        "task_set_status",
+        json!({"task_id": t_q, "status": "blocked"}),
+    )
+    .await
+    .unwrap();
+    adapter.finish(
+        &q_run.run_id,
+        RunOutcome::Succeeded,
+        Some("Should we ship Friday or Monday?"),
+        None,
+    );
+
+    wait_until("system question push", || recorder.count() > before_q_push).await;
+    let inbox_q = client.ok("inbox.list", json!({"company_id": c})).await;
+    let q_item = inbox_q["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["task_id"] == t_q && i["done_at"].is_null())
+        .expect("open question item for standalone blocked task with `?`");
+    assert_eq!(q_item["kind"], "question");
+    assert_eq!(q_item["source"], "system");
+
+    server.stop().await;
+}

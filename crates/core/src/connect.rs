@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::ids::{DeviceId, RemoteId};
+use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneChatMessageId};
 
 /// The server's API level. Raise it by one whenever the server gains something an app may
 /// depend on (a method, a field, an event, a form of message), so an app that needs it can tell
@@ -100,7 +100,30 @@ use crate::ids::{DeviceId, RemoteId};
 /// `task.worktree_updated`; `plan/34`).
 /// 40: Chat-app bridge (Telegram, Slack, WhatsApp: `chat.*` RPCs and `chat.changed` install
 /// event; `plan/35`).
-pub const API_LEVEL: u32 = 40;
+/// 41: Compact connector tools, per-tool enable/disable, and granular access control
+/// (`Connector.disabled_tools`, `ConnectorsUpdateParams.disabled_tools`,
+/// `CompanySettings.granular_connector_access`,
+/// `CompanySettingsUpdateParams.granular_connector_access`; `plan/41`).
+/// 42: Standalone continuous chat (`standalone_chat.*` RPCs and `standalone_chat.{updated,delta,deleted}`
+/// install events; `plan/42`).
+/// 43: Project folder picker (`fs.list_dirs`, `fs.create_dir`; `plan/43`).
+/// 44: Agent media attachments (`attachments.list`, `attachments.read`, `attachments.delete`,
+/// `standalone_chat.attachments`, `attachment.{created,deleted}`,
+/// `standalone_chat.attachment_{created,deleted}`, `attach_media` MCP tool, and local HTTP
+/// `/api/attachments/*` delivery; `plan/44`).
+/// 45: Tree-scoped manager discovery/update MCP tools (`agent_list`, `team_list`,
+/// `task_list_below`, `task_update`, `project_list`, `run_list_recent`), extended `task_create`,
+/// write-time blocker DAG acyclicity, and transactional `WakeReason::Unblocked` /
+/// `WakeReason::ChildrenDone` wakeups.
+/// 46: `action_needed` Inbox kind (`InboxItemKind::ActionNeeded`, `AgentFlagKind::ActionNeeded`)
+/// for standalone agent blockers and owner-only unblocks.
+/// 47: `spend_anomaly` Inbox kind (`InboxItemKind::SpendAnomaly`): one agent's spend jumped far
+/// above its own recent daily average, recorded by the scheduler's pass at most once per agent
+/// per day.
+/// 48: transactional subtask cascade on `tasks.update` (`include_subtasks`: when `true` alongside
+/// `status: "done"`, atomically marks the task and all open non-chat descendants `done`, rejecting
+/// external open blockers and emitting `task.updated` for every transitioned task).
+pub const API_LEVEL: u32 = 48;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -292,6 +315,40 @@ pub enum InstallEvent {
     #[serde(rename = "chat.changed")]
     ChatChanged {
         status: Box<crate::chat::ChatBridgeStatus>,
+    },
+    /// A standalone chat was created, updated, or finished a turn (`plan/42`, API level 42).
+    #[serde(rename = "standalone_chat.updated")]
+    StandaloneChatUpdated {
+        chat: Box<crate::standalone_chat::StandaloneChatSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message: Option<crate::standalone_chat::StandaloneChatMessage>,
+    },
+    /// Streaming text delta or activity indicator for an in-flight standalone chat reply.
+    #[serde(rename = "standalone_chat.delta")]
+    StandaloneChatDelta {
+        chat_id: StandaloneChatId,
+        message_id: StandaloneChatMessageId,
+        seq: u64,
+        delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        activity: Option<String>,
+    },
+    /// A standalone chat was deleted (`plan/42`, API level 42).
+    #[serde(rename = "standalone_chat.deleted")]
+    StandaloneChatDeleted { chat_id: StandaloneChatId },
+    /// An attachment was added to a standalone chat (`plan/44`, API level 44).
+    #[serde(rename = "standalone_chat.attachment_created")]
+    StandaloneChatAttachmentCreated {
+        chat_id: StandaloneChatId,
+        attachment: Box<crate::attachments::Attachment>,
+    },
+    /// An attachment was deleted from a standalone chat (`plan/44`, API level 44).
+    #[serde(rename = "standalone_chat.attachment_deleted")]
+    StandaloneChatAttachmentDeleted {
+        chat_id: StandaloneChatId,
+        attachment_id: AttachmentId,
     },
 }
 

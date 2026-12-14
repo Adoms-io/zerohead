@@ -7,7 +7,7 @@
 //! A request carries the bearer token minted for one run. It only works while that run is
 //! active, and everything a tool does is done as that run's agent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -19,8 +19,13 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, Event, RpcError, Task, TaskId,
-    TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, enum_str, now_ms, parse_enum,
+    Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, AttachmentId, AttachmentKind,
+    CommentId, ComposioAccountStatus, Connector, ConnectorGrantScope, ConnectorId, ConnectorKind,
+    Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, Routine, RoutineId,
+    RoutineNotify, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, RpcError,
+    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, Trigger,
+    TriggerId, TriggerResume, TriggerRule, TriggersCreateParams, TriggersDeleteParams,
+    TriggersTypesParams, TriggersUpdateParams, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, TeamMemory, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -29,7 +34,8 @@ use zerohead_engine::memory::{
 use zerohead_engine::{EngineError, RunContext, tree};
 use zerohead_memory::MemoryRepo;
 use zerohead_store::{
-    AgentNoticeParams, CompanyDb, NewTask, ReportUpOutcome, TaskFilter, TaskPatch,
+    AgentNoticeParams, CompanyDb, NewCompanyAttachment, NewTask, ReportUpOutcome, TaskFilter,
+    TaskPatch,
 };
 
 use crate::AppState;
@@ -115,6 +121,14 @@ pub(crate) async fn handle(
                     crate::connectors::agent_run_approval(state, context, approval_id).await;
                 return success(id, tool_result(outcome)).into_response();
             }
+            if matches!(
+                name.as_str(),
+                "trigger_types" | "trigger_create" | "trigger_update" | "trigger_delete"
+            ) {
+                let arguments = params["arguments"].clone();
+                let result = call_async_trigger_tool(state, context, name, arguments).await;
+                return success(id, result).into_response();
+            }
             if !TOOLS.iter().any(|tool| tool.name == name) {
                 let message = format!("unknown tool `{name}`");
                 return failure(id, INVALID_PARAMS, &message).into_response();
@@ -163,11 +177,11 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 26] = [
+const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
-                      or to agents below you.",
+                      or to agents or teams below you.",
         properties: r#"{"task_id": {"type": "string"}}"#,
         required: &["task_id"],
     },
@@ -179,6 +193,13 @@ const TOOLS: [Tool; 26] = [
         required: &[],
     },
     Tool {
+        name: "task_list_below",
+        description: "List tasks assigned to subordinate agents or teams strictly below you. \
+                      Without a status, returns open tasks (not done or cancelled).",
+        properties: r#"{"status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
+        required: &[],
+    },
+    Tool {
         name: "task_comment",
         description: "Comment on a task: report progress, ask a question, or hand over results.",
         properties: r#"{"task_id": {"type": "string"}, "body": {"type": "string"}}"#,
@@ -186,16 +207,58 @@ const TOOLS: [Tool; 26] = [
     },
     Tool {
         name: "task_set_status",
-        description: "Change a task's status. A task with open blockers cannot be set to done.",
-        properties: r#"{"task_id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        description: "Change a task's status. A task with open blockers cannot be set to done. \
+                      Pass include_subtasks: true with status \"done\" to atomically mark open \
+                      in-scope descendant subtasks done as well. Open child tasks already keep a \
+                      parent task open while delegated work runs — do not mark a parent task \
+                      blocked just because child tasks are open.",
+        properties: r#"{"task_id": {"type": "string", "description": "ID of the task to update."}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"], "description": "New status. Do not set a parent task to blocked while waiting on open child tasks; open child tasks already keep it open."}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
         required: &["task_id", "status"],
     },
     Tool {
         name: "task_create",
-        description: "Create a task for yourself (the default) or for an agent who reports \
-                      directly to you.",
-        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}}"#,
+        description: "Create a task for yourself (the default), a direct report, or a team below \
+                      you. Optionally set project_id, parent_task_id, blocked_by, priority, or \
+                      workspace_mode.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}}"#,
         required: &["title"],
+    },
+    Tool {
+        name: "task_update",
+        description: "Update a task strictly within your scope (yours, a subordinate's, or a team \
+                      below you). Supports title, description, priority, status, assignee_agent_id, \
+                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, and \
+                      include_subtasks (with status \"done\" to atomically mark open in-scope \
+                      subtasks done). Reassignments, parents, and blockers must remain within your \
+                      scope and acyclic.",
+        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
+        required: &["task_id"],
+    },
+    Tool {
+        name: "agent_list",
+        description: "List subordinate agents strictly below you in the org tree (operational \
+                      metadata only; never credentials or secrets).",
+        properties: r#"{"team_id": {"type": "string"}, "status": {"type": "string", "enum": ["active", "paused"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "team_list",
+        description: "List teams strictly below you in the org tree, with their subordinate members.",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "project_list",
+        description: "List projects in the company (read-only metadata; never credentials or secrets).",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "run_list_recent",
+        description: "List recent runs strictly for yourself and subordinate agents below you \
+                      (concise metadata only; never credentials, env, or raw secrets).",
+        properties: r#"{"agent_id": {"type": "string"}, "task_id": {"type": "string"}, "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled", "timed_out"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}"#,
+        required: &[],
     },
     Tool {
         name: "memory_search",
@@ -352,28 +415,152 @@ const TOOLS: [Tool; 26] = [
     },
     Tool {
         name: "flag_for_owner",
-        description: "Put an item in the owner's Inbox. Use it only when the owner's eyes change \
-                      what happens next: a question only the owner can answer, a choice that costs \
-                      money or cannot be undone (decision, with 2 to 4 options), work about to \
-                      leave the company (review), or something they would be upset to learn late \
-                      (note, never sends a push). Do not use it for progress, for work done as \
-                      asked, or for what your result already says. Pass wait: true on a question \
-                      or decision to block your current task until they answer. At most 5 unread \
-                      items per agent; a new flag on the same task replaces the older unread one.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        description: "Put a concise item in the owner's Inbox ONLY when owner input, an owner-only \
+                      action, or a decision genuinely changes what happens next. Never use for \
+                      status dumps, routine briefs, progress updates, work done as asked, or \
+                      routine FYIs. Pick the exact kind: `action_needed` (with `wait: true` when \
+                      blocked) whenever an owner-only action or external unblock is required \
+                      (e.g., starting a local service, signing in, granting access) rather than \
+                      marking `blocked` silently or forcing a fake `?` — call `flag_for_owner` \
+                      directly for owner-only blockers instead of hiding them behind `report_up`; \
+                      `decision` (2 to 4 concrete options); `review` (deliverable to check); \
+                      `note` (rare critical FYI, never pushes); or `question` ONLY when an \
+                      explicit question requiring an answer is inside. Keep title <= ~60 chars \
+                      and body to 1 short sentence or empty; never repeat the title, start with \
+                      Summary:/Status:/TL;DR:, or include internal UUIDs. At most 5 unread items \
+                      per agent; a new flag on the same task replaces the older unread one.",
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "action_needed", "decision", "review", "note"], "description": "Exact item type: `action_needed` for an owner-only action or external unblock (e.g., starting a local service, signing in, granting access), `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs (never pushes), or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question`, `action_needed`, or `decision`): set true to block the task until the owner answers."}}"#,
         required: &["kind", "title"],
     },
     Tool {
         name: "report_up",
-        description: "Report a question, decision (2 to 4 options), review or note to your \
-                      manager. Prefer this over flag_for_owner whenever your manager can decide. \
-                      If you report to another agent, zerohead creates one task for that manager \
+        description: "Escalate a concise action_needed blocker, decision (2 to 4 options), review, \
+                      explicit question, or rare critical note to your manager. Prefer this over \
+                      flag_for_owner whenever your manager can decide or unblock; for owner-only \
+                      blockers (e.g., starting a local service, signing in, granting access), \
+                      call flag_for_owner directly with `kind: \"action_needed\"` (`wait: true`) \
+                      instead of hiding them behind report_up. Never use for status dumps, \
+                      routine recaps, or normal progress (put those in task comments); never use \
+                      `question` unless an explicit question requiring an answer is inside. If \
+                      you report to another agent, zerohead creates one task for that manager \
                       and wakes it once (not the owner's Inbox); if wait: true, your task waits \
                       blocked until the manager comments. If you report directly to the owner or \
                       work on your own, it goes to the owner's Inbox. Never skips a layer; use \
                       task_create for people below you.",
-        properties: r#"{"kind": {"type": "string", "enum": ["question", "decision", "review", "note"]}, "title": {"type": "string"}, "body": {"type": "string"}, "task_id": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "wait": {"type": "boolean"}}"#,
+        properties: r#"{"kind": {"type": "string", "enum": ["question", "action_needed", "decision", "review", "note"], "description": "Exact item type: `action_needed` when an external action or unblock is required, `decision` for choices with 2–4 options, `review` for deliverables to check, `note` for rare critical FYIs, or `question` ONLY when an explicit question requiring an answer is asked."}, "title": {"type": "string", "description": "Concise one-line headline (<= ~60 chars, max 120). No agent/status prefixes and no internal UUIDs."}, "body": {"type": "string", "description": "Optional 1 short sentence of context, or leave empty when the title says everything. Never repeat the title, start with Summary:/Status:/TL;DR:, or paste internal UUIDs."}, "task_id": {"type": "string", "description": "Optional task ID (defaults to the current run's task)."}, "options": {"type": "array", "items": {"type": "string"}, "description": "Required for `decision` only: 2 to 4 concise, mutually exclusive choice labels."}, "wait": {"type": "boolean", "description": "Optional (only for `question`, `action_needed`, or `decision`): set true to block your task until the manager (or owner) answers."}}"#,
         required: &["kind", "title"],
+    },
+    Tool {
+        name: "attach_media",
+        description: "Attach an image (PNG, JPEG, WebP, GIF <= 10 MiB), video (MP4, WebM, MOV <= 50 MiB), \
+                      or http(s) link directly to a task or assistant chat turn so the owner sees it inline. \
+                      SVG is disallowed; rasterize SVG to PNG/WebP before attaching. Max 10 attachments and \
+                      100 MiB total media per run.",
+        properties: r#"{"kind": {"type": "string", "enum": ["image", "video", "link"]}, "path": {"type": "string", "description": "Local file path for image or video."}, "url": {"type": "string", "description": "http:// or https:// URL for link."}, "title": {"type": "string", "description": "Short display title (max 200 chars)."}, "caption": {"type": "string", "description": "Optional caption (max 1000 chars)."}, "task_id": {"type": "string", "description": "Optional; defaults to the current run's task."}, "comment_id": {"type": "string", "description": "Optional comment on task_id to bind the attachment to."}}"#,
+        required: &["kind"],
+    },
+    Tool {
+        name: "routine_list",
+        description: "List routines owned by you or live subordinate agents below you in the org tree. \
+                      Optionally filter by agent_id.",
+        properties: r#"{"agent_id": {"type": "string", "description": "Optional agent ID (yourself or a live subordinate below you)."}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "routine_create",
+        description: "Create a scheduled routine for yourself (the default) or a live subordinate agent \
+                      below you. Schedule is one of daily ({kind: 'daily', at: 'HH:MM'}), weekdays \
+                      ({kind: 'weekdays', days: ['mon',...], at: 'HH:MM'}), or every_hours \
+                      ({kind: 'every_hours', hours: 1..24}) in an IANA time_zone (e.g. 'UTC' or \
+                      'America/New_York').",
+        properties: r#"{"title": {"type": "string", "description": "Short title (max 200 chars)."}, "instructions": {"type": "string", "description": "Task instructions run on each due time (max 10000 chars)."}, "agent_id": {"type": "string", "description": "Optional target agent (defaults to yourself; must be yourself or a live subordinate below you)."}, "schedule": {"type": "object", "description": "One of {\"kind\":\"daily\",\"at\":\"HH:MM\"}, {\"kind\":\"weekdays\",\"days\":[\"mon\",...],\"at\":\"HH:MM\"}, or {\"kind\":\"every_hours\",\"hours\":1..24}."}, "time_zone": {"type": "string", "description": "IANA time zone name such as UTC or America/New_York."}, "paused": {"type": "boolean", "description": "Optional; create paused so it does not run until resumed."}, "notify": {"type": "string", "enum": ["each_time", "only_when_needed", "never"], "description": "Owner notification mode (default: each_time)."}}"#,
+        required: &["title", "schedule", "time_zone"],
+    },
+    Tool {
+        name: "routine_update",
+        description: "Update a routine owned by you or a live subordinate below you. If changing agent_id, \
+                      the new agent must also be you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "agent_id": {"type": "string"}, "schedule": {"type": "object"}, "time_zone": {"type": "string"}, "notify": {"type": "string", "enum": ["each_time", "only_when_needed", "never"]}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_pause",
+        description: "Pause a routine owned by you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_resume",
+        description: "Resume a paused routine owned by you or a live subordinate below you.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_delete",
+        description: "Delete a routine owned by you or a live subordinate below you. Existing tasks \
+                      created by the routine remain.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "routine_run_now",
+        description: "Run an in-scope routine immediately under all normal limits (one open task, \
+                      1-hour minimum gap, 24/day cap, agent holds and tool checks). Does not move \
+                      its next scheduled due time.",
+        properties: r#"{"routine_id": {"type": "string"}}"#,
+        required: &["routine_id"],
+    },
+    Tool {
+        name: "connector_list",
+        description: "List enabled connectors you are allowed to access with safe metadata only \
+                      (never secrets, credentials, or signing keys), including whether each \
+                      Composio connector supports triggers and whether triggers are enabled on \
+                      this install.",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "trigger_types",
+        description: "List available Composio trigger types (slug, name, description, and config \
+                      JSON Schema) for an accessible, enabled, non-CLI Composio connector.",
+        properties: r#"{"connector_id": {"type": "string"}}"#,
+        required: &["connector_id"],
+    },
+    Tool {
+        name: "trigger_list",
+        description: "List Composio triggers on connectors you can access whose target is yourself, \
+                      a live subordinate below you, or record-only. Optionally filter by connector_id.",
+        properties: r#"{"connector_id": {"type": "string"}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "trigger_create",
+        description: "Create a Composio trigger on an accessible, enabled, non-CLI Composio connector. \
+                      Defaults to rule 'record' (no agent_id); when rule is 'create_task', defaults \
+                      agent_id to yourself or targets a live subordinate below you. Defaults to \
+                      6/hr and 30/day (hard ceiling 60/day).",
+        properties: r#"{"connector_id": {"type": "string"}, "slug": {"type": "string", "description": "Composio trigger type slug from trigger_types."}, "config": {"type": "object", "description": "Trigger settings object matching the type's config schema."}, "rule": {"type": "string", "enum": ["record", "create_task"]}, "agent_id": {"type": "string", "description": "Target agent for create_task (defaults to yourself; must be yourself or a live subordinate). Omit for record."}, "template": {"type": "string", "description": "Optional task title template using {field} placeholders (max 200 chars)."}, "per_hour": {"type": "integer", "minimum": 0, "maximum": 60}, "per_day": {"type": "integer", "minimum": 0, "maximum": 60}, "resume": {"type": "string", "enum": ["owner", "auto"]}}"#,
+        required: &["connector_id", "slug"],
+    },
+    Tool {
+        name: "trigger_update",
+        description: "Update an in-scope Composio trigger (pause/resume, rule, target agent, template, \
+                      hourly/daily caps, or resume mode). Agents cannot release trigger cap holds.",
+        properties: r#"{"trigger_id": {"type": "string"}, "paused": {"type": "boolean"}, "rule": {"type": "string", "enum": ["record", "create_task"]}, "agent_id": {"type": ["string", "null"]}, "template": {"type": ["string", "null"]}, "per_hour": {"type": "integer", "minimum": 0, "maximum": 60}, "per_day": {"type": "integer", "minimum": 0, "maximum": 60}, "resume": {"type": "string", "enum": ["owner", "auto"]}}"#,
+        required: &["trigger_id"],
+    },
+    Tool {
+        name: "trigger_delete",
+        description: "Delete an in-scope Composio trigger at Composio and locally.",
+        properties: r#"{"trigger_id": {"type": "string"}}"#,
+        required: &["trigger_id"],
+    },
+    Tool {
+        name: "trigger_events",
+        description: "List recent Composio trigger events for accessible, in-scope triggers \
+                      (read-only, for debugging and inspection).",
+        properties: r#"{"trigger_id": {"type": "string", "description": "Optional trigger ID (must be accessible and in your scope)."}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
+        required: &[],
     },
 ];
 
@@ -413,14 +600,36 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         context,
         db: &db,
     };
-    let task_id = arguments["task_id"].as_str().map(str::to_owned);
-    let memory_path = arguments["path"].as_str().map(str::to_owned);
+    let task_id = arguments["task_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            if name == "attach_media" {
+                context.task_id.as_ref().map(|id| id.as_str().to_owned())
+            } else {
+                None
+            }
+        });
+    let memory_path = if name == "attach_media" {
+        None
+    } else {
+        arguments["path"].as_str().map(str::to_owned)
+    };
+    let routine_id = arguments["routine_id"].as_str().map(str::to_owned);
+    let trigger_id = arguments["trigger_id"].as_str().map(str::to_owned);
+    let connector_id = arguments["connector_id"].as_str().map(str::to_owned);
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
+        "task_list_below" => parse(arguments).and_then(|args| caller.task_list_below(args)),
         "task_comment" => parse(arguments).and_then(|args| caller.task_comment(args)),
         "task_set_status" => parse(arguments).and_then(|args| caller.task_set_status(args)),
         "task_create" => parse(arguments).and_then(|args| caller.task_create(args)),
+        "task_update" => parse(arguments).and_then(|args| caller.task_update(args)),
+        "agent_list" => parse(arguments).and_then(|args| caller.agent_list(args)),
+        "team_list" => parse(arguments).and_then(|args| caller.team_list(args)),
+        "project_list" => parse(arguments).and_then(|args| caller.project_list(args)),
+        "run_list_recent" => parse(arguments).and_then(|args| caller.run_list_recent(args)),
         "memory_search" => parse(arguments).and_then(|args| caller.memory_search(args)),
         "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
         "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
@@ -441,14 +650,34 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "delete_agent" => parse(arguments).and_then(|args| caller.delete_agent(args)),
         "flag_for_owner" => parse(arguments).and_then(|args| caller.flag_for_owner(args)),
         "report_up" => parse(arguments).and_then(|args| caller.report_up(args)),
+        "attach_media" => parse(arguments).and_then(|args| caller.attach_media(args)),
+        "routine_list" => parse(arguments).and_then(|args| caller.routine_list(args)),
+        "routine_create" => parse(arguments).and_then(|args| caller.routine_create(args)),
+        "routine_update" => parse(arguments).and_then(|args| caller.routine_update(args)),
+        "routine_pause" => parse(arguments).and_then(|args| caller.routine_pause(args)),
+        "routine_resume" => parse(arguments).and_then(|args| caller.routine_resume(args)),
+        "routine_delete" => parse(arguments).and_then(|args| caller.routine_delete(args)),
+        "routine_run_now" => parse(arguments).and_then(|args| caller.routine_run_now(args)),
+        "connector_list" => parse(arguments).and_then(|args| caller.connector_list(args)),
+        "trigger_list" => parse(arguments).and_then(|args| caller.trigger_list(args)),
+        "trigger_events" => parse(arguments).and_then(|args| caller.trigger_events(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
     // Model output is an untrusted claim, so every call is on the record, refused ones too.
-    let (entity_type, entity_id) = match (&task_id, &memory_path) {
-        (Some(task_id), _) => ("task", task_id.as_str()),
-        (None, Some(path)) => ("memory", path.as_str()),
-        (None, None) => ("agent", context.agent_id.as_str()),
+    let (entity_type, entity_id) = match (
+        &task_id,
+        &memory_path,
+        &routine_id,
+        &trigger_id,
+        &connector_id,
+    ) {
+        (Some(task_id), _, _, _, _) => ("task", task_id.as_str()),
+        (None, Some(path), _, _, _) => ("memory", path.as_str()),
+        (None, None, Some(routine_id), _, _) => ("routine", routine_id.as_str()),
+        (None, None, None, Some(trigger_id), _) => ("trigger", trigger_id.as_str()),
+        (None, None, None, None, Some(connector_id)) => ("connector", connector_id.as_str()),
+        (None, None, None, None, None) => ("agent", context.agent_id.as_str()),
     };
     let details = json!({
         "run_id": context.run_id,
@@ -462,6 +691,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
             "task_comment"
                 | "task_set_status"
                 | "task_create"
+                | "task_update"
                 | "approval_request"
                 | "set_my_instructions"
                 | "hire_agent"
@@ -478,6 +708,12 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "delete_agent"
                 | "flag_for_owner"
                 | "report_up"
+                | "routine_create"
+                | "routine_update"
+                | "routine_pause"
+                | "routine_resume"
+                | "routine_delete"
+                | "routine_run_now"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -523,6 +759,8 @@ struct TaskComment {
 struct TaskSetStatus {
     task_id: TaskId,
     status: String,
+    #[serde(default)]
+    include_subtasks: bool,
 }
 
 #[derive(Deserialize)]
@@ -530,8 +768,66 @@ struct TaskCreate {
     title: String,
     description: Option<String>,
     assignee_agent_id: Option<AgentId>,
+    assignee_team_id: Option<TeamId>,
+    project_id: Option<ProjectId>,
     parent_task_id: Option<TaskId>,
     priority: Option<String>,
+    blocked_by: Option<Vec<TaskId>>,
+    workspace_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskListBelowArgs {
+    status: Option<String>,
+    assignee_agent_id: Option<AgentId>,
+    assignee_team_id: Option<TeamId>,
+    project_id: Option<ProjectId>,
+    parent_task_id: Option<TaskId>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TaskUpdateArgs {
+    task_id: TaskId,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "patch")]
+    assignee_agent_id: Option<Option<AgentId>>,
+    #[serde(default, deserialize_with = "patch")]
+    assignee_team_id: Option<Option<TeamId>>,
+    #[serde(default, deserialize_with = "patch")]
+    project_id: Option<Option<ProjectId>>,
+    #[serde(default, deserialize_with = "patch")]
+    parent_task_id: Option<Option<TaskId>>,
+    #[serde(default)]
+    blocked_by: Option<Vec<TaskId>>,
+    #[serde(default, deserialize_with = "patch")]
+    workspace_mode: Option<Option<String>>,
+    #[serde(default)]
+    include_subtasks: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentListArgs {
+    team_id: Option<TeamId>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+struct RunListRecentArgs {
+    agent_id: Option<AgentId>,
+    task_id: Option<TaskId>,
+    status: Option<String>,
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -696,6 +992,110 @@ struct SetMyInstructionsArgs {
     title: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct AttachMediaArgs {
+    kind: AttachmentKind,
+    path: Option<String>,
+    url: Option<String>,
+    title: Option<String>,
+    caption: Option<String>,
+    task_id: Option<TaskId>,
+    comment_id: Option<CommentId>,
+}
+
+#[derive(Deserialize)]
+struct RoutineListArgs {
+    agent_id: Option<AgentId>,
+}
+
+#[derive(Deserialize)]
+struct RoutineCreateArgs {
+    title: String,
+    #[serde(default)]
+    instructions: String,
+    agent_id: Option<AgentId>,
+    schedule: RoutineSchedule,
+    time_zone: String,
+    paused: Option<bool>,
+    notify: Option<RoutineNotify>,
+}
+
+#[derive(Deserialize)]
+struct RoutineUpdateArgs {
+    routine_id: RoutineId,
+    title: Option<String>,
+    instructions: Option<String>,
+    agent_id: Option<AgentId>,
+    schedule: Option<RoutineSchedule>,
+    time_zone: Option<String>,
+    notify: Option<RoutineNotify>,
+}
+
+#[derive(Deserialize)]
+struct RoutineIdArgs {
+    routine_id: RoutineId,
+}
+
+#[derive(Deserialize)]
+struct TriggerTypesArgs {
+    connector_id: ConnectorId,
+}
+
+#[derive(Deserialize)]
+struct TriggerListArgs {
+    connector_id: Option<ConnectorId>,
+}
+
+#[derive(Deserialize)]
+struct TriggerCreateArgs {
+    connector_id: ConnectorId,
+    slug: String,
+    #[serde(default)]
+    config: Value,
+    #[serde(default)]
+    rule: TriggerRule,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    per_hour: Option<u32>,
+    #[serde(default)]
+    per_day: Option<u32>,
+    #[serde(default)]
+    resume: Option<TriggerResume>,
+}
+
+#[derive(Deserialize)]
+struct TriggerUpdateArgs {
+    trigger_id: TriggerId,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    rule: Option<TriggerRule>,
+    #[serde(default, deserialize_with = "patch")]
+    agent_id: Option<Option<AgentId>>,
+    #[serde(default, deserialize_with = "patch")]
+    template: Option<Option<String>>,
+    #[serde(default)]
+    per_hour: Option<u32>,
+    #[serde(default)]
+    per_day: Option<u32>,
+    #[serde(default)]
+    resume: Option<TriggerResume>,
+}
+
+#[derive(Deserialize)]
+struct TriggerIdArgs {
+    trigger_id: TriggerId,
+}
+
+#[derive(Deserialize)]
+struct TriggerEventsArgs {
+    trigger_id: Option<TriggerId>,
+    limit: Option<u32>,
+}
+
 const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 
 fn has_disallowed_control_chars(text: &str) -> bool {
@@ -719,6 +1119,174 @@ struct Caller<'a> {
 impl Caller<'_> {
     fn actor(&self) -> Actor {
         Actor::Agent(self.context.agent_id.clone())
+    }
+
+    fn attach_media(&self, args: AttachMediaArgs) -> ToolOutcome {
+        let task_id = args
+            .task_id
+            .or_else(|| self.context.task_id.clone())
+            .ok_or_else(|| "task_id is required when no task woke this run".to_owned())?;
+        self.task_in_scope(&task_id)?;
+
+        if let Some(ref comment_id) = args.comment_id {
+            let belongs = self
+                .db
+                .comment_belongs_to_task(comment_id, &task_id)
+                .map_err(|e| e.to_string())?;
+            if !belongs {
+                return Err("comment_id does not belong to task_id".to_owned());
+            }
+        }
+
+        let usage = self
+            .db
+            .run_attachment_usage(&self.context.run_id)
+            .map_err(|e| e.to_string())?;
+        if usage.count >= MAX_ATTACHMENTS_PER_RUN {
+            return Err(format!(
+                "per-run attachment limit reached (max {MAX_ATTACHMENTS_PER_RUN} attachments per run)"
+            ));
+        }
+
+        let caption = crate::attachments::sanitize_caption(args.caption.as_deref());
+        let attachments_dir = self
+            .state
+            .store
+            .company_attachments_dir(&self.context.company_id);
+
+        let (new_row, stored_file_name) = match args.kind {
+            AttachmentKind::Link => {
+                if args.path.is_some() {
+                    return Err("link attachments do not accept `path`".to_owned());
+                }
+                let raw_url = args
+                    .url
+                    .as_deref()
+                    .ok_or_else(|| "url is required for link attachments".to_owned())?;
+                let validated_url = crate::attachments::validate_link_url(raw_url)?;
+                let default_title = crate::attachments::default_link_title(&validated_url);
+                let title =
+                    crate::attachments::sanitize_title(args.title.as_deref(), &default_title);
+                (
+                    NewCompanyAttachment {
+                        id: AttachmentId::new(),
+                        task_id: task_id.clone(),
+                        run_id: Some(self.context.run_id.clone()),
+                        comment_id: args.comment_id,
+                        agent_id: Some(self.context.agent_id.clone()),
+                        kind: AttachmentKind::Link,
+                        title,
+                        caption,
+                        mime_type: None,
+                        file_name: None,
+                        bytes: None,
+                        sha256: None,
+                        url: Some(validated_url),
+                    },
+                    None,
+                )
+            }
+            AttachmentKind::Image | AttachmentKind::Video => {
+                if args.url.is_some() {
+                    return Err("image and video attachments do not accept `url`".to_owned());
+                }
+                let raw_path = args
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| "path is required for image and video attachments".to_owned())?;
+                let remaining_bytes = MAX_MEDIA_BYTES_PER_RUN.saturating_sub(usage.media_bytes);
+                if remaining_bytes == 0 {
+                    return Err("per-run 100 MiB media byte limit reached for this run".to_owned());
+                }
+
+                let company_dir = self.state.store.company_dir(&self.context.company_id);
+                let mut allowed_in_data_dir = vec![
+                    company_dir
+                        .join("agents")
+                        .join(self.context.agent_id.as_str()),
+                    company_dir.join("worktrees").join(task_id.as_str()),
+                ];
+                if let Ok(projects) = self.db.list_projects() {
+                    for project in projects {
+                        let trimmed = project.path.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let path = std::path::PathBuf::from(trimmed);
+                        if !path.is_absolute() {
+                            continue;
+                        }
+                        allowed_in_data_dir.push(path);
+                    }
+                }
+                let policy = crate::attachments::PathPolicy::Company {
+                    data_dir: self.state.store.root(),
+                    allowed_in_data_dir,
+                    run_cwd: self.context.cwd.as_deref(),
+                };
+                let stored_file = crate::attachments::ingest_media_file(
+                    args.kind,
+                    raw_path,
+                    &policy,
+                    &attachments_dir,
+                    remaining_bytes,
+                )?;
+                let title = crate::attachments::sanitize_title(
+                    args.title.as_deref(),
+                    &stored_file.default_title,
+                );
+                let file_name = stored_file.file_name.clone();
+                (
+                    NewCompanyAttachment {
+                        id: stored_file.id,
+                        task_id: task_id.clone(),
+                        run_id: Some(self.context.run_id.clone()),
+                        comment_id: args.comment_id,
+                        agent_id: Some(self.context.agent_id.clone()),
+                        kind: args.kind,
+                        title,
+                        caption,
+                        mime_type: Some(stored_file.mime_type),
+                        file_name: Some(stored_file.file_name),
+                        bytes: Some(stored_file.bytes),
+                        sha256: Some(stored_file.sha256),
+                        url: None,
+                    },
+                    Some(file_name),
+                )
+            }
+        };
+
+        let inserted = match self.db.insert_attachment_within_limits(
+            new_row,
+            MAX_ATTACHMENTS_PER_RUN,
+            MAX_MEDIA_BYTES_PER_RUN,
+        ) {
+            Ok(row) => row,
+            Err(err) => {
+                if let Some(file_name) = stored_file_name {
+                    let _ = std::fs::remove_file(attachments_dir.join(file_name));
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        let attachment = crate::attachments::hydrate_attachment(inserted, &attachments_dir, false);
+        let result_json = json!({
+            "attachment_id": attachment.id,
+            "kind": attachment.kind,
+            "title": attachment.title,
+            "mime_type": attachment.mime_type,
+            "bytes": attachment.bytes,
+            "url": attachment.url,
+        });
+        self.state.engine.publish(
+            &self.context.company_id,
+            Event::AttachmentCreated {
+                attachment: Box::new(attachment),
+            },
+        );
+        Ok(result_json.to_string())
     }
 
     /// Asks the owner to decide, and tells this run to stop. The activity row is written
@@ -1068,25 +1636,290 @@ impl Caller<'_> {
         })
     }
 
-    /// The caller and every agent below it in the tree.
+    /// The caller and every live agent below it in the tree.
     fn scope(&self) -> Result<HashSet<AgentId>, String> {
-        let agents = self.db.list_agents().map_err(|error| error.to_string())?;
-        Ok(tree::subtree(&agents, &self.context.agent_id))
+        caller_scope(self.db, &self.context.agent_id)
     }
 
-    /// A task the caller may read and change: one assigned to it or to an agent below it.
+    fn routine_in_scope(&self, routine_id: &RoutineId) -> Result<Routine, String> {
+        let routine = self
+            .db
+            .get_routine(routine_id)
+            .map_err(|error| error.to_string())?;
+        if !self.scope()?.contains(&routine.agent_id) {
+            return Err(format!(
+                "routine {routine_id} does not belong to you or a live agent below you"
+            ));
+        }
+        Ok(routine)
+    }
+
+    fn routine_list(&self, args: RoutineListArgs) -> ToolOutcome {
+        let scope = self.scope()?;
+        if let Some(ref agent_id) = args.agent_id
+            && !scope.contains(agent_id)
+        {
+            return Err(format!(
+                "agent {agent_id} is not you or a live agent below you"
+            ));
+        }
+        let routines = self
+            .db
+            .list_routines(args.agent_id.as_ref())
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Routine> = routines
+            .into_iter()
+            .filter(|routine| scope.contains(&routine.agent_id))
+            .collect();
+        Ok(json!({"routines": filtered}).to_string())
+    }
+
+    fn routine_create(&self, args: RoutineCreateArgs) -> ToolOutcome {
+        let agent_id = args
+            .agent_id
+            .unwrap_or_else(|| self.context.agent_id.clone());
+        require_working_agent_in_scope(self.db, &self.context.agent_id, &agent_id)?;
+        let routine = self
+            .state
+            .engine
+            .create_routine_by(
+                &self.actor(),
+                RoutinesCreateParams {
+                    company_id: self.context.company_id.clone(),
+                    title: args.title,
+                    instructions: args.instructions,
+                    agent_id,
+                    schedule: args.schedule,
+                    time_zone: args.time_zone,
+                    paused: args.paused,
+                    notify: args.notify,
+                },
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_update(&self, args: RoutineUpdateArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        if let Some(ref agent_id) = args.agent_id {
+            require_working_agent_in_scope(self.db, &self.context.agent_id, agent_id)?;
+        }
+        let routine = self
+            .state
+            .engine
+            .update_routine_by(
+                &self.actor(),
+                RoutinesUpdateParams {
+                    company_id: self.context.company_id.clone(),
+                    routine_id: args.routine_id,
+                    title: args.title,
+                    instructions: args.instructions,
+                    agent_id: args.agent_id,
+                    schedule: args.schedule,
+                    time_zone: args.time_zone,
+                    notify: args.notify,
+                },
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_pause(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let routine = self
+            .state
+            .engine
+            .pause_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_resume(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let routine = self
+            .state
+            .engine
+            .resume_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine}).to_string())
+    }
+
+    fn routine_delete(&self, args: RoutineIdArgs) -> ToolOutcome {
+        let routine = self.routine_in_scope(&args.routine_id)?;
+        self.state
+            .engine
+            .delete_routine_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"deleted": true, "routine_id": routine.id, "title": routine.title}).to_string())
+    }
+
+    fn routine_run_now(&self, args: RoutineIdArgs) -> ToolOutcome {
+        self.routine_in_scope(&args.routine_id)?;
+        let (routine, task) = self
+            .state
+            .engine
+            .run_routine_now_by(
+                &self.actor(),
+                &self.context.company_id,
+                &args.routine_id,
+                now_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"routine": routine, "task": summary(&task)}).to_string())
+    }
+
+    fn connector_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let granted = accessible_connectors(self.db, &self.context.agent_id)?;
+        let connectors = self
+            .db
+            .list_connectors()
+            .map_err(|error| error.to_string())?;
+        let composio_cfg = self
+            .state
+            .store
+            .get_composio_config()
+            .map_err(|error| error.to_string())?;
+        let triggers_enabled = composio_cfg.triggers_on;
+        let triggers_linked = crate::triggers::is_linked(self.state);
+        let out: Vec<Value> = connectors
+            .into_iter()
+            .filter(|connector| connector.enabled && granted.contains_key(&connector.id))
+            .map(|connector| {
+                let is_cli = crate::composio_cli::is_cli_connector(&connector);
+                let (toolkit, account_status, supports_triggers) =
+                    if connector.kind == ConnectorKind::Composio {
+                        match &connector.composio {
+                            Some(comp) => (
+                                Some(comp.toolkit.clone()),
+                                Some(comp.account_status),
+                                !is_cli
+                                    && comp.account_status == ComposioAccountStatus::Active
+                                    && comp.account_id.is_some(),
+                            ),
+                            None => (None, None, false),
+                        }
+                    } else {
+                        (None, None, false)
+                    };
+                let mut entry = json!({
+                    "id": connector.id,
+                    "slug": connector.slug,
+                    "name": connector.name,
+                    "kind": connector.kind,
+                    "supports_triggers": supports_triggers,
+                });
+                if let Some(toolkit) = toolkit {
+                    entry["toolkit"] = Value::String(toolkit);
+                }
+                if let Some(account_status) = account_status {
+                    entry["account_status"] = json!(account_status);
+                }
+                entry
+            })
+            .collect();
+        Ok(json!({
+            "triggers_enabled": triggers_enabled,
+            "triggers_linked": triggers_linked,
+            "connectors": out,
+        })
+        .to_string())
+    }
+
+    fn trigger_list(&self, args: TriggerListArgs) -> ToolOutcome {
+        let accessible = accessible_connectors(self.db, &self.context.agent_id)?;
+        if let Some(ref connector_id) = args.connector_id
+            && !accessible.contains_key(connector_id)
+        {
+            return Err(format!(
+                "you do not have access to connector {connector_id}"
+            ));
+        }
+        let scope = self.scope()?;
+        let triggers = self
+            .db
+            .list_triggers(args.connector_id.as_ref(), now_ms())
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Trigger> = triggers
+            .into_iter()
+            .filter(|trigger| trigger_is_in_scope(&accessible, &scope, trigger))
+            .collect();
+        Ok(json!({"triggers": filtered}).to_string())
+    }
+
+    fn trigger_events(&self, args: TriggerEventsArgs) -> ToolOutcome {
+        let accessible = accessible_connectors(self.db, &self.context.agent_id)?;
+        let scope = self.scope()?;
+        let limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let events = if let Some(ref trigger_id) = args.trigger_id {
+            let trigger = self
+                .db
+                .get_trigger(trigger_id, now_ms())
+                .map_err(|error| error.to_string())?;
+            if !trigger_is_in_scope(&accessible, &scope, &trigger) {
+                return Err(format!("you do not have access to trigger {trigger_id}"));
+            }
+            self.db
+                .list_trigger_events(Some(trigger_id), limit)
+                .map_err(|error| error.to_string())?
+        } else {
+            let allowed_ids: Vec<TriggerId> = self
+                .db
+                .list_triggers(None, now_ms())
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|trigger| trigger_is_in_scope(&accessible, &scope, trigger))
+                .map(|trigger| trigger.id)
+                .collect();
+            self.db
+                .list_trigger_events_for_triggers(&allowed_ids, limit)
+                .map_err(|error| error.to_string())?
+        };
+        Ok(json!({"events": events}).to_string())
+    }
+
+    /// Teams strictly below the caller in the org tree.
+    fn teams_below_ids(&self) -> Result<HashSet<TeamId>, String> {
+        let teams = self
+            .db
+            .teams_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        Ok(teams.into_iter().map(|t| t.id).collect())
+    }
+
+    /// A task the caller may read and change: one assigned to it, to an agent below it,
+    /// or to a team below it.
     fn task_in_scope(&self, task_id: &TaskId) -> Result<Task, String> {
         let task = self
             .db
             .get_task(task_id)
             .map_err(|error| error.to_string())?;
-        let allowed = match &task.assignee_agent_id {
-            Some(assignee) => self.scope()?.contains(assignee),
-            None => self.asked_about(&task)?,
+        let allowed = match (&task.assignee_agent_id, &task.assignee_team_id) {
+            (Some(assignee), _) => self.scope()?.contains(assignee),
+            (None, Some(team)) => {
+                self.asked_about(&task)? || self.teams_below_ids()?.contains(team)
+            }
+            (None, None) => false,
         };
         if !allowed {
             return Err(format!(
-                "task {task_id} is not assigned to you or to an agent below you"
+                "task {task_id} is not assigned to you or to an agent or team below you"
             ));
         }
         Ok(task)
@@ -1149,12 +1982,13 @@ impl Caller<'_> {
         };
         self.state
             .engine
-            .update_task_for_tool(
+            .update_task_for_tool_named(
                 &self.context.company_id,
                 &self.actor(),
                 &task.id,
                 patch,
                 &self.context.run_id,
+                "task_assign",
             )
             .map_err(|error| error.to_string())?;
         Ok(format!("Task #{} is now {}'s.", task.number, agent.name))
@@ -1196,6 +2030,232 @@ impl Caller<'_> {
         Ok(Value::from(tasks).to_string())
     }
 
+    fn task_list_below(&self, args: TaskListBelowArgs) -> ToolOutcome {
+        if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
+            return Err("pass either assignee_agent_id or assignee_team_id, not both".into());
+        }
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        let below_agents: HashSet<AgentId> = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        let below_teams = self.teams_below_ids()?;
+
+        if let Some(ref agent_id) = args.assignee_agent_id
+            && !below_agents.contains(agent_id)
+        {
+            return Err(format!("agent {agent_id} is not below you"));
+        }
+        if let Some(ref team_id) = args.assignee_team_id
+            && !below_teams.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+        if let Some(ref project_id) = args.project_id {
+            self.db
+                .get_project(project_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(ref parent_id) = args.parent_task_id {
+            self.task_in_scope(parent_id)?;
+        }
+
+        let limit = args.limit.unwrap_or(50).clamp(1, 200) as usize;
+        let filter = TaskFilter {
+            status,
+            assignee_agent_id: args.assignee_agent_id.clone(),
+            project_id: args.project_id.clone(),
+            routine_id: None,
+            kind: None,
+            include_chat: false,
+        };
+        let tasks = self
+            .db
+            .list_tasks(&filter)
+            .map_err(|error| error.to_string())?;
+        let filtered: Vec<Value> = tasks
+            .iter()
+            .filter(|task| status.is_some() || !task.status.is_closed())
+            .filter(|task| {
+                task.assignee_agent_id
+                    .as_ref()
+                    .is_some_and(|a| below_agents.contains(a))
+                    || task
+                        .assignee_team_id
+                        .as_ref()
+                        .is_some_and(|t| below_teams.contains(t))
+            })
+            .filter(|task| {
+                args.assignee_team_id
+                    .as_ref()
+                    .is_none_or(|tid| task.assignee_team_id.as_ref() == Some(tid))
+            })
+            .filter(|task| {
+                args.parent_task_id
+                    .as_ref()
+                    .is_none_or(|pid| task.parent_task_id.as_ref() == Some(pid))
+            })
+            .take(limit)
+            .map(summary)
+            .collect();
+        Ok(json!({"tasks": filtered}).to_string())
+    }
+
+    fn agent_list(&self, args: AgentListArgs) -> ToolOutcome {
+        let status_filter = args
+            .status
+            .as_deref()
+            .map(|value| {
+                parse_enum::<AgentStatus>(value)
+                    .ok_or_else(|| format!("unknown status `{value}`: use active or paused"))
+            })
+            .transpose()?;
+        if let Some(ref team_id) = args.team_id
+            && !self.teams_below_ids()?.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+        let below = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let agents: Vec<Value> = below
+            .iter()
+            .filter(|agent| {
+                args.team_id
+                    .as_ref()
+                    .is_none_or(|tid| agent.team_id.as_ref() == Some(tid))
+            })
+            .filter(|agent| status_filter.is_none_or(|st| agent.status == st))
+            .map(agent_summary)
+            .collect();
+        Ok(json!({"agents": agents}).to_string())
+    }
+
+    fn team_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let teams = self
+            .db
+            .teams_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let below = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let mut members_by_team: HashMap<TeamId, Vec<AgentId>> = HashMap::new();
+        for agent in below {
+            if let Some(tid) = agent.team_id {
+                members_by_team.entry(tid).or_default().push(agent.id);
+            }
+        }
+        let out: Vec<Value> = teams
+            .into_iter()
+            .map(|team| {
+                let member_agent_ids = members_by_team.remove(&team.id).unwrap_or_default();
+                json!({
+                    "id": team.id,
+                    "name": team.name,
+                    "parent_agent_id": team.parent_agent_id,
+                    "parent_team_id": team.parent_team_id,
+                    "member_agent_ids": member_agent_ids,
+                })
+            })
+            .collect();
+        Ok(json!({"teams": out}).to_string())
+    }
+
+    fn project_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let projects = self.db.list_projects().map_err(|error| error.to_string())?;
+        let out: Vec<Value> = projects
+            .into_iter()
+            .map(|project| {
+                json!({
+                    "id": project.id,
+                    "name": project.name,
+                    "environment": project.environment,
+                    "workspace_mode": project.workspace_mode,
+                    "base_branch": project.base_branch,
+                    "sandbox_mode": project.sandbox_mode,
+                })
+            })
+            .collect();
+        Ok(json!({"projects": out}).to_string())
+    }
+
+    fn run_list_recent(&self, args: RunListRecentArgs) -> ToolOutcome {
+        let scope = self.scope()?;
+        if let Some(ref agent_id) = args.agent_id
+            && !scope.contains(agent_id)
+        {
+            return Err(format!("agent {agent_id} is not you or below you"));
+        }
+        if let Some(ref task_id) = args.task_id {
+            self.task_in_scope(task_id)?;
+        }
+        let status = args
+            .status
+            .as_deref()
+            .map(|value| {
+                parse_enum::<RunStatus>(value)
+                    .ok_or_else(|| format!("unknown run status `{value}`"))
+            })
+            .transpose()?;
+        let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let agent_ids: Vec<AgentId> = match &args.agent_id {
+            Some(id) => vec![id.clone()],
+            None => {
+                let mut ids: Vec<AgentId> = scope.iter().cloned().collect();
+                ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                ids
+            }
+        };
+        let runs = self
+            .db
+            .list_runs_for_agents(&agent_ids, args.task_id.as_ref(), status, limit)
+            .map_err(|error| error.to_string())?;
+        let configs: HashMap<AgentId, Value> = self
+            .db
+            .list_agents()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|a| scope.contains(&a.id))
+            .map(|a| (a.id, a.adapter_config))
+            .collect();
+        let out: Vec<Value> = runs
+            .into_iter()
+            .map(|run| {
+                let redacted_error = run.error.as_deref().map(|raw| {
+                    let per_agent = configs
+                        .get(&run.agent_id)
+                        .map(|cfg| zerohead_engine::agent_config::redact(raw, cfg))
+                        .unwrap_or_else(|| raw.to_owned());
+                    let scrubbed = zerohead_runner::models::scrub_secrets(&per_agent);
+                    clip_error(&scrubbed, 500)
+                });
+                json!({
+                    "id": run.id,
+                    "agent_id": run.agent_id,
+                    "task_id": run.task_id,
+                    "status": run.status,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "exit_code": run.exit_code,
+                    "error": redacted_error,
+                    "input_tokens": run.input_tokens,
+                    "output_tokens": run.output_tokens,
+                    "cost_e7": run.cost_e7,
+                    "effective_adapter": run.effective_adapter,
+                    "effective_model": run.effective_model,
+                    "worktree_branch": run.worktree_branch,
+                    "created_at": run.created_at,
+                })
+            })
+            .collect();
+        Ok(json!({"runs": out}).to_string())
+    }
+
     fn task_comment(&self, args: TaskComment) -> ToolOutcome {
         self.task_in_scope(&args.task_id)?;
         let engine = &self.state.engine;
@@ -1213,6 +2273,9 @@ impl Caller<'_> {
 
     fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
         let status = parse_status(&args.status)?;
+        if args.include_subtasks && status != TaskStatus::Done {
+            return Err("include_subtasks can only be used when marking a task done".into());
+        }
         let task = self.task_in_scope(&args.task_id)?;
         if task.kind == TaskKind::Chat {
             return Err(
@@ -1228,7 +2291,7 @@ impl Caller<'_> {
                 task.number
             ));
         }
-        if status == TaskStatus::Done {
+        if status == TaskStatus::Done && !args.include_subtasks {
             let blockers = self
                 .db
                 .blockers_of(&task.id)
@@ -1248,66 +2311,247 @@ impl Caller<'_> {
         }
         let patch = TaskPatch {
             status: Some(status),
+            include_subtasks: args.include_subtasks,
             ..TaskPatch::default()
         };
         let engine = &self.state.engine;
-        engine
-            .update_task_for_tool(
+        let outcome = engine
+            .update_task_for_tool_outcome(
                 &self.context.company_id,
                 &self.actor(),
                 &task.id,
                 patch,
                 &self.context.run_id,
+                "task_set_status",
             )
             .map_err(|error| error.to_string())?;
-        Ok(format!(
-            "Task #{} is now {}.",
-            task.number,
-            enum_str(&status)
-        ))
+        if outcome.cascaded.is_empty() {
+            Ok(format!(
+                "Task #{} is now {}.",
+                task.number,
+                enum_str(&status)
+            ))
+        } else {
+            let n = outcome.cascaded.len();
+            let noun = if n == 1 { "subtask" } else { "subtasks" };
+            Ok(format!(
+                "Task #{} and {n} {noun} are now {}.",
+                task.number,
+                enum_str(&status)
+            ))
+        }
     }
 
     fn task_create(&self, args: TaskCreate) -> ToolOutcome {
         let me = &self.context.agent_id;
-        let assignee = args.assignee_agent_id.unwrap_or_else(|| me.clone());
-        if assignee != *me {
-            let reports_to_me = self
-                .db
-                .get_agent(&assignee)
-                .map(|agent| agent.reports_to.as_ref() == Some(me))
+        if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
+            return Err("A task goes to an agent or to a team, not both.".into());
+        }
+        let (assignee_agent_id, assignee_team_id) =
+            match (args.assignee_agent_id, args.assignee_team_id) {
+                (None, Some(team_id)) => {
+                    if !self.teams_below_ids()?.contains(&team_id) {
+                        return Err(format!("team {team_id} is not below you"));
+                    }
+                    (None, Some(team_id))
+                }
+                (agent_opt, None) => {
+                    let assignee = agent_opt.unwrap_or_else(|| me.clone());
+                    if assignee != *me {
+                        let reports_to_me = self
+                            .db
+                            .get_agent(&assignee)
+                            .map(|agent| agent.reports_to.as_ref() == Some(me))
+                            .map_err(|error| error.to_string())?;
+                        if !reports_to_me {
+                            return Err(
+                                "you can only assign tasks to yourself or to your direct reports"
+                                    .into(),
+                            );
+                        }
+                    }
+                    (Some(assignee), None)
+                }
+                (Some(_), Some(_)) => unreachable!("checked above"),
+            };
+        if let Some(ref project_id) = args.project_id {
+            self.db
+                .get_project(project_id)
                 .map_err(|error| error.to_string())?;
-            if !reports_to_me {
-                return Err(
-                    "you can only assign tasks to yourself or to your direct reports".into(),
-                );
-            }
         }
         if let Some(parent) = &args.parent_task_id {
             self.task_in_scope(parent)?;
+        }
+        let blocked_by = dedup_task_ids(args.blocked_by.unwrap_or_default());
+        for blocker in &blocked_by {
+            self.task_in_scope(blocker)?;
         }
         let priority = match args.priority.as_deref() {
             Some(name) => parse_enum(name).ok_or(format!("unknown priority `{name}`"))?,
             None => TaskPriority::Medium,
         };
+        let workspace_mode = args
+            .workspace_mode
+            .as_deref()
+            .map(parse_workspace_mode)
+            .transpose()?;
         let new = NewTask {
             title: args.title.trim().to_owned(),
             description: args.description.unwrap_or_default(),
             status: TaskStatus::Todo,
             kind: TaskKind::Work,
             priority,
-            project_id: None,
-            assignee_agent_id: Some(assignee),
-            assignee_team_id: None,
+            project_id: args.project_id,
+            assignee_agent_id,
+            assignee_team_id,
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
-            blocked_by: Vec::new(),
-            workspace_mode: None,
+            blocked_by,
+            workspace_mode,
         };
         let engine = &self.state.engine;
         let task = engine
             .create_task_for_tool(&self.context.company_id, new, &self.context.run_id)
             .map_err(|error| error.to_string())?;
         Ok(summary(&task).to_string())
+    }
+
+    fn task_update(&self, args: TaskUpdateArgs) -> ToolOutcome {
+        let task = self.task_in_scope(&args.task_id)?;
+        if task.kind == TaskKind::Chat {
+            return Err(
+                "This is a chat thread. Reply in your message instead of updating it.".into(),
+            );
+        }
+        if matches!(
+            (&args.assignee_agent_id, &args.assignee_team_id),
+            (Some(Some(_)), Some(Some(_)))
+        ) {
+            return Err("A task goes to an agent or to a team, not both.".into());
+        }
+        let scope = self.scope()?;
+        let below_teams = self.teams_below_ids()?;
+
+        if let Some(Some(ref agent_id)) = args.assignee_agent_id {
+            if !scope.contains(agent_id) {
+                return Err(format!("agent {agent_id} is not you or below you"));
+            }
+            self.db
+                .get_working_agent(agent_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(Some(ref team_id)) = args.assignee_team_id
+            && !below_teams.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+
+        let mut next_agent = task.assignee_agent_id.clone();
+        let mut next_team = task.assignee_team_id.clone();
+        if let Some(ref agent_patch) = args.assignee_agent_id {
+            if agent_patch.is_some() {
+                next_team = None;
+            }
+            next_agent = agent_patch.clone();
+        }
+        if let Some(ref team_patch) = args.assignee_team_id {
+            if team_patch.is_some() {
+                next_agent = None;
+            }
+            next_team = team_patch.clone();
+        }
+        if next_agent.is_none() && next_team.is_none() {
+            return Err(
+                "a task updated by an agent must remain assigned to an agent or team in your scope"
+                    .into(),
+            );
+        }
+
+        if let Some(Some(ref project_id)) = args.project_id {
+            self.db
+                .get_project(project_id)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(Some(ref parent_id)) = args.parent_task_id {
+            self.task_in_scope(parent_id)?;
+        }
+        let blocked_by = match args.blocked_by {
+            Some(list) => {
+                let deduped = dedup_task_ids(list);
+                for blocker in &deduped {
+                    if blocker == &task.id {
+                        return Err("a task cannot block itself".into());
+                    }
+                    self.task_in_scope(blocker)?;
+                }
+                Some(deduped)
+            }
+            None => None,
+        };
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        if args.include_subtasks && status != Some(TaskStatus::Done) {
+            return Err("include_subtasks can only be used when marking a task done".into());
+        }
+        if status == Some(TaskStatus::Done) && !args.include_subtasks {
+            let effective_blockers = match &blocked_by {
+                Some(ids) => ids
+                    .iter()
+                    .map(|id| self.db.get_task(id).map_err(|error| error.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => self
+                    .db
+                    .blockers_of(&task.id)
+                    .map_err(|error| error.to_string())?,
+            };
+            let open: Vec<String> = effective_blockers
+                .iter()
+                .filter(|blocker| !blocker.status.is_closed())
+                .map(|blocker| format!("#{} {}", blocker.number, blocker.title))
+                .collect();
+            if !open.is_empty() {
+                return Err(format!(
+                    "task #{} cannot be done while it has open blockers: {}",
+                    task.number,
+                    open.join(", ")
+                ));
+            }
+        }
+        let priority = args
+            .priority
+            .as_deref()
+            .map(|name| parse_enum(name).ok_or_else(|| format!("unknown priority `{name}`")))
+            .transpose()?;
+        let workspace_mode = match args.workspace_mode {
+            Some(Some(ref name)) => Some(Some(parse_workspace_mode(name)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let patch = TaskPatch {
+            title: args.title.map(|t| t.trim().to_owned()),
+            description: args.description,
+            status,
+            priority,
+            project_id: args.project_id,
+            assignee_agent_id: args.assignee_agent_id,
+            assignee_team_id: args.assignee_team_id,
+            parent_task_id: args.parent_task_id,
+            blocked_by,
+            workspace_mode,
+            include_subtasks: args.include_subtasks,
+        };
+        let updated = self
+            .state
+            .engine
+            .update_task_for_tool_named(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+                "task_update",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(summary(&updated).to_string())
     }
 
     /// The memory this agent's tools use: its own when it works on its own, else the company's
@@ -1666,11 +2910,16 @@ impl Caller<'_> {
                 scope.proposal_created(proposal.clone()),
             );
             if is_skill {
-                let title = format!("{} proposed a skill change: {}", agent.name, proposal.path);
-                let body = format!(
-                    "{}\n\n```markdown\n{}\n```",
-                    proposal.message, proposal.content
-                );
+                let title = format!("Update {}", proposal.path);
+                let body = if proposal.message.trim().is_empty() {
+                    format!("```markdown\n{}\n```", proposal.content)
+                } else {
+                    format!(
+                        "{}\n\n```markdown\n{}\n```",
+                        proposal.message.trim(),
+                        proposal.content
+                    )
+                };
                 if let Ok(Some(item)) = self.db.open_skill_proposal_inbox_item(
                     &proposal.id,
                     &self.context.agent_id,
@@ -1762,6 +3011,357 @@ impl Caller<'_> {
     }
 }
 
+/// The caller and every live (non-archived, non-deleted) agent below it in the tree.
+fn caller_scope(db: &CompanyDb, caller: &AgentId) -> Result<HashSet<AgentId>, String> {
+    let agents = db.list_agents().map_err(|error| error.to_string())?;
+    if !agents.iter().any(|agent| &agent.id == caller) {
+        return Ok(HashSet::new());
+    }
+    Ok(tree::subtree(&agents, caller))
+}
+
+/// Ensures `target` is the caller or a live subordinate below it at any depth.
+fn require_working_agent_in_scope(
+    db: &CompanyDb,
+    caller: &AgentId,
+    target: &AgentId,
+) -> Result<Agent, String> {
+    let scope = caller_scope(db, caller)?;
+    if !scope.contains(target) {
+        return Err(format!(
+            "agent {target} is not you or a live agent below you"
+        ));
+    }
+    db.get_working_agent(target)
+        .map_err(|error| error.to_string())
+}
+
+/// Enabled connectors the caller is granted access to via `effective_connector_grants`.
+fn accessible_connectors(
+    db: &CompanyDb,
+    caller: &AgentId,
+) -> Result<HashMap<ConnectorId, ConnectorGrantScope>, String> {
+    let grants = db
+        .effective_connector_grants(Some(caller))
+        .map_err(|error| error.to_string())?;
+    Ok(grants
+        .into_iter()
+        .map(|grant| (grant.connector_id, grant.scope))
+        .collect())
+}
+
+/// Ensures `connector_id` is enabled and granted to `caller`.
+fn require_accessible_connector(
+    db: &CompanyDb,
+    caller: &AgentId,
+    connector_id: &ConnectorId,
+) -> Result<Connector, String> {
+    let accessible = accessible_connectors(db, caller)?;
+    if !accessible.contains_key(connector_id) {
+        return Err(format!(
+            "you do not have access to connector {connector_id}"
+        ));
+    }
+    let connector = db
+        .get_connector(connector_id)
+        .map_err(|error| error.to_string())?;
+    if !connector.enabled {
+        return Err(format!(
+            "you do not have access to connector {connector_id}"
+        ));
+    }
+    Ok(connector)
+}
+
+/// Whether `trigger` is on an accessible connector and targets either no agent (`record`) or an
+/// agent in the caller's live subtree.
+fn trigger_is_in_scope(
+    accessible: &HashMap<ConnectorId, ConnectorGrantScope>,
+    scope: &HashSet<AgentId>,
+    trigger: &Trigger,
+) -> bool {
+    accessible.contains_key(&trigger.connector_id)
+        && trigger
+            .agent_id
+            .as_ref()
+            .is_none_or(|agent_id| scope.contains(agent_id))
+}
+
+/// Runs async Composio trigger tools (`trigger_types`, `trigger_create`, `trigger_update`,
+/// `trigger_delete`) off blocking threads while keeping activity recording and run cancellation.
+async fn call_async_trigger_tool(
+    state: AppState,
+    context: RunContext,
+    name: String,
+    arguments: Value,
+) -> Value {
+    let Some(cancel) = state.engine.run_cancel_token(&context.run_id) else {
+        return tool_result(Err("this run has already ended".into()));
+    };
+    let _done = cancel.clone().drop_guard();
+
+    let trigger_id = arguments["trigger_id"].as_str().map(str::to_owned);
+    let connector_id = arguments["connector_id"].as_str().map(str::to_owned);
+    let outcome = match name.as_str() {
+        "trigger_types" => async_trigger_types(&state, &context, arguments, &cancel).await,
+        "trigger_create" => async_trigger_create(&state, &context, arguments, &cancel).await,
+        "trigger_update" => async_trigger_update(&state, &context, arguments, &cancel).await,
+        "trigger_delete" => async_trigger_delete(&state, &context, arguments, &cancel).await,
+        _ => Err(format!("unknown tool `{name}`")),
+    };
+
+    let committed_with_mutation = outcome.is_ok()
+        && matches!(
+            name.as_str(),
+            "trigger_create" | "trigger_update" | "trigger_delete"
+        );
+    if !committed_with_mutation {
+        let state_log = state.clone();
+        let company_id = context.company_id.clone();
+        let actor = Actor::Agent(context.agent_id.clone());
+        let action = format!("tool.{name}");
+        let (entity_type, entity_id) = match (trigger_id, connector_id) {
+            (Some(tid), _) => ("trigger", tid),
+            (None, Some(cid)) => ("connector", cid),
+            (None, None) => ("agent", context.agent_id.as_str().to_owned()),
+        };
+        let details = json!({
+            "run_id": context.run_id,
+            "ok": outcome.is_ok(),
+            "error": outcome.as_ref().err(),
+        });
+        let logged = tokio::task::spawn_blocking(move || {
+            let db = state_log.store.company(&company_id)?;
+            db.add_activity(&actor, &action, entity_type, &entity_id, details)
+        })
+        .await;
+        match logged {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "could not record a trigger tool call");
+                return tool_result(Err("internal error".into()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "recording a trigger tool call panicked");
+                return tool_result(Err("internal error".into()));
+            }
+        }
+    }
+    tool_result(outcome)
+}
+
+async fn async_trigger_types(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerTypesArgs = parse(arguments)?;
+    let (store, company_id, caller, connector_id) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.connector_id.clone(),
+    );
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        require_accessible_connector(&db, &caller, &connector_id)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let result = crate::triggers::list_types(
+        state,
+        TriggersTypesParams {
+            company_id: context.company_id.clone(),
+            connector_id: args.connector_id,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"types": result.types}).to_string())
+}
+
+async fn async_trigger_create(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerCreateArgs = parse(arguments)?;
+    let (store, company_id, caller, connector_id, rule, requested_agent) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.connector_id.clone(),
+        args.rule,
+        args.agent_id.clone(),
+    );
+    let resolved_agent = tokio::task::spawn_blocking(move || -> Result<Option<AgentId>, String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        require_accessible_connector(&db, &caller, &connector_id)?;
+        match rule {
+            TriggerRule::Record => {
+                if requested_agent.is_some() {
+                    return Err("agent_id must not be set when rule is record".into());
+                }
+                Ok(None)
+            }
+            TriggerRule::CreateTask => {
+                let target = requested_agent.unwrap_or_else(|| caller.clone());
+                require_working_agent_in_scope(&db, &caller, &target)?;
+                Ok(Some(target))
+            }
+        }
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    let result = crate::triggers::create(
+        state,
+        &actor,
+        TriggersCreateParams {
+            company_id: context.company_id.clone(),
+            connector_id: args.connector_id,
+            slug: args.slug,
+            config: args.config,
+            rule: args.rule,
+            agent_id: resolved_agent,
+            template: args.template,
+            per_hour: args.per_hour,
+            per_day: args.per_day,
+            resume: args.resume,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"trigger": result.trigger}).to_string())
+}
+
+async fn async_trigger_update(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    if arguments.get("release").is_some() {
+        return Err("agents cannot release trigger cap holds; the owner must release them".into());
+    }
+    let args: TriggerUpdateArgs = parse(arguments)?;
+    let (store, company_id, caller, trigger_id, rule_patch, agent_patch) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.trigger_id.clone(),
+        args.rule,
+        args.agent_id.clone(),
+    );
+    let resolved_agent_patch =
+        tokio::task::spawn_blocking(move || -> Result<Option<Option<AgentId>>, String> {
+            let db = store.company(&company_id).map_err(|e| e.to_string())?;
+            let accessible = accessible_connectors(&db, &caller)?;
+            let scope = caller_scope(&db, &caller)?;
+            let existing = db
+                .get_trigger(&trigger_id, now_ms())
+                .map_err(|e| e.to_string())?;
+            if !trigger_is_in_scope(&accessible, &scope, &existing) {
+                return Err(format!("you do not have access to trigger {trigger_id}"));
+            }
+            let next_rule = rule_patch.unwrap_or(existing.rule);
+            match agent_patch {
+                Some(Some(target)) => {
+                    if next_rule == TriggerRule::Record {
+                        return Err("agent_id must not be set when rule is record".into());
+                    }
+                    require_working_agent_in_scope(&db, &caller, &target)?;
+                    Ok(Some(Some(target)))
+                }
+                Some(None) => Ok(Some(None)),
+                None => {
+                    if next_rule == TriggerRule::CreateTask && existing.agent_id.is_none() {
+                        require_working_agent_in_scope(&db, &caller, &caller)?;
+                        Ok(Some(Some(caller)))
+                    } else if next_rule == TriggerRule::Record && existing.agent_id.is_some() {
+                        Ok(Some(None))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    let result = crate::triggers::update(
+        state,
+        &actor,
+        TriggersUpdateParams {
+            company_id: context.company_id.clone(),
+            trigger_id: args.trigger_id,
+            paused: args.paused,
+            rule: args.rule,
+            agent_id: resolved_agent_patch,
+            template: args.template,
+            per_hour: args.per_hour,
+            per_day: args.per_day,
+            resume: args.resume,
+            release: None,
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"trigger": result.trigger}).to_string())
+}
+
+async fn async_trigger_delete(
+    state: &AppState,
+    context: &RunContext,
+    arguments: Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> ToolOutcome {
+    let args: TriggerIdArgs = parse(arguments)?;
+    let (store, company_id, caller, trigger_id) = (
+        state.store.clone(),
+        context.company_id.clone(),
+        context.agent_id.clone(),
+        args.trigger_id.clone(),
+    );
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let db = store.company(&company_id).map_err(|e| e.to_string())?;
+        let accessible = accessible_connectors(&db, &caller)?;
+        let scope = caller_scope(&db, &caller)?;
+        let existing = db
+            .get_trigger(&trigger_id, now_ms())
+            .map_err(|e| e.to_string())?;
+        if !trigger_is_in_scope(&accessible, &scope, &existing) {
+            return Err(format!("you do not have access to trigger {trigger_id}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "internal error".to_owned())??;
+
+    let actor = Actor::Agent(context.agent_id.clone());
+    crate::triggers::delete(
+        state,
+        &actor,
+        TriggersDeleteParams {
+            company_id: context.company_id.clone(),
+            trigger_id: args.trigger_id.clone(),
+        },
+        cancel,
+    )
+    .await
+    .map_err(|failure| failure.0.message)?;
+    Ok(json!({"deleted": true, "trigger_id": args.trigger_id}).to_string())
+}
+
 /// Checks whether a validated memory path targets the retired `handoffs/` folder,
 /// comparing the top-level folder name without regard to case.
 fn is_handoffs_path(validated_path: &str) -> bool {
@@ -1788,6 +3388,50 @@ fn parse_status(name: &str) -> Result<TaskStatus, String> {
     parse_enum(name).ok_or(format!("unknown status `{name}`"))
 }
 
+fn parse_workspace_mode(name: &str) -> Result<WorkspaceMode, String> {
+    parse_enum(name)
+        .ok_or_else(|| format!("unknown workspace_mode `{name}`: use in_place or worktree"))
+}
+
+fn dedup_task_ids(ids: Vec<TaskId>) -> Vec<TaskId> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+fn clip_error(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// Safe operational metadata for a subordinate agent — never credentials, env vars, headers, or
+/// raw `adapter_config`.
+fn agent_summary(agent: &Agent) -> Value {
+    let masked = zerohead_engine::agent_config::mask(agent.adapter, &agent.adapter_config);
+    let model = masked.get("model").and_then(Value::as_str);
+    let effort = masked.get("effort").and_then(Value::as_str);
+    json!({
+        "id": agent.id,
+        "name": agent.name,
+        "title": agent.title,
+        "status": agent.status,
+        "trust": agent.trust,
+        "reports_to": agent.reports_to,
+        "team_id": agent.team_id,
+        "adapter": agent.adapter,
+        "model": model,
+        "effort": effort,
+        "heartbeat_interval_s": agent.heartbeat_interval_s,
+        "budget_blocked": agent.budget_blocked,
+        "hold_reason": agent.hold_reason,
+        "workspace_mode": agent.workspace_mode,
+    })
+}
+
 /// The few fields of a task an agent needs in a list.
 fn summary(task: &Task) -> Value {
     json!({
@@ -1796,8 +3440,12 @@ fn summary(task: &Task) -> Value {
         "title": task.title,
         "status": task.status,
         "priority": task.priority,
+        "project_id": task.project_id,
         "assignee_agent_id": task.assignee_agent_id,
+        "assignee_team_id": task.assignee_team_id,
+        "parent_task_id": task.parent_task_id,
         "blocked_by": task.blocked_by,
+        "workspace_mode": task.workspace_mode,
     })
 }
 
@@ -1837,9 +3485,15 @@ mod tests {
             [
                 "task_get",
                 "task_list_mine",
+                "task_list_below",
                 "task_comment",
                 "task_set_status",
                 "task_create",
+                "task_update",
+                "agent_list",
+                "team_list",
+                "project_list",
+                "run_list_recent",
                 "memory_search",
                 "memory_list",
                 "memory_read",
@@ -1861,6 +3515,21 @@ mod tests {
                 "delete_agent",
                 "flag_for_owner",
                 "report_up",
+                "attach_media",
+                "routine_list",
+                "routine_create",
+                "routine_update",
+                "routine_pause",
+                "routine_resume",
+                "routine_delete",
+                "routine_run_now",
+                "connector_list",
+                "trigger_types",
+                "trigger_list",
+                "trigger_create",
+                "trigger_update",
+                "trigger_delete",
+                "trigger_events",
             ]
         );
         for tool in &tools {
@@ -1897,5 +3566,62 @@ mod tests {
         assert!(is_handoffs_path("HANDOFFS/sub/task-1.md"));
         assert!(!is_handoffs_path("decisions/handoffs.md"));
         assert!(!is_handoffs_path("knowledge/handoffs/note.md"));
+    }
+
+    #[test]
+    fn inbox_and_status_tool_schemas_include_concise_decision_only_guidance() {
+        let tools = tool_list();
+        for tool_name in ["flag_for_owner", "report_up"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .expect(tool_name);
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                desc.contains("Never use for status dumps"),
+                "{tool_name} description missing anti-noise guidance: {desc}"
+            );
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            for field in ["kind", "title", "body", "task_id", "options", "wait"] {
+                let field_desc = props[field]["description"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{tool_name}.{field} missing description"));
+                assert!(!field_desc.trim().is_empty());
+            }
+            assert!(
+                props["kind"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ONLY when an explicit question"),
+                "{tool_name}.kind missing strict question guidance"
+            );
+            let kind_enum: Vec<&str> = props["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert!(
+                kind_enum.contains(&"action_needed"),
+                "{tool_name}.kind enum missing action_needed: {kind_enum:?}"
+            );
+            assert!(
+                props["wait"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("action_needed"),
+                "{tool_name}.wait missing action_needed guidance"
+            );
+        }
+        let status_tool = tools
+            .iter()
+            .find(|t| t["name"] == "task_set_status")
+            .expect("task_set_status");
+        assert!(
+            status_tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("do not mark a parent task blocked just because child tasks are open")
+        );
     }
 }

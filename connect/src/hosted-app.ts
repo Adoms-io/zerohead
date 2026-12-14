@@ -32,7 +32,8 @@ export function contentSecurityPolicy(origin: string, nonce?: string): string {
     "default-src 'none'",
     "script-src 'self'",
     nonce ? `style-src 'self' 'nonce-${nonce}'` : "style-src 'self'",
-    "img-src 'self'",
+    "img-src 'self' blob:",
+    "media-src 'self' blob:",
     "font-src 'self'",
     // `'self'` covers the WebSocket in current browsers; the explicit address covers the rest.
     `connect-src 'self' ${socket}`,

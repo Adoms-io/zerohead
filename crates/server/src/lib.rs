@@ -1,11 +1,13 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod attachments;
 mod chat;
 mod composio;
 mod composio_cli;
 mod connect;
 mod connectors;
+mod fs;
 mod governance;
 pub mod harness;
 mod http;
@@ -16,6 +18,7 @@ mod openrouter;
 mod push;
 mod rpc;
 mod skills;
+mod standalone_chat;
 mod templates;
 mod triggers;
 pub mod update;
@@ -125,6 +128,8 @@ pub(crate) struct AppState {
     pub openrouter: Arc<openrouter::OpenRouterRuntime>,
     /// Chat-app bridge (`plan/35`, API level 40): Telegram, Slack, WhatsApp.
     pub chat: Arc<chat::ChatRuntime>,
+    /// Standalone continuous chat (`plan/42`, API level 42).
+    pub standalone_chat: Arc<standalone_chat::StandaloneChatRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -135,6 +140,8 @@ pub(crate) struct AppState {
     pub harnesses: Arc<harness::Harnesses>,
     /// Updating this program: the daily check, the hold, the `update.*` methods.
     pub updates: Arc<update::Updates>,
+    /// Ephemeral HMAC key for local `/api/attachments/*` session cookies (`plan/44`).
+    pub media_cookie_key: [u8; 32],
 }
 
 pub(crate) struct PairingFailures {
@@ -331,6 +338,7 @@ impl Server {
                 })
             })
         });
+        let run_timeout = config.engine.run_timeout;
         let engine_config = EngineConfig {
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
             mcp_bridge: Some(mcp_bridge_starter),
@@ -339,6 +347,7 @@ impl Server {
         };
         let engine = Engine::new(store.clone(), engine_config);
         engine.recover()?;
+        store.recover_orphaned_standalone_chats()?;
         let events = engine.subscribe();
         let live_events = engine.subscribe();
         let harnesses = Arc::new(harness::Harnesses::new(
@@ -366,6 +375,7 @@ impl Server {
         let openrouter =
             Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
         let chat = Arc::new(chat::ChatRuntime::new());
+        let standalone_chat = Arc::new(standalone_chat::StandaloneChatRuntime::new(run_timeout));
         let connect_store = store.clone();
         let state = AppState {
             store,
@@ -377,6 +387,7 @@ impl Server {
             composio,
             openrouter,
             chat,
+            standalone_chat,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
@@ -400,6 +411,7 @@ impl Server {
             )),
             harnesses,
             updates: updates.clone(),
+            media_cookie_key: attachments::new_media_cookie_key(),
         };
         let _ = app_state_slot.set(state.clone());
         let updating = tokio::spawn(update::supervise(updates, on_trial));
@@ -559,6 +571,7 @@ impl Server {
     /// Stops listening, closes client connections, cancels every run and waits for all of it.
     pub async fn shutdown(self) {
         self.state.shutdown.cancel();
+        self.state.standalone_chat.cancel_all();
         let _ = self.serving.await;
         // Closes the relay connection and every Connect session.
         let _ = self.connect.await;
@@ -578,6 +591,10 @@ impl Server {
             bridge.stop().await;
         }
         self.state.engine.shutdown().await;
+        self.state
+            .standalone_chat
+            .shutdown(Duration::from_secs(10))
+            .await;
     }
 }
 
@@ -725,7 +742,16 @@ fn local_address(address: SocketAddr) -> SocketAddr {
 fn router(state: AppState, web_dir: Option<&std::path::Path>) -> Router {
     let api = Router::new()
         .route("/api/health", get(http::health))
-        .route("/api/pair", post(http::pair));
+        .route("/api/pair", post(http::pair))
+        .route("/api/attachments/session", post(attachments::post_session))
+        .route(
+            "/api/attachments/company/{company_id}/{attachment_id}",
+            get(attachments::get_company_attachment),
+        )
+        .route(
+            "/api/attachments/chat/{chat_id}/{attachment_id}",
+            get(attachments::get_chat_attachment),
+        );
     #[cfg(feature = "test-composio")]
     let api = api.route("/api/test/composio_hook", post(triggers::test_hook_route));
     let api = api

@@ -298,11 +298,8 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     });
     await screen.findByText("Alpha task");
 
-    // The box at the bottom hands its words to the form, which asks for the rest.
-    await user.type(screen.getByLabelText("New task"), "Wired via hook");
-    await user.click(screen.getByRole("button", { name: "Create the task" }));
-    expect(await screen.findByLabelText("Title")).toHaveValue("Wired via hook");
-    await user.click(screen.getByRole("button", { name: "Create task" }));
+    // The box at the bottom dispatches directly via useCreateTask.
+    await user.type(screen.getByLabelText("New task"), "Wired via hook{Enter}");
 
     await waitFor(() => {
       expect(created).toContainEqual(

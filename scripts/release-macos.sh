@@ -28,9 +28,17 @@ name="zerohead-${version}-${platform}"
 [ -n "$version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
 [ "$(uname -s) $(uname -m)" = "Darwin arm64" ] || { echo "build the macOS release on a Mac with Apple Silicon" >&2; exit 1; }
 
-echo "== the web app"
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+if [ -n "${ZEROHEAD_EMBED_WEB_DIR:-}" ]; then
+  [ -f "$ZEROHEAD_EMBED_WEB_DIR/index.html" ] || {
+    echo "ZEROHEAD_EMBED_WEB_DIR ($ZEROHEAD_EMBED_WEB_DIR) has no index.html" >&2
+    exit 1
+  }
+  echo "== using prebuilt web app from $ZEROHEAD_EMBED_WEB_DIR"
+else
+  echo "== the web app"
+  pnpm --dir web install --frozen-lockfile
+  pnpm --dir web build
+fi
 
 # The same features as the Linux release, checked the same way before building
 # (scripts/check-release-features.sh, plan/10 §8).

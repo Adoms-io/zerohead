@@ -269,11 +269,173 @@ async fn each_short_form_calls_its_tool() {
             "low",
             "--parent",
             &task,
+            "--workspace-mode",
+            "in_place",
         ],
         "",
     )
     .await;
     assert!(said.ok, "{}", said.err);
+    let created: Value = serde_json::from_str(&said.out).unwrap();
+    assert_eq!(created["workspace_mode"], "in_place");
+
+    let said = agent(
+        session,
+        &[
+            "task",
+            "update",
+            created["id"].as_str().unwrap(),
+            "--title",
+            "Write CLI docs",
+            "--priority",
+            "high",
+        ],
+        "",
+    )
+    .await;
+    assert!(
+        said.ok && said.out.contains("Write CLI docs"),
+        "{}",
+        said.err
+    );
+
+    let said = agent(session, &["task", "below"], "").await;
+    assert!(said.ok && said.out.contains("\"tasks\""), "{}", said.err);
+    let said = agent(session, &["agents"], "").await;
+    assert!(said.ok && said.out.contains("\"agents\""), "{}", said.err);
+    let said = agent(session, &["teams"], "").await;
+    assert!(said.ok && said.out.contains("\"teams\""), "{}", said.err);
+    let said = agent(session, &["projects"], "").await;
+    assert!(said.ok && said.out.contains("\"projects\""), "{}", said.err);
+    let said = agent(session, &["runs", "--limit", "5"], "").await;
+    assert!(said.ok && said.out.contains("\"runs\""), "{}", said.err);
+
+    // Routine short forms: create (daily), list, update (weekdays), pause, resume, run-now, delete.
+    let said = agent(
+        session,
+        &[
+            "routine",
+            "create",
+            "--title",
+            "Morning check",
+            "--instructions",
+            "Check inbox",
+            "--daily",
+            "09:00",
+            "--time-zone",
+            "UTC",
+            "--notify",
+            "only_when_needed",
+        ],
+        "",
+    )
+    .await;
+    assert!(said.ok, "{}", said.err);
+    let created_routine: Value = serde_json::from_str(&said.out).unwrap();
+    let routine_id = created_routine["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(created_routine["routine"]["title"], "Morning check");
+    assert_eq!(created_routine["routine"]["notify"], "only_when_needed");
+
+    let said = agent(session, &["routines"], "").await;
+    assert!(
+        said.ok && said.out.contains(&routine_id),
+        "{} / {}",
+        said.out,
+        said.err
+    );
+    let said = agent(
+        session,
+        &[
+            "routine",
+            "update",
+            &routine_id,
+            "--title",
+            "Weekday check",
+            "--weekdays",
+            "mon,wed,fri",
+            "--at",
+            "10:15",
+        ],
+        "",
+    )
+    .await;
+    assert!(
+        said.ok && said.out.contains("Weekday check"),
+        "{}",
+        said.err
+    );
+    let said = agent(session, &["routine", "pause", &routine_id], "").await;
+    assert!(
+        said.ok && said.out.contains("\"paused\":true"),
+        "{}",
+        said.err
+    );
+    let said = agent(session, &["routine", "resume", &routine_id], "").await;
+    assert!(
+        said.ok && said.out.contains("\"paused\":false"),
+        "{}",
+        said.err
+    );
+    let said = agent(session, &["routine", "run-now", &routine_id], "").await;
+    assert!(said.ok && said.out.contains("\"task\""), "{}", said.err);
+    let said = agent(session, &["routine", "delete", &routine_id], "").await;
+    assert!(
+        said.ok && said.out.contains("\"deleted\":true"),
+        "{}",
+        said.err
+    );
+
+    // Connector & trigger short forms reach their MCP tools cleanly.
+    let said = agent(session, &["connectors"], "").await;
+    assert!(
+        said.ok && said.out.contains("\"connectors\""),
+        "{}",
+        said.err
+    );
+    let said = agent(session, &["triggers"], "").await;
+    assert!(said.ok && said.out.contains("\"triggers\""), "{}", said.err);
+    let said = agent(session, &["trigger", "events", "--limit", "5"], "").await;
+    assert!(said.ok && said.out.contains("\"events\""), "{}", said.err);
+    let said = agent(session, &["trigger", "types", "no-such-conn"], "").await;
+    assert!(
+        !said.ok && said.err.contains("do not have access"),
+        "{}",
+        said.err
+    );
+    let said = agent(
+        session,
+        &[
+            "trigger",
+            "create",
+            "--connector",
+            "no-such-conn",
+            "--slug",
+            "GMAIL_NEW_GMAIL_MESSAGE",
+            "--config",
+            r#"{"labelIds":"INBOX"}"#,
+            "--rule",
+            "record",
+        ],
+        "",
+    )
+    .await;
+    assert!(
+        !said.ok && said.err.contains("do not have access"),
+        "{}",
+        said.err
+    );
+    let said = agent(
+        session,
+        &["trigger", "update", "no-such-trigger", "--paused", "true"],
+        "",
+    )
+    .await;
+    assert!(!said.ok, "{}", said.out);
+    let said = agent(session, &["trigger", "delete", "no-such-trigger"], "").await;
+    assert!(!said.ok, "{}", said.out);
 
     let said = agent(
         session,
@@ -337,11 +499,12 @@ async fn each_short_form_calls_its_tool() {
         .await["tasks"]
         .clone();
     assert!(
-        tasks
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["title"] == "Write the docs" && t["parent_task_id"] == json!(task)),
+        tasks.as_array().unwrap().iter().any(|t| {
+            t["title"] == "Write CLI docs"
+                && t["priority"] == "high"
+                && t["workspace_mode"] == "in_place"
+                && t["parent_task_id"] == json!(task)
+        }),
         "{tasks}"
     );
     let approvals = held

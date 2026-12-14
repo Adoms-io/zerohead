@@ -4,7 +4,9 @@
 
 mod common;
 
+#[cfg(unix)]
 use common::TestServer;
+#[cfg(unix)]
 use serde_json::json;
 
 #[cfg(unix)]

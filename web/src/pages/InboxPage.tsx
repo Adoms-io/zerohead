@@ -11,7 +11,7 @@ import {
   useRejectMemoryProposal,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasInbox } from "../api/serverInfo";
+import { hasInbox, hasSkills } from "../api/serverInfo";
 import type { InboxItem } from "../api/types";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
@@ -20,6 +20,8 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
 import {
   INBOX_KIND_LABEL,
+  cleanInboxText,
+  inboxBodyPreview,
   inboxSubtitle,
   inboxTargetLink,
   needsAnswer,
@@ -53,8 +55,22 @@ export function InboxPage() {
 
   const [error, setError] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const busyAll = useRef(false);
   const busyItems = useRef<Set<string>>(new Set());
+
+  const entityNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const agent of known.data ?? []) {
+      map.set(agent.id.toLowerCase(), agent.name);
+    }
+    return map;
+  }, [known.data]);
+
+  const independentAgentIds = useMemo(
+    () => new Set((known.data ?? []).filter((a) => a.independent).map((a) => a.id)),
+    [known.data],
+  );
 
   if (connection.server && !hasInbox(connection.server)) {
     return (
@@ -92,6 +108,7 @@ export function InboxPage() {
   const companyId = activeCompanyId;
   const { needsYou, toRead, earlier } = partitionInbox(inbox.data.items);
   const unreadCount = inbox.data.unread_count;
+  const firstSkillProposalId = needsYou.find((i) => i.kind === "skill_proposal" && i.proposal_id)?.id;
 
   async function onMarkAllRead() {
     if (busyAll.current || unreadCount === 0) return;
@@ -152,16 +169,25 @@ export function InboxPage() {
 
   function renderItem(item: InboxItem, mode: "needs" | "to_read" | "earlier") {
     const isNeeds = mode === "needs";
-    const independentAgentIds = new Set(
-      (known.data ?? []).filter((a) => a.independent).map((a) => a.id),
-    );
     const isIndependentProposal = Boolean(item.agent_id && independentAgentIds.has(item.agent_id));
     const isUnread = item.read_at == null && item.done_at == null;
     const target = inboxTargetLink(item, chatAgentByThread, independentAgentIds);
     const who = item.agent_id ? agentNameOf(known.data, item.agent_id) : null;
     const when = formatRelativeTime(item.updated_at);
     const canAnswerInline =
-      isNeeds && (item.kind === "question" || item.kind === "decision");
+      isNeeds &&
+      (item.kind === "question" || item.kind === "action_needed" || item.kind === "decision");
+    const displayTitle = cleanInboxText(item.title, entityNames, { fallbackIfEmpty: true });
+    const plainBody = cleanInboxText(item.body, entityNames);
+    const displayBody = cleanInboxText(item.body, entityNames, { escapeMarkdown: true });
+    const { preview, truncated } = inboxBodyPreview(plainBody, {
+      needsAnswer: isNeeds,
+      title: displayTitle,
+    });
+    const hasFeedbackBar =
+      hasSkills(connection.server) && Boolean(item.run_id && item.kind !== "skill_proposal");
+    const hasDetails = truncated || hasFeedbackBar;
+    const isExpanded = Boolean(expanded[item.id]);
 
     return (
       <li
@@ -170,6 +196,15 @@ export function InboxPage() {
         data-needs={isNeeds ? "true" : undefined}
         data-unread={isUnread ? "true" : undefined}
         data-earlier={mode === "earlier" ? "true" : undefined}
+        data-has-details={hasDetails ? "true" : undefined}
+        data-expandable={hasDetails && !isExpanded ? "true" : undefined}
+        onClick={(e) => {
+          if (!hasDetails || isExpanded) return;
+          const el = e.target as HTMLElement | null;
+          if (el?.closest("a, button, textarea, input, summary, select, label")) return;
+          if (window.getSelection()?.toString()) return;
+          setExpanded((prev) => ({ ...prev, [item.id]: true }));
+        }}
       >
         <div className="inbox-item-head">
           <div className="inbox-item-meta">
@@ -198,16 +233,36 @@ export function InboxPage() {
           ) : null}
         </div>
 
-        <h3 className="inbox-item-title">{item.title}</h3>
+        <h3 className="inbox-item-title">{displayTitle}</h3>
 
-        {item.body ? (
-          <div className="inbox-item-body">
-            <SafeMarkdown content={item.body} className="needs-md" />
+        {!isExpanded ? (
+          preview ? (
+            <p className="inbox-item-preview" data-needs={isNeeds ? "true" : undefined}>
+              {preview}
+            </p>
+          ) : null
+        ) : hasDetails ? (
+          <div id={`inbox-details-${item.id}`} className="inbox-item-expanded">
+            {displayBody && (preview !== "" || truncated) ? (
+              <div className="inbox-item-body">
+                <SafeMarkdown content={displayBody} className="needs-md" />
+              </div>
+            ) : null}
+            {hasFeedbackBar && item.run_id ? (
+              <RunFeedbackBar
+                runId={item.run_id}
+                agentId={item.agent_id}
+                agentName={who}
+                taskTitle={displayTitle}
+                resultExcerpt={displayBody}
+                inboxItemId={item.id}
+              />
+            ) : null}
           </div>
         ) : null}
 
         {canAnswerInline && item.kind === "decision" && (item.options?.length ?? 0) > 0 ? (
-          <div className="inbox-options" role="group" aria-label={`Options for ${item.title}`}>
+          <div className="inbox-options" role="group" aria-label={`Options for ${displayTitle}`}>
             {item.options!.map((option) => (
               <button
                 key={option}
@@ -216,13 +271,13 @@ export function InboxPage() {
                 disabled={answer.isPending}
                 onClick={() => void onAnswer(item, option)}
               >
-                {option}
+                {cleanInboxText(option, entityNames, { fallbackIfEmpty: true })}
               </button>
             ))}
           </div>
         ) : null}
 
-        {canAnswerInline && item.kind === "question" ? (
+        {canAnswerInline && (item.kind === "question" || item.kind === "action_needed") ? (
           <form
             className="inbox-reply"
             onSubmit={(e) => {
@@ -233,8 +288,16 @@ export function InboxPage() {
             <textarea
               className="inbox-reply-input"
               rows={2}
-              aria-label={`Answer ${item.title}`}
-              placeholder="Write your answer…"
+              aria-label={
+                item.kind === "action_needed"
+                  ? `Reply to ${displayTitle}`
+                  : `Answer ${displayTitle}`
+              }
+              placeholder={
+                item.kind === "action_needed"
+                  ? "Confirm what you did or reply…"
+                  : "Write your answer…"
+              }
               value={drafts[item.id] ?? ""}
               onChange={(e) =>
                 setDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
@@ -248,10 +311,10 @@ export function InboxPage() {
         ) : null}
 
         {isNeeds && item.kind === "skill_proposal" && item.proposal_id ? (
-          <div className="inbox-options" role="group" aria-label={`Review ${item.title}`}>
+          <div className="inbox-options" role="group" aria-label={`Review ${displayTitle}`}>
             <button
               type="button"
-              className="btn btn-main"
+              className={item.id === firstSkillProposalId ? "btn btn-main" : "btn"}
               disabled={approveProposal.isPending || rejectProposal.isPending}
               onClick={async () => {
                 if (!activeCompanyId || !item.proposal_id) return;
@@ -292,32 +355,36 @@ export function InboxPage() {
           </div>
         ) : null}
 
-        {item.run_id && item.kind !== "skill_proposal" ? (
-          <RunFeedbackBar
-            runId={item.run_id}
-            agentId={item.agent_id}
-            agentName={who}
-            taskTitle={item.title}
-            resultExcerpt={item.body}
-            inboxItemId={item.id}
-          />
-        ) : null}
-
-        {target ? (
+        {hasDetails || target ? (
           <div className="inbox-item-actions">
-            {isUnread ? (
+            {hasDetails ? (
               <button
                 type="button"
                 className="btn btn-plain"
-                onClick={() => void onMarkOneRead(item, target.to)}
+                aria-expanded={isExpanded}
+                aria-controls={`inbox-details-${item.id}`}
+                onClick={() =>
+                  setExpanded((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                }
               >
-                {target.label}
+                {isExpanded ? "Hide details" : "Details"}
               </button>
-            ) : (
-              <Link to={target.to} className="btn btn-plain">
-                {target.label}
-              </Link>
-            )}
+            ) : null}
+            {target ? (
+              isUnread ? (
+                <button
+                  type="button"
+                  className="btn btn-plain"
+                  onClick={() => void onMarkOneRead(item, target.to)}
+                >
+                  {target.label}
+                </button>
+              ) : (
+                <Link to={target.to} className="btn btn-plain">
+                  {target.label}
+                </Link>
+              )
+            ) : null}
           </div>
         ) : null}
       </li>
@@ -352,7 +419,7 @@ export function InboxPage() {
               <h2 className="label" id="inbox-needs-heading">
                 Needs you
               </h2>
-              <ul className="inbox-list" data-testid="inbox-needs-list">
+              <ul className="inbox-list" data-kind="needs" data-testid="inbox-needs-list">
                 {needsYou.map((item) => renderItem(item, "needs"))}
               </ul>
             </section>
@@ -363,7 +430,7 @@ export function InboxPage() {
               <h2 className="label" id="inbox-toread-heading">
                 To read
               </h2>
-              <ul className="inbox-list" data-testid="inbox-toread-list">
+              <ul className="inbox-list" data-kind="rows" data-testid="inbox-toread-list">
                 {toRead.map((item) => renderItem(item, "to_read"))}
               </ul>
             </section>
@@ -378,7 +445,7 @@ export function InboxPage() {
           {earlier.length > 0 ? (
             <details className="inbox-earlier" data-testid="inbox-earlier">
               <summary>Earlier ({earlier.length})</summary>
-              <ul className="inbox-list">
+              <ul className="inbox-list" data-kind="rows">
                 {earlier.map((item) => renderItem(item, "earlier"))}
               </ul>
             </details>

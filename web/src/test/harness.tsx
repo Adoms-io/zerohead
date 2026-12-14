@@ -75,6 +75,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "inbox.mark_read": { items: [] },
   "inbox.mark_all_read": { marked: 0 },
   "assistants.list_threads": { threads: [] },
+  "standalone_chat.list": { chats: [] },
+  "attachments.list": { attachments: [] },
+  "standalone_chat.attachments": { attachments: [] },
   "fallback.cooldowns": { cooldowns: [] },
   "fallback.clear_cooldown": { cooldowns: [] },
   "skills.list": { skills: [] },
@@ -94,6 +97,15 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "tasks.worktree_diff": { diff: null },
   "projects.inspect_git": { is_git_repo: false },
   "environments.check": { ok: true, detail: "Local environment ready." },
+  "fs.list_dirs": {
+    current: "/home/user",
+    parent: "/home",
+    home: "/home/user",
+    roots: ["/"],
+    current_is_git_repo: false,
+    entries: [],
+    truncated: false,
+  },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */

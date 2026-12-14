@@ -230,6 +230,40 @@ impl Engine {
         guard.repo = None;
     }
 
+    /// Reads a bounded top-level company memory summary (never private agent memory or
+    /// team-private folders) for read-only reference in standalone chat (`plan/42`).
+    pub fn company_memory_summary(
+        &self,
+        company_id: &CompanyId,
+        query: &str,
+        max_chars: usize,
+    ) -> Option<String> {
+        let repo = match self.memory_in(company_id, &MemoryScope::Company) {
+            Ok(repo) => repo,
+            Err(error) => {
+                tracing::warn!(
+                    company = %company_id,
+                    %error,
+                    "could not open company memory for standalone chat"
+                );
+                return None;
+            }
+        };
+        let shown = |path: &str| team_folder_of(path).is_none();
+        match repo.summary_for_paths(query, max_chars, &shown) {
+            Ok(summary) if !summary.trim().is_empty() => Some(summary),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(
+                    company = %company_id,
+                    %error,
+                    "could not summarize company memory for standalone chat"
+                );
+                None
+            }
+        }
+    }
+
     /// Reads the relevant summary for a run's prompt, from the memory the agent uses. Any memory
     /// failure is logged and treated as empty so it never prevents a run.
     pub(crate) fn memory_brief(

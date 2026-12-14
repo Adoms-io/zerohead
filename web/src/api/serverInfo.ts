@@ -440,3 +440,58 @@ export const CHAT_BRIDGE_API_LEVEL = 40;
 export function hasChatBridge(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= CHAT_BRIDGE_API_LEVEL;
 }
+
+/**
+ * From this level the computer supports per-tool enable/disable (`Connector.disabled_tools`,
+ * `ConnectorsUpdateParams.disabled_tools`) and the company-wide granular connector access switch
+ * (`CompanySettings.granular_connector_access`; `plan/41`).
+ */
+export const CONNECTOR_TOOL_CONTROLS_API_LEVEL = 41;
+
+export function hasConnectorToolControls(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CONNECTOR_TOOL_CONTROLS_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports standalone continuous chat (`standalone_chat.*` RPCs and
+ * `standalone_chat.{updated,delta,deleted}` install events; `plan/42`).
+ */
+export const STANDALONE_CHAT_API_LEVEL = 42;
+
+export function hasStandaloneChat(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= STANDALONE_CHAT_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports host directory browsing and folder creation
+ * (`fs.list_dirs`, `fs.create_dir`; `plan/43`). Local-only: refused on remote sessions.
+ */
+export const FOLDER_PICKER_API_LEVEL = 43;
+
+export function hasFolderPicker(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= FOLDER_PICKER_API_LEVEL;
+}
+
+/**
+ * From this level the computer supports agent media attachments (`attachments.list`,
+ * `attachments.read`, `attachments.delete`, `standalone_chat.attachments`,
+ * `attachment.{created,deleted}`, `standalone_chat.attachment_{created,deleted}`, and local
+ * HTTP `/api/attachments/*` delivery; `plan/44`).
+ */
+export const ATTACHMENTS_API_LEVEL = 44;
+
+export function hasAttachments(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ATTACHMENTS_API_LEVEL;
+}
+
+/**
+ * From this level `tasks.update` accepts `include_subtasks: true` alongside `status: "done"` to
+ * atomically mark open non-chat descendant subtasks done in the same transaction. Below it, the
+ * task header offers only the single-task Mark as done button.
+ */
+export const TASK_CASCADE_DONE_API_LEVEL = 48;
+
+/** Whether the computer supports cascading Mark as done to open subtasks in one transaction. */
+export function hasTaskCascadeDone(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TASK_CASCADE_DONE_API_LEVEL;
+}

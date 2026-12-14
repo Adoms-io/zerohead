@@ -34,9 +34,17 @@ if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
   export CC_x86_64_unknown_linux_musl=musl-gcc
 fi
 
-echo "== the web app"
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+if [ -n "${ZEROHEAD_EMBED_WEB_DIR:-}" ]; then
+  [ -f "$ZEROHEAD_EMBED_WEB_DIR/index.html" ] || {
+    echo "ZEROHEAD_EMBED_WEB_DIR ($ZEROHEAD_EMBED_WEB_DIR) has no index.html" >&2
+    exit 1
+  }
+  echo "== using prebuilt web app from $ZEROHEAD_EMBED_WEB_DIR"
+else
+  echo "== the web app"
+  pnpm --dir web install --frozen-lockfile
+  pnpm --dir web build
+fi
 
 # The release program updates itself (`updater`) and must be built the way a user gets it:
 # `zerohead-update`'s `test-support` feature adds a way to give another public key and another

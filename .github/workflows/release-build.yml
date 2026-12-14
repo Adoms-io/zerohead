@@ -12,6 +12,9 @@
 # and tags nothing. Each build checks, in a few seconds, that the program runs, has the updater,
 # and serves the web app inside it (scripts/release-*.sh).
 #
+# The web app is built once (on Linux) and handed to all three platform builds via ZEROHEAD_EMBED_WEB_DIR,
+# and each platform caches its compiled Rust dependencies with Swatinem/rust-cache.
+#
 # The actions are pinned to commits (their tag in a comment), as in release.yml.
 name: Release build
 
@@ -33,8 +36,42 @@ env:
   VERSION: ${{ inputs.version }}
 
 jobs:
+  # Build the platform-independent web bundle once instead of setting up Node/pnpm and building
+  # it separately on Linux, macOS, and Windows.
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build the web app
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   linux:
     name: Linux x86_64
+    needs: web
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -48,23 +85,24 @@ jobs:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-linux-x86_64
+
       # musl-gcc compiles SQLite and ring for the static program.
       - name: musl tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends musl-tools
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          version: 12
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          name: web-dist
+          path: web/dist
 
       # Also checks that the program is static, runs, and serves the web app inside it: a broken
       # program is never uploaded. The install test is not run here (the "Tests" workflow has it).
       - name: Build the release
+        env:
+          ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/web/dist
         run: scripts/release-linux.sh dist
 
       - name: The built version is the planned one
@@ -80,6 +118,7 @@ jobs:
 
   macos:
     name: macOS Apple Silicon
+    needs: web
     # An Apple Silicon runner; free, as the repository is public.
     runs-on: macos-latest
     timeout-minutes: 45
@@ -93,19 +132,20 @@ jobs:
           toolchain: 1.98.1
           targets: aarch64-apple-darwin
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          version: 12
+          shared-key: release-macos-aarch64
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          name: web-dist
+          path: web/dist
 
       # Also checks that the program needs only the system's libraries, runs, and serves the web
       # app inside it.
       - name: Build the release
+        env:
+          ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/web/dist
         run: scripts/release-macos.sh dist
 
       - name: The built version is the planned one
@@ -121,6 +161,7 @@ jobs:
 
   windows:
     name: Windows x64
+    needs: web
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -128,6 +169,15 @@ jobs:
         # Git Bash: the release scripts are the same bash as on Linux and macOS.
         shell: bash
     steps:
+      # Avoid Windows Defender real-time scanning of Cargo, rustup, and build artifacts on this
+      # ephemeral runner.
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -139,18 +189,19 @@ jobs:
           # llvm-objdump, which reads the program's import table (scripts/check-windows-imports.sh).
           components: llvm-tools
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          version: 12
+          shared-key: release-windows-x86_64
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          name: web-dist
+          path: web/dist
 
       # Also checks that the program carries its C runtime, runs, and serves the web app inside it.
       - name: Build the release
+        env:
+          ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/web/dist
         run: scripts/release-windows.sh dist
 
       - name: The built version is the planned one

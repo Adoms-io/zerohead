@@ -5,12 +5,14 @@
 //! zerohead-core` into `web/src/api/generated/`.
 
 pub mod assistants;
+pub mod attachments;
 pub mod chat;
 pub mod composio;
 pub mod connect;
 pub mod connectors;
 pub mod event;
 pub mod fallback;
+pub mod fs;
 pub mod governance;
 pub mod harness;
 pub mod ids;
@@ -21,6 +23,7 @@ pub mod routines;
 pub mod rpc;
 pub mod run_event;
 pub mod skills;
+pub mod standalone_chat;
 pub mod teams;
 pub mod templates;
 pub mod triggers;
@@ -28,12 +31,14 @@ pub mod update;
 pub mod worktrees;
 
 pub use assistants::*;
+pub use attachments::*;
 pub use chat::*;
 pub use composio::*;
 pub use connect::*;
 pub use connectors::*;
 pub use event::{Event, EventFrame};
 pub use fallback::*;
+pub use fs::*;
 pub use governance::*;
 pub use harness::*;
 pub use ids::*;
@@ -44,6 +49,7 @@ pub use routines::*;
 pub use rpc::{ErrorCode, Request, Response, RpcError};
 pub use run_event::{RunEvent, RunLogEntry, RunOutcome};
 pub use skills::*;
+pub use standalone_chat::*;
 pub use teams::*;
 pub use templates::*;
 pub use triggers::*;

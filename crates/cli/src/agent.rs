@@ -42,10 +42,62 @@ pub(crate) enum AgentAction {
         #[arg(long)]
         status: Option<String>,
     },
-    /// Read, comment on, move or create tasks.
+    /// Read, comment on, move, update or create tasks.
     Task {
         #[command(subcommand)]
         action: TaskAction,
+    },
+    /// List subordinate agents below you (`agent_list`).
+    Agents {
+        /// Only subordinates in this team below you.
+        #[arg(long)]
+        team: Option<String>,
+        /// Only subordinates with this status (`active` or `paused`).
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// List teams below you (`team_list`).
+    Teams,
+    /// List projects in the company (`project_list`).
+    Projects,
+    /// List recent runs for yourself and subordinate agents below you (`run_list_recent`).
+    Runs {
+        /// Only runs by this agent (yourself or below you).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only runs on this in-scope task.
+        #[arg(long)]
+        task: Option<String>,
+        /// Only runs in this status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum runs to return (1–100).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// List routines owned by you or live subordinates below you (`routine_list`).
+    Routines {
+        /// Only routines owned by this agent (yourself or a live subordinate).
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Create, update, pause, resume, delete, or run scheduled routines.
+    Routine {
+        #[command(subcommand)]
+        action: RoutineAction,
+    },
+    /// List enabled connectors you are allowed to access (`connector_list`).
+    Connectors,
+    /// List in-scope Composio triggers on connectors you can access (`trigger_list`).
+    Triggers {
+        /// Only triggers on this accessible connector.
+        #[arg(long)]
+        connector: Option<String>,
+    },
+    /// Inspect trigger types/events and create, update, or delete Composio triggers.
+    Trigger {
+        #[command(subcommand)]
+        action: TriggerAction,
     },
     /// Search, list, read and write memory pages.
     Memory {
@@ -74,7 +126,13 @@ pub(crate) enum TaskAction {
     /// Comment on a task (`task_comment`).
     Comment { task_id: String, text: String },
     /// Change a task's status (`task_set_status`).
-    Status { task_id: String, status: String },
+    Status {
+        task_id: String,
+        status: String,
+        /// When set with `done`, atomically marks all open in-scope subtasks done too.
+        #[arg(long = "include-subtasks")]
+        include_subtasks: bool,
+    },
     /// Give a task that was given to a team under you to one of its people (`task_assign`).
     Assign { task_id: String, agent_id: String },
     /// Create a task (`task_create`).
@@ -84,13 +142,239 @@ pub(crate) enum TaskAction {
         #[arg(long)]
         description: Option<String>,
         /// The agent to assign it to: yourself (the default) or one who reports to you.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "team")]
         assignee: Option<String>,
+        /// A team below you to assign the task to instead of an agent.
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        /// Project ID this task belongs to.
+        #[arg(long)]
+        project: Option<String>,
         /// The task this one belongs under.
         #[arg(long)]
         parent: Option<String>,
         #[arg(long)]
         priority: Option<String>,
+        /// In-scope task ID that blocks this task (repeatable).
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<String>,
+        /// Workspace mode override (`in_place` or `worktree`).
+        #[arg(long = "workspace-mode")]
+        workspace_mode: Option<String>,
+    },
+    /// List tasks assigned to subordinate agents or teams below you (`task_list_below`).
+    Below {
+        /// Only tasks with this status.
+        #[arg(long)]
+        status: Option<String>,
+        /// Only tasks assigned to this subordinate agent.
+        #[arg(long, conflicts_with = "team")]
+        assignee: Option<String>,
+        /// Only tasks assigned to this team below you.
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        /// Only tasks in this project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Only child tasks of this in-scope parent task.
+        #[arg(long)]
+        parent: Option<String>,
+        /// Maximum tasks to return (1–200).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Update fields on an in-scope task (`task_update`).
+    Update {
+        task_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, conflicts_with = "team")]
+        assignee: Option<String>,
+        #[arg(long, conflicts_with = "assignee")]
+        team: Option<String>,
+        #[arg(long, conflicts_with = "clear_project")]
+        project: Option<String>,
+        #[arg(long = "clear-project")]
+        clear_project: bool,
+        #[arg(long, conflicts_with = "clear_parent")]
+        parent: Option<String>,
+        #[arg(long = "clear-parent")]
+        clear_parent: bool,
+        /// Replace blockers with these in-scope task IDs (repeatable).
+        #[arg(long = "blocked-by", conflicts_with = "clear_blocked_by")]
+        blocked_by: Vec<String>,
+        /// Clear all blockers on the task.
+        #[arg(long = "clear-blocked-by")]
+        clear_blocked_by: bool,
+        #[arg(long = "workspace-mode", conflicts_with = "clear_workspace_mode")]
+        workspace_mode: Option<String>,
+        #[arg(long = "clear-workspace-mode")]
+        clear_workspace_mode: bool,
+        /// When set with `--status done`, atomically marks all open in-scope subtasks done too.
+        #[arg(long = "include-subtasks")]
+        include_subtasks: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RoutineAction {
+    /// Create a scheduled routine (`routine_create`).
+    Create {
+        #[arg(long)]
+        title: String,
+        /// Instructions text for each scheduled task.
+        #[arg(long, conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        /// File holding instructions (`-` reads stdin).
+        #[arg(long = "instructions-file", value_name = "PATH")]
+        instructions_file: Option<PathBuf>,
+        /// Target agent ID (defaults to yourself; must be yourself or a live subordinate).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Run every day at `HH:MM`.
+        #[arg(long, value_name = "HH:MM", conflicts_with_all = ["weekdays", "at", "every_hours", "schedule_json"])]
+        daily: Option<String>,
+        /// Run on these weekdays (comma-separated, e.g. `mon,wed,fri`), paired with `--at`.
+        #[arg(long, value_name = "DAYS", requires = "at", conflicts_with_all = ["daily", "every_hours", "schedule_json"])]
+        weekdays: Option<String>,
+        /// Clock time `HH:MM` for `--weekdays`.
+        #[arg(long, value_name = "HH:MM", requires = "weekdays", conflicts_with_all = ["daily", "every_hours", "schedule_json"])]
+        at: Option<String>,
+        /// Run every `N` hours (1–24).
+        #[arg(long = "every-hours", value_name = "HOURS", conflicts_with_all = ["daily", "weekdays", "at", "schedule_json"])]
+        every_hours: Option<u32>,
+        /// Raw schedule JSON object (`{"kind": ...}`).
+        #[arg(long = "schedule-json", value_name = "JSON", conflicts_with_all = ["daily", "weekdays", "at", "every_hours"])]
+        schedule_json: Option<String>,
+        /// IANA time zone name (e.g. `UTC`, `America/New_York`).
+        #[arg(long = "time-zone")]
+        time_zone: String,
+        /// Create paused so it does not run until resumed.
+        #[arg(long)]
+        paused: bool,
+        /// Owner notification mode (`each_time`, `only_when_needed`, or `never`).
+        #[arg(long)]
+        notify: Option<String>,
+    },
+    /// Update an in-scope routine (`routine_update`).
+    Update {
+        routine_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        #[arg(long = "instructions-file", value_name = "PATH")]
+        instructions_file: Option<PathBuf>,
+        /// Reassign to yourself or a live subordinate below you.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_name = "HH:MM", conflicts_with_all = ["weekdays", "at", "every_hours", "schedule_json"])]
+        daily: Option<String>,
+        #[arg(long, value_name = "DAYS", requires = "at", conflicts_with_all = ["daily", "every_hours", "schedule_json"])]
+        weekdays: Option<String>,
+        #[arg(long, value_name = "HH:MM", requires = "weekdays", conflicts_with_all = ["daily", "every_hours", "schedule_json"])]
+        at: Option<String>,
+        #[arg(long = "every-hours", value_name = "HOURS", conflicts_with_all = ["daily", "weekdays", "at", "schedule_json"])]
+        every_hours: Option<u32>,
+        #[arg(long = "schedule-json", value_name = "JSON", conflicts_with_all = ["daily", "weekdays", "at", "every_hours"])]
+        schedule_json: Option<String>,
+        #[arg(long = "time-zone")]
+        time_zone: Option<String>,
+        #[arg(long)]
+        notify: Option<String>,
+    },
+    /// Pause an in-scope routine (`routine_pause`).
+    Pause { routine_id: String },
+    /// Resume an in-scope routine (`routine_resume`).
+    Resume { routine_id: String },
+    /// Delete an in-scope routine (`routine_delete`).
+    Delete { routine_id: String },
+    /// Run an in-scope routine immediately under normal limits (`routine_run_now`).
+    RunNow { routine_id: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TriggerAction {
+    /// List available Composio trigger types for an accessible connector (`trigger_types`).
+    Types { connector_id: String },
+    /// Create a Composio trigger on an accessible connector (`trigger_create`).
+    Create {
+        #[arg(long)]
+        connector: String,
+        #[arg(long)]
+        slug: String,
+        /// Trigger config as a JSON object.
+        #[arg(long, conflicts_with = "config_file")]
+        config: Option<String>,
+        /// File holding trigger config JSON (`-` reads stdin).
+        #[arg(long = "config-file", value_name = "PATH")]
+        config_file: Option<PathBuf>,
+        /// Rule: `record` (default) or `create_task`.
+        #[arg(long)]
+        rule: Option<String>,
+        /// Target agent ID for `create_task` (defaults to yourself; omit for `record`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Optional task title template using `{field}` placeholders.
+        #[arg(long)]
+        template: Option<String>,
+        /// Hourly task cap (0–60).
+        #[arg(long = "per-hour")]
+        per_hour: Option<u32>,
+        /// Daily task cap (0–60).
+        #[arg(long = "per-day")]
+        per_day: Option<u32>,
+        /// How a held trigger resumes: `owner` or `auto`.
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// Update an in-scope Composio trigger (`trigger_update`).
+    Update {
+        trigger_id: String,
+        /// Pause (`true`) or resume (`false`) the trigger.
+        #[arg(long)]
+        paused: Option<bool>,
+        /// Rule: `record` or `create_task`.
+        #[arg(long)]
+        rule: Option<String>,
+        /// Target agent ID (yourself or a live subordinate).
+        #[arg(long, conflicts_with = "clear_agent")]
+        agent: Option<String>,
+        /// Clear `agent_id`.
+        #[arg(long = "clear-agent")]
+        clear_agent: bool,
+        /// Task title template.
+        #[arg(long, conflicts_with = "clear_template")]
+        template: Option<String>,
+        /// Clear task title template.
+        #[arg(long = "clear-template")]
+        clear_template: bool,
+        /// Hourly task cap (0–60).
+        #[arg(long = "per-hour")]
+        per_hour: Option<u32>,
+        /// Daily task cap (0–60).
+        #[arg(long = "per-day")]
+        per_day: Option<u32>,
+        /// How a held trigger resumes: `owner` or `auto`.
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// Delete an in-scope Composio trigger (`trigger_delete`).
+    Delete { trigger_id: String },
+    /// List recent trigger events for accessible, in-scope triggers (`trigger_events`).
+    Events {
+        /// Only events for this accessible, in-scope trigger.
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Maximum events to return (1–200).
+        #[arg(long)]
+        limit: Option<u32>,
     },
 }
 
@@ -203,10 +487,17 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 "task_comment".into(),
                 json!({"task_id": task_id, "body": text}),
             ),
-            TaskAction::Status { task_id, status } => (
-                "task_set_status".into(),
-                json!({"task_id": task_id, "status": status}),
-            ),
+            TaskAction::Status {
+                task_id,
+                status,
+                include_subtasks,
+            } => {
+                let mut arguments = json!({"task_id": task_id, "status": status});
+                if include_subtasks {
+                    arguments["include_subtasks"] = json!(true);
+                }
+                ("task_set_status".into(), arguments)
+            }
             TaskAction::Assign { task_id, agent_id } => (
                 "task_assign".into(),
                 json!({"task_id": task_id, "agent_id": agent_id}),
@@ -215,18 +506,301 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 title,
                 description,
                 assignee,
+                team,
+                project,
                 parent,
                 priority,
-            } => (
-                "task_create".into(),
-                object([
+                blocked_by,
+                workspace_mode,
+            } => {
+                let mut arguments = object([
                     ("title", Some(title)),
                     ("description", description),
                     ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
                     ("parent_task_id", parent),
                     ("priority", priority),
-                ]),
+                    ("workspace_mode", workspace_mode),
+                ]);
+                if !blocked_by.is_empty() {
+                    arguments["blocked_by"] = json!(blocked_by);
+                }
+                ("task_create".into(), arguments)
+            }
+            TaskAction::Below {
+                status,
+                assignee,
+                team,
+                project,
+                parent,
+                limit,
+            } => {
+                let mut arguments = object([
+                    ("status", status),
+                    ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
+                    ("parent_task_id", parent),
+                ]);
+                if let Some(limit) = limit {
+                    arguments["limit"] = json!(limit);
+                }
+                ("task_list_below".into(), arguments)
+            }
+            TaskAction::Update {
+                task_id,
+                title,
+                description,
+                priority,
+                status,
+                assignee,
+                team,
+                project,
+                clear_project,
+                parent,
+                clear_parent,
+                blocked_by,
+                clear_blocked_by,
+                workspace_mode,
+                clear_workspace_mode,
+                include_subtasks,
+            } => {
+                let mut arguments = object([
+                    ("task_id", Some(task_id)),
+                    ("title", title),
+                    ("description", description),
+                    ("priority", priority),
+                    ("status", status),
+                    ("assignee_agent_id", assignee),
+                    ("assignee_team_id", team),
+                    ("project_id", project),
+                    ("parent_task_id", parent),
+                    ("workspace_mode", workspace_mode),
+                ]);
+                if clear_project {
+                    arguments["project_id"] = Value::Null;
+                }
+                if clear_parent {
+                    arguments["parent_task_id"] = Value::Null;
+                }
+                if clear_blocked_by {
+                    arguments["blocked_by"] = json!([]);
+                } else if !blocked_by.is_empty() {
+                    arguments["blocked_by"] = json!(blocked_by);
+                }
+                if clear_workspace_mode {
+                    arguments["workspace_mode"] = Value::Null;
+                }
+                if include_subtasks {
+                    arguments["include_subtasks"] = json!(true);
+                }
+                ("task_update".into(), arguments)
+            }
+        },
+        AgentAction::Agents { team, status } => (
+            "agent_list".into(),
+            object([("team_id", team), ("status", status)]),
+        ),
+        AgentAction::Teams => ("team_list".into(), json!({})),
+        AgentAction::Projects => ("project_list".into(), json!({})),
+        AgentAction::Runs {
+            agent,
+            task,
+            status,
+            limit,
+        } => {
+            let mut arguments =
+                object([("agent_id", agent), ("task_id", task), ("status", status)]);
+            if let Some(limit) = limit {
+                arguments["limit"] = json!(limit);
+            }
+            ("run_list_recent".into(), arguments)
+        }
+        AgentAction::Routines { agent } => ("routine_list".into(), object([("agent_id", agent)])),
+        AgentAction::Routine { action } => match action {
+            RoutineAction::Create {
+                title,
+                instructions,
+                instructions_file,
+                agent,
+                daily,
+                weekdays,
+                at,
+                every_hours,
+                schedule_json,
+                time_zone,
+                paused,
+                notify,
+            } => {
+                let schedule =
+                    parse_routine_schedule(daily, weekdays, at, every_hours, schedule_json)?
+                        .ok_or_else(|| {
+                            "Pass one schedule option: --daily HH:MM, --weekdays DAYS --at HH:MM, \
+                     --every-hours N, or --schedule-json JSON."
+                                .to_owned()
+                        })?;
+                let instructions = match (instructions, instructions_file) {
+                    (Some(text), None) => Some(text),
+                    (None, Some(path)) => Some(read_input(&path)?),
+                    _ => None,
+                };
+                let mut arguments = object([
+                    ("title", Some(title)),
+                    ("instructions", instructions),
+                    ("agent_id", agent),
+                    ("time_zone", Some(time_zone)),
+                    ("notify", notify),
+                ]);
+                arguments["schedule"] = schedule;
+                if paused {
+                    arguments["paused"] = json!(true);
+                }
+                ("routine_create".into(), arguments)
+            }
+            RoutineAction::Update {
+                routine_id,
+                title,
+                instructions,
+                instructions_file,
+                agent,
+                daily,
+                weekdays,
+                at,
+                every_hours,
+                schedule_json,
+                time_zone,
+                notify,
+            } => {
+                let schedule =
+                    parse_routine_schedule(daily, weekdays, at, every_hours, schedule_json)?;
+                let instructions = match (instructions, instructions_file) {
+                    (Some(text), None) => Some(text),
+                    (None, Some(path)) => Some(read_input(&path)?),
+                    _ => None,
+                };
+                let mut arguments = object([
+                    ("routine_id", Some(routine_id)),
+                    ("title", title),
+                    ("instructions", instructions),
+                    ("agent_id", agent),
+                    ("time_zone", time_zone),
+                    ("notify", notify),
+                ]);
+                if let Some(schedule) = schedule {
+                    arguments["schedule"] = schedule;
+                }
+                ("routine_update".into(), arguments)
+            }
+            RoutineAction::Pause { routine_id } => {
+                ("routine_pause".into(), json!({"routine_id": routine_id}))
+            }
+            RoutineAction::Resume { routine_id } => {
+                ("routine_resume".into(), json!({"routine_id": routine_id}))
+            }
+            RoutineAction::Delete { routine_id } => {
+                ("routine_delete".into(), json!({"routine_id": routine_id}))
+            }
+            RoutineAction::RunNow { routine_id } => {
+                ("routine_run_now".into(), json!({"routine_id": routine_id}))
+            }
+        },
+        AgentAction::Connectors => ("connector_list".into(), json!({})),
+        AgentAction::Triggers { connector } => {
+            ("trigger_list".into(), object([("connector_id", connector)]))
+        }
+        AgentAction::Trigger { action } => match action {
+            TriggerAction::Types { connector_id } => (
+                "trigger_types".into(),
+                json!({"connector_id": connector_id}),
             ),
+            TriggerAction::Create {
+                connector,
+                slug,
+                config,
+                config_file,
+                rule,
+                agent,
+                template,
+                per_hour,
+                per_day,
+                resume,
+            } => {
+                let mut arguments = object([
+                    ("connector_id", Some(connector)),
+                    ("slug", Some(slug)),
+                    ("rule", rule),
+                    ("agent_id", agent),
+                    ("template", template),
+                    ("resume", resume),
+                ]);
+                let config_text = match (config, config_file) {
+                    (Some(text), None) => Some(text),
+                    (None, Some(path)) => Some(read_input(&path)?),
+                    _ => None,
+                };
+                if let Some(text) = config_text {
+                    let parsed: Value = serde_json::from_str(&text)
+                        .map_err(|error| format!("The trigger config is not JSON: {error}"))?;
+                    if !parsed.is_object() {
+                        return Err("The trigger config must be a JSON object.".to_owned());
+                    }
+                    arguments["config"] = parsed;
+                }
+                if let Some(per_hour) = per_hour {
+                    arguments["per_hour"] = json!(per_hour);
+                }
+                if let Some(per_day) = per_day {
+                    arguments["per_day"] = json!(per_day);
+                }
+                ("trigger_create".into(), arguments)
+            }
+            TriggerAction::Update {
+                trigger_id,
+                paused,
+                rule,
+                agent,
+                clear_agent,
+                template,
+                clear_template,
+                per_hour,
+                per_day,
+                resume,
+            } => {
+                let mut arguments = object([
+                    ("trigger_id", Some(trigger_id)),
+                    ("rule", rule),
+                    ("agent_id", agent),
+                    ("template", template),
+                    ("resume", resume),
+                ]);
+                if let Some(paused) = paused {
+                    arguments["paused"] = json!(paused);
+                }
+                if clear_agent {
+                    arguments["agent_id"] = Value::Null;
+                }
+                if clear_template {
+                    arguments["template"] = Value::Null;
+                }
+                if let Some(per_hour) = per_hour {
+                    arguments["per_hour"] = json!(per_hour);
+                }
+                if let Some(per_day) = per_day {
+                    arguments["per_day"] = json!(per_day);
+                }
+                ("trigger_update".into(), arguments)
+            }
+            TriggerAction::Delete { trigger_id } => {
+                ("trigger_delete".into(), json!({"trigger_id": trigger_id}))
+            }
+            TriggerAction::Events { trigger, limit } => {
+                let mut arguments = object([("trigger_id", trigger)]);
+                if let Some(limit) = limit {
+                    arguments["limit"] = json!(limit);
+                }
+                ("trigger_events".into(), arguments)
+            }
         },
         AgentAction::Memory { action } => match action {
             MemoryAction::Search { query, limit } => {
@@ -275,6 +849,40 @@ fn outcome(action: AgentAction) -> Result<String, String> {
         AgentAction::McpStdio => unreachable!("handled in run()"),
     };
     session.call(&tool, arguments)
+}
+
+/// Parses one of the CLI routine schedule flags into the MCP `RoutineSchedule` JSON object.
+fn parse_routine_schedule(
+    daily: Option<String>,
+    weekdays: Option<String>,
+    at: Option<String>,
+    every_hours: Option<u32>,
+    schedule_json: Option<String>,
+) -> Result<Option<Value>, String> {
+    if let Some(at) = daily {
+        return Ok(Some(json!({"kind": "daily", "at": at})));
+    }
+    if let Some(raw_days) = weekdays {
+        let days: Vec<String> = raw_days
+            .split(',')
+            .map(|part| part.trim().to_ascii_lowercase())
+            .filter(|part| !part.is_empty())
+            .collect();
+        let at = at.ok_or_else(|| "--weekdays requires --at HH:MM".to_owned())?;
+        return Ok(Some(json!({"kind": "weekdays", "days": days, "at": at})));
+    }
+    if let Some(hours) = every_hours {
+        return Ok(Some(json!({"kind": "every_hours", "hours": hours})));
+    }
+    if let Some(raw) = schedule_json {
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("The schedule is not JSON: {error}"))?;
+        if !parsed.is_object() {
+            return Err("The schedule must be a JSON object.".to_owned());
+        }
+        return Ok(Some(parsed));
+    }
+    Ok(None)
 }
 
 /// A JSON object of the fields that are given.
@@ -589,6 +1197,45 @@ mod tests {
             ("parent_task_id", Some("t1".to_owned())),
         ]);
         assert_eq!(sent, json!({"title": "Ship", "parent_task_id": "t1"}));
+    }
+
+    #[test]
+    fn routine_schedule_cli_flags_produce_expected_json() {
+        assert_eq!(
+            parse_routine_schedule(Some("09:00".into()), None, None, None, None).unwrap(),
+            Some(json!({"kind": "daily", "at": "09:00"}))
+        );
+        assert_eq!(
+            parse_routine_schedule(
+                None,
+                Some("Mon, wed , FRI".into()),
+                Some("10:30".into()),
+                None,
+                None,
+            )
+            .unwrap(),
+            Some(json!({"kind": "weekdays", "days": ["mon", "wed", "fri"], "at": "10:30"}))
+        );
+        assert_eq!(
+            parse_routine_schedule(None, None, None, Some(4), None).unwrap(),
+            Some(json!({"kind": "every_hours", "hours": 4}))
+        );
+        assert_eq!(
+            parse_routine_schedule(
+                None,
+                None,
+                None,
+                None,
+                Some(r#"{"kind":"daily","at":"07:15"}"#.into()),
+            )
+            .unwrap(),
+            Some(json!({"kind": "daily", "at": "07:15"}))
+        );
+        assert!(parse_routine_schedule(None, None, None, None, Some("[]".into())).is_err());
+        assert_eq!(
+            parse_routine_schedule(None, None, None, None, None).unwrap(),
+            None
+        );
     }
 
     #[test]

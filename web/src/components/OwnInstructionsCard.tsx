@@ -29,7 +29,7 @@ export function OwnInstructionsCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="own-instructions-card">
+    <Card id="instructions" className="space-y-3 p-4" data-testid="own-instructions-card">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <PenLine className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Instructions

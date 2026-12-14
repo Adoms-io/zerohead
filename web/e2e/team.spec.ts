@@ -117,6 +117,8 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("list", { name: "Recent runs" })).toContainText("Running", { timeout: 60_000 });
       await expect(main(page).getByRole("button", { name: "Run now" })).toBeVisible();
       await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeHidden();
+      await expect(page.locator("#agent-new-task")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Add details" })).toBeVisible();
       await shoot(page, size, "agent-running");
       await main(page).getByText("Instructions and settings").click();
       await expect(main(page).getByRole("button", { name: /^Instructions/ })).toBeVisible();
@@ -135,6 +137,9 @@ for (const size of SIZES) {
       await expect(main(page).getByRole("heading", { level: 1, name: "Bo" })).toBeVisible();
       await expect(main(page).getByRole("list", { name: "Why this agent is not running" })).toBeVisible();
       await shoot(page, size, "agent-held");
+      await page.locator("#agent-new-task").fill("Check invoice layout");
+      await page.locator("#agent-new-task").press("Enter");
+      await expect(page.locator(".home-dock").getByRole("status")).toContainText("given to Bo.");
 
       // ---- Memory, with a change from a low-trust agent waiting ----
       await expect

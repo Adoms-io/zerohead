@@ -14,6 +14,7 @@ import { CopyCommand } from "../components/CopyCommand";
 import { ToolIcon } from "../components/agent/toolIcons";
 import { formatErrorMessage } from "../lib/errors";
 import { signInAdvice, toolLine } from "../lib/harness";
+import { SETTINGS_PATHS } from "../lib/settings";
 
 /**
  * The agent tools: Claude Code, Codex, Cursor, OpenCode and Pi, each installed and connected on
@@ -77,7 +78,7 @@ export function AgentToolsPage() {
             <h1 className="say">Agent tools</h1>
             <p className="sub">
               Claude Code, Codex and the others run your agents. Only a tool you connect runs them.{" "}
-              <Link to="/settings" className="underline underline-offset-2">
+              <Link to={SETTINGS_PATHS.tools} className="underline underline-offset-2">
                 Settings
               </Link>
             </p>

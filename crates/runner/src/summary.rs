@@ -79,6 +79,32 @@ pub(crate) fn tool_input(name: &str, input: &serde_json::Value) -> String {
         "memory_list" => &["folder"],
         "task_set_status" => &["status"],
         "task_create" | "approval_request" => &["title"],
+        "task_update" => &[
+            "title",
+            "status",
+            "assignee_agent_id",
+            "assignee_team_id",
+            "task_id",
+        ],
+        "task_list_below" => &[
+            "status",
+            "assignee_agent_id",
+            "assignee_team_id",
+            "parent_task_id",
+            "project_id",
+        ],
+        "run_list_recent" => &["agent_id", "status", "task_id"],
+        "agent_list" => &["team_id", "status"],
+        "routine_create" => &["title", "agent_id"],
+        "routine_update" => &["title", "routine_id", "agent_id"],
+        "routine_pause" | "routine_resume" | "routine_delete" | "routine_run_now" => {
+            &["routine_id"]
+        }
+        "routine_list" => &["agent_id"],
+        "trigger_types" | "trigger_list" => &["connector_id"],
+        "trigger_create" => &["slug", "connector_id"],
+        "trigger_update" => &["trigger_id", "rule", "agent_id"],
+        "trigger_delete" | "trigger_events" => &["trigger_id"],
         _ => &[],
     };
     if let Some(text) = input.as_str() {
@@ -183,6 +209,96 @@ mod tests {
                 "mcp__zerohead__approval_request",
                 json!({"title": "Run the migration", "details": "d"}),
                 "Run the migration",
+            ),
+            (
+                "mcp__zerohead__task_update",
+                json!({"task_id": "t1", "title": "Refine spec", "priority": "high"}),
+                "Refine spec",
+            ),
+            (
+                "mcp__zerohead__task_update",
+                json!({"task_id": "t1", "status": "in_review"}),
+                "in_review",
+            ),
+            (
+                "mcp__zerohead__task_list_below",
+                json!({"status": "blocked", "limit": 10}),
+                "blocked",
+            ),
+            (
+                "mcp__zerohead__run_list_recent",
+                json!({"agent_id": "a1", "limit": 5}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__agent_list",
+                json!({"status": "active"}),
+                "active",
+            ),
+            (
+                "mcp__zerohead__routine_create",
+                json!({"title": "Daily triage", "time_zone": "UTC"}),
+                "Daily triage",
+            ),
+            (
+                "mcp__zerohead__routine_update",
+                json!({"routine_id": "r1", "title": "Weekly triage"}),
+                "Weekly triage",
+            ),
+            (
+                "mcp__zerohead__routine_pause",
+                json!({"routine_id": "r1"}),
+                "r1",
+            ),
+            (
+                "mcp__zerohead__routine_resume",
+                json!({"routine_id": "r1"}),
+                "r1",
+            ),
+            (
+                "mcp__zerohead__routine_delete",
+                json!({"routine_id": "r1"}),
+                "r1",
+            ),
+            (
+                "mcp__zerohead__routine_run_now",
+                json!({"routine_id": "r1"}),
+                "r1",
+            ),
+            (
+                "mcp__zerohead__routine_list",
+                json!({"agent_id": "a1"}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__trigger_types",
+                json!({"connector_id": "c1"}),
+                "c1",
+            ),
+            (
+                "mcp__zerohead__trigger_list",
+                json!({"connector_id": "c1"}),
+                "c1",
+            ),
+            (
+                "mcp__zerohead__trigger_create",
+                json!({"connector_id": "c1", "slug": "GMAIL_NEW_GMAIL_MESSAGE"}),
+                "GMAIL_NEW_GMAIL_MESSAGE",
+            ),
+            (
+                "mcp__zerohead__trigger_update",
+                json!({"trigger_id": "tr1", "paused": true}),
+                "tr1",
+            ),
+            (
+                "mcp__zerohead__trigger_delete",
+                json!({"trigger_id": "tr1"}),
+                "tr1",
+            ),
+            (
+                "mcp__zerohead__trigger_events",
+                json!({"trigger_id": "tr1", "limit": 20}),
+                "tr1",
             ),
         ];
         for (name, input, expected) in cases {

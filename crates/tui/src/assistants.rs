@@ -66,6 +66,7 @@ pub struct AssistantsState {
     pub view: AssistantsView,
     pub comments: Vec<TaskComment>,
     pub runs: Vec<Run>,
+    pub attachments: Vec<zerohead_core::Attachment>,
     pub scroll: usize,
     pub show_details: bool,
     pub compose: Option<ComposeMode>,
@@ -84,6 +85,10 @@ pub enum AssistantsCall {
         include_archived: bool,
     },
     LoadThread {
+        company_id: CompanyId,
+        thread_id: TaskId,
+    },
+    LoadAttachments {
         company_id: CompanyId,
         thread_id: TaskId,
     },
@@ -116,6 +121,10 @@ pub enum AssistantsResult {
         thread_id: TaskId,
         comments: Result<Vec<TaskComment>, String>,
         runs: Result<Vec<Run>, String>,
+    },
+    LoadedAttachments {
+        thread_id: TaskId,
+        attachments: Result<Vec<zerohead_core::Attachment>, String>,
     },
     Created(Box<Result<AssistantsCreateThreadResult, String>>),
     Sent(Result<AssistantsSendMessageResult, String>),
@@ -180,6 +189,27 @@ pub async fn execute(client: &RpcClient, call: AssistantsCall) -> AssistantsResu
                 thread_id,
                 comments,
                 runs,
+            }
+        }
+        AssistantsCall::LoadAttachments {
+            company_id,
+            thread_id,
+        } => {
+            let attachments = client
+                .call::<_, zerohead_core::AttachmentsListResult>(
+                    "attachments.list",
+                    &zerohead_core::AttachmentsListParams {
+                        company_id,
+                        task_id: thread_id.clone(),
+                        run_id: None,
+                    },
+                )
+                .await
+                .map(|r| r.attachments)
+                .map_err(crate::format_tui_error);
+            AssistantsResult::LoadedAttachments {
+                thread_id,
+                attachments,
             }
         }
         AssistantsCall::CreateThread {
@@ -289,6 +319,34 @@ fn suggest_title(text: &str) -> String {
 impl AssistantsState {
     pub fn is_capturing_text(&self) -> bool {
         self.compose.is_some() || self.confirm_stop.is_some()
+    }
+
+    pub fn active_thread_id(&self) -> Option<&TaskId> {
+        match &self.view {
+            AssistantsView::Chat { thread_id } => Some(thread_id),
+            AssistantsView::List => None,
+        }
+    }
+
+    pub fn on_attachment_created(&mut self, attachment: &zerohead_core::Attachment) {
+        if self.active_thread_id() != attachment.task_id.as_ref() {
+            return;
+        }
+        if let Some(existing) = self.attachments.iter_mut().find(|a| a.id == attachment.id) {
+            *existing = attachment.clone();
+        } else {
+            self.attachments.push(attachment.clone());
+        }
+    }
+
+    pub fn on_attachment_deleted(
+        &mut self,
+        task_id: &TaskId,
+        attachment_id: &zerohead_core::AttachmentId,
+    ) {
+        if self.active_thread_id() == Some(task_id) {
+            self.attachments.retain(|a| &a.id != attachment_id);
+        }
     }
 
     /// Updates live thread list state when a `TaskCreated` or `TaskUpdated` event arrives.
@@ -437,6 +495,18 @@ impl AssistantsState {
                 match runs {
                     Ok(r) => self.runs = r,
                     Err(e) => self.error = Some(e),
+                }
+                Vec::new()
+            }
+            AssistantsResult::LoadedAttachments {
+                thread_id,
+                attachments,
+            } => {
+                if self.view != (AssistantsView::Chat { thread_id }) {
+                    return Vec::new();
+                }
+                if let Ok(list) = attachments {
+                    self.attachments = list;
                 }
                 Vec::new()
             }
@@ -621,12 +691,20 @@ impl AssistantsState {
                         };
                         self.comments.clear();
                         self.runs.clear();
+                        self.attachments.clear();
                         self.scroll = 0;
                         self.notice = None;
-                        Some(AssistantsEffect::Calls(vec![AssistantsCall::LoadThread {
+                        let mut calls = vec![AssistantsCall::LoadThread {
                             company_id: company_id.clone(),
-                            thread_id: tid,
-                        }]))
+                            thread_id: tid.clone(),
+                        }];
+                        if api_level >= crate::attachments::ATTACHMENTS_API_LEVEL {
+                            calls.push(AssistantsCall::LoadAttachments {
+                                company_id: company_id.clone(),
+                                thread_id: tid,
+                            });
+                        }
+                        Some(AssistantsEffect::Calls(calls))
                     }
                     KeyCode::Char('n') => {
                         self.compose = Some(ComposeMode::NewChat {
@@ -716,16 +794,25 @@ impl AssistantsState {
                         Some(AssistantsEffect::Handled)
                     }
                 }
-                KeyCode::Char('r') => Some(AssistantsEffect::Calls(vec![
-                    AssistantsCall::LoadThread {
-                        company_id: company_id.clone(),
-                        thread_id,
-                    },
-                    AssistantsCall::ListThreads {
-                        company_id: company_id.clone(),
-                        include_archived: self.include_archived,
-                    },
-                ])),
+                KeyCode::Char('r') => {
+                    let mut calls = vec![
+                        AssistantsCall::LoadThread {
+                            company_id: company_id.clone(),
+                            thread_id: thread_id.clone(),
+                        },
+                        AssistantsCall::ListThreads {
+                            company_id: company_id.clone(),
+                            include_archived: self.include_archived,
+                        },
+                    ];
+                    if api_level >= crate::attachments::ATTACHMENTS_API_LEVEL {
+                        calls.push(AssistantsCall::LoadAttachments {
+                            company_id: company_id.clone(),
+                            thread_id,
+                        });
+                    }
+                    Some(AssistantsEffect::Calls(calls))
+                }
                 _ => None,
             },
         }
@@ -823,6 +910,9 @@ fn preview_snippet(text: &str) -> String {
 }
 
 pub fn keybar(app: &AppState) -> &'static str {
+    if app.attachments_overlay.open {
+        return "j/k Move  o Open  Esc Close";
+    }
     if app.assistants.confirm_stop.is_some() {
         return "←→ Choose  Enter Confirm  Esc Cancel";
     }
@@ -834,7 +924,11 @@ pub fn keybar(app: &AppState) -> &'static str {
             "Tab Assistant  ↑↓ Thread  Enter Open  n New chat  a Archived  r Refresh"
         }
         AssistantsView::Chat { .. } => {
-            "c Compose  p Turn into task  d Details  x Stop  r Refresh  Esc Back"
+            if !app.assistants.attachments.is_empty() {
+                "c Compose  v Attachments  p Turn into task  d Details  x Stop  r Refresh  Esc Back"
+            } else {
+                "c Compose  p Turn into task  d Details  x Stop  r Refresh  Esc Back"
+            }
         }
     }
 }
@@ -1015,6 +1109,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
                 }
                 lines.push(Line::default());
             }
+            if !app.assistants.attachments.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Attachments ({}) — press `v` to open",
+                        app.assistants.attachments.len()
+                    ),
+                    text_style(palette).add_modifier(Modifier::BOLD),
+                )));
+                for att in &app.assistants.attachments {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", crate::attachments::format_summary_line(att)),
+                        Style::default().fg(palette.text_secondary),
+                    )));
+                }
+                lines.push(Line::default());
+            }
         }
     }
 
@@ -1036,6 +1146,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     if let Some(confirm) = &app.assistants.confirm_stop {
         crate::confirm::render(frame, confirm, palette);
+    }
+    if app.attachments_overlay.open {
+        crate::attachments::draw_overlay(
+            frame,
+            area,
+            &app.attachments_overlay,
+            &app.assistants.attachments,
+            app.computers.is_remote(),
+            palette,
+        );
     }
 }
 

@@ -20,6 +20,7 @@ import type {
 } from "../../api/types";
 import { toolkitNeedsApiKey } from "../../lib/composio";
 import { formatErrorMessage } from "../../lib/errors";
+import { COMPOSIO_SETTINGS_PATH } from "../../lib/settings";
 import { Button, Field, InlineAlert, Input, LoadingState, Select } from "../ui";
 
 type Step =
@@ -99,7 +100,7 @@ export function AddConnectorForm({
                 Composio apps
               </h3>
               <Link
-                to="/settings"
+                to={COMPOSIO_SETTINGS_PATH}
                 onClick={onCancel}
                 className="inline-flex min-h-11 items-center text-xs text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text)]"
               >
@@ -117,7 +118,7 @@ export function AddConnectorForm({
                     : "Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps through your own Composio project. Save your Composio API key in Settings first."}
                 </p>
                 <Link
-                  to="/settings"
+                  to={COMPOSIO_SETTINGS_PATH}
                   onClick={onCancel}
                   className="inline-flex min-h-11 items-center text-xs font-medium text-[var(--accent-text)] underline underline-offset-2"
                 >

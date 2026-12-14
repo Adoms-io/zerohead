@@ -33,7 +33,7 @@ export function HiringCard() {
   }
 
   return (
-    <Card className="space-y-3 p-4" data-testid="hiring-card">
+    <Card id="hiring" className="space-y-3 p-4" data-testid="hiring-card">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <UserPlus className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Hiring

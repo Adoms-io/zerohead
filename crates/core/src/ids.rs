@@ -68,6 +68,9 @@ id!(
     SkillSourceId,
     SkillUseId,
     RunFeedbackId,
+    StandaloneChatId,
+    StandaloneChatMessageId,
+    AttachmentId,
 );
 
 #[cfg(test)]

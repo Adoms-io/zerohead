@@ -41,10 +41,11 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::{
     AdapterKind, Agent, AgentStatus, CompaniesExportParams, CompaniesExportResult,
-    CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, ImportResult,
-    InstallEventFrame, MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus,
-    OpenRouterWaitingParams, OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run,
-    RunId, RunLogEntry, RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
+    CompaniesImportParams, Company, CompanyId, ErrorCode, EventFrame, FsCreateDirParams,
+    FsCreateDirResult, FsListDirsParams, FsListDirsResult, ImportResult, InstallEventFrame,
+    MemoryChange, MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
+    OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry,
+    RunStatus, Task, TaskComment, TemplateSummary, TemplatesListResult,
 };
 
 use crate::TuiError;
@@ -450,6 +451,15 @@ impl RpcClient {
         Ok(result.comments)
     }
 
+    pub async fn load_attachments(
+        &self,
+        params: &zerohead_core::AttachmentsListParams,
+    ) -> Result<Vec<zerohead_core::Attachment>, TuiError> {
+        let result: zerohead_core::AttachmentsListResult =
+            self.call("attachments.list", params).await?;
+        Ok(result.attachments)
+    }
+
     pub async fn mark_seen(&self, params: &RunsMarkSeenParams) -> Result<Run, TuiError> {
         let result: RunResult = self.call("runs.mark_seen", params).await?;
         Ok(result.run)
@@ -505,6 +515,17 @@ impl RpcClient {
     pub async fn update_project(&self, params: &ProjectsUpdateParams) -> Result<Project, TuiError> {
         let result: ProjectResult = self.call("projects.update", params).await?;
         Ok(result.project)
+    }
+
+    pub async fn list_dirs(&self, params: &FsListDirsParams) -> Result<FsListDirsResult, TuiError> {
+        self.call("fs.list_dirs", params).await
+    }
+
+    pub async fn create_dir(
+        &self,
+        params: &FsCreateDirParams,
+    ) -> Result<FsCreateDirResult, TuiError> {
+        self.call("fs.create_dir", params).await
     }
 
     pub async fn read_memory_page(
@@ -966,6 +987,10 @@ impl RpcClient {
             data.own_instructions_company = Some(res.settings.agents_edit_own_instructions);
             if api_level >= crate::team::ALL_CONNECTORS_API_LEVEL {
                 data.use_all_connectors_company = Some(res.settings.agents_use_all_connectors);
+            }
+            if api_level >= crate::connectors::CONNECTOR_TOOL_CONTROLS_API_LEVEL {
+                data.granular_connector_access_company =
+                    Some(res.settings.granular_connector_access);
             }
             if api_level >= crate::composio::COMPOSIO_DIRECT_API_LEVEL {
                 data.outside_calls_need_approval_company =

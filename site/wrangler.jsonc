@@ -12,7 +12,7 @@
     "directory": "./.output/public",
     "binding": "ASSETS",
     // Only these addresses are routed to the Worker; every other one is served as a static file.
-    "run_worker_first": ["/download/*"],
+    "run_worker_first": ["/download/*", "/api/stats"],
     // /docs/get-started/install serves docs/get-started/install.html; with a trailing slash it redirects there.
     "html_handling": "drop-trailing-slash",
     // An unknown address gets 404.html with status 404.
@@ -22,6 +22,15 @@
   "routes": [{ "pattern": "zerohead.app", "custom_domain": true }],
   // The releases (.github/workflows/release.yml). Private: reached only through /download/*.
   "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "zerohead-downloads" }],
+  // Daily aggregate download counts (no IPs or cookies); read by /api/stats.
+  "d1_databases": [
+    {
+      "binding": "STATS_DB",
+      "database_name": "zerohead-site-stats",
+      "database_id": "bd42dfb4-8a8b-44e4-b73b-7cc39116c8f1",
+      "migrations_dir": "migrations"
+    }
+  ],
   "observability": { "enabled": false },
   "send_metrics": false
 }

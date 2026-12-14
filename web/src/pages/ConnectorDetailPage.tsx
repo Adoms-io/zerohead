@@ -40,8 +40,15 @@ import type {
   ConnectorToolInfo,
 } from "../api/types";
 import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
+import { ConnectorToolsList } from "../components/connectors/ConnectorToolsList";
 import { TriggersCard } from "../components/TriggersCard";
-import { hasAllConnectors, hasComposioDirect, hasTriggers } from "../api/serverInfo";
+import {
+  hasAllConnectors,
+  hasComposioDirect,
+  hasConnectorToolControls,
+  hasTriggers,
+} from "../api/serverInfo";
+import { CONNECTORS_SETTINGS_PATH } from "../lib/settings";
 import {
   Button,
   Card,
@@ -60,12 +67,10 @@ import {
   sortToolsReadOnlyFirst,
 } from "../lib/composio";
 import {
-  capOutsideText,
   describeApproval,
   describeAuth,
   describeScope,
   describeTestFailure,
-  needsApproval,
   parseToolNames,
 } from "../lib/connectors";
 import { formatErrorMessage } from "../lib/errors";
@@ -144,6 +149,14 @@ function ConnectorDetailView({ connectorId }: { connectorId: string | undefined 
       ) : (
         <Header companyId={activeCompanyId} connector={connector} />
       )}
+      {isComposio && hasTriggers(connection.server) ? (
+        <TriggersCard companyId={activeCompanyId} connector={connector} />
+      ) : null}
+      <AccessCard
+        companyId={activeCompanyId}
+        connector={connector}
+        availableTools={isComposio ? composioToolsQuery.data?.tools : undefined}
+      />
       {isComposio ? (
         <ComposioToolsCard
           companyId={activeCompanyId}
@@ -153,14 +166,6 @@ function ConnectorDetailView({ connectorId }: { connectorId: string | undefined 
       ) : (
         <ToolsCard companyId={activeCompanyId} connector={connector} />
       )}
-      <AccessCard
-        companyId={activeCompanyId}
-        connector={connector}
-        availableTools={isComposio ? composioToolsQuery.data?.tools : undefined}
-      />
-      {isComposio && hasTriggers(connection.server) ? (
-        <TriggersCard companyId={activeCompanyId} connector={connector} />
-      ) : null}
       <section aria-labelledby="calls-heading" className="space-y-2.5">
         <h2 id="calls-heading" className="text-sm font-semibold text-[var(--text)]">
           Calls
@@ -279,17 +284,6 @@ function ComposioHeader({
         <h1 className="text-lg font-semibold break-words text-[var(--text)]">
           {connector.name}
         </h1>
-        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
-          x_{connector.slug}_
-        </span>
-        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
-          Composio
-        </span>
-        {composio.imported ? (
-          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
-            From your Composio project
-          </span>
-        ) : null}
         <span
           data-testid="composio-account-status"
           className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
@@ -302,37 +296,32 @@ function ComposioHeader({
         >
           {describeAccountStatus(composio.account_status)}
         </span>
-        <span
-          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
-            connector.enabled
-              ? "bg-[var(--success-soft)] text-[var(--success)]"
-              : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
-          }`}
-        >
-          {connector.enabled ? "On" : "Off"}
-        </span>
+        {!connector.enabled ? (
+          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-semibold text-[var(--text-secondary)]">
+            Off
+          </span>
+        ) : null}
+        {composio.imported ? (
+          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+            From your Composio project
+          </span>
+        ) : null}
       </div>
 
-      <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
-        <div>
-          <dt className="text-xs text-[var(--text-muted)]">Toolkit</dt>
-          <dd className="mt-0.5 font-mono text-xs text-[var(--text)]">{composio.toolkit}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-[var(--text-muted)]">Pinned version</dt>
-          <dd className="mt-0.5 font-mono text-xs text-[var(--text)]" data-testid="pinned-version">
-            {composio.version}
-          </dd>
-        </div>
+      <p className="text-xs text-[var(--text-muted)]">
+        Composio · <span className="font-mono">{composio.toolkit}</span> · pinned{" "}
+        <span className="font-mono" data-testid="pinned-version">
+          {composio.version}
+        </span>
         {accountsQuery.data ? (
-          <div>
-            <dt className="text-xs text-[var(--text-muted)]">Company usage</dt>
-            <dd className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+          <>
+            {" · "}
+            <span className="tabular-nums">
               {describeMonthlyCalls(accountsQuery.data.calls_this_month)}
-            </dd>
-          </div>
+            </span>
+          </>
         ) : null}
-      </dl>
+      </p>
 
       {composio.account_status === "pending" && redirectUrl ? (
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text-secondary)]">
@@ -380,17 +369,14 @@ function ComposioHeader({
                 : "Reconnect"}
         </Button>
 
-        {canDisconnect && !confirmDisconnect ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={connect.isPending || disconnect.isPending}
-            onClick={() => setConfirmDisconnect(true)}
-          >
-            <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
-            Disconnect
-          </Button>
-        ) : null}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={update.isPending}
+          onClick={() => void toggleEnabled()}
+        >
+          {connector.enabled ? "Turn off" : "Turn on"}
+        </Button>
 
         {newer && latestVersion ? (
           <Button
@@ -403,7 +389,25 @@ function ComposioHeader({
             {updateVersion.isPending ? "Updating…" : `Update to ${latestVersion}`}
           </Button>
         ) : null}
+
+        {canDisconnect && !confirmDisconnect ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={connect.isPending || disconnect.isPending}
+            onClick={() => setConfirmDisconnect(true)}
+          >
+            <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+            Disconnect
+          </Button>
+        ) : null}
       </div>
+
+      {!connector.enabled ? (
+        <p className="text-xs text-[var(--text-muted)]">
+          Off: agents cannot see its tools and calls are refused.
+        </p>
+      ) : null}
 
       {confirmDisconnect ? (
         <div
@@ -435,22 +439,6 @@ function ComposioHeader({
           </div>
         </div>
       ) : null}
-
-      <div className="border-t border-[var(--border)] pt-3">
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={update.isPending}
-          onClick={() => void toggleEnabled()}
-        >
-          {connector.enabled ? "Turn off" : "Turn on"}
-        </Button>
-        <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-          {connector.enabled
-            ? "Turned off, its tools disappear for every agent and calls are refused."
-            : "Off: no agent sees its tools and calls are refused."}
-        </p>
-      </div>
     </Card>
   );
 }
@@ -466,28 +454,26 @@ function ComposioToolsCard({
 }) {
   const { connection } = useApi();
   const settingsQuery = useCompanySettings(companyId);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
   const outsideCallsOff =
     hasComposioDirect(connection.server) && settingsQuery.data?.outside_calls_need_approval === false;
   const setApproval = useSetToolApproval();
   const update = useUpdateConnector();
-  const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const sorted = useMemo(
-    () => sortToolsReadOnlyFirst(toolsQuery.data?.tools ?? []),
-    [toolsQuery.data?.tools],
+  const tools = useMemo(() => toolsQuery.data?.tools ?? [], [toolsQuery.data?.tools]);
+  const readCount = useMemo(() => tools.filter((t) => t.read_only).length, [tools]);
+  const writeCount = tools.length - readCount;
+  const disabledSet = useMemo(
+    () => new Set(connector.disabled_tools ?? []),
+    [connector.disabled_tools],
   );
-  const filtered = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return sorted;
-    return sorted.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q),
-    );
-  }, [sorted, filter]);
+  const enabledCount = useMemo(
+    () => tools.filter((t) => !disabledSet.has(t.name)).length,
+    [tools, disabledSet],
+  );
 
-  async function toggle(tool: string, next: boolean) {
+  async function toggleApproval(tool: string, next: boolean) {
     setError(null);
     try {
       await setApproval.mutateAsync({
@@ -514,10 +500,34 @@ function ComposioToolsCard({
     }
   }
 
+  async function setDisabledTools(disabledTools: string[]) {
+    if (update.isPending) return;
+    setError(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        disabled_tools: disabledTools,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not update enabled tools."));
+    }
+  }
+
   return (
     <Card className="space-y-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+          {toolsQuery.data ? (
+            <span className="text-xs text-[var(--text-muted)] tabular-nums">
+              {supportsToolControls
+                ? `${enabledCount} of ${tools.length} enabled`
+                : `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`}
+              {readCount > 0 ? ` · ${readCount} read · ${writeCount} write` : ""}
+            </span>
+          ) : null}
+        </div>
         <Button
           size="sm"
           variant="secondary"
@@ -529,14 +539,9 @@ function ComposioToolsCard({
         </Button>
       </div>
       {error ? <InlineAlert>{error}</InlineAlert> : null}
-      <p className="text-sm text-[var(--text-secondary)]" data-testid="approval-rule">
+      <p className="text-xs text-[var(--text-secondary)]" data-testid="approval-rule">
         {describeApproval(connector.approval)}
       </p>
-      {connector.approval.type !== "always" ? (
-        <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => void requireAll()}>
-          Require approval for every tool
-        </Button>
-      ) : null}
 
       {toolsQuery.isLoading ? (
         <LoadingState label="Loading toolkit tools…" />
@@ -546,59 +551,18 @@ function ComposioToolsCard({
         </InlineAlert>
       ) : toolsQuery.data ? (
         <div className="space-y-2.5">
-          {sorted.length > 5 ? (
-            <Input
-              aria-label="Filter toolkit tools"
-              placeholder="Filter tools by name or description"
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-            />
-          ) : null}
-          {filtered.length > 0 ? (
-            <ul
-              aria-label="Tools of this connector"
-              className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]"
-            >
-              {filtered.map((tool) => {
-                const needs = needsApproval(connector.approval, tool.name);
-                return (
-                  <li key={tool.name} className="space-y-1 px-3 py-2.5" data-testid="connector-tool">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-medium break-all text-[var(--text)]">
-                          {tool.name}
-                        </span>
-                        {tool.read_only ? (
-                          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-                            Read-only
-                          </span>
-                        ) : null}
-                      </div>
-                      <label className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                        <input
-                          type="checkbox"
-                          role="switch"
-                          className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
-                          aria-label={`Needs my approval: ${tool.name}`}
-                          checked={outsideCallsOff ? false : needs}
-                          disabled={setApproval.isPending || outsideCallsOff}
-                          onChange={(event) => void toggle(tool.name, event.target.checked)}
-                        />
-                        {outsideCallsOff
-                          ? "Off for every tool while Ask me before outside tool calls is off"
-                          : "Needs my approval"}
-                      </label>
-                    </div>
-                    <p className="text-xs break-words text-[var(--text-muted)]">
-                      {capOutsideText(tool.description) || "No description."}
-                    </p>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="text-xs text-[var(--text-muted)]">No matching tools.</p>
-          )}
+          <ConnectorToolsList
+            connector={connector}
+            tools={tools}
+            supportsToolControls={supportsToolControls}
+            outsideCallsOff={outsideCallsOff}
+            approvalPending={setApproval.isPending}
+            updatePending={update.isPending}
+            onToggleApproval={toggleApproval}
+            onRequireAllApproval={requireAll}
+            onSetDisabledTools={setDisabledTools}
+            filterLabel="Filter toolkit tools"
+          />
           {toolsQuery.data.skipped_total > 0 ? (
             <p className="text-xs text-[var(--text-muted)]">
               {toolsQuery.data.skipped_total} tool{toolsQuery.data.skipped_total === 1 ? "" : "s"} not
@@ -766,12 +730,25 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
   const test = useTestConnector();
   const { connection } = useApi();
   const settingsQuery = useCompanySettings(companyId);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
   const outsideCallsOff =
     hasComposioDirect(connection.server) && settingsQuery.data?.outside_calls_need_approval === false;
   const setApproval = useSetToolApproval();
   const update = useUpdateConnector();
   const [error, setError] = useState<string | null>(null);
   const result: ConnectorTestResult | undefined = test.data;
+
+  const tools = useMemo(() => (result?.ok ? result.tools : []), [result]);
+  const readCount = useMemo(() => tools.filter((t) => t.read_only).length, [tools]);
+  const writeCount = tools.length - readCount;
+  const disabledSet = useMemo(
+    () => new Set(connector.disabled_tools ?? []),
+    [connector.disabled_tools],
+  );
+  const enabledCount = useMemo(
+    () => tools.filter((t) => !disabledSet.has(t.name)).length,
+    [tools, disabledSet],
+  );
 
   async function runTest() {
     setError(null);
@@ -782,7 +759,7 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
     }
   }
 
-  async function toggle(tool: string, next: boolean) {
+  async function toggleApproval(tool: string, next: boolean) {
     setError(null);
     try {
       await setApproval.mutateAsync({
@@ -809,10 +786,34 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
     }
   }
 
+  async function setDisabledTools(disabledTools: string[]) {
+    if (update.isPending) return;
+    setError(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        disabled_tools: disabledTools,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not update enabled tools."));
+    }
+  }
+
   return (
     <Card className="space-y-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+          {result?.ok ? (
+            <span className="text-xs text-[var(--text-muted)] tabular-nums">
+              {supportsToolControls
+                ? `${enabledCount} of ${tools.length} enabled`
+                : `${tools.length} ${tools.length === 1 ? "tool" : "tools"}`}
+              {readCount > 0 ? ` · ${readCount} read · ${writeCount} write` : ""}
+            </span>
+          ) : null}
+        </div>
         <Button
           size="sm"
           variant="secondary"
@@ -827,7 +828,7 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
       <p className="text-sm text-[var(--text-secondary)]" data-testid="approval-rule">
         {describeApproval(connector.approval)}
       </p>
-      {connector.approval.type !== "always" ? (
+      {!result?.ok && connector.approval.type !== "always" ? (
         <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => void requireAll()}>
           Require approval for every tool
         </Button>
@@ -846,40 +847,18 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
             </span>
           </InlineAlert>
           {result.tools.length > 0 ? (
-            <ul
-              aria-label="Tools of this connector"
-              className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]"
-            >
-              {result.tools.map((tool) => {
-                const needs = needsApproval(connector.approval, tool.name);
-                return (
-                  <li key={tool.name} className="space-y-1 px-3 py-2.5" data-testid="connector-tool">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="font-mono text-sm font-medium break-all text-[var(--text)]">
-                        {tool.name}
-                      </span>
-                      <label className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                        <input
-                          type="checkbox"
-                          role="switch"
-                          className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
-                          aria-label={`Needs my approval: ${tool.name}`}
-                          checked={outsideCallsOff ? false : needs}
-                          disabled={setApproval.isPending || outsideCallsOff}
-                          onChange={(event) => void toggle(tool.name, event.target.checked)}
-                        />
-                        {outsideCallsOff
-                          ? "Off for every tool while Ask me before outside tool calls is off"
-                          : "Needs my approval"}
-                      </label>
-                    </div>
-                    <p className="text-xs break-words text-[var(--text-muted)]">
-                      {capOutsideText(tool.description) || "No description."}
-                    </p>
-                  </li>
-                );
-              })}
-            </ul>
+            <ConnectorToolsList
+              connector={connector}
+              tools={result.tools}
+              supportsToolControls={supportsToolControls}
+              outsideCallsOff={outsideCallsOff}
+              approvalPending={setApproval.isPending}
+              updatePending={update.isPending}
+              onToggleApproval={toggleApproval}
+              onRequireAllApproval={requireAll}
+              onSetDisabledTools={setDisabledTools}
+              filterLabel="Filter connector tools"
+            />
           ) : null}
           {result.skipped_total > 0 ? (
             <p className="text-xs text-[var(--text-muted)]">
@@ -925,6 +904,7 @@ function AccessCard({
   const [toolText, setToolText] = useState("");
   const [pickedTools, setPickedTools] = useState<string[]>([]);
   const [pickerFilter, setPickerFilter] = useState("");
+  const [showGrantForm, setShowGrantForm] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const sortedTools = useMemo(
@@ -994,8 +974,49 @@ function AccessCard({
 
   const grants = grantsQuery.data ?? [];
   const supportsAllConnectors = hasAllConnectors(connection.server);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
+  const settingsPending = supportsAllConnectors && settingsQuery.isLoading;
+  const granularAccessOn = Boolean(settingsQuery.data?.granular_connector_access);
+  const disabledSet = useMemo(
+    () => new Set(connector.disabled_tools ?? []),
+    [connector.disabled_tools],
+  );
+  const filteredReadPickerTools = useMemo(
+    () => filteredPickerTools.filter((t) => t.read_only === true),
+    [filteredPickerTools],
+  );
+  const filteredWritePickerTools = useMemo(
+    () => filteredPickerTools.filter((t) => t.read_only !== true),
+    [filteredPickerTools],
+  );
+
+  if (supportsToolControls && settingsPending) {
+    return (
+      <Card className="p-4">
+        <p className="text-xs text-[var(--text-muted)]">Loading access settings…</p>
+      </Card>
+    );
+  }
+
+  if (supportsToolControls && !granularAccessOn) {
+    return (
+      <Card className="p-4" data-testid="connector-access-default-note">
+        <p className="text-xs text-[var(--text-secondary)]">
+          All agents can use enabled tools ·{" "}
+          <Link
+            to={CONNECTORS_SETTINGS_PATH}
+            className="font-medium text-[var(--accent-text)] underline underline-offset-2"
+          >
+            Enable granular control in Settings
+          </Link>
+        </p>
+      </Card>
+    );
+  }
+
   const allConnectorsOn =
     supportsAllConnectors && Boolean(settingsQuery.data?.agents_use_all_connectors);
+  const collapseGrantByDefault = allConnectorsOn || settingsPending;
   const explicitIds = new Set(grants.map((g) => g.agent_id));
   const excluded = allConnectorsOn
     ? agents.filter((a) => a.use_all_connectors === false && !explicitIds.has(a.id))
@@ -1004,6 +1025,41 @@ function AccessCard({
     supportsAllConnectors && !allConnectorsOn
       ? agents.filter((a) => a.use_all_connectors === true && !explicitIds.has(a.id))
       : [];
+
+  const renderPickerList = (items: readonly ConnectorToolInfo[], label: string) => (
+    <ul
+      aria-label={label}
+      className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3"
+    >
+      {items.map((tool) => {
+        const checked = pickedTools.includes(tool.name);
+        const isDisabled = disabledSet.has(tool.name);
+        return (
+          <li
+            key={tool.name}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5"
+          >
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 py-1.5 text-xs">
+              <input
+                type="checkbox"
+                className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent-solid)]"
+                checked={checked}
+                onChange={() => togglePicked(tool.name)}
+              />
+              <span className="font-mono font-medium break-all text-[var(--text)]">
+                {tool.name}
+                {isDisabled ? (
+                  <span className="ml-1 font-sans font-normal text-[var(--text-muted)]">
+                    (disabled)
+                  </span>
+                ) : null}
+              </span>
+            </label>
+          </li>
+        );
+      })}
+    </ul>
+  );
   return (
     <Card className="space-y-3 p-4">
       <h2 className="text-sm font-semibold text-[var(--text)]">Who may use it</h2>
@@ -1061,118 +1117,137 @@ function AccessCard({
           ))}
         </ul>
       )}
-      <form
-        onSubmit={(event) => void submit(event)}
-        className="space-y-3 border-t border-[var(--border)] pt-3"
-      >
-        <h3 className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
-          Give an agent access
-        </h3>
-        <Field label="Agent" htmlFor="grant-agent">
-          <Select
-            id="grant-agent"
-            value={agentId}
-            required
-            onChange={(event) => setAgentId(event.target.value)}
+      {collapseGrantByDefault ? (
+        <div className="border-t border-[var(--border)] pt-3">
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-expanded={showGrantForm}
+            onClick={() => {
+              setShowGrantForm((v) => {
+                if (v) setError(null);
+                return !v;
+              });
+            }}
           >
-            <option value="">Choose an agent…</option>
-            {agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
+            {showGrantForm ? "Hide" : "Customize per agent"}
+          </Button>
+        </div>
+      ) : null}
+      {!collapseGrantByDefault || showGrantForm ? (
+        <form
+          onSubmit={(event) => void submit(event)}
+          className={
+            collapseGrantByDefault ? "space-y-3" : "space-y-3 border-t border-[var(--border)] pt-3"
+          }
+        >
+          <h3 className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+            Give an agent access
+          </h3>
+          <Field label="Agent" htmlFor="grant-agent">
+            <Select
+              id="grant-agent"
+              value={agentId}
+              required
+              onChange={(event) => setAgentId(event.target.value)}
+            >
+              <option value="">Choose an agent…</option>
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="What it may use" htmlFor="grant-scope">
+            <Select
+              id="grant-scope"
+              value={whole ? "connector" : "tools"}
+              onChange={(event) => setWhole(event.target.value === "connector")}
+            >
+              <option value="tools">
+                {hasPicker ? "Only the tools I pick" : "Only the tools I name"}
               </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="What it may use" htmlFor="grant-scope">
-          <Select
-            id="grant-scope"
-            value={whole ? "connector" : "tools"}
-            onChange={(event) => setWhole(event.target.value === "connector")}
-          >
-            <option value="tools">
-              {hasPicker ? "Only the tools I pick" : "Only the tools I name"}
-            </option>
-            <option value="connector">Every tool of this connector</option>
-          </Select>
-        </Field>
-        {!whole ? (
-          hasPicker ? (
-            <div className="space-y-2" data-testid="grant-tool-picker">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-[var(--text-secondary)]">
-                  Pick tools ({pickedTools.length} selected)
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {sortedTools.some((t) => t.read_only) ? (
-                    <Button size="sm" variant="secondary" onClick={selectReadOnly}>
-                      Select read-only
+              <option value="connector">Every tool of this connector</option>
+            </Select>
+          </Field>
+          {!whole ? (
+            hasPicker ? (
+              <div className="space-y-2" data-testid="grant-tool-picker">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-secondary)]">
+                    Pick tools ({pickedTools.length} selected)
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sortedTools.some((t) => t.read_only) ? (
+                      <Button size="sm" variant="secondary" onClick={selectReadOnly}>
+                        Select read-only
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setPickedTools(sortedTools.map((t) => t.name))}
+                    >
+                      Select all
                     </Button>
-                  ) : null}
-                  {pickedTools.length > 0 ? (
-                    <Button size="sm" variant="ghost" onClick={() => setPickedTools([])}>
-                      Clear
-                    </Button>
-                  ) : null}
+                    {pickedTools.length > 0 ? (
+                      <Button size="sm" variant="ghost" onClick={() => setPickedTools([])}>
+                        Clear
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                {sortedTools.length > 5 ? (
+                  <Input
+                    aria-label="Filter tools to grant"
+                    placeholder="Filter tools…"
+                    className="min-h-11 text-base"
+                    value={pickerFilter}
+                    onChange={(event) => setPickerFilter(event.target.value)}
+                  />
+                ) : null}
+                <div className="max-h-64 space-y-2.5 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-2.5">
+                  {filteredReadPickerTools.length > 0 && filteredWritePickerTools.length > 0 ? (
+                    <>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                          Read tools ({filteredReadPickerTools.length})
+                        </p>
+                        {renderPickerList(filteredReadPickerTools, "Pick read tools to grant")}
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                          Write tools ({filteredWritePickerTools.length})
+                        </p>
+                        {renderPickerList(filteredWritePickerTools, "Pick write tools to grant")}
+                      </div>
+                    </>
+                  ) : (
+                    renderPickerList(filteredPickerTools, "Pick tools to grant")
+                  )}
                 </div>
               </div>
-              {sortedTools.length > 5 ? (
-                <Input
-                  aria-label="Filter tools to grant"
-                  placeholder="Filter tools…"
-                  value={pickerFilter}
-                  onChange={(event) => setPickerFilter(event.target.value)}
-                />
-              ) : null}
-              <ul
-                aria-label="Pick tools to grant"
-                className="max-h-56 divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)]"
+            ) : (
+              <Field
+                label="Tool names"
+                htmlFor="grant-tools"
+                hint="Separated by commas. Test the connection to see the names."
               >
-                {filteredPickerTools.map((tool) => {
-                  const checked = pickedTools.includes(tool.name);
-                  return (
-                    <li key={tool.name} className="px-3">
-                      <label className="flex min-h-11 cursor-pointer items-center justify-between gap-2 py-2 text-xs">
-                        <span className="flex min-w-0 items-center gap-2">
-                          <input
-                            type="checkbox"
-                            className="h-4 w-4 cursor-pointer accent-[var(--accent-solid)]"
-                            checked={checked}
-                            onChange={() => togglePicked(tool.name)}
-                          />
-                          <span className="font-mono font-medium break-all text-[var(--text)]">
-                            {tool.name}
-                          </span>
-                        </span>
-                        {tool.read_only ? (
-                          <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)]">
-                            Read-only
-                          </span>
-                        ) : null}
-                      </label>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : (
-            <Field
-              label="Tool names"
-              htmlFor="grant-tools"
-              hint="Separated by commas. Test the connection to see the names."
-            >
-              <Input
-                id="grant-tools"
-                value={toolText}
-                autoCapitalize="none"
-                onChange={(event) => setToolText(event.target.value)}
-              />
-            </Field>
-          )
-        ) : null}
-        <Button type="submit" variant="primary" disabled={grant.isPending || !agentId}>
-          {grant.isPending ? "Saving…" : "Grant access"}
-        </Button>
-      </form>
+                <Input
+                  id="grant-tools"
+                  value={toolText}
+                  autoCapitalize="none"
+                  onChange={(event) => setToolText(event.target.value)}
+                />
+              </Field>
+            )
+          ) : null}
+          <Button type="submit" variant="primary" disabled={grant.isPending || !agentId}>
+            {grant.isPending ? "Saving…" : "Grant access"}
+          </Button>
+        </form>
+      ) : null}
     </Card>
   );
 }
@@ -1195,7 +1270,7 @@ function RemoveCard({ companyId, connector }: { companyId: CompanyId; connector:
   }
 
   return (
-    <Card className="space-y-2.5 p-4">
+    <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
       {error ? <InlineAlert>{error}</InlineAlert> : null}
       {!confirming ? (
         <Button variant="danger" size="sm" onClick={() => setConfirming(true)}>
@@ -1222,6 +1297,6 @@ function RemoveCard({ companyId, connector }: { companyId: CompanyId; connector:
           </div>
         </div>
       )}
-    </Card>
+    </div>
   );
 }

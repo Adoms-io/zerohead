@@ -211,6 +211,7 @@ impl Engine {
         // Before the companies' runs, and whatever room there is for runs: a routine's task only
         // makes a wakeup, which the pass below plans under every rule.
         self.run_routines(now, false);
+        self.detect_spend_anomalies(now);
         let active = lock(&self.inner.active).len();
         let mut free = self.inner.config.max_runs.saturating_sub(active);
         let mut planned = Vec::new();
@@ -514,6 +515,7 @@ impl Engine {
                 run_id: run.id,
                 agent_id: agent.id.clone(),
                 task_id: wakeup.task_id,
+                cwd: None,
             };
             let notes = match db.approval_notes(&agent.id, context.task_id.as_ref()) {
                 Ok(notes) => notes,
@@ -837,6 +839,10 @@ impl Engine {
         }
         // The token must work before the agent's first tool call, so the run is registered
         // before the process starts.
+        let mut context = context;
+        if let Ok(ref dir) = cwd {
+            context.cwd = Some(dir.clone());
+        }
         let token = new_token();
         let cancel = CancelHandle::new();
         lock(&self.inner.active).insert(
@@ -1784,6 +1790,7 @@ mod tests {
             run_id: run.id.clone(),
             agent_id: agent.id.clone(),
             task_id: None,
+            cwd: None,
         };
         engine.mark_started(&context, &[]);
 

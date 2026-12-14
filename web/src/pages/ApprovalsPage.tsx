@@ -17,6 +17,7 @@ import { findApprovalDecisionPath } from "../lib/approvals";
 import { capOutsideText } from "../lib/connectors";
 import { deleteSummary, hireSummary } from "../lib/hiring";
 import { memoryPageHref } from "../lib/memory";
+import { NOTIFICATIONS_SETTINGS_PATH } from "../lib/settings";
 
 function agentName(agents: Map<AgentId, Agent>, id: AgentId): string {
   return agents.get(id)?.name ?? `Agent ${id.slice(0, 8)}`;
@@ -101,7 +102,7 @@ export function ApprovalsPage() {
               description="When an agent asks for a decision, it shows up here and on this device if notifications are on."
               action={
                 <Link
-                  to="/settings"
+                  to={NOTIFICATIONS_SETTINGS_PATH}
                   className="inline-flex min-h-11 items-center text-sm font-medium text-[var(--accent-text)] underline underline-offset-2"
                 >
                   Notifications settings

@@ -147,7 +147,7 @@ describe("Approvals screens", () => {
     expect(await screen.findByText("Nothing is waiting for you")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Notifications settings" })).toHaveAttribute(
       "href",
-      "/settings",
+      "/settings/notifications",
     );
     expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
   });

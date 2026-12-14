@@ -6,6 +6,7 @@ import { useApi } from "../api/provider";
 import { hasRemotes } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
+import { OTHER_COMPUTERS_SETTINGS_PATH } from "../lib/settings";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
 /**
@@ -111,7 +112,7 @@ export function ComputerSwitcher({ onAddComputer }: { onAddComputer: () => void 
           <DropdownMenu.Item
             onSelect={() => {
               setMenuOpen(false);
-              void navigate("/settings#other-computers");
+              void navigate(OTHER_COMPUTERS_SETTINGS_PATH);
             }}
             className="menu-item"
           >

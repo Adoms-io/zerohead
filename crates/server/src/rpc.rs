@@ -346,6 +346,18 @@ pub(crate) fn dispatch(
             }
             call(raw, environments_check)
         }
+        "fs.list_dirs" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::fs::list_dirs(p).map_err(Into::into))
+        }
+        "fs.create_dir" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p| crate::fs::create_dir(p).map_err(Into::into))
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -461,6 +473,7 @@ fn companies_update_settings(
         p.company_skills_need_approval,
         p.default_workspace_mode,
         p.low_trust_requires_sandbox,
+        p.granular_connector_access,
     )?;
     state.engine.publish(
         &p.company_id,
@@ -1297,6 +1310,7 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
         workspace_mode: p.workspace_mode,
+        include_subtasks: p.include_subtasks,
     };
     let task = state
         .engine
@@ -2090,6 +2104,45 @@ mod tests {
             true,
         );
         assert!(list_res.is_ok(), "skills.sources.list should work remotely");
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn host_filesystem_picker_rpcs_are_refused_for_remote_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::Server::start(crate::Config {
+            home: dir.path().to_path_buf(),
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: None,
+            allowed_hosts: Vec::new(),
+            engine: zerohead_engine::EngineConfig::default(),
+            push: None,
+            connect_url: None,
+            harness: crate::harness::HarnessOptions::default(),
+            update: crate::update::UpdateOptions::default(),
+            composio_cli: crate::ComposioCliOptions::default(),
+        })
+        .await
+        .unwrap();
+        let device = DeviceId::from("remote-device");
+
+        for (method, params) in [
+            ("fs.list_dirs", json!({})),
+            ("fs.create_dir", json!({"parent": "/tmp", "name": "nope"})),
+        ] {
+            let err = dispatch(&server.state, &device, method, params, true).unwrap_err();
+            assert_eq!(
+                err.0.code,
+                zerohead_core::ErrorCode::Conflict,
+                "{method} should fail with Conflict"
+            );
+            assert_eq!(
+                err.0.message, "Do this on the computer itself.",
+                "{method} message mismatch"
+            );
+        }
 
         server.shutdown().await;
     }

@@ -117,6 +117,13 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "chat.unpair",
   "chat.set_options",
   "chat.test",
+  "standalone_chat.create",
+  "standalone_chat.send",
+  "standalone_chat.cancel",
+  "standalone_chat.update",
+  "standalone_chat.delete",
+  "fs.create_dir",
+  "attachments.delete",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -197,6 +204,12 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "tasks.worktree_file_diff",
   "environments.check",
   "chat.status",
+  "standalone_chat.list",
+  "standalone_chat.get",
+  "fs.list_dirs",
+  "attachments.list",
+  "attachments.read",
+  "standalone_chat.attachments",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

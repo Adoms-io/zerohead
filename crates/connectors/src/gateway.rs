@@ -61,6 +61,8 @@ pub enum Denial {
     UnknownTool,
     /// The owner switched the connector off.
     ConnectorOff,
+    /// The owner disabled this tool on the connector.
+    ToolDisabled,
     /// The agent holds no grant that covers this tool.
     NotGranted,
     /// The arguments are not a JSON object, are larger than the limit, or repeat a
@@ -323,7 +325,9 @@ impl Gateway {
                 }
             };
             for tool in &catalog.tools {
-                if !access.allows(agent_id, &config.id, &tool.name) {
+                if !config.is_tool_enabled(&tool.name)
+                    || !access.allows(agent_id, &config.id, &tool.name)
+                {
                     continue;
                 }
                 let Some(tool) = expose(config, tool, access.outside_calls_need_approval()) else {
@@ -480,6 +484,12 @@ impl Gateway {
             return Err(Box::new(
                 attempt.denied(Denial::ConnectorOff, "the connector is switched off"),
             ));
+        }
+        if !config.is_tool_enabled(call.tool) {
+            return Err(Box::new(attempt.denied(
+                Denial::ToolDisabled,
+                "this tool is disabled on the connector",
+            )));
         }
         if !access.allows(call.agent_id, &config.id, call.tool) {
             return Err(Box::new(attempt.denied(

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { Bot, MessageSquare, Send, Terminal, User } from "lucide-react";
-import type { Agent, AgentId, TaskComment } from "../api/types";
+import type { Agent, AgentId, Attachment, CompanyId, TaskComment } from "../api/types";
+import { AttachmentGallery } from "./attachments/AttachmentGallery";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
 import { Button, Textarea } from "./ui";
@@ -9,6 +10,8 @@ import { Button, Textarea } from "./ui";
 export interface TaskCommentsProps {
   comments: TaskComment[];
   agentsById: Map<AgentId, Agent>;
+  companyId?: CompanyId | null;
+  attachments?: Attachment[];
   loading?: boolean;
   submitting?: boolean;
   /** The task's page writes from its docked box, so it asks for the list only. */
@@ -19,6 +22,8 @@ export interface TaskCommentsProps {
 export function TaskComments({
   comments,
   agentsById,
+  companyId,
+  attachments = [],
   loading = false,
   submitting = false,
   listOnly = false,
@@ -114,6 +119,12 @@ export function TaskComments({
                 <p className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">
                   {comment.body}
                 </p>
+                {companyId ? (
+                  <AttachmentGallery
+                    attachments={attachments.filter((a) => a.comment_id === comment.id)}
+                    scope={{ companyId }}
+                  />
+                ) : null}
               </li>
             );
           })}

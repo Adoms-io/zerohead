@@ -217,9 +217,91 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-/* Stop: plain, at the right end of the line of facts. */
+/* Stop & Mark as done: at the right end of the line of facts. */
 .meta-end {
   margin-left: auto;
+}
+.task-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.task-done-single,
+.split-btn-main {
+  gap: 6px;
+}
+.task-done-icon {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+  flex-shrink: 0;
+}
+.split-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+.split-btn-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.split-btn-toggle {
+  padding: 0 9px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+}
+.split-btn .btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+.task-done-single:disabled,
+.split-btn .btn:disabled,
+.split-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.task-done-single:disabled:hover,
+.split-btn .btn:disabled:hover {
+  background: transparent;
+}
+.split-btn-chevron {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+.split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  min-width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+}
+.split-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: calc(var(--rounded-control) - 2px);
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.split-menu-item:hover,
+.split-menu-item:focus-visible {
+  background: var(--hover);
 }
 .who {
   display: inline-flex;
@@ -597,6 +679,10 @@ details[open] > summary > .fold-icon {
 }
 
 /* ---------- one task (plan/24): the answer in the middle, the history as a map ---------- */
+.task-page {
+  --task-rail: 252px;
+  --task-gap: 32px;
+}
 .task-grid {
   max-width: var(--column-width);
   margin: 0 auto;
@@ -714,11 +800,7 @@ details[open] > summary > .fold-icon {
   color: var(--text-muted);
 }
 .task-side .task-links {
-  margin-top: 14px;
-}
-.task-side .task-links ul {
-  flex-direction: column;
-  gap: 2px;
+  margin-top: 10px;
 }
 
 /* Back from an older round. */
@@ -795,14 +877,21 @@ details[open] > summary > .fold-icon {
 @media (min-width: 1100px) {
   .task-grid {
     display: grid;
-    grid-template-columns: minmax(0, var(--column-width)) 300px;
-    column-gap: 40px;
+    grid-template-columns: minmax(0, 1fr) var(--task-rail);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--task-gap);
     align-items: start;
-    max-width: calc(var(--column-width) + 340px);
+    max-width: calc(var(--column-width) + var(--task-rail) + var(--task-gap));
   }
-  .task-head,
+  .task-head {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
   .task-centre {
     grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
   }
   /* Sticky, and never taller than the screen: a long history scrolls inside it. */
   .task-side {
@@ -812,6 +901,18 @@ details[open] > summary > .fold-icon {
     top: 20px;
     max-height: calc(100vh - 40px);
     overflow-y: auto;
+    min-width: 0;
+  }
+  .task-side .task-links {
+    margin-top: 16px;
+  }
+  .task-links-toggle {
+    min-height: 38px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+  .task-links-toggle:focus-visible {
+    outline-offset: -2px;
   }
   .hist-row {
     display: none;
@@ -828,11 +929,18 @@ details[open] > summary > .fold-icon {
   }
   /* The box at the bottom lines up with the middle column. */
   .task-page .home-dock .col {
-    max-width: calc(var(--column-width) + 340px);
-    padding-right: 340px;
+    max-width: calc(var(--column-width) + var(--task-rail) + var(--task-gap));
+    padding-right: calc(var(--task-rail) + var(--task-gap));
   }
 }
 @media (max-width: 599.98px) {
+  .task-head-actions .btn {
+    height: 44px;
+  }
+  .split-menu-item {
+    min-height: 44px;
+    white-space: normal;
+  }
   .round {
     min-height: 44px;
   }
@@ -963,18 +1071,55 @@ details[open] > summary > .fold-icon {
 }
 
 /* ---------- links the agents wrote (a pull request first) ---------- */
-.task-links ul {
+.task-links-toggle {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+.task-links-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.task-links-toggle .fold-icon {
+  margin: 0;
+}
+.task-links[data-open] .task-links-toggle {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.task-links[data-open] .task-links-toggle .fold-icon {
+  transform: rotate(180deg);
+}
+.task-links-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 8px;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 var(--rounded-card) var(--rounded-card);
 }
 .task-links a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 30px;
   max-width: 100%;
-  font-size: 13.5px;
+  padding: 4px 0;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
@@ -1047,5 +1192,114 @@ details[open] > summary > .fold-icon {
 @media (max-width: 599.98px) {
   .grouping .filter {
     height: 44px;
+  }
+}
+
+/* ---------- quiet hairline relations (parent, subtasks, blockers) on one task ---------- */
+.task-relations {
+  margin-top: 24px;
+  display: grid;
+  gap: 18px;
+}
+.rel-group {
+  min-width: 0;
+}
+.rel-heading {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rel-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.rel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+a.rel-row:hover {
+  background: var(--hover);
+}
+a.rel-row:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+.rel-num {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: 13px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rel-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rel-missing-id {
+  font-family: var(--font-code);
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.rel-owner {
+  flex: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.rel-state {
+  flex: none;
+  min-width: 120px;
+  max-width: 190px;
+  text-align: right;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.rel-state[data-tone="you"] {
+  color: var(--light);
+}
+.rel-state[data-tone="done"] {
+  color: var(--text-muted);
+}
+.rel-row[data-done="true"] .rel-title {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+@media (max-width: 599.98px) {
+  .rel-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    min-height: 44px;
+    padding: 10px 2px;
+  }
+  .rel-title {
+    flex: 1 1 180px;
+  }
+  .rel-owner {
+    max-width: none;
+  }
+  .rel-state {
+    min-width: 0;
+    max-width: none;
+    text-align: left;
+    margin-left: auto;
   }
 }

@@ -144,6 +144,16 @@ pub struct ConnectorConfig {
     pub enabled: bool,
     #[serde(default)]
     pub approval: ApprovalRule,
+    /// Outside tool names disabled by the owner. Empty by default (all tools enabled).
+    #[serde(default)]
+    pub disabled_tools: BTreeSet<String>,
+}
+
+impl ConnectorConfig {
+    /// True unless the owner explicitly disabled `tool` on this connector.
+    pub fn is_tool_enabled(&self, tool: &str) -> bool {
+        !self.disabled_tools.contains(tool)
+    }
 }
 
 fn enabled_by_default() -> bool {
@@ -454,21 +464,35 @@ impl Access {
     }
 
     /// Whether `agent_id` holds a grant on the connector that covers anything. A grant that
-    /// names no tools covers nothing, so it reaches nothing: the server is not contacted and
-    /// the credential is not sent for it.
+    /// names no enabled tools covers nothing, so it reaches nothing: the server is not contacted
+    /// and the credential is not sent for it.
     pub(crate) fn reaches(&self, agent_id: &str, connector_id: &str) -> bool {
+        let Some(connector) = self.by_id(connector_id) else {
+            return false;
+        };
+        let config = connector.config();
+        if !config.enabled {
+            return false;
+        }
         self.grants.iter().any(|g| {
             g.agent_id == agent_id
                 && g.connector_id == connector_id
                 && match &g.scope {
                     GrantScope::Connector => true,
-                    GrantScope::Tools(tools) => !tools.is_empty(),
+                    GrantScope::Tools(tools) => tools.iter().any(|t| config.is_tool_enabled(t)),
                 }
         })
     }
 
     /// Whether `agent_id` may use `tool` of the connector.
     pub fn allows(&self, agent_id: &str, connector_id: &str, tool: &str) -> bool {
+        let Some(connector) = self.by_id(connector_id) else {
+            return false;
+        };
+        let config = connector.config();
+        if !config.enabled || !config.is_tool_enabled(tool) {
+            return false;
+        }
         self.grants
             .iter()
             .filter(|g| g.agent_id == agent_id && g.connector_id == connector_id)
@@ -479,12 +503,19 @@ impl Access {
     }
 
     /// If `agent_id`'s grants on `connector_id` only name specific tools (never the whole
-    /// connector), returns those tool names. Returns `None` if a whole-connector grant applies.
+    /// connector), returns those enabled tool names. Returns `None` if a whole-connector grant
+    /// applies.
     pub(crate) fn granted_tool_names(
         &self,
         agent_id: &str,
         connector_id: &str,
     ) -> Option<Vec<String>> {
+        let Some(config) = self.by_id(connector_id).map(Connector::config) else {
+            return Some(Vec::new());
+        };
+        if !config.enabled {
+            return Some(Vec::new());
+        }
         let mut names = BTreeSet::new();
         for grant in self
             .grants
@@ -494,7 +525,11 @@ impl Access {
             match &grant.scope {
                 GrantScope::Connector => return None,
                 GrantScope::Tools(tools) => {
-                    names.extend(tools.iter().cloned());
+                    for tool in tools {
+                        if config.is_tool_enabled(tool) {
+                            names.insert(tool.clone());
+                        }
+                    }
                 }
             }
         }
@@ -621,6 +656,7 @@ mod tests {
             headers: BTreeMap::new(),
             enabled: true,
             approval: ApprovalRule::default(),
+            disabled_tools: BTreeSet::new(),
         }
     }
 
@@ -847,6 +883,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 enabled: true,
                 approval: ApprovalRule::Never,
+                disabled_tools: BTreeSet::new(),
             },
             None,
         )
@@ -889,5 +926,73 @@ mod tests {
             Some(MAX_EXPOSED_NAME)
         );
         assert_eq!(exposed_name("s", &format!("{fits}a")), None);
+    }
+
+    #[test]
+    fn disabled_tools_are_blocked_in_allows_reaches_and_granted_tool_names() {
+        let connector = Connector::new(
+            ConnectorConfig {
+                id: "c1".into(),
+                slug: "s".into(),
+                name: "S".into(),
+                url: "https://example.test/mcp".into(),
+                auth: AuthScheme::None,
+                headers: BTreeMap::new(),
+                enabled: true,
+                approval: ApprovalRule::Never,
+                disabled_tools: BTreeSet::from(["write".to_owned()]),
+            },
+            None,
+        )
+        .unwrap();
+        // Whole-connector grant: read allowed, write disabled.
+        let access_whole = Access::new(
+            vec![connector.clone()],
+            vec![Grant {
+                agent_id: "a".into(),
+                connector_id: "c1".into(),
+                scope: GrantScope::Connector,
+            }],
+        )
+        .unwrap();
+        assert!(access_whole.reaches("a", "c1"));
+        assert!(access_whole.allows("a", "c1", "read"));
+        assert!(!access_whole.allows("a", "c1", "write"));
+        assert_eq!(access_whole.granted_tool_names("a", "c1"), None);
+
+        // Tools grant naming ONLY disabled tools reaches nothing.
+        let access_only_disabled = Access::new(
+            vec![connector.clone()],
+            vec![Grant {
+                agent_id: "a".into(),
+                connector_id: "c1".into(),
+                scope: GrantScope::Tools(BTreeSet::from(["write".to_owned()])),
+            }],
+        )
+        .unwrap();
+        assert!(!access_only_disabled.reaches("a", "c1"));
+        assert!(!access_only_disabled.allows("a", "c1", "write"));
+        assert_eq!(
+            access_only_disabled.granted_tool_names("a", "c1"),
+            Some(vec![])
+        );
+
+        // Tools grant mixing enabled and disabled tools filters out disabled tools.
+        let access_mixed = Access::new(
+            vec![connector],
+            vec![Grant {
+                agent_id: "a".into(),
+                connector_id: "c1".into(),
+                scope: GrantScope::Tools(BTreeSet::from(["read".to_owned(), "write".to_owned()])),
+            }],
+        )
+        .unwrap();
+        assert!(access_mixed.reaches("a", "c1"));
+        assert!(access_mixed.allows("a", "c1", "read"));
+        assert!(!access_mixed.allows("a", "c1", "write"));
+        assert_eq!(
+            access_mixed.granted_tool_names("a", "c1"),
+            Some(vec!["read".to_owned()])
+        );
     }
 }

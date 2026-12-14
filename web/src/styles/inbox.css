@@ -1,50 +1,73 @@
-/* Inbox screen (`plan/29`): tokens only, reusing shell.css layout primitives. */
+/* Inbox screen (`plan/29`): Stone, water and light — raised flat stone cards for Needs you,
+   hairline-divided rows for To read and Earlier, amber strictly for what needs the owner. */
 
 .inbox-section {
-  margin-top: 28px;
+  margin-top: 26px;
 }
 
 .inbox-list {
   list-style: none;
-  margin: 10px 0 0;
+  margin: 8px 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
-.inbox-item {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  background: var(--raised);
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
+.inbox-list[data-kind="needs"] {
   gap: 8px;
 }
 
+.inbox-list[data-kind="rows"] {
+  gap: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Rows by default (To read, Earlier): hairline-divided, calm, no card chrome. */
+.inbox-item {
+  border-top: 1px solid var(--line);
+  background: transparent;
+  padding: 12px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inbox-item[data-expandable="true"] {
+  cursor: pointer;
+}
+
+.inbox-list[data-kind="rows"] .inbox-item[data-expandable="true"]:hover {
+  background: var(--hover);
+}
+
+/* Cards strictly for Needs you: flat raised stone, 8px corners, no border, no left stripe. */
 .inbox-item[data-needs="true"] {
-  border-left: 3px solid var(--light);
+  border: none;
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  padding: 13px 16px;
+  gap: 6px;
 }
 
 .inbox-item[data-earlier="true"] {
-  background: transparent;
-  opacity: 0.85;
+  opacity: 0.78;
 }
 
 .inbox-item-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 22px;
 }
 
 .inbox-item-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.4;
   color: var(--text-muted);
 }
 
@@ -58,9 +81,9 @@
 }
 
 .inbox-unread-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
   background: var(--light);
   display: inline-block;
   flex-shrink: 0;
@@ -72,51 +95,89 @@
 
 .inbox-item-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 14.5px;
+  font-weight: 650;
   color: var(--text);
-  line-height: 1.35;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.inbox-item[data-needs="true"] .inbox-item-title {
+  font-size: 15px;
+}
+
+.inbox-item-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .inbox-item-body {
-  font-size: 14px;
+  font-size: 14.5px;
   color: var(--text-secondary);
   line-height: 1.5;
+}
+
+.inbox-item-preview {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.inbox-item[data-has-details="true"] .inbox-item-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.inbox-item[data-has-details="true"] .inbox-item-preview[data-needs="true"] {
+  -webkit-line-clamp: 2;
 }
 
 .inbox-item-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 4px;
+  gap: 4px;
+  margin-top: 2px;
+  margin-left: -9px;
 }
 
 .inbox-options {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .inbox-reply {
   display: flex;
   gap: 8px;
   align-items: flex-end;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .inbox-reply-input {
   flex: 1;
   min-width: 0;
   border: 1px solid var(--field-line);
-  border-radius: var(--radius-control);
+  border-radius: var(--rounded-control);
   background: var(--page);
   color: var(--text);
   padding: 8px 10px;
   font-family: var(--font-body);
   font-size: 14px;
+  line-height: 1.45;
   resize: vertical;
+}
+
+.inbox-reply-input:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
 }
 
 .inbox-earlier {
@@ -125,13 +186,15 @@
 
 .inbox-earlier > summary {
   cursor: pointer;
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-muted);
   padding: 6px 0;
   list-style: none;
+}
+
+.inbox-earlier > summary:hover {
+  color: var(--text-secondary);
 }
 
 .inbox-earlier > summary::-webkit-details-marker {
@@ -142,5 +205,12 @@
   .inbox-reply {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .inbox-item-head .btn,
+  .inbox-item-actions .btn,
+  .inbox-options .btn,
+  .inbox-reply .btn {
+    min-height: 44px;
   }
 }

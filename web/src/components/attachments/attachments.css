@@ -1,0 +1,344 @@
+/* Media attachments gallery & lightbox (`plan/44`). Uses design tokens exclusively. */
+
+.attachment-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.attachment-image-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.attachment-image-grid--single {
+  max-width: 32rem;
+}
+
+@media (min-width: 640px) {
+  .attachment-image-grid--multi {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .attachment-image-grid--three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.attachment-image-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.attachment-image-trigger {
+  display: block;
+  width: 100%;
+  min-height: 120px;
+  padding: 0;
+  border: 0;
+  background: var(--side);
+  cursor: pointer;
+  text-align: left;
+}
+
+.attachment-image-trigger:focus-visible {
+  outline: 2px solid var(--water);
+  outline-offset: -2px;
+}
+
+.attachment-image-img {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: var(--side);
+}
+
+.attachment-skeleton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  padding: 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.attachment-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.attachment-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.attachment-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-caption {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.attachment-video-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.attachment-video-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  overflow: hidden;
+  max-width: 40rem;
+}
+
+.attachment-video-player {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  background: var(--side);
+}
+
+.attachment-video-poster {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px;
+  background: var(--side);
+}
+
+.attachment-video-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.attachment-video-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.attachment-size-badge {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.attachment-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.attachment-progress-fill {
+  height: 100%;
+  background: var(--water);
+  transition: width 120ms ease;
+}
+
+.attachment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.attachment-btn:hover {
+  background: var(--hover);
+}
+
+.attachment-btn:focus-visible {
+  outline: 2px solid var(--water);
+  outline-offset: 2px;
+}
+
+@media (max-width: 639px) {
+  .attachment-btn {
+    min-height: 44px;
+  }
+}
+
+.attachment-link-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attachment-link-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--text);
+  text-decoration: none;
+  min-height: 44px;
+}
+
+.attachment-link-card:hover {
+  background: var(--hover);
+}
+
+.attachment-link-card:focus-visible {
+  outline: 2px solid var(--water);
+  outline-offset: 2px;
+}
+
+.attachment-link-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.attachment-link-host {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.attachment-link-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+/* Lightbox modal */
+
+.attachment-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--overlay);
+}
+
+.attachment-lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--side);
+  border-bottom: 1px solid var(--line);
+}
+
+.attachment-lightbox-title-wrap {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.attachment-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.attachment-lightbox-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.attachment-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.attachment-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.attachment-lightbox-nav:hover {
+  background: var(--hover);
+}
+
+.attachment-lightbox-nav--prev {
+  left: 16px;
+}
+
+.attachment-lightbox-nav--next {
+  right: 16px;
+}
+
+.attachment-lightbox-footer {
+  padding: 10px 16px;
+  background: var(--side);
+  border-top: 1px solid var(--line);
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: center;
+}

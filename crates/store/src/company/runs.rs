@@ -1,6 +1,6 @@
 //! Wakeups and runs.
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
 use zerohead_core::{
     AdapterKind, AgentId, FallbackReason, Run, RunId, RunStatus, TaskId, WakeReason, Wakeup,
     WakeupId, enum_str, now_ms, parse_enum,
@@ -265,6 +265,46 @@ impl CompanyDb {
             ],
             run_from_row,
         )?;
+        Ok(runs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest `limit` runs for agents in `agent_ids`, newest first.
+    /// Filtering happens in SQL before `LIMIT` so runs outside `agent_ids` never crowd out
+    /// in-scope runs.
+    pub fn list_runs_for_agents(
+        &self,
+        agent_ids: &[AgentId],
+        task_id: Option<&TaskId>,
+        status: Option<RunStatus>,
+        limit: u32,
+    ) -> Result<Vec<Run>> {
+        if agent_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = (0..agent_ids.len())
+            .map(|i| format!("?{}", i + 4))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT * FROM runs
+             WHERE (?1 IS NULL OR task_id = ?1)
+               AND (?2 IS NULL OR status = ?2)
+               AND agent_id IN ({placeholders})
+             ORDER BY id DESC LIMIT ?3"
+        );
+        let status_str = status.map(|s| enum_str(&s).to_owned());
+        let task_str = task_id.map(TaskId::as_str);
+        let id_strs: Vec<&str> = agent_ids.iter().map(AgentId::as_str).collect();
+        let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(id_strs.len() + 3);
+        bound.push(&task_str);
+        bound.push(&status_str);
+        bound.push(&limit);
+        for id in &id_strs {
+            bound.push(id);
+        }
+        let conn = self.conn();
+        let mut statement = conn.prepare(&sql)?;
+        let runs = statement.query_map(bound.as_slice(), run_from_row)?;
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 

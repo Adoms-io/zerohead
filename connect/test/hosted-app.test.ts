@@ -110,9 +110,11 @@ describe("the hosted app", () => {
     const csp = contentSecurityPolicy("https://connect.example");
     const directives = Object.fromEntries(csp.split("; ").map((d) => [d.split(" ")[0], d.split(" ").slice(1)]));
     expect(directives["default-src"]).toEqual(["'none'"]);
-    for (const name of ["script-src", "style-src", "img-src", "font-src", "manifest-src", "worker-src"]) {
+    for (const name of ["script-src", "style-src", "font-src", "manifest-src", "worker-src"]) {
       expect(directives[name], name).toEqual(["'self'"]);
     }
+    expect(directives["img-src"]).toEqual(["'self'", "blob:"]);
+    expect(directives["media-src"]).toEqual(["'self'", "blob:"]);
     expect(directives["connect-src"]).toEqual(["'self'", "wss://connect.example"]);
     expect(directives["base-uri"]).toEqual(["'none'"]);
     expect(directives["frame-ancestors"]).toEqual(["'none'"]);

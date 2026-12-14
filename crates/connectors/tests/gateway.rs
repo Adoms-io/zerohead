@@ -100,6 +100,7 @@ fn config(slug: &str, url: &str) -> ConnectorConfig {
         headers: BTreeMap::new(),
         enabled: true,
         approval: ApprovalRule::Never,
+        disabled_tools: Default::default(),
     }
 }
 

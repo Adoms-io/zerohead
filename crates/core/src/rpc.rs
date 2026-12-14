@@ -4,10 +4,12 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::attachments::*;
 use crate::chat::*;
 use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
+use crate::fs::*;
 use crate::governance::*;
 use crate::harness::{
     HarnessInfo, HarnessModelsParams, HarnessModelsResult, OpenRouterModelsParams,
@@ -17,6 +19,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
+use crate::standalone_chat::*;
 use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 use crate::worktrees::*;
 
@@ -133,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 165] = [
+pub const METHODS: [&str; 178] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -299,6 +302,19 @@ pub const METHODS: [&str; 165] = [
     "chat.unpair",
     "chat.set_options",
     "chat.test",
+    "standalone_chat.list",
+    "standalone_chat.get",
+    "standalone_chat.create",
+    "standalone_chat.send",
+    "standalone_chat.cancel",
+    "standalone_chat.update",
+    "standalone_chat.delete",
+    "fs.list_dirs",
+    "fs.create_dir",
+    "attachments.list",
+    "attachments.read",
+    "attachments.delete",
+    "standalone_chat.attachments",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -675,6 +691,8 @@ pub struct CompanySettingsUpdateParams {
     pub default_workspace_mode: Option<WorkspaceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_trust_requires_sandbox: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granular_connector_access: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -823,6 +841,11 @@ pub struct TasksUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// When `true` alongside `status: "done"`, atomically marks all open non-chat descendant
+    /// subtasks `done` in the same transaction (API level 48). Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "boolean")]
+    pub include_subtasks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1740,6 +1763,33 @@ pub struct Methods {
     pub chat_set_options: MethodDef<ChatSetOptionsParams, ChatBridgeStatus>,
     #[ts(rename = "chat.test")]
     pub chat_test: MethodDef<ChatPlatformParams, ChatTestResult>,
+    #[ts(rename = "standalone_chat.list")]
+    pub standalone_chat_list: MethodDef<StandaloneChatListParams, StandaloneChatListResult>,
+    #[ts(rename = "standalone_chat.get")]
+    pub standalone_chat_get: MethodDef<StandaloneChatGetParams, StandaloneChatGetResult>,
+    #[ts(rename = "standalone_chat.create")]
+    pub standalone_chat_create: MethodDef<StandaloneChatCreateParams, StandaloneChatCreateResult>,
+    #[ts(rename = "standalone_chat.send")]
+    pub standalone_chat_send: MethodDef<StandaloneChatSendParams, StandaloneChatSendResult>,
+    #[ts(rename = "standalone_chat.cancel")]
+    pub standalone_chat_cancel: MethodDef<StandaloneChatCancelParams, StandaloneChatCancelResult>,
+    #[ts(rename = "standalone_chat.update")]
+    pub standalone_chat_update: MethodDef<StandaloneChatUpdateParams, StandaloneChatUpdateResult>,
+    #[ts(rename = "standalone_chat.delete")]
+    pub standalone_chat_delete: MethodDef<StandaloneChatDeleteParams, StandaloneChatDeleteResult>,
+    #[ts(rename = "fs.list_dirs")]
+    pub fs_list_dirs: MethodDef<FsListDirsParams, FsListDirsResult>,
+    #[ts(rename = "fs.create_dir")]
+    pub fs_create_dir: MethodDef<FsCreateDirParams, FsCreateDirResult>,
+    #[ts(rename = "attachments.list")]
+    pub attachments_list: MethodDef<AttachmentsListParams, AttachmentsListResult>,
+    #[ts(rename = "attachments.read")]
+    pub attachments_read: MethodDef<AttachmentsReadParams, AttachmentsReadResult>,
+    #[ts(rename = "attachments.delete")]
+    pub attachments_delete: MethodDef<AttachmentsDeleteParams, AttachmentsDeleteResult>,
+    #[ts(rename = "standalone_chat.attachments")]
+    pub standalone_chat_attachments:
+        MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,
 }
 
 #[cfg(test)]
@@ -1774,12 +1824,31 @@ mod tests {
         let cleared: TasksUpdateParams = serde_json::from_value(cleared).unwrap();
         assert_eq!(cleared.assignee_agent_id, Some(None));
 
-        let mut set = base;
+        let mut set = base.clone();
         set["assignee_agent_id"] = json!("a");
         let set: TasksUpdateParams = serde_json::from_value(set).unwrap();
         assert_eq!(set.assignee_agent_id, Some(Some(AgentId::from("a"))));
-        // and the three forms survive a round trip
-        for params in [missing, cleared, set] {
+        assert!(!missing.include_subtasks);
+        assert!(
+            serde_json::to_value(&missing)
+                .unwrap()
+                .get("include_subtasks")
+                .is_none(),
+            "false include_subtasks is omitted for backward compatibility"
+        );
+
+        let mut cascade = base;
+        cascade["status"] = json!("done");
+        cascade["include_subtasks"] = json!(true);
+        let cascade: TasksUpdateParams = serde_json::from_value(cascade).unwrap();
+        assert!(cascade.include_subtasks);
+        assert_eq!(
+            serde_json::to_value(&cascade).unwrap()["include_subtasks"],
+            json!(true)
+        );
+
+        // and all forms survive a round trip
+        for params in [missing, cleared, set, cascade] {
             let json = serde_json::to_value(&params).unwrap();
             assert_eq!(
                 serde_json::from_value::<TasksUpdateParams>(json).unwrap(),

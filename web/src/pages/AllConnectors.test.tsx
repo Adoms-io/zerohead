@@ -154,6 +154,11 @@ describe("connectors for every agent (Part A)", () => {
     expect(
       await screen.findByText(/Every agent can use it \(company setting\), except: Bo/),
     ).toBeInTheDocument();
+    // Per-agent override form stays tucked behind "Customize per agent" while company-wide access is on.
+    expect(screen.queryByRole("button", { name: "Grant access" })).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Customize per agent" }));
+    expect(screen.getByRole("button", { name: "Grant access" })).toBeInTheDocument();
   });
 
   it("shows opted-in agents on Connectors and Connector detail when the company setting is off", async () => {

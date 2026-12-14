@@ -18,6 +18,7 @@ import {
   useRunLogs,
   useRuns,
   useTask,
+  useTaskAttachments,
   useTaskComments,
   useTaskCosts,
   useTasks,
@@ -29,13 +30,16 @@ import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
+import { MarkDoneSplitButton } from "../components/task/MarkDoneSplitButton";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
+import { TaskRelationsSection } from "../components/task/TaskRelationsSection";
 import { TaskRunsCard } from "../components/task/TaskRunsCard";
 import { TaskSubtasksCard } from "../components/task/TaskSubtasksCard";
 import { TaskWorktreePanel } from "../components/task/TaskWorktreePanel";
@@ -57,9 +61,10 @@ import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskLinks } from "../lib/taskLinks";
+import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
 import {
   needsFromYou,
@@ -120,6 +125,11 @@ export function TaskDetailPage() {
   const knownAgents = useKnownAgents(activeCompanyId).data;
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
+  const attachmentsQuery = useTaskAttachments(activeCompanyId, taskId ?? null);
+  const taskAttachments = useMemo(
+    () => attachmentsQuery.data ?? [],
+    [attachmentsQuery.data],
+  );
   const runsQuery = useRuns(activeCompanyId, taskId ? { task_id: taskId } : undefined);
   // The card and the state come from the pending approvals (every one of them); the newest 200
   // of all approvals only add the history rows.
@@ -167,12 +177,18 @@ export function TaskDetailPage() {
   const [panel, setPanel] = useState<"files" | "pages" | "written" | null>(null);
   const [stopping, setStopping] = useState<Run | null>(null);
   const [draft, setDraft] = useState("");
+  const [dockPending, setDockPending] = useState(false);
   const [dockError, setDockError] = useState<string | null>(null);
+  const [dockStatus, setDockStatus] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const sending = useRef(false);
+  const sendSeqRef = useRef(0);
+  const rafIdRef = useRef<number | null>(null);
+  const headRef = useRef<HTMLElement | null>(null);
 
-  // Reset local editor state when navigating to a different task
+  // Reset local editor state when navigating to a different task or unmounting
   useEffect(() => {
     setDirtyText(false);
     setSaveError(null);
@@ -181,8 +197,20 @@ export function TaskDetailPage() {
     setPanel(null);
     setStopping(null);
     setDraft("");
+    setDockPending(false);
     setDockError(null);
+    setDockStatus(null);
     setHistoryOpen(false);
+    setLinksOpen(false);
+    sending.current = false;
+    return () => {
+      sendSeqRef.current += 1;
+      sending.current = false;
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
   }, [taskId]);
 
   useEffect(() => {
@@ -200,7 +228,12 @@ export function TaskDetailPage() {
   const seenMark = hasSeenMark(connection.server);
   const taskTeams = useTaskTeams(activeCompanyId);
   // A task given to a team that waits for the owner to pick an agent (Home's "Pick an agent in Design").
-  const { teamTasks } = useAgentsState(activeCompanyId);
+  const agentsState = useAgentsState(activeCompanyId);
+  const { teamTasks } = agentsState;
+  const teamsById = useMemo(
+    () => new Map((taskTeams ?? agentsState.teams).map((t) => [t.id, t])),
+    [taskTeams, agentsState.teams],
+  );
   const taskApprovals = useMemo(() => {
     const byId = new Map<string, Approval>();
     for (const a of approvalsAll.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
@@ -251,9 +284,10 @@ export function TaskDetailPage() {
         comments: commentsQuery.data ?? [],
         logs: logs.map((l) => l.data),
         answers: runs.map((r) => ({ text: r.result_text ?? null, at: r.finished_at ?? r.created_at })),
+        linkAttachments: taskAttachments.filter((a) => a.kind === "link"),
       }),
     // The logs themselves are read through `logStamp`.
-    [commentsQuery.data, runsQuery.data, logStamp],
+    [commentsQuery.data, runsQuery.data, logStamp, taskAttachments],
   );
 
   if (taskQuery.isLoading) {
@@ -311,6 +345,15 @@ export function TaskDetailPage() {
     (t) => t.id !== task.id && !task.blocked_by.includes(t.id),
   );
   const assignee = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
+  const liveAssignee = assignee && !assignee.archived_at && !assignee.deleted_at ? assignee : null;
+  const assigneePaused = liveAssignee?.status === "paused";
+  const isDone = task.status === "done";
+  const isCancelled = task.status === "cancelled";
+  const isClosed = isDone || isCancelled;
+  const openSubtaskCount = allTasks.filter(
+    (t) => t.id !== task.id && descendants.has(t.id) && t.kind !== "chat" && isOpenTask(t),
+  ).length;
+  const willReopen = isDone && liveAssignee !== null;
   const handoffPath = `handoffs/task-${task.number}.md`;
   const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);
   const pending = taskApprovals.filter((a) => a.status === "pending");
@@ -328,13 +371,29 @@ export function TaskDetailPage() {
   });
   const teamName =
     !assignee && task.assignee_team_id ? (taskTeams?.find((t) => t.id === task.assignee_team_id)?.name ?? null) : null;
+  const relations = buildTaskRelations({
+    task,
+    parentTask,
+    subtasks,
+    unblockees: allTasks.filter((t) => t.id !== task.id && t.blocked_by.includes(task.id)),
+    tasksById,
+    agentsById,
+    teamsById,
+    runs: agentsState.runs,
+    approvals: agentsState.approvals,
+    unseenFailed: agentsState.unseenFailed,
+    teamTasks,
+    now,
+  });
 
   /** The run going on now: Stop is offered only while there is one. */
   const going = runs.find((r) => r.status === "running") ?? null;
   const lead = history?.lead ?? null;
-  // Blocked by its agent, not by another task: the agent waits for the owner's answer.
+  // Blocked by its agent, not by another task or open subtasks: the agent waits for the owner's answer.
+  const hasOpenSubtasks = subtasks.some(isOpenTask);
   const blockedOnYou =
     task.status === "blocked" &&
+    !hasOpenSubtasks &&
     !task.blocked_by.some((id) => {
       const blocker = tasksById.get(id);
       return !blocker || isOpenTask(blocker);
@@ -388,6 +447,12 @@ export function TaskDetailPage() {
     return patch({ blocked_by: nextBlockers });
   }
 
+  async function handleMarkDone(includeSubtasks: boolean): Promise<boolean> {
+    return patch(
+      includeSubtasks ? { status: "done", include_subtasks: true } : { status: "done" },
+    );
+  }
+
   async function handleRunAssignee(agent: Agent) {
     if (!task) return;
     setSaveError(null);
@@ -404,25 +469,101 @@ export function TaskDetailPage() {
     }
   }
 
-  /** The docked box: a comment on the task, through the same method the comment form used. */
+  /** The docked box: a comment on the task, reopening a Done task when continuing with a live assignee. */
   async function send(e: { preventDefault: () => void }) {
     e.preventDefault();
     // A second send while one is going is refused, even in the same moment.
-    if (sending.current || addComment.isPending || !task) return;
+    if (sending.current || dockPending || !task) return;
     const body = draft.trim();
     if (!body) {
+      setDockStatus(null);
       setDockError("Write something before sending.");
       return;
     }
+    const targetTaskId = task.id;
+    const targetCompanyId = companyId;
+    const shouldReopen = willReopen;
+    const targetAssignee = liveAssignee;
+    const targetPaused = assigneePaused;
+    const wasCancelled = isCancelled;
+    const wasOnNewest = onNewest;
+    const seq = ++sendSeqRef.current;
+    const isCurrent = () => sendSeqRef.current === seq;
+
     setDockError(null);
+    setDockStatus(null);
     sending.current = true;
+    setDockPending(true);
     try {
-      await addComment.mutateAsync({ company_id: companyId, task_id: task.id, body });
-      setDraft("");
+      await addComment.mutateAsync({ company_id: targetCompanyId, task_id: targetTaskId, body });
+      if (isCurrent()) {
+        setDraft("");
+        if (!wasOnNewest) {
+          setSearchParams({}, { replace: false });
+        }
+      }
+      let reopenFailed = false;
+      if (shouldReopen) {
+        try {
+          // Always finish reopening on the server even if the user navigated away mid-flight.
+          await updateTask.mutateAsync({
+            company_id: targetCompanyId,
+            task_id: targetTaskId,
+            status: "todo",
+          });
+          if (isCurrent()) {
+            setDockStatus(
+              targetAssignee
+                ? targetPaused
+                  ? `Reopened for ${targetAssignee.name} (paused).`
+                  : `Reopened and sent to ${targetAssignee.name}.`
+                : "Task reopened.",
+            );
+          }
+        } catch (err) {
+          reopenFailed = true;
+          if (isCurrent()) {
+            const detail = formatErrorMessage(err, "Could not update task status.");
+            setDockError(`Comment saved, but could not reopen the task: ${detail} Open Details to reopen it.`);
+          }
+        }
+      } else if (isCurrent()) {
+        setDockStatus(
+          targetAssignee && !wasCancelled
+            ? targetPaused
+              ? `Saved for ${targetAssignee.name} (paused).`
+              : `Sent to ${targetAssignee.name}.`
+            : "Comment added.",
+        );
+      }
+      if (!reopenFailed && isCurrent() && typeof requestAnimationFrame === "function") {
+        if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafIdRef.current);
+        }
+        rafIdRef.current = requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          if (!isCurrent()) return;
+          const el = headRef.current;
+          if (
+            el &&
+            typeof el.getBoundingClientRect === "function" &&
+            typeof el.scrollIntoView === "function" &&
+            el.getBoundingClientRect().top < 0
+          ) {
+            const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+            el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+          }
+        });
+      }
     } catch (err) {
-      setDockError(formatErrorMessage(err, "Could not send that."));
+      if (isCurrent()) {
+        setDockError(formatErrorMessage(err, "Could not send that."));
+      }
     } finally {
-      sending.current = false;
+      if (isCurrent()) {
+        sending.current = false;
+        setDockPending(false);
+      }
     }
   }
 
@@ -443,7 +584,10 @@ export function TaskDetailPage() {
   const pagesRead = history?.pagesRead ?? [];
   const pagesWritten = history?.pagesWritten ?? [];
   const handoffLink = hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null;
-  const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
+  const writeLabel =
+    liveAssignee && !isCancelled
+      ? `Write to ${liveAssignee.name} about this task`
+      : "Write a comment on this task";
 
   // The rounds, the one shown in the middle (`?round=`, 1 is the oldest; the newest has none), and its runs.
   const allRounds = history?.rounds ?? [];
@@ -502,6 +646,23 @@ export function TaskDetailPage() {
       </button>
     ) : null;
 
+  const retiredName = assignee ? assignee.name.replace(/, deleted$/, "") : "";
+  const dockHint = willReopen
+    ? assigneePaused
+      ? `Sending this reopens the task. ${liveAssignee.name} is paused and will run when resumed.`
+      : `Sending this reopens the task and wakes ${liveAssignee.name}.`
+    : isCancelled && liveAssignee
+      ? `This task is cancelled. Sending adds a note without waking ${liveAssignee.name}.`
+      : assignee && !liveAssignee
+        ? assignee.deleted_at
+          ? `${retiredName} was deleted. Sending adds a note without waking it.`
+          : `${retiredName} is archived. Sending adds a note without waking it.`
+        : liveAssignee
+          ? assigneePaused
+            ? `${liveAssignee.name} is paused. Sending saves your message until it is resumed.`
+            : `Sending this wakes ${liveAssignee.name}.`
+          : null;
+
   /** The box that writes to the agent: in the card when the card is shown, else docked at the bottom. */
   const writeBox = (label: string) => (
     <>
@@ -509,8 +670,12 @@ export function TaskDetailPage() {
         <p className="dock-note" role="alert">
           {dockError}
         </p>
-      ) : assignee ? (
-        <p className="dock-note">Sending this wakes {assignee.name}.</p>
+      ) : dockStatus ? (
+        <p className="dock-note" role="status">
+          {dockStatus}
+        </p>
+      ) : dockHint ? (
+        <p className="dock-note">{dockHint}</p>
       ) : null}
       <form className="write" onSubmit={(e) => void send(e)}>
         <label className="sr-only" htmlFor="task-write">
@@ -522,16 +687,20 @@ export function TaskDetailPage() {
           placeholder={label}
           autoComplete="off"
           value={draft}
-          readOnly={addComment.isPending}
-          aria-busy={addComment.isPending}
-          onChange={(e) => setDraft(e.target.value)}
+          readOnly={dockPending}
+          aria-busy={dockPending}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (dockStatus) setDockStatus(null);
+            if (dockError) setDockError(null);
+          }}
           onKeyDown={onWriteKey}
         />
         <button
           type="submit"
           className="icon-btn"
-          aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
-          disabled={addComment.isPending}
+          aria-label={liveAssignee && !isCancelled ? `Send to ${liveAssignee.name}` : "Send the comment"}
+          disabled={dockPending}
         >
           <CornerDownLeft className="icon" aria-hidden="true" />
         </button>
@@ -543,7 +712,7 @@ export function TaskDetailPage() {
     <div className="home task-page">
       <div className="home-body">
         <div className="task-grid">
-          <header className="task-head">
+          <header className="task-head" ref={headRef}>
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
@@ -558,10 +727,23 @@ export function TaskDetailPage() {
                 <span className="who-words">{pageState.text}</span>
               </span>
               <span>{facts}</span>
-              {going ? (
-                <button type="button" className="btn btn-plain meta-end" onClick={() => setStopping(going)}>
-                  Stop
-                </button>
+              {going || !isClosed ? (
+                <div className="task-head-actions meta-end">
+                  {going ? (
+                    <button type="button" className="btn btn-plain" onClick={() => setStopping(going)}>
+                      Stop
+                    </button>
+                  ) : null}
+                  {!isClosed ? (
+                    <MarkDoneSplitButton
+                      openSubtaskCount={openSubtaskCount}
+                      cascadeSupported={hasTaskCascadeDone(connection.server)}
+                      pending={updateTask.isPending}
+                      onMarkDone={() => void handleMarkDone(false)}
+                      onMarkDoneWithSubtasks={() => void handleMarkDone(true)}
+                    />
+                  ) : null}
+                </div>
               ) : null}
             </div>
             {decided ? (
@@ -618,24 +800,33 @@ export function TaskDetailPage() {
               </ol>
             </aside>
             {links.length > 0 ? (
-              <aside className="task-links" aria-labelledby="task-links">
-                <h2 className="label" id="task-links">
-                  Links
-                </h2>
-                <ul>
-                  {links.map((link) => (
-                    <li key={link.url}>
-                      <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
-                        {link.pullRequest ? (
-                          <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        )}
-                        <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
-                      </a>
-                    </li>
-                  ))}
-                </ul>
+              <aside className="task-links" aria-label="Links" data-open={linksOpen || undefined}>
+                <button
+                  type="button"
+                  className="task-links-toggle"
+                  aria-expanded={linksOpen}
+                  aria-controls={linksOpen ? "task-links-list" : undefined}
+                  onClick={() => setLinksOpen((o) => !o)}
+                >
+                  <span>Links · {links.length}</span>
+                  <ChevronDown className="fold-icon" aria-hidden="true" />
+                </button>
+                {linksOpen ? (
+                  <ul id="task-links-list" className="task-links-list">
+                    {links.map((link) => (
+                      <li key={link.url}>
+                        <a href={link.url} target="_blank" rel="noopener noreferrer" title={link.url}>
+                          {link.pullRequest ? (
+                            <GitPullRequest className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{link.pullRequest ? `Pull request ${link.label}` : link.label}</span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </aside>
             ) : null}
           </div>
@@ -727,7 +918,16 @@ export function TaskDetailPage() {
               </section>
             ) : null}
 
-            {shown && (showRequest || (output && outputText) || shown.notes.length > 0) ? (
+            {shown &&
+            (showRequest ||
+              (output && outputText) ||
+              shown.notes.length > 0 ||
+              taskAttachments.some(
+                (a) =>
+                  !a.comment_id &&
+                  ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
+                    (!a.run_id && onNewest)),
+              )) ? (
               <section className="answer" aria-label="Answer">
                 {showRequest ? (
                   <>
@@ -746,6 +946,17 @@ export function TaskDetailPage() {
                     </p>
                     <SafeMarkdown content={outputText} className="answer-md" />
                   </>
+                ) : null}
+                {activeCompanyId ? (
+                  <AttachmentGallery
+                    attachments={taskAttachments.filter(
+                      (a) =>
+                        !a.comment_id &&
+                        ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
+                          (!a.run_id && onNewest)),
+                    )}
+                    scope={{ companyId: activeCompanyId }}
+                  />
                 ) : null}
                 {shown.notes.map((note) => (
                   <p key={note.key} className="home-note">
@@ -825,6 +1036,8 @@ export function TaskDetailPage() {
                 resultExcerpt={shownLastRun.result_text}
               />
             ) : null}
+
+            <TaskRelationsSection relations={relations} />
 
             <details className="task-details">
             <summary>Details</summary>
@@ -908,6 +1121,8 @@ export function TaskDetailPage() {
                 <TaskComments
                   comments={commentsQuery.data ?? []}
                   agentsById={agentsById}
+                  companyId={activeCompanyId}
+                  attachments={taskAttachments}
                   loading={commentsQuery.isLoading}
                   listOnly
                 />

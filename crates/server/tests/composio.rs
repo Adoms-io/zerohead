@@ -1922,3 +1922,83 @@ async fn server_shutdown_joins_in_flight_composio_account_sync() {
         .await
         .expect("server.shutdown did not cancel and join composio::sync_accounts");
 }
+
+#[tokio::test]
+async fn composio_disabled_tools_are_hidden_and_blocked() {
+    let mut rig = Rig::new().await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+    let connected = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "gmail"}),
+        )
+        .await;
+    let connector_id = connected["connector"]["id"].as_str().unwrap().to_owned();
+    let account_id = connected["connector"]["composio"]["account_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.standin.set_account_status(&account_id, "ACTIVE");
+    rig.wait_connector_status(&connector_id, "active").await;
+    let agent_id = rig.create_agent("Ada").await;
+
+    rig.client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "approval": {"type": "never"},
+                "disabled_tools": ["GMAIL_SEND_EMAIL"]
+            }),
+        )
+        .await;
+
+    let spec = rig.start_run(&agent_id).await;
+    let tools = rig.tool_names(&spec).await;
+    assert!(
+        tools.contains(&"x_gmail_GMAIL_FETCH_EMAILS".to_owned()),
+        "{tools:?}"
+    );
+    assert!(
+        !tools.contains(&"x_gmail_GMAIL_SEND_EMAIL".to_owned()),
+        "{tools:?}"
+    );
+
+    // Calling the disabled tool fails closed and never hits Composio.
+    let blocked = rig
+        .mcp(
+            &spec,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "x_gmail_GMAIL_SEND_EMAIL", "arguments": {"to": "a@b.test"}}
+            }),
+        )
+        .await;
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(rig.standin.executions().is_empty());
+
+    // Re-enabling makes it callable again.
+    rig.client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "disabled_tools": []
+            }),
+        )
+        .await;
+    let tools_after = rig.tool_names(&spec).await;
+    assert!(
+        tools_after.contains(&"x_gmail_GMAIL_SEND_EMAIL".to_owned()),
+        "{tools_after:?}"
+    );
+
+    rig.server.stop().await;
+}

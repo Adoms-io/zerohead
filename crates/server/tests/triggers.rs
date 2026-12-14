@@ -606,3 +606,827 @@ async fn imported_account_events_and_expiry_route_without_zh_user_id() {
         .await
         .unwrap();
 }
+
+async fn mcp_tool(
+    server: &Server,
+    token: &str,
+    name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    let url = format!("http://{}/mcp", server.address());
+    let (status, body) = common::post(
+        &url,
+        Some(token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected MCP HTTP status: {body}");
+    let result = &body["result"];
+    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+    if result["isError"] == true {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+#[tokio::test]
+async fn agent_trigger_tools_enforce_grants_subtree_caps_and_rollback() {
+    let api_key = made_up_key();
+    let standin = ComposioStandin::start(&api_key).await;
+    let service = FakeService::start().await;
+    let stored = link_at(&service).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    connect_link::save(&dir.path().join("data"), &stored).unwrap();
+
+    let (server, mut client, mut specs) = start(dir.path(), &standin).await;
+    until_online(&mut client).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("composio.set_key", json!({"api_key": api_key}))
+        .await;
+    client
+        .ok("composio.set_triggers", json!({"on": true}))
+        .await;
+    let subscription = standin.subscription().unwrap();
+
+    // Connect two Composio accounts: gmail (granted to Boss) and github (NOT granted to Boss).
+    let gmail_conn = {
+        let connected = client
+            .ok(
+                "composio.connect",
+                json!({"company_id": company, "toolkit": "gmail"}),
+            )
+            .await;
+        let id = connected["connector"]["id"].as_str().unwrap().to_owned();
+        let account = connected["connected_account_id"].as_str().unwrap();
+        standin.set_account_status(account, "ACTIVE");
+        id
+    };
+    let github_conn = {
+        let connected = client
+            .ok(
+                "composio.connect",
+                json!({"company_id": company, "toolkit": "github"}),
+            )
+            .await;
+        let id = connected["connector"]["id"].as_str().unwrap().to_owned();
+        let account = connected["connected_account_id"].as_str().unwrap();
+        standin.set_account_status(account, "ACTIVE");
+        id
+    };
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let list = client
+                .ok(
+                    "composio.accounts",
+                    json!({"company_id": company, "refresh": true}),
+                )
+                .await;
+            let accounts = list["accounts"].as_array().unwrap();
+            if accounts.len() == 2 && accounts.iter().all(|a| a["status"] == "active") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Also add a CLI Composio connector directly in store to verify it is rejected for triggers.
+    let cli_conn = server
+        .store()
+        .company(&zerohead_core::CompanyId::from(company.as_str()))
+        .unwrap()
+        .create_composio_connector(zerohead_store::NewComposioConnector {
+            id: zerohead_core::ConnectorId::new(),
+            slug: "slack_cli".into(),
+            name: "Slack (CLI)".into(),
+            toolkit: "slack".into(),
+            version: "1.0.0".into(),
+            account_id: Some("ca_cli_1".into()),
+            account_status: zerohead_core::ComposioAccountStatus::Active,
+            auth_config_id: None,
+            user_id: Some(zerohead_connectors::CLI_USER_ID.into()),
+            imported: false,
+            approval: zerohead_core::ConnectorApproval::Never,
+        })
+        .unwrap()
+        .id
+        .to_string();
+
+    // Build org tree: Boss -> Worker -> Junior, Peer (separate), ArchivedSub (under Boss).
+    let create_active = |name: &str, reports_to: Option<&str>| {
+        let company = company.clone();
+        let name = name.to_owned();
+        let reports_to = reports_to.map(str::to_owned);
+        json!({
+            "company_id": company,
+            "name": name,
+            "title": "Engineer",
+            "adapter": "claude_code",
+            "reports_to": reports_to,
+        })
+    };
+    let boss_id = client
+        .ok("agents.create", create_active("Boss", None))
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let worker_id = client
+        .ok("agents.create", create_active("Worker", Some(&boss_id)))
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let junior_id = client
+        .ok("agents.create", create_active("Junior", Some(&worker_id)))
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let peer_id = client
+        .ok("agents.create", create_active("Peer", None))
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let archived_id = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company,
+                "name": "ArchivedSub",
+                "title": "Old",
+                "adapter": "claude_code",
+                "reports_to": boss_id,
+                "paused": true,
+            }),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok(
+            "agents.archive",
+            json!({"company_id": company, "agent_id": archived_id}),
+        )
+        .await;
+
+    // Enable granular connector access: Boss gets gmail + cli_conn (NOT github); Peer gets gmail + github.
+    client
+        .ok(
+            "companies.update_settings",
+            json!({
+                "company_id": company,
+                "granular_connector_access": true,
+                "agents_use_all_connectors": false,
+            }),
+        )
+        .await;
+    for (agent, conn) in [
+        (&boss_id, &gmail_conn),
+        (&boss_id, &cli_conn),
+        (&worker_id, &gmail_conn),
+        (&peer_id, &gmail_conn),
+        (&peer_id, &github_conn),
+    ] {
+        client
+            .ok(
+                "connectors.grant",
+                json!({
+                    "company_id": company,
+                    "agent_id": agent,
+                    "connector_id": conn,
+                    "scope": {"type": "connector"},
+                }),
+            )
+            .await;
+    }
+
+    // Start held runs for Boss and Worker so we have live MCP tokens.
+    let start_run = |agent_id: &str, title: &str| json!({"company_id": company, "title": title, "assignee_agent_id": agent_id});
+    client
+        .ok("tasks.create", start_run(&boss_id, "Boss run"))
+        .await;
+    let boss_token = next_run(&mut specs).await.mcp.unwrap().token;
+    client
+        .ok("tasks.create", start_run(&worker_id, "Worker run"))
+        .await;
+    let worker_token = next_run(&mut specs).await.mcp.unwrap().token;
+
+    // 1. connector_list: safe metadata, zero secret leakage, CLI connector marked supports_triggers: false.
+    let raw_conns = mcp_tool(&server, &boss_token, "connector_list", json!({}))
+        .await
+        .unwrap();
+    assert!(!raw_conns.contains(&api_key), "leaked Composio API key");
+    assert!(
+        !raw_conns.contains(&subscription.secret),
+        "leaked webhook signing secret"
+    );
+    let parsed_conns: Value = serde_json::from_str(&raw_conns).unwrap();
+    assert_eq!(parsed_conns["triggers_enabled"], true);
+    assert_eq!(parsed_conns["triggers_linked"], true);
+    let conns = parsed_conns["connectors"].as_array().unwrap();
+    assert_eq!(conns.len(), 2);
+    let gmail_meta = conns.iter().find(|c| c["id"] == gmail_conn).unwrap();
+    assert_eq!(gmail_meta["toolkit"], "gmail");
+    assert_eq!(gmail_meta["account_status"], "active");
+    assert_eq!(gmail_meta["supports_triggers"], true);
+    let cli_meta = conns.iter().find(|c| c["id"] == cli_conn).unwrap();
+    assert_eq!(cli_meta["supports_triggers"], false);
+
+    // 2. trigger_types: works on accessible active Composio connector; rejected on inaccessible or CLI.
+    let types: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_types",
+            json!({"connector_id": gmail_conn}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(types["types"][0]["slug"], "GMAIL_NEW_GMAIL_MESSAGE");
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_types",
+            json!({"connector_id": github_conn}),
+        )
+        .await
+        .is_err()
+    );
+    let cli_err = mcp_tool(
+        &server,
+        &boss_token,
+        "trigger_types",
+        json!({"connector_id": cli_conn}),
+    )
+    .await
+    .unwrap_err();
+    assert!(cli_err.contains("CLI"), "{cli_err}");
+
+    // 3. Owner creates two out-of-scope triggers for Boss:
+    //    - one on gmail targeting Peer (accessible connector, out-of-subtree agent)
+    //    - one on github targeting Boss (inaccessible connector, in-subtree agent)
+    let peer_gmail_trigger = client
+        .ok(
+            "triggers.create",
+            json!({
+                "company_id": company,
+                "connector_id": gmail_conn,
+                "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                "config": {"labelIds": "INBOX"},
+                "rule": "create_task",
+                "agent_id": peer_id,
+            }),
+        )
+        .await["trigger"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let company_id_typed = zerohead_core::CompanyId::from(company.as_str());
+    let composio_id_of = |tid: &str| {
+        server
+            .store()
+            .company(&company_id_typed)
+            .unwrap()
+            .trigger_composio_id(&zerohead_core::TriggerId::from(tid))
+            .unwrap()
+    };
+    let peer_gmail_composio_id = composio_id_of(&peer_gmail_trigger);
+
+    let github_boss_trigger = client
+        .ok(
+            "triggers.create",
+            json!({
+                "company_id": company,
+                "connector_id": github_conn,
+                "slug": "GITHUB_COMMIT_EVENT",
+                "config": {"owner": "acme", "repo": "app"},
+                "rule": "create_task",
+                "agent_id": boss_id,
+            }),
+        )
+        .await["trigger"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let github_composio_id = composio_id_of(&github_boss_trigger);
+
+    // 4. trigger_create as Boss:
+    //    - record rule rejects agent_id, succeeds without agent_id
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_create",
+            json!({
+                "connector_id": gmail_conn,
+                "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                "rule": "record",
+                "agent_id": boss_id,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let record_trigger: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_create",
+            json!({
+                "connector_id": gmail_conn,
+                "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                "config": {"labelIds": "STARRED"},
+                "rule": "record",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let record_trigger_id = record_trigger["trigger"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(record_trigger["trigger"]["rule"], "record");
+    assert!(record_trigger["trigger"]["agent_id"].is_null());
+
+    //    - create_task defaults agent_id to caller (Boss), sets caps
+    let self_trigger: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_create",
+            json!({
+                "connector_id": gmail_conn,
+                "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                "config": {"labelIds": "INBOX"},
+                "rule": "create_task",
+                "per_hour": 1,
+                "per_day": 5,
+                "resume": "owner",
+                "template": "Inbox: {subject}",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let self_trigger_id = self_trigger["trigger"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(self_trigger["trigger"]["agent_id"], boss_id);
+    let self_composio_id = composio_id_of(&self_trigger_id);
+
+    //    - create_task for deep subordinate (Junior, 2 levels below Boss) succeeds with defaults
+    let junior_trigger: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_create",
+            json!({
+                "connector_id": gmail_conn,
+                "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                "config": {"labelIds": "UPDATES"},
+                "rule": "create_task",
+                "agent_id": junior_id,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let junior_trigger_id = junior_trigger["trigger"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(junior_trigger["trigger"]["agent_id"], junior_id);
+    assert_eq!(junior_trigger["trigger"]["per_hour"], 6);
+    assert_eq!(junior_trigger["trigger"]["per_day"], 30);
+
+    //    - Refused targets: peer, manager, archived, inaccessible connector, CLI connector.
+    let instances_before = standin.trigger_instances().len();
+    for (token, conn, target) in [
+        (&boss_token, &gmail_conn, Some(peer_id.as_str())),
+        (&boss_token, &gmail_conn, Some(archived_id.as_str())),
+        (&worker_token, &gmail_conn, Some(boss_id.as_str())),
+        (&boss_token, &github_conn, Some(boss_id.as_str())),
+        (&boss_token, &cli_conn, Some(boss_id.as_str())),
+    ] {
+        assert!(
+            mcp_tool(
+                &server,
+                token,
+                "trigger_create",
+                json!({
+                    "connector_id": conn,
+                    "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+                    "rule": "create_task",
+                    "agent_id": target,
+                }),
+            )
+            .await
+            .is_err(),
+            "expected refusal for conn={conn} target={target:?}"
+        );
+    }
+    assert_eq!(
+        standin.trigger_instances().len(),
+        instances_before,
+        "auth refusals must not leave trigger instances at Composio"
+    );
+
+    //    - Local validation failure (per_day > 60) rolls back at Composio!
+    let cap_err = mcp_tool(
+        &server,
+        &boss_token,
+        "trigger_create",
+        json!({
+            "connector_id": gmail_conn,
+            "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+            "rule": "create_task",
+            "per_day": 61,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(cap_err.contains("at most 60"), "{cap_err}");
+    assert_eq!(
+        standin.trigger_instances().len(),
+        instances_before,
+        "Composio trigger instance must be rolled back when local save fails"
+    );
+
+    // 5. trigger_list: dual connector + subtree filtering.
+    let boss_triggers: Value = serde_json::from_str(
+        &mcp_tool(&server, &boss_token, "trigger_list", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let boss_tids: Vec<&str> = boss_triggers["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(boss_tids.contains(&record_trigger_id.as_str()));
+    assert!(boss_tids.contains(&self_trigger_id.as_str()));
+    assert!(boss_tids.contains(&junior_trigger_id.as_str()));
+    assert!(!boss_tids.contains(&peer_gmail_trigger.as_str()));
+    assert!(!boss_tids.contains(&github_boss_trigger.as_str()));
+
+    // Worker sees record trigger and Junior's trigger, NOT Boss's, Peer's, or github's.
+    let worker_triggers: Value = serde_json::from_str(
+        &mcp_tool(&server, &worker_token, "trigger_list", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let worker_tids: Vec<&str> = worker_triggers["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(worker_tids.contains(&record_trigger_id.as_str()));
+    assert!(worker_tids.contains(&junior_trigger_id.as_str()));
+    assert!(!worker_tids.contains(&self_trigger_id.as_str()));
+    assert!(!worker_tids.contains(&peer_gmail_trigger.as_str()));
+    assert!(!worker_tids.contains(&github_boss_trigger.as_str()));
+
+    // Inaccessible connector_id filter rejected on trigger_list.
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_list",
+            json!({"connector_id": github_conn}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 6. trigger_update: pause/resume sync to Composio, rule switch defaults, and scope checks.
+    let paused: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": self_trigger_id, "paused": true}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(paused["trigger"]["paused"], true);
+    assert!(
+        !standin
+            .trigger_instances()
+            .iter()
+            .find(|i| i.id == self_composio_id)
+            .unwrap()
+            .enabled
+    );
+    let resumed: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": self_trigger_id, "paused": false}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed["trigger"]["paused"], false);
+    assert!(
+        standin
+            .trigger_instances()
+            .iter()
+            .find(|i| i.id == self_composio_id)
+            .unwrap()
+            .enabled
+    );
+
+    // Switching record -> create_task without agent_id defaults to caller; back to record clears it.
+    let switched: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": record_trigger_id, "rule": "create_task"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(switched["trigger"]["rule"], "create_task");
+    assert_eq!(switched["trigger"]["agent_id"], boss_id);
+    let back_to_record: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": record_trigger_id, "rule": "record"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back_to_record["trigger"]["rule"], "record");
+    assert!(back_to_record["trigger"]["agent_id"].is_null());
+
+    // Out-of-scope updates refused (peer's trigger, inaccessible connector's trigger, reassigning to peer/archived/manager).
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": peer_gmail_trigger, "paused": true}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": github_boss_trigger, "paused": true}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": self_trigger_id, "agent_id": peer_id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_update",
+            json!({"trigger_id": self_trigger_id, "agent_id": archived_id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &worker_token,
+            "trigger_update",
+            json!({"trigger_id": junior_trigger_id, "agent_id": boss_id}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 7. Hold release guardrail & trigger_events scoping:
+    //    Deliver event #1 on self_trigger -> creates a task, close that task, deliver event #2 -> hits per_hour=1 cap -> HELD!
+    let (h1, b1) = standin.signed_trigger_event(
+        &self_composio_id,
+        "ev_self_1",
+        now_s(),
+        json!({"subject": "First"}),
+    );
+    assert_eq!(standin.deliver(&h1, &b1).await, 200);
+    let evs = until_events(&mut client, &company, 1).await;
+    let first_task_id = evs[0]["task_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "tasks.update",
+            json!({"company_id": company, "task_id": first_task_id, "status": "done"}),
+        )
+        .await;
+    let (h2, b2) = standin.signed_trigger_event(
+        &self_composio_id,
+        "ev_self_2",
+        now_s(),
+        json!({"subject": "Second hits cap"}),
+    );
+    assert_eq!(standin.deliver(&h2, &b2).await, 200);
+    // Also deliver one event each for Peer's gmail trigger and Boss's inaccessible github trigger.
+    let (h3, b3) = standin.signed_trigger_event(
+        &peer_gmail_composio_id,
+        "ev_peer_1",
+        now_s(),
+        json!({"subject": "Peer mail"}),
+    );
+    assert_eq!(standin.deliver(&h3, &b3).await, 200);
+    let (h4, b4) = standin.signed_trigger_event(
+        &github_composio_id,
+        "ev_gh_1",
+        now_s(),
+        json!({"subject": "Secret commit"}),
+    );
+    assert_eq!(standin.deliver(&h4, &b4).await, 200);
+    until_events(&mut client, &company, 4).await;
+
+    // Confirm self_trigger is held, and Boss CANNOT release its own hold!
+    let boss_list_after: Value = serde_json::from_str(
+        &mcp_tool(&server, &boss_token, "trigger_list", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let held_trigger = boss_list_after["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == self_trigger_id)
+        .unwrap();
+    assert!(held_trigger["held"].is_object(), "{held_trigger}");
+
+    let release_err = mcp_tool(
+        &server,
+        &boss_token,
+        "trigger_update",
+        json!({"trigger_id": self_trigger_id, "release": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(release_err.contains("release"), "{release_err}");
+
+    // Verify still held after rejected agent release attempt; owner CAN release it.
+    let owner_released = client
+        .ok(
+            "triggers.update",
+            json!({"company_id": company, "trigger_id": self_trigger_id, "release": true}),
+        )
+        .await["trigger"]
+        .clone();
+    assert!(owner_released["held"].is_null());
+
+    // trigger_events scoping: Boss sees only its own 2 events, never Peer's or github's.
+    let all_boss_events: Value = serde_json::from_str(
+        &mcp_tool(&server, &boss_token, "trigger_events", json!({"limit": 50}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let boss_evs = all_boss_events["events"].as_array().unwrap();
+    assert_eq!(boss_evs.len(), 2, "{boss_evs:?}");
+    assert!(boss_evs.iter().all(|e| e["trigger_id"] == self_trigger_id));
+
+    // Direct trigger_id query works for in-scope trigger, refused for peer or inaccessible connector.
+    let one_evs: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_events",
+            json!({"trigger_id": self_trigger_id, "limit": 1}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(one_evs["events"].as_array().unwrap().len(), 1);
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_events",
+            json!({"trigger_id": peer_gmail_trigger}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_events",
+            json!({"trigger_id": github_boss_trigger}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 8. trigger_delete: out-of-scope refused without touching Composio; in-scope removes both.
+    let before_del = standin.trigger_instances().len();
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_delete",
+            json!({"trigger_id": peer_gmail_trigger}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_delete",
+            json!({"trigger_id": github_boss_trigger}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(standin.trigger_instances().len(), before_del);
+
+    let deleted: Value = serde_json::from_str(
+        &mcp_tool(
+            &server,
+            &boss_token,
+            "trigger_delete",
+            json!({"trigger_id": junior_trigger_id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(standin.trigger_instances().len(), before_del - 1);
+
+    // 9. Activity attribution: owner triggers have actor "user"; Boss's mutations have "agent:<boss_id>".
+    let activity = client
+        .ok(
+            "activity.list",
+            json!({"company_id": company, "limit": 100}),
+        )
+        .await["activity"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let find_actor = |action: &str, entity_id: &str| -> String {
+        activity
+            .iter()
+            .find(|a| a["action"] == action && a["entity_id"] == entity_id)
+            .unwrap_or_else(|| panic!("missing {action} for {entity_id}"))["actor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let boss_actor = format!("agent:{boss_id}");
+    assert_eq!(find_actor("trigger.created", &peer_gmail_trigger), "user");
+    assert_eq!(find_actor("trigger.released", &self_trigger_id), "user");
+    assert_eq!(find_actor("trigger.created", &self_trigger_id), boss_actor);
+    assert_eq!(find_actor("trigger.updated", &self_trigger_id), boss_actor);
+    assert_eq!(
+        find_actor("trigger.deleted", &junior_trigger_id),
+        boss_actor
+    );
+
+    tokio::time::timeout(PATIENCE, server.shutdown())
+        .await
+        .unwrap();
+}

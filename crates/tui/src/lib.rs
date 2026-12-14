@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod activity;
 pub mod assistants;
+pub mod attachments;
 pub mod auth;
 pub mod browse;
 pub mod client;
@@ -29,6 +30,7 @@ pub mod settings;
 pub mod settings_ui;
 pub mod spending;
 pub mod spending_ui;
+pub mod standalone_chat;
 pub mod state;
 pub mod tasks_model;
 pub mod team;
@@ -551,6 +553,25 @@ async fn event_loop(
                                     });
                                 }
                             }
+                            EventSideEffect::LoadTaskAttachments {
+                                company_id,
+                                task_id,
+                            } => {
+                                spawn_browse_call(
+                                    &s.client,
+                                    &s.control,
+                                    browse::Call::LoadAttachments(
+                                        zerohead_core::AttachmentsListParams {
+                                            company_id,
+                                            task_id,
+                                            run_id: None,
+                                        },
+                                    ),
+                                    &s.action_tx,
+                                    &s.note_tx,
+                                    s.generation,
+                                );
+                            }
                             EventSideEffect::RefreshCompanySummary => {
                                 request_refresh(
                                     &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
@@ -745,11 +766,7 @@ fn request_refresh(
         gate.pending = true;
         return;
     }
-    let Some(company_id) = app.active_company_id.clone() else {
-        gate.pending = false;
-        gate.subscribe = false;
-        return;
-    };
+    let company_id = app.active_company_id.clone();
     if gate.inflight {
         gate.pending = true;
         return;
@@ -761,8 +778,8 @@ fn request_refresh(
     let client = client.clone();
     let tx = note_tx.clone();
     tokio::spawn(async move {
-        if do_subscribe {
-            let _ = client.subscribe_company(&company_id).await;
+        if do_subscribe && let Some(ref cid) = company_id {
+            let _ = client.subscribe_company(cid).await;
         }
         let (harnesses_res, harness_models_res, openrouter_models_res, update_res) = tokio::join!(
             client.load_harnesses(api_level),
@@ -775,10 +792,13 @@ fn request_refresh(
         let openrouter_models = openrouter_models_res.ok().flatten();
         let update = update_res.ok().flatten();
         let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
-        let data = client
-            .load_company_snapshot(&company_id, api_level, harness_ref)
-            .await
-            .ok();
+        let data = match company_id {
+            Some(ref cid) => client
+                .load_company_snapshot(cid, api_level, harness_ref)
+                .await
+                .ok(),
+            None => None,
+        };
         let _ = tx.send(LoopNote::Snapshot {
             generation,
             harnesses,
@@ -790,7 +810,7 @@ fn request_refresh(
     });
 }
 
-fn spawn_browse_call(
+pub(crate) fn spawn_browse_call(
     client: &crate::client::RpcClient,
     control: &crate::client::RpcClient,
     call: crate::browse::Call,
@@ -856,6 +876,14 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::Assistants { company_id, result });
             });
         }
+        Call::StandaloneChat(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::standalone_chat::execute(&c, call).await;
+                let _ = tx.send(ActionResult::StandaloneChat(Box::new(result)));
+            });
+        }
         Call::LoadRunLog { company_id, run_id } => {
             let loader = client.clone();
             let tx = note_tx.clone();
@@ -868,13 +896,55 @@ fn spawn_browse_call(
                 });
             });
         }
-        Call::Comment(params) => {
+        Call::Comment { params, reopen } => {
             let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
-                let result = c.comment_task(&params).await.map_err(format_tui_error);
-                let _ = tx.send(ActionResult::Comment { company_id, result });
+                match c.comment_task(&params).await {
+                    Ok(comment) => {
+                        let reopened = if reopen {
+                            let patch = zerohead_core::rpc::TasksUpdateParams {
+                                company_id: params.company_id.clone(),
+                                task_id: params.task_id.clone(),
+                                title: None,
+                                description: None,
+                                status: Some(zerohead_core::TaskStatus::Todo),
+                                priority: None,
+                                project_id: None,
+                                assignee_agent_id: None,
+                                assignee_team_id: None,
+                                parent_task_id: None,
+                                blocked_by: None,
+                                workspace_mode: None,
+                                include_subtasks: false,
+                            };
+                            Some(c.update_task(&patch).await.map_err(|err| {
+                                format!(
+                                    "Comment saved, but could not reopen the task: {} Press d for Details to reopen it.",
+                                    format_tui_error(err)
+                                )
+                            }))
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(ActionResult::Comment {
+                            company_id,
+                            task_id,
+                            result: Ok(comment),
+                            reopened,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(ActionResult::Comment {
+                            company_id,
+                            task_id,
+                            result: Err(format_tui_error(err)),
+                            reopened: None,
+                        });
+                    }
+                }
             });
         }
         Call::Worktree(rpc) => {
@@ -983,6 +1053,20 @@ fn spawn_browse_call(
                 });
             });
         }
+        Call::LoadAttachments(params) => {
+            let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.load_attachments(&params).await.map_err(|_| ());
+                let _ = tx.send(ActionResult::Attachments {
+                    company_id,
+                    task_id,
+                    result,
+                });
+            });
+        }
         Call::Cancel(params) => {
             let company_id = params.company_id.clone();
             let c = client.clone();
@@ -1052,6 +1136,22 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = c.update_project(&params).await.map_err(format_tui_error);
                 let _ = tx.send(ActionResult::UpdateProject { company_id, result });
+            });
+        }
+        Call::ListDirs { request_id, params } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.list_dirs(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::ListDirs { request_id, result });
+            });
+        }
+        Call::CreateDir { request_id, params } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.create_dir(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::CreateDir { request_id, result });
             });
         }
         Call::ReadMemoryPage(params) => {

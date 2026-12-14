@@ -52,9 +52,22 @@ pub fn render_tasks(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, 
     if app.worktrees.is_open() {
         app.worktrees.render_overlay(frame, area, palette);
     }
+    if app.attachments_overlay.open {
+        crate::attachments::draw_overlay(
+            frame,
+            area,
+            &app.attachments_overlay,
+            app.active_attachments(),
+            app.computers.is_remote(),
+            palette,
+        );
+    }
 }
 
 pub fn tasks_keybar(app: &AppState) -> String {
+    if app.attachments_overlay.open {
+        return "j/k Move  o Open  Esc Close".into();
+    }
     if app.worktrees.is_open() {
         return match &app.worktrees.overlay {
             Some(crate::worktrees::WorktreeOverlay::Diff { .. }) => {
@@ -80,8 +93,13 @@ pub fn tasks_keybar(app: &AppState) -> String {
                     .iter()
                     .find(|t| t.id.as_str() == open_id)
                     .is_some_and(|t| t.worktree.is_some());
-            if has_wt {
+            let has_att = !app.active_attachments().is_empty();
+            if has_wt && has_att {
+                "w Comment  v Attachments  d Diff  M Merge  X Discard  a Approve  g Log  Esc".into()
+            } else if has_wt {
                 "w Comment  d Diff  M Merge  X Discard  a Approve  g Log  Esc".into()
+            } else if has_att {
+                "w Comment  v Attachments  d Details  a Approve  g Log  i Files  s All  Esc".into()
             } else {
                 "w Comment  d Details  a Approve  g Log  i Files  s All  Esc".into()
             }
@@ -345,6 +363,21 @@ fn render_detail(
         ]));
         lines.push(styled("a Approve    l Look first", muted(palette)));
     }
+    if let Some(attachments) = app.browse.attachments.get(task_id.as_str())
+        && !attachments.is_empty()
+    {
+        lines.push(Line::raw(""));
+        lines.push(styled(
+            format!("Attachments ({}) — press `v` to open", attachments.len()),
+            text_style(palette).add_modifier(Modifier::BOLD),
+        ));
+        for att in attachments {
+            lines.push(styled(
+                format!("  {}", crate::attachments::format_summary_line(att)),
+                muted(palette),
+            ));
+        }
+    }
     lines.push(Line::raw(""));
     lines.push(styled(
         "What happened",
@@ -402,8 +435,24 @@ fn render_detail(
 }
 
 fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palette: &Palette) {
-    let known = app.company_data.known_agents();
-    let assignee = agent_of(&known, task.assignee_agent_id.as_ref());
+    let assignee_id = task.assignee_agent_id.as_ref();
+    let live_assignee = assignee_id.and_then(|id| {
+        app.company_data.agents.iter().find(|agent| {
+            &agent.id == id && agent.archived_at.is_none() && agent.deleted_at.is_none()
+        })
+    });
+    let archived_assignee = assignee_id.and_then(|id| {
+        app.company_data
+            .archived_agents
+            .iter()
+            .find(|agent| &agent.id == id)
+    });
+    let deleted_assignee = assignee_id.and_then(|id| {
+        app.company_data
+            .deleted_agents
+            .iter()
+            .find(|agent| &agent.id == id)
+    });
     let mut lines = Vec::new();
     if let Some(error) = app
         .browse
@@ -412,17 +461,60 @@ fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palet
         .filter(|_| app.browse.comment_armed)
     {
         lines.push(styled(format!("▲ {error}"), text_style(palette)));
-    } else if let Some(agent) = assignee {
+    } else if task.status == zerohead_core::TaskStatus::Done
+        && let Some(agent) = live_assignee
+    {
+        let text = if agent.status == zerohead_core::AgentStatus::Paused {
+            format!(
+                "Sending this reopens the task. {} is paused and will run when resumed.",
+                agent.name
+            )
+        } else {
+            format!("Sending this reopens the task and wakes {}.", agent.name)
+        };
+        lines.push(styled(text, text_style(palette)));
+    } else if task.status == zerohead_core::TaskStatus::Cancelled
+        && let Some(agent) = live_assignee
+    {
         lines.push(styled(
-            format!("Sending this wakes {}.", agent.name),
+            format!(
+                "This task is cancelled. Sending adds a note without waking {}.",
+                agent.name
+            ),
             text_style(palette),
         ));
+    } else if let Some(agent) = deleted_assignee {
+        let base_name = agent.name.strip_suffix(", deleted").unwrap_or(&agent.name);
+        lines.push(styled(
+            format!("{base_name} was deleted. Sending adds a note without waking it."),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = archived_assignee {
+        lines.push(styled(
+            format!(
+                "{} is archived. Sending adds a note without waking it.",
+                agent.name
+            ),
+            text_style(palette),
+        ));
+    } else if let Some(agent) = live_assignee {
+        let text = if agent.status == zerohead_core::AgentStatus::Paused {
+            format!(
+                "{} is paused. Sending saves your message until it is resumed.",
+                agent.name
+            )
+        } else {
+            format!("Sending this wakes {}.", agent.name)
+        };
+        lines.push(styled(text, text_style(palette)));
     } else {
         lines.push(Line::raw(""));
     }
-    let placeholder = match assignee {
-        Some(agent) => format!("Write to {} about this task", agent.name),
-        None => "Write a comment on this task".into(),
+    let placeholder = match live_assignee {
+        Some(agent) if task.status != zerohead_core::TaskStatus::Cancelled => {
+            format!("Write to {} about this task", agent.name)
+        }
+        _ => "Write a comment on this task".into(),
     };
     let input = if app.browse.comment_submitting {
         "Sending…".into()

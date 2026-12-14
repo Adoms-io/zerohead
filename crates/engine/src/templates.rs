@@ -215,6 +215,8 @@ struct ManifestSettings {
     agents_delete_without_approval: bool,
     #[serde(default)]
     company_skills_need_approval: bool,
+    #[serde(default)]
+    granular_connector_access: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     default_fallback_chain: Vec<FallbackTarget>,
 }
@@ -228,6 +230,7 @@ impl Default for ManifestSettings {
             outside_calls_need_approval: true,
             agents_delete_without_approval: false,
             company_skills_need_approval: false,
+            granular_connector_access: false,
             default_fallback_chain: Vec::new(),
         }
     }
@@ -661,7 +664,7 @@ fn apply_import_in_staging(
 ) -> Result<()> {
     // 1. Company settings
     let s = &parsed.manifest.settings;
-    db.update_company_settings(
+    db.update_company_settings_ext(
         Some(s.agents_edit_own_instructions),
         Some(s.agents_hire_without_approval),
         Some(s.agents_use_all_connectors),
@@ -669,6 +672,9 @@ fn apply_import_in_staging(
         Some(s.agents_delete_without_approval),
         Some(&s.default_fallback_chain),
         Some(s.company_skills_need_approval),
+        None,
+        None,
+        Some(s.granular_connector_access),
     )?;
 
     // 2. Projects (local paths never imported — empty until attached by owner)
@@ -1223,6 +1229,7 @@ fn build_export_bundle(
             outside_calls_need_approval: settings.outside_calls_need_approval,
             agents_delete_without_approval: settings.agents_delete_without_approval,
             company_skills_need_approval: settings.company_skills_need_approval,
+            granular_connector_access: settings.granular_connector_access,
             default_fallback_chain: settings.default_fallback_chain,
         },
         projects: manifest_projects,

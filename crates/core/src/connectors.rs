@@ -178,6 +178,10 @@ pub struct Connector {
     pub headers: BTreeMap<String, String>,
     pub enabled: bool,
     pub approval: ConnectorApproval,
+    /// Outside tool names disabled by the owner. Empty by default (every tool enabled).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[ts(optional = nullable)]
+    pub disabled_tools: BTreeSet<String>,
     /// The preset this connector was made from, when it was.
     pub preset: Option<String>,
     /// A credential is stored. Its value is never sent.
@@ -435,6 +439,9 @@ pub struct ConnectorsUpdateParams {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ConnectorApproval>,
+    /// Replaces the connector's disabled tool names (`disabled_tools_json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

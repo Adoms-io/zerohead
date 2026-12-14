@@ -13,6 +13,7 @@ afterEach(() => window.localStorage.clear());
 const ROUTES = [
   { index: true, element: <HomePage /> },
   { path: "settings", element: <SettingsPage /> },
+  { path: "settings/:section", element: <SettingsPage /> },
   { path: "agents/:agentId", element: <AgentDetailPage /> },
 ];
 
@@ -62,7 +63,7 @@ describe("OpenRouter (plan/15)", () => {
     ).toBeInTheDocument();
     expect(within(main).getByRole("link", { name: "Add key" })).toHaveAttribute(
       "href",
-      "/settings#openrouter",
+      "/settings/tools#openrouter",
     );
   });
 

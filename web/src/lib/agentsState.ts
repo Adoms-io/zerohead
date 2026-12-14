@@ -16,6 +16,7 @@ import type {
 } from "../api/types";
 import { unconnectedTools } from "./harness";
 import { needsInstallKey } from "./openrouter";
+import { NOTIFICATIONS_SETTINGS_PATH } from "./settings";
 import { showsHold } from "./triggers";
 
 /**
@@ -521,7 +522,7 @@ export function setupSteps(facts: {
     steps.push({
       key: "notifications",
       label: "Turn on notifications in this browser",
-      to: "/settings",
+      to: NOTIFICATIONS_SETTINGS_PATH,
       done: facts.notificationsDone,
     });
   }

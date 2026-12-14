@@ -1,9 +1,10 @@
 import { Link } from "react-router";
 import { useAgents, useCompanySettings, useConnectorGrants, useConnectors } from "../../api/hooks";
 import { useApi } from "../../api/provider";
-import { hasAllConnectors } from "../../api/serverInfo";
+import { hasAllConnectors, hasConnectorToolControls } from "../../api/serverInfo";
 import type { AgentId } from "../../api/types";
 import { describeScope } from "../../lib/connectors";
+import { CONNECTORS_SETTINGS_PATH } from "../../lib/settings";
 import { ConnectorCalls } from "./ConnectorCalls";
 import { Card } from "../ui";
 
@@ -19,6 +20,9 @@ export function AgentConnectorsCard({ agentId }: { agentId: AgentId }) {
   const grants = grantsQuery.data ?? [];
   const agent = (agentsQuery.data ?? []).find((a) => a.id === agentId);
   const allPossible = hasAllConnectors(connection.server);
+  const supportsToolControls = hasConnectorToolControls(connection.server);
+  const granularAccessOn = Boolean(settingsQuery.data?.granular_connector_access);
+  const defaultAllAccess = supportsToolControls && !granularAccessOn;
   const loading =
     grantsQuery.isLoading ||
     (allPossible && (agentsQuery.isLoading || settingsQuery.isLoading));
@@ -32,6 +36,29 @@ export function AgentConnectorsCard({ agentId }: { agentId: AgentId }) {
       <h2 className="text-sm font-semibold text-[var(--text)]">Connectors</h2>
       {loading ? (
         <p className="text-sm text-[var(--text-muted)]">Loading…</p>
+      ) : defaultAllAccess ? (
+        agent === undefined ? (
+          <p className="text-sm text-[var(--text-secondary)]">
+            This agent may use no connector.{" "}
+            <Link
+              to="/connectors"
+              className="font-medium text-[var(--accent-text)] underline underline-offset-2"
+            >
+              Connectors
+            </Link>
+          </p>
+        ) : (
+          <p className="text-sm text-[var(--text-secondary)]">
+            All enabled connectors and enabled tools are available to this agent.{" "}
+            <Link
+              to={CONNECTORS_SETTINGS_PATH}
+              className="font-medium text-[var(--accent-text)] underline underline-offset-2"
+            >
+              Enable granular control in Settings
+            </Link>{" "}
+            to restrict access.
+          </p>
+        )
       ) : grants.length === 0 ? (
         <p className="text-sm text-[var(--text-secondary)]">
           {effectiveAll

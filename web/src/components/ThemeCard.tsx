@@ -8,7 +8,7 @@ export function ThemeCard() {
   const [choice, setChoice] = useState<ThemeChoice>(storedTheme);
 
   return (
-    <Card className="space-y-3 p-4">
+    <Card id="appearance" className="space-y-3 p-4">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
         <Contrast className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
         Appearance
