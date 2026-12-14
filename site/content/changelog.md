@@ -1,11 +1,21 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.19.1, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.20.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.20.0 — 2026-12-14
+
+### Added
+
+- **Mark as done split button and transactional subtask cascade (`API_LEVEL = 48`, zero migrations):** Added opt-in `include_subtasks` support to `tasks.update`, MCP `task_set_status` / `task_update`, and `zerohead agent task {status,update} --include-subtasks` ([The zerohead CLI inside a run](/docs/agents/the-cli-inside-a-run)), completing open descendant subtasks atomically in a single SQLite transaction (skipping already-closed and chat tasks, allowing internal subtree blockers while rejecting external open blockers with blocking task details, enforcing org-tree scope for agent calls, preserving active run checkout state, recording per-task activity, Inbox, and live events, and emitting deduplicated external `Unblocked` and `ChildrenDone` wakeups). [Task pages](/docs/using-zerohead/tasks-and-runs) now include a hairline **Mark as done** split button showing the recursive open subtask count (`Mark this and N subtasks as done`) when open descendants exist.
+
+### Changed
+
+- **Documentation and repository maintenance:** Aligned the [adapter guides](/docs/agents/claude-code) and [CLI reference](/docs/reference/command-line) documentation with current shipped behavior, and added GitHub Sponsors funding configuration (`.github/FUNDING.yml`).
 
 ## 0.19.1 — 2026-12-14
 
