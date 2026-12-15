@@ -218,10 +218,12 @@ const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_create",
         description: "Create a task for yourself (the default), a direct report, or a team below \
-                      you. Optionally set project_id, parent_task_id, blocked_by, priority, \
+                      you. Optionally set project_id (null for no project; left out uses the \
+                      assignee's default project), parent_task_id, blocked_by, priority, \
                       workspace_mode, model_override (a model for the task instead of the agent's \
-                      default) or effort_override (an effort level for the task).",
-        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}, "model_override": {"type": "string", "description": "Model for this task instead of the agent's default, e.g. anthropic/claude-sonnet-4-5 for OpenRouter."}, "effort_override": {"type": "string", "description": "Effort level for this task: off, minimal, low, medium, high, xhigh, max or ultra."}}"#,
+                      default) or effort_override (an effort level for the task). A subordinate \
+                      may only use the projects attached to it.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}, "model_override": {"type": "string", "description": "Model for this task instead of the agent's default, e.g. anthropic/claude-sonnet-4-5 for OpenRouter."}, "effort_override": {"type": "string", "description": "Effort level for this task: off, minimal, low, medium, high, xhigh, max or ultra."}}"#,
         required: &["title"],
     },
     Tool {
@@ -323,15 +325,16 @@ const TOOLS: [Tool; 47] = [
                       env secrets), heartbeat_interval_s, trust (never higher than yours), \
                       can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
                       to stop: you are run again when the owner decides.",
-        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
     },
     Tool {
         name: "agent_update",
         description: "Change the settings, name, role, instructions or tool of an agent below you \
                       (at any depth, never yourself, never status, and never to higher memory trust \
-                      than yours). Wakes nobody.",
-        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
+                      than yours). You can only attach projects that are attached to you. Wakes \
+                      nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": ["string", "null"]}}"#,
         required: &["agent_id"],
     },
     Tool {
@@ -771,7 +774,10 @@ struct TaskCreate {
     description: Option<String>,
     assignee_agent_id: Option<AgentId>,
     assignee_team_id: Option<TeamId>,
-    project_id: Option<ProjectId>,
+    /// The task's project (`patch`): `null` means no project; absent means the assignee's
+    /// default project (API level 50).
+    #[serde(default, deserialize_with = "patch")]
+    project_id: Option<Option<ProjectId>>,
     parent_task_id: Option<TaskId>,
     priority: Option<String>,
     blocked_by: Option<Vec<TaskId>>,
@@ -898,6 +904,12 @@ struct HireAgentArgs {
     use_all_connectors: Option<bool>,
     #[serde(default)]
     team_id: Option<TeamId>,
+    /// The projects to attach to the new agent (API level 50), the default first.
+    #[serde(default)]
+    project_ids: Vec<ProjectId>,
+    /// The project the new agent's work tasks without an explicit project belong to.
+    #[serde(default)]
+    default_project_id: Option<ProjectId>,
     instructions: String,
     reason: String,
 }
@@ -923,6 +935,12 @@ struct AgentUpdateArgs {
     can_edit_own_instructions: Option<Option<bool>>,
     #[serde(default, deserialize_with = "patch")]
     use_all_connectors: Option<Option<bool>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    #[serde(default, deserialize_with = "patch")]
+    project_ids: Option<Option<Vec<ProjectId>>>,
+    /// The project a work task without an explicit project belongs to; `null` clears it.
+    #[serde(default, deserialize_with = "patch")]
+    default_project_id: Option<Option<ProjectId>>,
 }
 
 #[derive(Deserialize)]
@@ -1381,6 +1399,8 @@ impl Caller<'_> {
                     can_edit_own_instructions: args.can_edit_own_instructions,
                     use_all_connectors: args.use_all_connectors,
                     team_id: args.team_id,
+                    project_ids: args.project_ids,
+                    default_project_id: args.default_project_id,
                     instructions: args.instructions,
                     reason: args.reason,
                 },
@@ -1447,6 +1467,8 @@ impl Caller<'_> {
                     trust,
                     can_edit_own_instructions: args.can_edit_own_instructions,
                     use_all_connectors: args.use_all_connectors,
+                    project_ids: args.project_ids.flatten(),
+                    default_project_id: args.default_project_id,
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -1988,8 +2010,17 @@ impl Caller<'_> {
         }
         let agent = self
             .db
-            .get_agent(&args.agent_id)
+            .get_working_agent(&args.agent_id)
             .map_err(|error| error.to_string())?;
+        if let Some(ref pid) = task.project_id
+            && !agent.project_ids.is_empty()
+            && !agent.project_ids.contains(pid)
+        {
+            return Err(format!(
+                "{} is restricted to its attached projects; attach project {pid} to {} first.",
+                agent.name, agent.name
+            ));
+        }
         let patch = TaskPatch {
             assignee_agent_id: Some(Some(args.agent_id.clone())),
             model_override: args.model_override.map(Some),
@@ -2184,9 +2215,20 @@ impl Caller<'_> {
 
     fn project_list(&self, _args: EmptyArgs) -> ToolOutcome {
         let projects = self.db.list_projects().map_err(|error| error.to_string())?;
+        // The caller's own attachments (API level 50), for the "attached" and "is_default"
+        // flags. An agent with attached projects sees only those projects; one with none sees
+        // every company project.
+        let caller = self
+            .db
+            .get_working_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let scoped = !caller.project_ids.is_empty();
         let out: Vec<Value> = projects
             .into_iter()
+            .filter(|project| !scoped || caller.project_ids.contains(&project.id))
             .map(|project| {
+                let attached = caller.project_ids.contains(&project.id);
+                let is_default = caller.default_project_id.as_ref() == Some(&project.id);
                 json!({
                     "id": project.id,
                     "name": project.name,
@@ -2194,6 +2236,8 @@ impl Caller<'_> {
                     "workspace_mode": project.workspace_mode,
                     "base_branch": project.base_branch,
                     "sandbox_mode": project.sandbox_mode,
+                    "attached": attached,
+                    "is_default": is_default,
                 })
             })
             .collect();
@@ -2400,10 +2444,49 @@ impl Caller<'_> {
                     .into(),
             );
         }
-        if let Some(ref project_id) = args.project_id {
+        if let Some(Some(ref project_id)) = args.project_id {
             self.db
                 .get_project(project_id)
                 .map_err(|error| error.to_string())?;
+        }
+        // Both caller and target assignee project restrictions apply (API level 50): an agent
+        // with attached projects may only work on or create tasks in those projects (or with no
+        // project); an unrestricted agent (empty `project_ids`) may use any project, except it
+        // still cannot assign an out-of-scope project to a restricted subordinate.
+        let caller = self
+            .db
+            .get_working_agent(me)
+            .map_err(|error| error.to_string())?;
+        if !caller.project_ids.is_empty()
+            && let Some(Some(ref project_id)) = args.project_id
+            && !caller.project_ids.contains(project_id)
+        {
+            return Err(format!(
+                "{} is restricted to its attached projects; attach project {project_id} to {} first.",
+                caller.name, caller.name
+            ));
+        }
+        if let Some(ref target_id) = assignee_agent_id {
+            let target = if target_id == me {
+                caller.clone()
+            } else {
+                self.db
+                    .get_working_agent(target_id)
+                    .map_err(|error| error.to_string())?
+            };
+            let effective_project_id = match &args.project_id {
+                Some(explicit) => explicit.as_ref(),
+                None => target.default_project_id.as_ref(),
+            };
+            if !target.project_ids.is_empty()
+                && let Some(project_id) = effective_project_id
+                && !target.project_ids.contains(project_id)
+            {
+                return Err(format!(
+                    "{} is restricted to its attached projects; attach project {project_id} to {} first.",
+                    target.name, target.name
+                ));
+            }
         }
         if let Some(parent) = &args.parent_task_id {
             self.task_in_scope(parent)?;
@@ -2427,7 +2510,8 @@ impl Caller<'_> {
             status: TaskStatus::Todo,
             kind: TaskKind::Work,
             priority,
-            project_id: args.project_id,
+            project_id: args.project_id.clone().flatten(),
+            inherit_default_project: args.project_id.is_none(),
             assignee_agent_id,
             assignee_team_id,
             parent_task_id: args.parent_task_id,
@@ -2510,6 +2594,46 @@ impl Caller<'_> {
             self.db
                 .get_project(project_id)
                 .map_err(|error| error.to_string())?;
+        }
+        // Both caller and target assignee project restrictions apply (API level 50). Setting
+        // `project_id` checks both caller and `next_agent`; reassigning an existing task checks
+        // `next_agent` against the task's effective project, while leaving untouched owner-
+        // overridden project assignments editable for status/description updates.
+        let caller = self
+            .db
+            .get_working_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        if !caller.project_ids.is_empty()
+            && let Some(Some(ref project_id)) = args.project_id
+            && !caller.project_ids.contains(project_id)
+        {
+            return Err(format!(
+                "{} is restricted to its attached projects; attach project {project_id} to {} first.",
+                caller.name, caller.name
+            ));
+        }
+        let project_or_assignee_changed =
+            args.project_id.is_some() || next_agent != task.assignee_agent_id;
+        if project_or_assignee_changed
+            && let Some(ref target_id) = next_agent
+            && let Some(project_id) = match &args.project_id {
+                Some(explicit) => explicit.as_ref(),
+                None => task.project_id.as_ref(),
+            }
+        {
+            let target = if target_id == &self.context.agent_id {
+                caller.clone()
+            } else {
+                self.db
+                    .get_working_agent(target_id)
+                    .map_err(|error| error.to_string())?
+            };
+            if !target.project_ids.is_empty() && !target.project_ids.contains(project_id) {
+                return Err(format!(
+                    "{} is restricted to its attached projects; attach project {project_id} to {} first.",
+                    target.name, target.name
+                ));
+            }
         }
         if let Some(Some(ref parent_id)) = args.parent_task_id {
             self.task_in_scope(parent_id)?;
@@ -3470,6 +3594,8 @@ fn agent_summary(agent: &Agent) -> Value {
         "budget_blocked": agent.budget_blocked,
         "hold_reason": agent.hold_reason,
         "workspace_mode": agent.workspace_mode,
+        "project_ids": agent.project_ids,
+        "default_project_id": agent.default_project_id,
     })
 }
 

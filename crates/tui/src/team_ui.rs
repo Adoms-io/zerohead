@@ -598,6 +598,32 @@ fn render_agent_detail(
         palette,
     ));
     lines.push(meta_pair("Reports to", manager_name, palette));
+    if app.api_level >= crate::team::AGENT_PROJECTS_API_LEVEL {
+        // The projects the agent is attached to, and the one a task without its own joins.
+        let attached: Vec<&str> = agent
+            .project_ids
+            .iter()
+            .filter_map(|id| {
+                app.company_data
+                    .projects
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.name.as_str())
+            })
+            .collect();
+        let word = if attached.is_empty() {
+            "None".to_owned()
+        } else if let Some(default) = agent
+            .default_project_id
+            .as_ref()
+            .and_then(|id| app.company_data.projects.iter().find(|p| &p.id == id))
+        {
+            format!("{}, default: {}", attached.join(", "), default.name)
+        } else {
+            attached.join(", ")
+        };
+        lines.push(meta_pair("Projects", &word, palette));
+    }
     if agent.independent {
         // Its memory is read in the app (`plan/14`).
         lines.push(meta_pair(
@@ -1379,6 +1405,40 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
             &mut body,
             &mut focus_row,
         );
+    }
+    if form.fields().contains(&AgentFormField::Projects) {
+        let is_focused = focused == AgentFormField::Projects;
+        if is_focused {
+            focus_row = body.len();
+        }
+        body.push(field_label("Projects", is_focused, palette));
+        // One line per project: a tick for the attachment, a star for the default, the picker
+        // on the line Space works on.
+        for (i, project) in form.projects.iter().enumerate() {
+            let attached = form.project_ids.iter().any(|id| id == &project.id);
+            let is_default = attached && form.default_project.as_ref() == Some(&project.id);
+            let mark = if attached {
+                if is_default { " [x] * " } else { " [x]   " }
+            } else {
+                " [ ]   "
+            };
+            let on_line = is_focused && i == form.project_index;
+            let style = if on_line {
+                text_style(palette).add_modifier(Modifier::REVERSED)
+            } else {
+                text_style(palette)
+            };
+            let line = Line::from(Span::styled(format!(" {mark}{}", project.name), style));
+            body.push(line);
+        }
+        let hint = if form.project_ids.len() > 1 {
+            "Space attaches  h/l picks the default"
+        } else if form.project_ids.len() == 1 {
+            "Space attaches"
+        } else {
+            "Space attaches the first project"
+        };
+        body.push(muted_line(hint, palette));
     }
     push_field(
         focused == AgentFormField::Adapter,

@@ -30,6 +30,10 @@ pub struct NewTask {
     pub kind: TaskKind,
     pub priority: TaskPriority,
     pub project_id: Option<ProjectId>,
+    /// Whether an omitted `project_id` may inherit the assignee's `default_project_id` (API
+    /// level 50): `true` for a task created without a project, `false` when an explicit `null`
+    /// asked for a projectless task or the inheritance is not wanted.
+    pub inherit_default_project: bool,
     pub assignee_agent_id: Option<AgentId>,
     /// A team instead of an agent (`plan/22` milestone 3); never both.
     pub assignee_team_id: Option<TeamId>,
@@ -796,6 +800,27 @@ pub(super) fn insert_task_bundle(
         Some(team) => super::teams::agent_to_ask(tx, team)?,
         None => None,
     };
+    // A non-chat task created without a project inherits its assignee's `default_project_id`
+    // (API level 50) inside the same transaction, covering routines, triggers, chat promotion,
+    // and direct task creation. An explicit `null` (`inherit_default_project == false`) or chat
+    // never inherits.
+    let effective_project_id: Option<ProjectId> = if new.project_id.is_some() {
+        new.project_id.clone()
+    } else if new.kind != TaskKind::Chat && new.inherit_default_project {
+        match &new.assignee_agent_id {
+            Some(agent_id) => tx
+                .query_row(
+                    "SELECT project_id FROM agent_projects
+                     WHERE agent_id = ?1 AND is_default = 1 LIMIT 1",
+                    [agent_id.as_str()],
+                    |row| Ok(ProjectId::from(row.get::<_, String>(0)?)),
+                )
+                .optional()?,
+            None => None,
+        }
+    } else {
+        None
+    };
     let set_by = if new.model_override.is_some() || new.effort_override.is_some() {
         Some(
             new.model_override_set_by
@@ -819,7 +844,7 @@ pub(super) fn insert_task_bundle(
             enum_str(&new.status),
             enum_str(&new.kind),
             enum_str(&new.priority),
-            new.project_id.as_ref().map(ProjectId::as_str),
+            effective_project_id.as_ref().map(ProjectId::as_str),
             new.assignee_agent_id.as_ref().map(AgentId::as_str),
             new.parent_task_id.as_ref().map(TaskId::as_str),
             new.created_by.to_string(),
@@ -1535,6 +1560,7 @@ pub(crate) mod tests {
             kind: TaskKind::Work,
             priority: TaskPriority::Medium,
             project_id: None,
+            inherit_default_project: false,
             assignee_agent_id: assignee.cloned(),
             assignee_team_id: None,
             parent_task_id: None,

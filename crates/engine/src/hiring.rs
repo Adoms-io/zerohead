@@ -7,7 +7,7 @@
 use serde_json::{Map, Value};
 use zerohead_core::{
     AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, HIRE_AGENT_KIND,
-    HireRequest, RunId, TeamId,
+    HireRequest, ProjectId, RunId, TeamId,
 };
 use zerohead_runner::harness;
 
@@ -62,6 +62,10 @@ pub struct HireAsk {
     pub can_edit_own_instructions: Option<bool>,
     pub use_all_connectors: Option<bool>,
     pub team_id: Option<TeamId>,
+    /// The projects to attach to the new agent (API level 50), the default first.
+    pub project_ids: Vec<ProjectId>,
+    /// The project the new agent's work tasks without an explicit project belong to.
+    pub default_project_id: Option<ProjectId>,
     pub instructions: String,
     pub reason: String,
 }
@@ -161,6 +165,17 @@ fn hire_details(hire: &HireRequest) -> String {
         .or(hire.team_id.as_ref().map(TeamId::as_str))
     {
         lines.push(format!("Team: {}", clean_one_line(team)));
+    }
+    if !hire.project_ids.is_empty() {
+        let ids: Vec<String> = hire
+            .project_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        lines.push(format!("Projects: {}", clean_one_line(&ids.join(", "))));
+        if let Some(default) = &hire.default_project_id {
+            lines.push(format!("Default project: {}", default));
+        }
     }
     if let Some(seconds) = hire.heartbeat_interval_s {
         lines.push(format!("Wakes: {}", format_interval(seconds)));
@@ -327,6 +342,19 @@ impl Engine {
             Some(team_id) => db.get_team(team_id).ok().map(|t| t.name),
             None => None,
         };
+        // The projects are normalized the same way the owner's `agents.create` does it (API
+        // level 50): a default outside the list, or a default with none, is refused; exactly
+        // one project becomes the default.
+        let (project_ids, default_project_id) = zerohead_store::normalize_agent_projects(
+            Some(ask.project_ids.clone()),
+            ask.default_project_id.map(Some),
+            &[],
+            None,
+        )
+        .map_err(|error| match error {
+            zerohead_store::StoreError::Invalid(message) => EngineError::Invalid(message),
+            other => EngineError::Store(other),
+        })?;
         let hire = HireRequest {
             name: name.clone(),
             title,
@@ -342,6 +370,8 @@ impl Engine {
             instructions,
             reason,
             agent_id: None,
+            project_ids,
+            default_project_id,
         };
         let intro = intro_task_description(&hire.title);
         if let Some((agent, task)) =
@@ -421,6 +451,8 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: vec![],
+            default_project_id: None,
             instructions: "Test everything.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
@@ -445,6 +477,8 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: vec![],
+            default_project_id: None,
             instructions: "Test.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,

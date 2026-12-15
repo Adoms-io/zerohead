@@ -509,3 +509,16 @@ export const TASK_MODEL_OVERRIDE_API_LEVEL = 49;
 export function hasTaskModelOverride(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_MODEL_OVERRIDE_API_LEVEL;
 }
+
+/**
+ * From this level agents carry projects (`Agent.project_ids`, `Agent.default_project_id`,
+ * `agents.create`/`agents.update`/`hire_agent` accept them, `tasks.create` inherits an
+ * assignee's default project; `plan/50`). Below it the agent page shows no Projects line and
+ * the New agent steps no project picker.
+ */
+export const AGENT_PROJECTS_API_LEVEL = 50;
+
+/** Whether the computer supports attaching projects to agents. */
+export function hasAgentProjects(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= AGENT_PROJECTS_API_LEVEL;
+}

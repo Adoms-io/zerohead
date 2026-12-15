@@ -6,6 +6,7 @@ import type { AgentTrust } from "./AgentTrust";
 import type { CompanyId } from "./CompanyId";
 import type { FallbackMode } from "./FallbackMode";
 import type { FallbackTarget } from "./FallbackTarget";
+import type { ProjectId } from "./ProjectId";
 import type { TeamId } from "./TeamId";
 import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -46,4 +47,13 @@ fallback_mode?: FallbackMode | null,
 /**
  * Per-agent workspace mode override, or `null` to follow the project (`plan/34`, API level 39).
  */
-workspace_mode?: WorkspaceMode | null, };
+workspace_mode?: WorkspaceMode | null, 
+/**
+ * Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+ */
+project_ids?: Array<ProjectId>, 
+/**
+ * The project a work task without an explicit project belongs to (API level 50); `null`
+ * clears it. When set it must be in the attached set.
+ */
+default_project_id?: ProjectId | null, };

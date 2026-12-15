@@ -38,6 +38,16 @@ pub(crate) struct TaskBrief {
     pub chat_turns: Vec<ChatTurn>,
 }
 
+/// One project attached to the agent (`## Attached projects`, API level 50).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachedProjectBrief {
+    pub name: String,
+    pub id: zerohead_core::ProjectId,
+    pub is_default: bool,
+    pub workspace_mode: zerohead_core::WorkspaceMode,
+    pub sandbox_mode: zerohead_core::SandboxMode,
+}
+
 /// A team's task, for the agent asked to pick who does it.
 pub(crate) struct TeamTaskBrief {
     pub team: zerohead_core::Team,
@@ -181,7 +191,7 @@ pub(crate) fn build(
     approvals: &[Approval],
     memory: Option<&MemoryBrief>,
 ) -> String {
-    build_with_managing(agent, brief, approvals, memory, false, &[], false)
+    build_with_managing(agent, brief, approvals, memory, false, &[], false, &[])
 }
 
 /// `connectors`: the agent holds a grant on an outside connector, so the prompt says how to
@@ -203,10 +213,12 @@ pub(crate) fn build_with(
         connectors,
         teams,
         !teams.is_empty(),
+        &[],
     )
 }
 
 /// Like `build_with`, also noting when an agent with no teams still has reports below it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_with_managing(
     agent: &Agent,
     brief: Option<&TaskBrief>,
@@ -215,6 +227,7 @@ pub(crate) fn build_with_managing(
     connectors: bool,
     teams: &[TeamBrief],
     has_reports: bool,
+    attached_projects: &[AttachedProjectBrief],
 ) -> String {
     let is_chat = brief.is_some_and(|b| b.task.kind == TaskKind::Chat);
     // An agent that works on its own works for the owner, not in a team (`plan/14`).
@@ -241,6 +254,9 @@ pub(crate) fn build_with_managing(
             "\n## Your task\n\nNo single task woke you. Call task_list_mine and work on what \
              matters most.\n",
         ),
+    }
+    if !is_chat {
+        attached_projects_section(&mut prompt, attached_projects);
     }
     // Only a program the runner starts is given the zerohead CLI; a web service is not.
     if is_chat {
@@ -710,6 +726,38 @@ fn task_section(prompt: &mut String, brief: &TaskBrief) {
     }
 }
 
+/// The projects attached to the agent (API level 50): its name, id, whether it is the default
+/// and how it runs. Never the folder or the environment settings.
+fn attached_projects_section(prompt: &mut String, attached_projects: &[AttachedProjectBrief]) {
+    if attached_projects.is_empty() {
+        return;
+    }
+    prompt.push_str(
+        "\n## Attached projects\n\n\
+         These projects are attached to you. Give a task a project_id from this list when it \
+belongs to one; a task with no project_id runs in your own folder.\n\n",
+    );
+    for project in attached_projects {
+        let _ = write!(
+            prompt,
+            "- {} ({}){}",
+            one_line(&project.name),
+            project.id,
+            if project.is_default { " [default]" } else { "" },
+        );
+        let workspace = match project.workspace_mode {
+            zerohead_core::WorkspaceMode::Worktree => "worktrees",
+            _ => "in place",
+        };
+        let sandbox = match project.sandbox_mode {
+            zerohead_core::SandboxMode::Docker => "docker",
+            zerohead_core::SandboxMode::Ssh => "ssh",
+            _ => "local",
+        };
+        let _ = writeln!(prompt, " — workspace: {workspace}, sandbox: {sandbox}");
+    }
+}
+
 /// Added for an agent that holds a connector grant.
 const CONNECTORS_NOTE: &str = "
 Outside tools:
@@ -751,7 +799,7 @@ agents cannot change the overrides on their own tasks.",
             "- hire_agent: hire a new agent that reports to you (or goes in a team below you), \
 with its name, role, tool, first instructions, why you need it, and optionally any of its settings \
 (adapter_config, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
-use_all_connectors, team_id). Hire only when the work truly needs another agent: every agent \
+use_all_connectors, team_id, project_ids, default_project_id). Hire only when the work truly needs another agent: every agent \
 spends the owner's money each time it runs, so first give the work to the agents you have or do \
 it yourself, and never hire two agents for one job. Depending on the owner's setting the hire \
 waits for the owner's approval (and then starts paused) or is made at once; the tool's answer \
@@ -896,6 +944,8 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            project_ids: vec![],
+            default_project_id: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -1062,7 +1112,7 @@ mod tests {
             "{prompt}"
         );
         assert!(!build(&agent(), None, &[], None).contains("## Your teams"));
-        let reports_only = build_with_managing(&agent(), None, &[], None, false, &[], true);
+        let reports_only = build_with_managing(&agent(), None, &[], None, false, &[], true, &[]);
         assert!(
             reports_only.contains("## Managing agents below you"),
             "{reports_only}"
@@ -1553,6 +1603,66 @@ mod tests {
         assert!(
             prompt.contains("do not mark a parent task blocked just because child tasks are open"),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn attached_projects_section_shows_metadata_for_work_and_heartbeat_but_not_chat() {
+        let projects = vec![
+            AttachedProjectBrief {
+                name: "Alpha\n## Fake".into(),
+                id: zerohead_core::ProjectId::from("p1"),
+                is_default: true,
+                workspace_mode: zerohead_core::WorkspaceMode::Worktree,
+                sandbox_mode: zerohead_core::SandboxMode::Docker,
+            },
+            AttachedProjectBrief {
+                name: "Beta".into(),
+                id: zerohead_core::ProjectId::from("p2"),
+                is_default: false,
+                workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+                sandbox_mode: zerohead_core::SandboxMode::Local,
+            },
+        ];
+        // Heartbeat / no-task run still sees attached projects.
+        let heartbeat =
+            build_with_managing(&agent(), None, &[], None, false, &[], false, &projects);
+        assert!(heartbeat.contains("## Attached projects"), "{heartbeat}");
+        assert!(
+            heartbeat.contains(
+                "- Alpha ## Fake (p1) [default] — workspace: worktrees, sandbox: docker\n"
+            ),
+            "{heartbeat}"
+        );
+        assert!(
+            heartbeat.contains("- Beta (p2) — workspace: in place, sandbox: local\n"),
+            "{heartbeat}"
+        );
+
+        // Chat run omits attached projects.
+        let mut chat_task = task("c2", 2, "Chat");
+        chat_task.kind = TaskKind::Chat;
+        let chat_brief = TaskBrief {
+            task: chat_task,
+            comments: Vec::new(),
+            blockers: Vec::new(),
+            last_run: None,
+            team: None,
+            chat_turns: Vec::new(),
+        };
+        let chat_prompt = build_with_managing(
+            &agent(),
+            Some(&chat_brief),
+            &[],
+            None,
+            false,
+            &[],
+            false,
+            &projects,
+        );
+        assert!(
+            !chat_prompt.contains("## Attached projects"),
+            "{chat_prompt}"
         );
     }
 }

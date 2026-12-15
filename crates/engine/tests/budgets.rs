@@ -201,6 +201,8 @@ impl Harness {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap()
     }
@@ -225,6 +227,7 @@ impl Harness {
                     model_override: None,
                     effort_override: None,
                     model_override_set_by: None,
+                    inherit_default_project: true,
                 },
             )
             .unwrap()
@@ -250,6 +253,7 @@ impl Harness {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             })
             .unwrap();
     }
@@ -1519,6 +1523,8 @@ fn other_company(h: &Harness) -> (Company, Arc<CompanyDb>, Agent) {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     (company, db, agent)
@@ -1592,6 +1598,7 @@ async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();

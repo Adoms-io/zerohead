@@ -114,6 +114,46 @@ pub(crate) enum AgentAction {
         #[command(subcommand)]
         action: InstructionsAction,
     },
+    /// Change an agent below you: its name, role, instructions, tool, or attached projects
+    /// (`agent_update`).
+    Update {
+        agent_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// Write the instructions from this file, or `-` for stdin.
+        #[arg(long = "instructions", conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        #[arg(long = "instructions-file", conflicts_with = "instructions")]
+        instructions_file: Option<PathBuf>,
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Attach these projects to the agent (repeatable); replaces the whole set.
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        /// Detach every project from the agent.
+        #[arg(long = "clear-projects", conflicts_with = "projects")]
+        clear_projects: bool,
+        /// The project a work task without an explicit project belongs to.
+        #[arg(long = "default-project", conflicts_with = "clear_default_project")]
+        default_project: Option<String>,
+        /// Clear the agent's default project.
+        #[arg(long = "clear-default-project")]
+        clear_default_project: bool,
+        /// Heartbeat interval in seconds (0 clears it).
+        #[arg(long = "heartbeat")]
+        heartbeat_interval_s: Option<i64>,
+        /// Memory trust: `trusted` or `low`.
+        #[arg(long)]
+        trust: Option<String>,
+        /// Whether it may change its own instructions.
+        #[arg(long = "own-instructions")]
+        can_edit_own_instructions: Option<bool>,
+        /// Whether it may use every connector.
+        #[arg(long = "use-all-connectors")]
+        use_all_connectors: Option<bool>,
+    },
     /// Bridge stdio MCP JSON-RPC to zerohead's `/mcp` endpoint using `ZEROHEAD_AGENT_SESSION`.
     #[command(hide = true)]
     McpStdio,
@@ -157,8 +197,11 @@ pub(crate) enum TaskAction {
         #[arg(long, conflicts_with = "assignee")]
         team: Option<String>,
         /// Project ID this task belongs to.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_project")]
         project: Option<String>,
+        /// Leave the task with no project, even when the assignee has a default project.
+        #[arg(long = "no-project", conflicts_with = "project")]
+        no_project: bool,
         /// The task this one belongs under.
         #[arg(long)]
         parent: Option<String>,
@@ -547,6 +590,7 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 assignee,
                 team,
                 project,
+                no_project,
                 parent,
                 priority,
                 blocked_by,
@@ -566,6 +610,9 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                     ("model_override", model_override),
                     ("effort_override", effort_override),
                 ]);
+                if no_project {
+                    arguments["project_id"] = Value::Null;
+                }
                 if !blocked_by.is_empty() {
                     arguments["blocked_by"] = json!(blocked_by);
                 }
@@ -901,6 +948,60 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             "set_my_instructions".into(),
             object([("instructions", Some(read_input(&file)?)), ("title", title)]),
         ),
+        AgentAction::Update {
+            agent_id,
+            name,
+            title,
+            instructions,
+            instructions_file,
+            adapter,
+            projects,
+            clear_projects,
+            default_project,
+            clear_default_project,
+            heartbeat_interval_s,
+            trust,
+            can_edit_own_instructions,
+            use_all_connectors,
+        } => {
+            let instructions_value = match (&instructions, &instructions_file) {
+                (Some(text), _) => Some(Value::String(text.clone())),
+                (None, Some(file)) => Some(Value::String(read_input(file)?)),
+                (None, None) => None,
+            };
+            let mut arguments = object([
+                ("agent_id", Some(agent_id)),
+                ("name", name),
+                ("title", title),
+                ("adapter", adapter),
+                ("trust", trust),
+            ]);
+            if let Some(instructions) = instructions_value {
+                arguments["instructions"] = instructions;
+            }
+            if !projects.is_empty() {
+                arguments["project_ids"] = json!(projects);
+            }
+            if clear_projects {
+                arguments["project_ids"] = json!([]);
+            }
+            if let Some(default) = default_project {
+                arguments["default_project_id"] = Value::String(default);
+            }
+            if clear_default_project {
+                arguments["default_project_id"] = Value::Null;
+            }
+            if let Some(seconds) = heartbeat_interval_s {
+                arguments["heartbeat_interval_s"] = json!(seconds);
+            }
+            if let Some(own) = can_edit_own_instructions {
+                arguments["can_edit_own_instructions"] = json!(own);
+            }
+            if let Some(all) = use_all_connectors {
+                arguments["use_all_connectors"] = json!(all);
+            }
+            ("agent_update".into(), arguments)
+        }
         AgentAction::McpStdio => unreachable!("handled in run()"),
     };
     session.call(&tool, arguments)

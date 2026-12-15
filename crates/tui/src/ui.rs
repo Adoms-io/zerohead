@@ -2294,6 +2294,12 @@ fn render_task_create_dialog(
         dialog.focus == TaskCreateFocus::Project && !dialog.submitting,
         palette,
     ));
+    if dialog.project_defaults {
+        lines.push(Line::from(Span::styled(
+            "  u sets No project (skips the agent's default).",
+            Style::default().fg(palette.text_muted),
+        )));
+    }
 
     lines.push(Line::raw(""));
     let create_label = if dialog.submitting {
@@ -2616,6 +2622,8 @@ mod tests {
     fn sample_app() -> AppState {
         let company_id = CompanyId::from("c1");
         let ada = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),
@@ -2990,6 +2998,7 @@ mod tests {
             &home.company_data.agents,
             &[project],
             true,
+            49,
         );
         task_dialog.title = "Add health endpoint".into();
         task_dialog.assignee_index = 1;
@@ -3943,6 +3952,9 @@ mod tests {
         app.company_data.agents[0].instructions_updated_at = Some(1_796_205_600_000);
 
         let grace = Agent {
+            project_ids: Vec::new(),
+
+            default_project_id: None,
             id: AgentId::from("a2"),
             name: "Grace".into(),
             title: "Docs Engineer".into(),

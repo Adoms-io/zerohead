@@ -18,6 +18,7 @@ import type {
   HarnessModels,
   JsonValue,
   OpenRouterModelsResult,
+  Project,
   Team,
 } from "../../api/types";
 import {
@@ -562,6 +563,103 @@ function TickMenu({ field, draft, set, id, busy, fail }: PickerProps<TicksField>
   );
 }
 
+/** What the Projects line holds while it is open: the attached ids and the default. */
+interface ProjectDraft {
+  ids: string[];
+  defaultId: string | null;
+}
+
+/**
+ * The projects to attach: every project as a tick, and one of the ticked as the default. The
+ * default, when set, is among the ticked (`agents.update` refuses otherwise).
+ */
+function ProjectMenu({
+  projects,
+  draft,
+  set,
+  id,
+  busy,
+}: {
+  projects: Project[];
+  draft: ProjectDraft;
+  set: (value: ProjectDraft) => void;
+  id: string;
+  busy: boolean;
+}) {
+  const nameOf = (pid: string) => projects.find((p) => p.id === pid)?.name ?? pid;
+  const summary =
+    draft.ids.length === 0
+      ? "None"
+      : draft.ids.map((pid) => `${nameOf(pid)}${pid === draft.defaultId ? " (default)" : ""}`).join(", ");
+  return (
+    <>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild disabled={busy}>
+          <button type="button" id={id} className="line-input line-menu" aria-label={`Projects: ${summary}`}>
+            <span className={draft.ids.length > 0 ? "line-menu-text" : "line-menu-text line-quiet"}>
+              {summary}
+            </span>
+            <ChevronDown aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content className="menu tick-menu" align="start" sideOffset={4}>
+            {projects.map((project) => (
+              <DropdownMenu.CheckboxItem
+                key={project.id}
+                className="menu-item tick-item"
+                checked={draft.ids.includes(project.id)}
+                onCheckedChange={(on) => {
+                  const nextIds = on
+                    ? [...draft.ids, project.id]
+                    : draft.ids.filter((pid) => pid !== project.id);
+                  const nextDefault = on
+                    ? draft.ids.length === 0
+                      ? project.id
+                      : draft.defaultId
+                    : draft.defaultId === project.id
+                      ? null
+                      : draft.defaultId;
+                  set({ ids: nextIds, defaultId: nextDefault });
+                }}
+                // A tick keeps the menu open for the next one.
+                onSelect={(e) => e.preventDefault()}
+              >
+                <span className="tick-box" aria-hidden="true">
+                  <DropdownMenu.ItemIndicator>
+                    <Check />
+                  </DropdownMenu.ItemIndicator>
+                </span>
+                <span className="tick-name">{project.name}</span>
+              </DropdownMenu.CheckboxItem>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+      {draft.ids.length === 0 ? null : (
+        <>
+          <label className="line-sub" htmlFor={`${id}-default`}>
+            Default project
+          </label>
+          <Pick
+            id={`${id}-default`}
+            value={draft.defaultId ?? ""}
+            onChange={(e) => set({ ...draft, defaultId: e.target.value || null })}
+            disabled={busy}
+          >
+            <option value="">None</option>
+            {draft.ids.map((pid) => (
+              <option key={pid} value={pid}>
+                {nameOf(pid)}
+              </option>
+            ))}
+          </Pick>
+        </>
+      )}
+    </>
+  );
+}
+
 /** A checkbox drawn as a switch, named by its line. */
 function Switch({
   id,
@@ -725,6 +823,9 @@ export interface AgentLinesProps {
   /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
    * is drawn and Reports to is a line to change, as before. */
   teams?: Team[] | undefined;
+  /** The computer is at `AGENT_PROJECTS_API_LEVEL` (API level 50): the company's projects. Left
+   * out, no Projects line is drawn. */
+  projects?: Project[] | undefined;
   /** The computer is at `MODEL_CATALOG_API_LEVEL` (API level 32): unified Effort & model catalogs. */
   canModelCatalog?: boolean | undefined;
   /** The computer is at `ANTIGRAVITY_API_LEVEL` (API level 37): Antigravity (`agy`) harness. */
@@ -755,6 +856,7 @@ export function AgentLines({
   ownInstructions,
   useAllConnectors,
   teams,
+  projects,
   canModelCatalog = true,
   canAntigravity = true,
   modelCatalog,
@@ -1289,6 +1391,47 @@ export function AgentLines({
                     : "It reports to whom you choose under Reports to."
               }
               save={(value) => onUpdate({ team_id: value || null })}
+            />
+          ) : null}
+          {projects !== undefined ? (
+            <Line<ProjectDraft>
+              {...line}
+              id="projects"
+              label="Projects"
+              group
+              shown={
+                (agent.project_ids ?? []).length === 0 ? (
+                  quiet("None")
+                ) : (
+                  <span className="line-secrets">
+                    {(agent.project_ids ?? []).map((pid) => (
+                      <span key={pid}>
+                        <span className="path">
+                          {projects.find((p) => p.id === pid)?.name ?? pid}
+                        </span>{" "}
+                        {pid === agent.default_project_id ? quiet("default") : null}
+                      </span>
+                    ))}
+                  </span>
+                )
+              }
+              saved={{
+                ids: [...(agent.project_ids ?? [])],
+                defaultId: agent.default_project_id ?? null,
+              }}
+              clean={(draft) => ({
+                ids: draft.ids,
+                defaultId: draft.defaultId,
+              })}
+              field={({ draft, set, id, busy }) => (
+                <ProjectMenu projects={projects} draft={draft} set={set} id={id} busy={busy} />
+              )}
+              hint={() =>
+                "Its tasks are filed under these. The default project is what a task without a project of its own joins; one project becomes the default."
+              }
+              save={(value) =>
+                onUpdate({ project_ids: value.ids, default_project_id: value.defaultId })
+              }
             />
           ) : null}
           {canWorkOnItsOwn && agent.reports_to == null && !agent.team_id ? (

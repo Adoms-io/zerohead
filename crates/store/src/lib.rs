@@ -36,6 +36,7 @@ pub use company::{
     ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch,
     RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment, StoredConnector,
     TaskFilter, TaskPatch, TaskUpdateOutcome, TeamsChanged, UpsertTaskWorktree,
+    normalize_agent_projects,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,

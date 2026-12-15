@@ -181,6 +181,8 @@ fn new_claude_agent(name: &str) -> NewAgent {
         instructions: String::new(),
         independent: false,
         paused: false,
+        project_ids: vec![],
+        default_project_id: None,
     }
 }
 
@@ -601,6 +603,8 @@ async fn same_tool_fallback_preserves_primary_safety_settings() {
             instructions: String::new(),
             independent: false,
             paused: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     codex_agent.fallback_chain = vec![FallbackTarget {
@@ -658,6 +662,8 @@ async fn http_and_process_adapters_never_create_cooldowns_or_auth_inbox_items() 
             instructions: String::new(),
             independent: false,
             paused: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     let proc_agent = db
@@ -672,6 +678,8 @@ async fn http_and_process_adapters_never_create_cooldowns_or_auth_inbox_items() 
             instructions: String::new(),
             independent: false,
             paused: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
 
@@ -758,6 +766,7 @@ async fn exhausted_handed_off_wakeup_releases_team_ask_and_records_inbox_and_com
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();
@@ -864,6 +873,8 @@ async fn antigravity_five_hour_limit_falls_back_to_same_tool_different_model() {
             trust: AgentTrust::Trusted,
             independent: false,
             paused: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     agent.fallback_chain = vec![FallbackTarget {
@@ -926,6 +937,8 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
             trust: AgentTrust::Trusted,
             independent: false,
             paused: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     agent.fallback_chain = vec![
@@ -967,6 +980,7 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 model_override: Some("   ".into()),
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap_err();
@@ -995,6 +1009,7 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 model_override: None,
                 effort_override: Some("super-duper".into()),
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap_err();
@@ -1024,6 +1039,7 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 model_override: None,
                 effort_override: Some("low".into()),
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();
@@ -1083,6 +1099,7 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 model_override: Some("claude-opus-4-6".into()),
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();

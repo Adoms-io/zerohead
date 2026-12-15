@@ -577,6 +577,14 @@ pub struct AgentsCreateParams {
     /// task and wakeup are made and wait until the owner resumes it. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// The projects to attach to the agent (API level 50). The default project, when set, must
+    /// be in this list; with exactly one project it becomes the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to (API level 50). It must be
+    /// in `project_ids` when that is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_id: Option<ProjectId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -660,6 +668,18 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to (API level 50); `null`
+    /// clears it. When set it must be in the attached set.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<ProjectId>")]
+    pub default_project_id: Option<Option<ProjectId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -769,8 +789,15 @@ pub struct TasksCreateParams {
     /// Defaults to `medium`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<TaskPriority>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<ProjectId>,
+    /// The project this task belongs to (API level 50): omitted, a work task inherits its
+    /// assignee's `default_project_id`; an explicit `null` makes it projectless; an id sets it.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<ProjectId>")]
+    pub project_id: Option<Option<ProjectId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_agent_id: Option<AgentId>,
     /// Gives the task to a team instead of an agent (API level 21).

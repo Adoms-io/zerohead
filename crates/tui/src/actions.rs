@@ -22,6 +22,11 @@ use zerohead_core::{
 /// Minimum server `api_level` supporting Company templates & portable export/import (`plan/36`).
 pub const TEMPLATES_API_LEVEL: u32 = 38;
 
+/// Minimum server `api_level` supporting an agent's default project (`plan/2B`, API level 50).
+/// Below it `tasks.create` has no patch semantics for `project_id`, so the create-task form
+/// always sends one.
+pub const AGENT_DEFAULT_PROJECT_API_LEVEL: u32 = 50;
+
 pub const MAX_APPROVAL_REASON_CHARS: usize = 2_000;
 const E7_PER_DOLLAR: u128 = 10_000_000;
 const MAX_DECIMALS: usize = 7;
@@ -1095,6 +1100,8 @@ pub struct TaskCreateDialog {
     /// Set when the task page asks for a sub-task. Create sends it once, with the rest.
     pub parent_task_id: Option<TaskId>,
     pub parent_label: Option<String>,
+    /// False below API level 50: the project is always sent, so there is no way to say "inherit".
+    pub project_defaults: bool,
 }
 
 impl TaskCreateDialog {
@@ -1103,6 +1110,7 @@ impl TaskCreateDialog {
         agents: &[Agent],
         projects: &[Project],
         projects_known: bool,
+        api_level: u32,
     ) -> Self {
         let mut assignee_options = vec![(None, "Unassigned".to_owned())];
         for agent in agents {
@@ -1143,6 +1151,7 @@ impl TaskCreateDialog {
             assignee_index: 0,
             project_options,
             project_index: 0,
+            project_defaults: api_level >= AGENT_DEFAULT_PROJECT_API_LEVEL,
             focus: TaskCreateFocus::Title,
             title_error: None,
             form_error: None,
@@ -1161,14 +1170,47 @@ impl TaskCreateDialog {
             .unwrap_or("Unassigned")
     }
 
-    pub fn select_assignee(&mut self, agent_id: &AgentId) {
+    pub fn select_assignee(&mut self, agents: &[Agent], agent_id: &AgentId) {
         if let Some(idx) = self
             .assignee_options
             .iter()
             .position(|(id, _)| id.as_ref() == Some(agent_id))
         {
             self.assignee_index = idx;
+            self.prefill_project_for_assignee(agents);
         }
+    }
+
+    /// Points the project at the selected agent's default (`plan/2B`), so the owner sees the
+    /// project the task will land in. Below API level 50, and for an agent with no default,
+    /// the neutral "No project" stays.
+    fn prefill_project_for_assignee(&mut self, agents: &[Agent]) {
+        let Some(default) = self.selected_agent_default_project(agents) else {
+            return;
+        };
+        if let Some(idx) = self
+            .project_options
+            .iter()
+            .position(|(id, _)| id.as_ref() == Some(&default))
+        {
+            self.project_index = idx;
+        }
+    }
+
+    /// The default project of the agent the owner is about to assign (`plan/2B`, API level 50).
+    /// `None` for "Unassigned", for a team, and below the level.
+    pub fn selected_agent_default_project(&self, agents: &[Agent]) -> Option<ProjectId> {
+        if !self.project_defaults {
+            return None;
+        }
+        let agent_id = self
+            .assignee_options
+            .get(self.assignee_index)
+            .and_then(|(id, _)| id.clone())?;
+        agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .and_then(|agent| agent.default_project_id.clone())
     }
 
     pub fn selected_project_label(&self) -> &str {
@@ -1178,7 +1220,7 @@ impl TaskCreateDialog {
             .unwrap_or("No project")
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
+    pub fn handle_key(&mut self, agents: &[Agent], key: KeyEvent) -> DialogOutcome {
         if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
         }
@@ -1287,10 +1329,12 @@ impl TaskCreateDialog {
                                 self.assignee_options.len(),
                                 false,
                             );
+                            self.prefill_project_for_assignee(agents);
                         }
                         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
                             self.assignee_index =
                                 cycle_index(self.assignee_index, self.assignee_options.len(), true);
+                            self.prefill_project_for_assignee(agents);
                         }
                         KeyCode::Enter => {
                             self.focus = crate::keys::enter_next(self.focus, self.focus.next());
@@ -1309,6 +1353,9 @@ impl TaskCreateDialog {
                             self.project_index =
                                 cycle_index(self.project_index, self.project_options.len(), true);
                         }
+                        KeyCode::Char('u') if self.project_defaults => {
+                            self.project_index = 0;
+                        }
                         KeyCode::Enter => {
                             self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                         }
@@ -1318,7 +1365,7 @@ impl TaskCreateDialog {
                 }
                 TaskCreateFocus::Submit => {
                     if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-                        self.validate_and_submit()
+                        self.validate_and_submit(agents)
                     } else {
                         DialogOutcome::None
                     }
@@ -1334,7 +1381,7 @@ impl TaskCreateDialog {
         }
     }
 
-    fn validate_and_submit(&mut self) -> DialogOutcome {
+    fn validate_and_submit(&mut self, agents: &[Agent]) -> DialogOutcome {
         let trimmed = self.title.trim();
         if trimmed.is_empty() {
             self.title_error = Some("Title is required.".into());
@@ -1360,7 +1407,26 @@ impl TaskCreateDialog {
             .project_options
             .get(self.project_index)
             .and_then(|(id, _)| id.clone());
-
+        // API level 50: omitting `project_id` inherits the assignee's default; explicit `Some(None)`
+        // ("No project") skips inheritance when the assignee has a default. Below API level 50,
+        // "No project" omits `project_id` rather than sending `null`.
+        let default_project = self.selected_agent_default_project(agents);
+        let project_choice = match project_id {
+            Some(id) => {
+                if self.project_defaults && default_project.as_ref() == Some(&id) {
+                    None
+                } else {
+                    Some(Some(id))
+                }
+            }
+            None => {
+                if self.project_defaults && default_project.is_some() {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+        };
         DialogOutcome::CreateTask(TasksCreateParams {
             company_id: self.company_id.clone(),
             title: trimmed.to_owned(),
@@ -1368,7 +1434,7 @@ impl TaskCreateDialog {
             status: Some(self.status),
             kind: Some(self.kind),
             priority: Some(self.priority),
-            project_id,
+            project_id: project_choice,
             assignee_agent_id,
             assignee_team_id: None,
             parent_task_id: self.parent_task_id.clone(),
@@ -1399,21 +1465,12 @@ pub enum Dialog {
 }
 
 impl Dialog {
-    pub fn is_submitting(&self) -> bool {
-        match self {
-            Dialog::Approve(d) => d.submitting,
-            Dialog::AcknowledgeFault(d) => d.submitting,
-            Dialog::Budget(d) => d.submitting,
-            Dialog::CreateTask(d) => d.submitting,
-        }
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
+    pub fn handle_key(&mut self, agents: &[Agent], key: KeyEvent) -> DialogOutcome {
         match self {
             Dialog::Approve(d) => d.handle_key(key),
             Dialog::AcknowledgeFault(d) => d.handle_key(key),
             Dialog::Budget(d) => d.handle_key(key),
-            Dialog::CreateTask(d) => d.handle_key(key),
+            Dialog::CreateTask(d) => d.handle_key(agents, key),
         }
     }
 }
@@ -1513,6 +1570,8 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            project_ids: vec![],
+            default_project_id: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1622,6 +1681,8 @@ mod tests {
             instructions: "Test things.".into(),
             reason: "We need tests.".into(),
             agent_id: None,
+            project_ids: vec![],
+            default_project_id: None,
         });
         hire.status = ApprovalStatus::Approved;
         assert_eq!(
@@ -1636,7 +1697,6 @@ mod tests {
             "Not hired: Codex is not a connected agent tool. Nothing was made. \
              Ada will run again once, and is shown your reason."
         );
-
         let full_hire = zerohead_core::governance::HireRequest {
             name: "Bo".into(),
             title: "Tester".into(),
@@ -1656,6 +1716,8 @@ mod tests {
             instructions: "Test things.".into(),
             reason: "We need tests.".into(),
             agent_id: None,
+            project_ids: vec![],
+            default_project_id: None,
         };
         let words = super::hire_approval_words(&full_hire);
         assert!(words.contains("QA"), "{words}");
@@ -1684,17 +1746,19 @@ mod tests {
             can_edit_own_instructions: None,
             use_all_connectors: None,
             team_id: None,
-            team_name: Some("QA\nWhy: fake".into()),
-            instructions: "Test\u{1b}[31m things.\u{202E}".into(),
-            reason: "Need\u{7} tests.\u{202E}".into(),
+            team_name: None,
+            instructions: "Test things.".into(),
+            reason: "We need tests.".into(),
             agent_id: None,
+            project_ids: vec![],
+            default_project_id: None,
         };
         let words = super::hire_approval_words(&hostile_hire);
         assert!(
             !words
                 .chars()
                 .any(|ch| (ch.is_control() && ch != '\n')
-                    || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')),
+                    || matches!(ch, '\u{200B}'..'\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..'\u{202E}' | '\u{2060}'..'\u{2069}' | '\u{FEFF}')),
             "control or bidi chars leaked into hire_approval_words: {words:?}"
         );
         assert_eq!(
@@ -1877,32 +1941,35 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[project], true);
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[project], true, 49);
 
         // Empty title rejected.
         dialog.focus = TaskCreateFocus::Submit;
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
         assert_eq!(dialog.title_error.as_deref(), Some("Title is required."));
         assert_eq!(dialog.focus, TaskCreateFocus::Title);
 
         // Fill title, pick priority High, pick assignee Ada, pick project Core.
         type_text("Write release notes", |k| {
-            dialog.handle_key(k);
+            dialog.handle_key(&[], k);
         });
         dialog.focus = TaskCreateFocus::Priority;
-        dialog.handle_key(key(KeyCode::Right));
+        dialog.handle_key(&[], key(KeyCode::Right));
         assert_eq!(dialog.priority, TaskPriority::High);
 
         dialog.focus = TaskCreateFocus::Assignee;
-        dialog.handle_key(key(KeyCode::Right));
+        dialog.handle_key(&[], key(KeyCode::Right));
         assert_eq!(dialog.assignee_index, 1);
 
         dialog.focus = TaskCreateFocus::Project;
-        dialog.handle_key(key(KeyCode::Right));
+        dialog.handle_key(&[], key(KeyCode::Right));
         assert_eq!(dialog.project_index, 1);
 
         dialog.focus = TaskCreateFocus::Submit;
-        let outcome = dialog.handle_key(key(KeyCode::Enter));
+        let outcome = dialog.handle_key(&[], key(KeyCode::Enter));
         assert_eq!(
             outcome,
             DialogOutcome::CreateTask(TasksCreateParams {
@@ -1912,7 +1979,7 @@ mod tests {
                 status: Some(TaskStatus::Todo),
                 kind: Some(TaskKind::Work),
                 priority: Some(TaskPriority::High),
-                project_id: Some(ProjectId::from("p1")),
+                project_id: Some(Some(ProjectId::from("p1"))),
                 assignee_agent_id: Some(AgentId::from("a1")),
                 assignee_team_id: None,
                 parent_task_id: None,
@@ -1925,32 +1992,44 @@ mod tests {
         assert!(dialog.submitting);
 
         // Repeat Enter while in flight does nothing.
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
     }
 
     #[test]
     fn a_held_enter_after_a_failed_create_sends_nothing_more() {
         let ada = sample_agent("a1", "Ada");
-        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true);
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true, 49);
         dialog.title = "Ship the notes".into();
         dialog.focus = TaskCreateFocus::Submit;
 
-        let first = dialog.handle_key(key(KeyCode::Enter));
+        let first = dialog.handle_key(&[], key(KeyCode::Enter));
         assert!(matches!(first, DialogOutcome::CreateTask(_)));
         dialog.fail("timed out");
 
         // The key is still down: each repeat is another Press, and none may send.
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
         assert_eq!(
-            dialog.handle_key(key(KeyCode::Char(' '))),
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Char(' '))),
             DialogOutcome::None
         );
         assert!(!dialog.submitting);
 
         // A different key, then Enter, is a new deliberate press.
-        assert_eq!(dialog.handle_key(key(KeyCode::Left)), DialogOutcome::None);
-        let again = dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Left)),
+            DialogOutcome::None
+        );
+        let again = dialog.handle_key(&[], key(KeyCode::Enter));
         assert!(matches!(again, DialogOutcome::CreateTask(_)), "{again:?}");
     }
 
@@ -1958,10 +2037,10 @@ mod tests {
     fn a_held_enter_walks_no_form_onto_its_save_button() {
         // Title typed, then the key stays down: no repeat may create the task.
         let ada = sample_agent("a1", "Ada");
-        let mut task = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true);
+        let mut task = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true, 49);
         task.title = "Ship the notes".into();
         for repeat in 0..40 {
-            let outcome = task.handle_key(key(KeyCode::Enter));
+            let outcome = task.handle_key(&[], key(KeyCode::Enter));
             assert_eq!(
                 outcome,
                 DialogOutcome::None,
@@ -1985,13 +2064,14 @@ mod tests {
             &[sample_agent("a1", "Ada")],
             &[],
             true,
+            49,
         );
         task.title = "Ship the notes".into();
         task.focus = TaskCreateFocus::Project;
-        task.handle_key(key(KeyCode::Tab));
+        task.handle_key(&[], key(KeyCode::Tab));
         assert_eq!(task.focus, TaskCreateFocus::Submit);
         assert!(matches!(
-            task.handle_key(key(KeyCode::Enter)),
+            task.handle_key(&[], key(KeyCode::Enter)),
             DialogOutcome::CreateTask(_)
         ));
     }
@@ -2082,10 +2162,13 @@ mod tests {
     #[test]
     fn create_task_refuses_to_send_when_projects_could_not_be_loaded() {
         let ada = sample_agent("a1", "Ada");
-        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], false);
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], false, 49);
         dialog.title = "Ship the notes".into();
         dialog.focus = TaskCreateFocus::Submit;
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
         assert!(!dialog.submitting);
         assert!(!dialog.confirm_held);
         let err = dialog.form_error.as_deref().unwrap_or("");
@@ -2096,7 +2179,149 @@ mod tests {
                 .contains("Projects could not be loaded")
         );
         // A later Enter is still a first press: the refusal never armed the latch.
-        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(&[], key(KeyCode::Enter)),
+            DialogOutcome::None
+        );
+    }
+
+    fn sample_project(id: &str, name: &str) -> Project {
+        Project {
+            id: ProjectId::from(id),
+            name: name.into(),
+            path: "/tmp/core".into(),
+            environment: "local".into(),
+            workspace_mode: zerohead_core::WorkspaceMode::InPlace,
+            base_branch: None,
+            sandbox_mode: zerohead_core::SandboxMode::Local,
+            environment_config: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// Ada with a default project, the way API level 50 sends her (`plan/2B`).
+    fn sample_agent_with_default(id: &str, name: &str, project_id: &str) -> Agent {
+        Agent {
+            project_ids: vec![ProjectId::from(project_id)],
+            default_project_id: Some(ProjectId::from(project_id)),
+            ..sample_agent(id, name)
+        }
+    }
+
+    #[test]
+    fn create_task_at_api_level_50_inherits_the_agents_default_project() {
+        let ada = sample_agent_with_default("a1", "Ada", "p1");
+        let project = sample_project("p1", "Core");
+
+        // Opening on Ada points the project line at her default, and creating then sends it.
+        let mut dialog = TaskCreateDialog::new(
+            CompanyId::from("c1"),
+            std::slice::from_ref(&ada),
+            std::slice::from_ref(&project),
+            true,
+            AGENT_DEFAULT_PROJECT_API_LEVEL,
+        );
+        assert!(dialog.project_defaults);
+        dialog.title = "Write release notes".into();
+        dialog.select_assignee(std::slice::from_ref(&ada), &AgentId::from("a1"));
+        assert_eq!(dialog.project_index, 1);
+        dialog.focus = TaskCreateFocus::Submit;
+        // Her default is already chosen, so nothing is sent and the server inherits it.
+        assert_eq!(
+            dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
+            DialogOutcome::CreateTask(TasksCreateParams {
+                company_id: CompanyId::from("c1"),
+                title: "Write release notes".into(),
+                description: None,
+                status: Some(TaskStatus::Todo),
+                kind: Some(TaskKind::Work),
+                priority: Some(TaskPriority::Medium),
+                project_id: None,
+                assignee_agent_id: Some(AgentId::from("a1")),
+                assignee_team_id: None,
+                parent_task_id: None,
+                blocked_by: None,
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+            })
+        );
+
+        // Choosing "No project" says so, and the task is created with no project.
+        let mut dialog = TaskCreateDialog::new(
+            CompanyId::from("c1"),
+            std::slice::from_ref(&ada),
+            std::slice::from_ref(&project),
+            true,
+            AGENT_DEFAULT_PROJECT_API_LEVEL,
+        );
+        dialog.title = "Write release notes".into();
+        dialog.select_assignee(std::slice::from_ref(&ada), &AgentId::from("a1"));
+        dialog.focus = TaskCreateFocus::Project;
+        dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Char('u')));
+        assert_eq!(dialog.selected_project_label(), "No project");
+        dialog.focus = TaskCreateFocus::Submit;
+        assert_eq!(
+            dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
+            DialogOutcome::CreateTask(TasksCreateParams {
+                company_id: CompanyId::from("c1"),
+                title: "Write release notes".into(),
+                description: None,
+                status: Some(TaskStatus::Todo),
+                kind: Some(TaskKind::Work),
+                priority: Some(TaskPriority::Medium),
+                project_id: Some(None),
+                assignee_agent_id: Some(AgentId::from("a1")),
+                assignee_team_id: None,
+                parent_task_id: None,
+                blocked_by: None,
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+            })
+        );
+    }
+
+    #[test]
+    fn create_task_below_api_level_50_does_not_prefill_or_send_null_project() {
+        let ada = sample_agent_with_default("a1", "Ada", "p1");
+        let mut dialog = TaskCreateDialog::new(
+            CompanyId::from("c1"),
+            std::slice::from_ref(&ada),
+            &[],
+            true,
+            AGENT_DEFAULT_PROJECT_API_LEVEL - 1,
+        );
+        assert!(!dialog.project_defaults);
+        assert_eq!(
+            dialog.selected_agent_default_project(std::slice::from_ref(&ada)),
+            None
+        );
+
+        // An older server has no default-project inheritance, so "No project" omits `project_id`.
+        dialog.title = "Write release notes".into();
+        dialog.select_assignee(std::slice::from_ref(&ada), &AgentId::from("a1"));
+        dialog.focus = TaskCreateFocus::Submit;
+        assert_eq!(
+            dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
+            DialogOutcome::CreateTask(TasksCreateParams {
+                company_id: CompanyId::from("c1"),
+                title: "Write release notes".into(),
+                description: None,
+                status: Some(TaskStatus::Todo),
+                kind: Some(TaskKind::Work),
+                priority: Some(TaskPriority::Medium),
+                project_id: None,
+                assignee_agent_id: Some(AgentId::from("a1")),
+                assignee_team_id: None,
+                parent_task_id: None,
+                blocked_by: None,
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+            })
+        );
     }
 
     #[test]

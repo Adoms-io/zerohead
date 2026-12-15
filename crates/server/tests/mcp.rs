@@ -2431,3 +2431,394 @@ async fn mcp_task_model_and_effort_overrides_enforce_subordinate_scope_and_block
 
     org.server.stop().await;
 }
+
+#[tokio::test]
+async fn agent_projects_attach_detach_and_restrict_tasks_by_attachment() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+
+    let alpha = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Alpha", "path": "/tmp/alpha"}),
+        )
+        .await["project"]
+        .clone();
+    let beta = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Beta", "path": "/tmp/beta"}),
+        )
+        .await["project"]
+        .clone();
+    let alpha_id = alpha["id"].as_str().unwrap().to_owned();
+    let beta_id = beta["id"].as_str().unwrap().to_owned();
+
+    // 1. The owner attaches Alpha to Worker as its default.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id],
+                "default_project_id": alpha_id,
+            }),
+        )
+        .await;
+    let worker = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": worker_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(worker["project_ids"], json!([alpha_id]));
+    assert_eq!(worker["default_project_id"], alpha_id);
+
+    // 2. Worker's task_create with no project inherits its default project; null does not.
+    let inherited = org
+        .tool("Worker", "task_create", json!({"title": "Inherit"}))
+        .await
+        .unwrap();
+    let inherited: Value = serde_json::from_str(&inherited).unwrap();
+    assert_eq!(inherited["project_id"], alpha_id);
+    let none = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "None", "project_id": null}),
+        )
+        .await
+        .unwrap();
+    let none: Value = serde_json::from_str(&none).unwrap();
+    assert!(none["project_id"].is_null());
+
+    // 3. Worker may not use Beta before it is attached, nor move a task to it.
+    let blocked = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "Beta too early", "project_id": beta_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked.contains("Worker is restricted to its attached projects")
+            && blocked.contains(&beta_id)
+            && blocked.contains("attach project"),
+        "{blocked}"
+    );
+    let none_task = none["id"].as_str().unwrap().to_owned();
+    let blocked_update = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": none_task, "project_id": beta_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked_update.contains("Worker is restricted to its attached projects"),
+        "{blocked_update}"
+    );
+
+    // 3b. The owner attaches Beta too; Worker may now use it.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id, beta_id],
+                "default_project_id": alpha_id,
+            }),
+        )
+        .await;
+    let now_allowed = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "Beta allowed", "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let now_allowed: Value = serde_json::from_str(&now_allowed).unwrap();
+    assert_eq!(now_allowed["project_id"], beta_id);
+    let moved = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": none_task, "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let moved: Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(moved["project_id"], beta_id);
+
+    // 4. Boss (no manager) is never restricted, though it has no attachments.
+    let boss_task = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Boss free", "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let boss_task: Value = serde_json::from_str(&boss_task).unwrap();
+    assert_eq!(boss_task["project_id"], beta_id);
+
+    // 5. project_list shows Worker's attachments to Worker; only its own projects to a
+    //    subordinate with attachments; every project to Boss and Peer.
+    let worker_view: Value =
+        serde_json::from_str(&org.tool("Worker", "project_list", json!({})).await.unwrap())
+            .unwrap();
+    let worker_projects = worker_view["projects"].as_array().unwrap();
+    assert_eq!(worker_projects.len(), 2);
+    let alpha_view = worker_projects
+        .iter()
+        .find(|p| p["id"] == alpha_id)
+        .unwrap();
+    assert_eq!(alpha_view["attached"], true);
+    assert_eq!(alpha_view["is_default"], true);
+    let boss_view: Value =
+        serde_json::from_str(&org.tool("Boss", "project_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(boss_view["projects"].as_array().unwrap().len(), 2);
+    let peer_view: Value =
+        serde_json::from_str(&org.tool("Peer", "project_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(peer_view["projects"].as_array().unwrap().len(), 2);
+
+    // 6. agent_update on a subordinate: a manager may only attach projects attached to it.
+    let gamma = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Gamma", "path": "/tmp/gamma"}),
+        )
+        .await["project"]
+        .clone();
+    let gamma_id = gamma["id"].as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": junior_id, "project_ids": [beta_id, gamma_id]}),
+        )
+        .await;
+    let refused = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "project_ids": [beta_id, gamma_id]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("You can only attach projects that are attached to you."),
+        "{refused}"
+    );
+    let allowed = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "project_ids": [beta_id]}),
+        )
+        .await
+        .unwrap();
+    assert!(allowed.contains("Updated Junior"), "{allowed}");
+    let junior = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": junior_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(junior["project_ids"], json!([beta_id]));
+
+    // 7. Boss may attach anything to Worker (no restriction above the owner). An explicit
+    //    null default clears the default even with one project left.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id],
+                "default_project_id": null,
+            }),
+        )
+        .await;
+    let worker = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": worker_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(worker["project_ids"], json!([alpha_id]));
+    assert!(worker["default_project_id"].is_null());
+
+    // 8. Scoped manager cannot escalate via default_project_id alone (without project_ids).
+    let default_escalation = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "default_project_id": gamma_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        default_escalation.contains("You can only attach projects that are attached to you."),
+        "{default_escalation}"
+    );
+
+    // 9. Unrestricted manager (Boss) still cannot assign an out-of-scope project to a restricted
+    //    subordinate (Worker has only [alpha]) via task_create or task_update, while the owner
+    //    can override and Worker can still update status on that owner-overridden task.
+    let boss_to_worker_beta = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Out of scope for Worker",
+                "assignee_agent_id": worker_id,
+                "project_id": beta_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        boss_to_worker_beta.contains("Worker is restricted to its attached projects")
+            && boss_to_worker_beta.contains(&beta_id),
+        "{boss_to_worker_beta}"
+    );
+    let boss_beta_task_id = boss_task["id"].as_str().unwrap().to_owned();
+    let boss_reassign_beta = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({
+                "task_id": boss_beta_task_id,
+                "assignee_agent_id": worker_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        boss_reassign_beta.contains("Worker is restricted to its attached projects"),
+        "{boss_reassign_beta}"
+    );
+    let owner_override = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Owner override on Beta",
+                "assignee_agent_id": worker_id,
+                "project_id": beta_id,
+            }),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(owner_override["project_id"], beta_id);
+    // Worker can still update non-project fields (e.g. status) on an owner-overridden task.
+    let worker_status = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({
+                "task_id": owner_override["id"].as_str().unwrap(),
+                "status": "in_review",
+            }),
+        )
+        .await
+        .unwrap();
+    let worker_status: Value = serde_json::from_str(&worker_status).unwrap();
+    assert_eq!(worker_status["status"], "in_review");
+
+    // 10. Root agent (Boss) with attached projects is also scoped in project_list.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": org.member("Boss").id.as_str().unwrap(),
+                "project_ids": [alpha_id],
+            }),
+        )
+        .await;
+    let scoped_boss_view: Value =
+        serde_json::from_str(&org.tool("Boss", "project_list", json!({})).await.unwrap()).unwrap();
+    let scoped_boss_ids: Vec<&str> = scoped_boss_view["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(scoped_boss_ids, vec![alpha_id.as_str()]);
+
+    // 11. hire_agent with a single project auto-defaults default_project_id, and rejects unknown
+    //     project IDs cleanly.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_hire_without_approval": true}),
+        )
+        .await;
+    let bad_hire = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "Ghost",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "project_ids": ["nonexistent-project-id"],
+                "instructions": "Run tests.",
+                "reason": "Testing missing project.",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_hire.contains("does not exist") || bad_hire.contains("not attached"),
+        "{bad_hire}"
+    );
+    let hired_msg = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "Scout",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "project_ids": [alpha_id],
+                "instructions": "Work on Alpha.",
+                "reason": "Need help on Alpha.",
+            }),
+        )
+        .await
+        .unwrap();
+    let scout_id = hired_msg
+        .lines()
+        .find_map(|line| line.strip_prefix("Agent ID: "))
+        .expect("hire_agent returns Agent ID")
+        .trim()
+        .to_owned();
+    let scout = org
+        .client
+        .ok("agents.get", json!({"company_id": c, "agent_id": scout_id}))
+        .await["agent"]
+        .clone();
+    assert_eq!(scout["project_ids"], json!([alpha_id]));
+    assert_eq!(scout["default_project_id"], alpha_id);
+
+    org.server.stop().await;
+}

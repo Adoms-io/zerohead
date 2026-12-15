@@ -1,4 +1,4 @@
-import type { Approval, ApprovalDecision, DeleteRequest, HireRequest } from "../api/types";
+import type { Approval, ApprovalDecision, DeleteRequest, HireRequest, Project } from "../api/types";
 import { specFor } from "./agentSettings";
 import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord } from "./format";
 
@@ -11,8 +11,24 @@ function toolWords(hire: HireRequest): string {
   return hire.model ? `${tool}, model ${hire.model}` : tool;
 }
 
+/**
+ * The projects a hire carries, in words: names from `projects` when they are known, an id on its
+ * own when not, and the default said beside its name. An empty list says nothing.
+ */
+function projectWords(hire: HireRequest, projects?: Project[]): string | null {
+  if (!hire.project_ids || hire.project_ids.length === 0) return null;
+  const nameOf = (id: string) => projects?.find((p) => p.id === id)?.name ?? id;
+  const names = hire.project_ids.map((id) =>
+    id === hire.default_project_id ? `${nameOf(id)} (default)` : nameOf(id),
+  );
+  return names.join(", ");
+}
+
 /** The facts of a hire, in the order the owner reads them. The first instructions go apart. */
-export function hireFacts(hire: HireRequest): { label: string; value: string }[] {
+export function hireFacts(
+  hire: HireRequest,
+  projects?: Project[],
+): { label: string; value: string }[] {
   const facts: { label: string; value: string }[] = [
     { label: "Name", value: hire.name },
     { label: "Role", value: hire.title },
@@ -20,6 +36,8 @@ export function hireFacts(hire: HireRequest): { label: string; value: string }[]
   ];
   const team = hire.team_name ?? hire.team_id;
   if (team) facts.push({ label: "Team", value: team });
+  const projectsLine = projectWords(hire, projects);
+  if (projectsLine) facts.push({ label: "Projects", value: projectsLine });
   if (hire.heartbeat_interval_s != null) {
     facts.push({ label: "Wakes", value: formatHeartbeat(hire.heartbeat_interval_s) });
   }

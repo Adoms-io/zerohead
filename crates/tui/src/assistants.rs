@@ -1171,6 +1171,8 @@ mod tests {
 
     fn assistant(id: &str, name: &str) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: "Assistant".into(),

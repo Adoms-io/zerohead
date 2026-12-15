@@ -65,7 +65,7 @@ import { taskLinks } from "../lib/taskLinks";
 import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone, hasTaskModelOverride } from "../api/serverInfo";
+import { hasAgentProjects, hasIndependentAgents, hasSeenMark, hasTaskCascadeDone, hasTaskModelOverride } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
 import {
   needsFromYou,
@@ -118,6 +118,7 @@ function RoundMark({ state }: { state: RoundState }) {
 export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
+  const canAttachProjects = hasAgentProjects(connection.server);
 
   const taskQuery = useTask(activeCompanyId, taskId ?? null);
   const allTasksQuery = useTasks(activeCompanyId);
@@ -1201,6 +1202,7 @@ export function TaskDetailPage() {
           projects={projects}
           tasks={allTasks}
           defaultParentTaskId={task.id}
+          canAttachProjects={canAttachProjects}
           submitting={createTask.isPending}
           onSubmit={async (params) => {
             await createTask.mutateAsync(params);

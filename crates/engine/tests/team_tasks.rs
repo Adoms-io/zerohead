@@ -110,6 +110,8 @@ impl Harness {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap()
     }
@@ -153,6 +155,7 @@ impl Harness {
                     model_override: None,
                     effort_override: None,
                     model_override_set_by: None,
+                    inherit_default_project: true,
                 },
             )
             .unwrap()
@@ -455,6 +458,7 @@ fn task_for(h: &Harness, title: &str, agent: &Agent) -> Task {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap()

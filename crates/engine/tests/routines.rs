@@ -105,6 +105,8 @@ fn rig_with(configure: impl FnOnce(&mut EngineConfig)) -> Rig {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     Rig {
@@ -659,6 +661,7 @@ async fn a_routine_never_makes_more_than_its_day_allows() {
                     model_override: None,
                     effort_override: None,
                     model_override_set_by: None,
+                    inherit_default_project: true,
                 },
             )
             .unwrap();

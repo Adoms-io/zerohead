@@ -357,6 +357,8 @@ pub fn move_key(d: &mut MoveDialog, key: KeyEvent, company_id: &CompanyId) -> Mo
                 fallback_chain: None,
                 fallback_mode: None,
                 workspace_mode: None,
+                project_ids: None,
+                default_project_id: None,
             }))),
         };
     }

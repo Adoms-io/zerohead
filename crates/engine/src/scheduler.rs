@@ -684,6 +684,14 @@ impl Engine {
         } else {
             true
         };
+        let attached_projects = if brief
+            .as_ref()
+            .is_some_and(|b| b.task.kind == zerohead_core::TaskKind::Chat)
+        {
+            Vec::new()
+        } else {
+            attached_project_briefs(db, agent)
+        };
         Ok((
             prompt::build_with_managing(
                 agent,
@@ -693,6 +701,7 @@ impl Engine {
                 connectors,
                 &teams,
                 has_reports,
+                &attached_projects,
             ),
             cwd,
             worktree_target,
@@ -1621,6 +1630,30 @@ fn asked_about_team_task(
     Ok(db.agent_above_team(team)?.as_ref() == Some(agent))
 }
 
+/// The projects attached to `agent` (API level 50), its default first. A project that cannot
+/// be read is left out: the prompt shows what can be shown, never fails the run.
+fn attached_project_briefs(
+    db: &zerohead_store::CompanyDb,
+    agent: &zerohead_core::Agent,
+) -> Vec<prompt::AttachedProjectBrief> {
+    agent
+        .project_ids
+        .iter()
+        .map(|id| db.get_project(id))
+        .filter_map(std::result::Result::ok)
+        .map(|project| {
+            let id = project.id.clone();
+            prompt::AttachedProjectBrief {
+                name: project.name,
+                id,
+                is_default: agent.default_project_id.as_ref() == Some(&project.id),
+                workspace_mode: project.workspace_mode,
+                sandbox_mode: project.sandbox_mode,
+            }
+        })
+        .collect()
+}
+
 /// The teams below `agent` (`plan/23`), with where each sits and its members, for its prompt.
 fn team_briefs(
     db: &zerohead_store::CompanyDb,
@@ -1688,6 +1721,8 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            project_ids: vec![],
+            default_project_id: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };
@@ -1739,6 +1774,8 @@ mod tests {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         };
         // The pass listed the agents before "Late" was created and woken.
         let early = db.create_agent(new_agent("Early")).unwrap();
@@ -1787,6 +1824,8 @@ mod tests {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap();
         engine
@@ -1870,6 +1909,8 @@ mod tests {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         };
         let routed = db
             .create_agent(new_agent(

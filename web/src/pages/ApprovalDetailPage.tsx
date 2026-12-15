@@ -13,6 +13,7 @@ import {
   useAgent,
   useApproval,
   useMemoryPages,
+  useProjects,
   useTask,
 } from "../api/hooks";
 import { agentDisplayName } from "../lib/team";
@@ -30,6 +31,7 @@ import {
   LoadingState,
   OfflineState,
 } from "../components/ui";
+import { hasAgentProjects } from "../api/serverInfo";
 import { findApprovalDecisionPath } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatTimestamp } from "../lib/format";
@@ -56,6 +58,9 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
   const agentQuery = useAgent(activeCompanyId, approval?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, approval?.task_id ?? null);
   const memoryQuery = useMemoryPages(activeCompanyId);
+  const projectsQuery = useProjects(
+    hasAgentProjects(connection.server) ? activeCompanyId : null,
+  );
 
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<string | null>(null);
@@ -189,7 +194,9 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
       </Card>
 
       {approval.external ? <ExternalActionCard approval={approval} /> : null}
-      {approval.hire ? <HireCard hire={approval.hire} askedBy={agentName} /> : null}
+      {approval.hire ? (
+        <HireCard hire={approval.hire} askedBy={agentName} projects={projectsQuery.data} />
+      ) : null}
       {approval.delete ? (
         <DeleteCard request={approval.delete} askedBy={agentName} why={approval.details} />
       ) : null}

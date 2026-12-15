@@ -452,6 +452,7 @@ impl CompanyDb {
                         kind: TaskKind::Work,
                         priority: TaskPriority::Medium,
                         project_id: None,
+                        inherit_default_project: true,
                         assignee_agent_id: Some(agent_id),
                         assignee_team_id: None,
                         parent_task_id: None,

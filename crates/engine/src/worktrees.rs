@@ -1428,6 +1428,7 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             })
             .unwrap();
         let _wt = engine

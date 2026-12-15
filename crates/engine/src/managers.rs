@@ -6,7 +6,7 @@
 use serde_json::Value;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId,
-    DELETE_AGENT_KIND, Event, RunId, Team, TeamId, TeamPlace, now_ms,
+    DELETE_AGENT_KIND, Event, ProjectId, RunId, Team, TeamId, TeamPlace, now_ms,
 };
 
 use crate::approvals::{ApprovalAsk, checked_request};
@@ -51,6 +51,11 @@ pub struct AgentUpdate {
     pub trust: Option<AgentTrust>,
     pub can_edit_own_instructions: Option<Option<bool>>,
     pub use_all_connectors: Option<Option<bool>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to; `None` clears it. When
+    /// set it must be in the attached set.
+    pub default_project_id: Option<Option<ProjectId>>,
 }
 /// What a manager's `delete_agent` call did.
 #[allow(clippy::large_enum_variant)]
@@ -186,6 +191,42 @@ impl Engine {
                 }
                 if let Some(all) = ask.use_all_connectors {
                     agent.use_all_connectors = all;
+                }
+                if ask.project_ids.is_some() || ask.default_project_id.is_some() {
+                    let (project_ids, default_project_id) =
+                        zerohead_store::normalize_agent_projects(
+                            ask.project_ids.clone(),
+                            ask.default_project_id.clone(),
+                            &agent.project_ids,
+                            agent.default_project_id.as_ref(),
+                        )
+                        .map_err(|error| match error {
+                            zerohead_store::StoreError::Invalid(message) => {
+                                EngineError::Invalid(message)
+                            }
+                            other => EngineError::Store(other),
+                        })?;
+                    // A manager may only attach projects attached to it (API level 50); one
+                    // with no attachments may attach any. Check both explicitly named projects
+                    // (`project_ids` and `default_project_id`) and any newly added attachment.
+                    if !caller.project_ids.is_empty() {
+                        let named_outside = ask
+                            .project_ids
+                            .iter()
+                            .flatten()
+                            .chain(ask.default_project_id.as_ref().and_then(|d| d.as_ref()))
+                            .any(|id| !caller.project_ids.contains(id));
+                        let added_outside = project_ids.iter().any(|id| {
+                            !agent.project_ids.contains(id) && !caller.project_ids.contains(id)
+                        });
+                        if named_outside || added_outside {
+                            return Err(EngineError::Conflict(
+                                "You can only attach projects that are attached to you.".into(),
+                            ));
+                        }
+                    }
+                    agent.project_ids = project_ids;
+                    agent.default_project_id = default_project_id;
                 }
                 Ok(())
             })?;

@@ -11,7 +11,7 @@ use zerohead_core::{
 };
 
 use super::tasks::insert_activity;
-use super::{CompanyDb, agent_from_row, write_agent};
+use super::{CompanyDb, agent_from_row, read_agent_with_projects, write_agent};
 use crate::db::{get_id, get_opt_id};
 use crate::{Result, StoreError};
 
@@ -70,13 +70,7 @@ pub(super) fn read_agent(conn: &Connection, id: &AgentId) -> Result<Agent> {
 }
 
 pub(super) fn read_agent_opt(conn: &Connection, id: &AgentId) -> Result<Option<Agent>> {
-    Ok(conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [id.as_str()],
-            agent_from_row,
-        )
-        .optional()?)
+    read_agent_with_projects(conn, id)
 }
 
 /// Agents that are neither archived nor deleted.
@@ -84,8 +78,11 @@ fn live_agents(conn: &Connection) -> Result<Vec<Agent>> {
     let mut statement = conn.prepare(
         "SELECT * FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
     )?;
-    let agents = statement.query_map([], agent_from_row)?;
-    Ok(agents.collect::<rusqlite::Result<_>>()?)
+    let mut agents = statement
+        .query_map([], agent_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    super::hydrate_agents_projects(conn, &mut agents)?;
+    Ok(agents)
 }
 
 fn invalid(message: impl Into<String>) -> StoreError {
@@ -242,8 +239,13 @@ pub(super) fn settle(tx: &Transaction<'_>, now: i64, touched: &[AgentId]) -> Res
     let mut changed: Vec<AgentId> = Vec::new();
     let members: Vec<Agent> = {
         let mut statement = tx.prepare("SELECT * FROM agents WHERE team_id IS NOT NULL")?;
-        let rows = statement.query_map([], agent_from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
+        let mut members: Vec<Agent> = statement
+            .query_map([], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for member in &mut members {
+            super::hydrate_agent_projects(tx, member)?;
+        }
+        members
     };
     for member in &members {
         let team_id = member.team_id.as_ref().expect("selected with a team");

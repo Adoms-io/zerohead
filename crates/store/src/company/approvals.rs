@@ -91,13 +91,7 @@ fn delete_refusal(
     asker: &AgentId,
     target: &AgentId,
 ) -> Result<Option<String>> {
-    let agent = tx
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [target.as_str()],
-            super::agent_from_row,
-        )
-        .optional()?;
+    let agent = super::read_agent_with_projects(tx, target)?;
     let Some(agent) = agent.filter(|a| a.deleted_at.is_none()) else {
         return Ok(Some("That agent was already deleted.".into()));
     };
@@ -123,13 +117,7 @@ fn delete_refusal(
 /// Why `agent` may not hire, in words, or `None` when it may. An agent that works on its own
 /// has no team (`plan/14`); an archived or deleted one does nothing.
 fn hirer_refusal(conn: &rusqlite::Connection, agent_id: &AgentId) -> Result<Option<String>> {
-    let agent = conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [agent_id.as_str()],
-            super::agent_from_row,
-        )
-        .optional()?;
+    let agent = super::read_agent_with_projects(conn, agent_id)?;
     Ok(match agent {
         None => Some("The agent that asked no longer exists.".into()),
         Some(agent) if agent.deleted_at.is_some() => {
@@ -178,6 +166,8 @@ fn insert_hire(
         instructions: request.instructions.clone(),
         independent: false,
         paused,
+        project_ids: request.project_ids.clone(),
+        default_project_id: request.default_project_id.clone(),
     };
     let (mut agent, task) = super::insert_agent_with_introduction(
         tx,
@@ -231,6 +221,27 @@ fn hire_setting_error(
                 "{team_id} is not a team below you. {}",
                 reach.team_words()
             )));
+        }
+    }
+    // Every requested project must exist, and a scoped manager may only attach projects
+    // attached to it (API level 50); one with no attachments may attach any.
+    for project_id in &hire.project_ids {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [project_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(Some(format!("Project {project_id} does not exist.")));
+        }
+    }
+    if !asker_agent.project_ids.is_empty() {
+        for project_id in &hire.project_ids {
+            if !asker_agent.project_ids.contains(project_id) {
+                return Ok(Some(
+                    "You can only attach projects that are attached to you.".into(),
+                ));
+            }
         }
     }
     Ok(None)
@@ -327,14 +338,7 @@ impl CompanyDb {
             return Err(StoreError::Invalid("You cannot delete yourself.".into()));
         }
         let reach = reach(&tx, asker)?;
-        let agent = tx
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [target.as_str()],
-                super::agent_from_row,
-            )
-            .optional()?
-            .filter(|a| reach.covers(a));
+        let agent = super::read_agent_with_projects(&tx, target)?.filter(|a| reach.covers(a));
         let Some(agent) = agent else {
             return Err(StoreError::Invalid(format!(
                 "{} is not below you. {}",
@@ -437,14 +441,7 @@ impl CompanyDb {
                 ));
             }
             let reach = reach(&tx, &request.agent_id)?;
-            let agent = tx
-                .query_row(
-                    "SELECT * FROM agents WHERE id = ?1",
-                    [target.as_str()],
-                    super::agent_from_row,
-                )
-                .optional()?
-                .filter(|a| reach.covers(a));
+            let agent = super::read_agent_with_projects(&tx, target)?.filter(|a| reach.covers(a));
             let Some(agent) = agent else {
                 return Err(StoreError::Invalid(format!(
                     "{} is not below you. {}",
@@ -792,11 +789,7 @@ impl CompanyDb {
                     });
                 }
                 None => {
-                    let target = tx.query_row(
-                        "SELECT * FROM agents WHERE id = ?1",
-                        [request.agent_id.as_str()],
-                        super::agent_from_row,
-                    )?;
+                    let target = super::read_agent_with_projects(&tx, &request.agent_id)?.unwrap();
                     let why = format!(
                         "Deleted on {}'s request.",
                         name_or_id(&tx, &current.agent_id)
@@ -1007,6 +1000,8 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
             instructions: "Test everything.".into(),
             reason: "Need tests.".into(),
             agent_id: None,

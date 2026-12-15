@@ -36,6 +36,12 @@ export interface TaskCreateFormProps {
   defaultParentTaskId?: TaskId;
   /** An agent id or `team:<id>` value from the dock's quick-assignee selector. */
   defaultAssigneeId?: string;
+  /** The project the task goes to when opened from a quick composer that already followed the
+   * assignee's default (API level 50). `null` is a choice: the assignee has no default. */
+  defaultProjectId?: string | null;
+  /** The computer is at `AGENT_PROJECTS_API_LEVEL` (API level 50): the Project field starts from
+   * the assignee's default project, and "No project" means none, sent as an explicit null. */
+  canAttachProjects?: boolean;
   /** A title the owner already typed (Home's write box). */
   defaultTitle?: string;
   submitting?: boolean;
@@ -51,7 +57,9 @@ export function TaskCreateForm({
   tasks,
   defaultParentTaskId,
   defaultAssigneeId,
+  defaultProjectId,
   defaultTitle,
+  canAttachProjects = false,
   submitting = false,
   onSubmit,
   onCancel,
@@ -62,7 +70,14 @@ export function TaskCreateForm({
   const [priority, setPriority] = useState<TaskPriority>("medium");
   const [kind, setKind] = useState<TaskKind>("work");
   const [assigneeId, setAssigneeId] = useState<string>(defaultAssigneeId ?? "");
-  const [projectId, setProjectId] = useState<string>("");
+  // The assignee's default project when there is one (API level 50): the owner never chose a
+  // project yet, and "No project" now means none, not "inherit".
+  const defaultProjectIdOfAgent = canAttachProjects
+    ? agents.find((a) => a.id === assigneeId)?.default_project_id ?? null
+    : null;
+  const [projectId, setProjectId] = useState<string | null>(
+    defaultProjectId !== undefined ? defaultProjectId : defaultProjectIdOfAgent,
+  );
   const [parentTaskId, setParentTaskId] = useState<string>(
     defaultParentTaskId ?? "",
   );
@@ -95,7 +110,13 @@ export function TaskCreateForm({
         : assigneeId
           ? { assignee_agent_id: assigneeId }
           : {}),
-      ...(projectId ? { project_id: projectId } : {}),
+      // API level 50: an explicit null means no project, not "inherit the assignee's default".
+      // Without an assignee there is no default to inherit, so nothing is sent.
+      ...(projectId
+        ? { project_id: projectId }
+        : canAttachProjects && assigneeId && !assigneeId.startsWith(TEAM_ASSIGNEE)
+          ? { project_id: null }
+          : {}),
       ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
     };
@@ -139,7 +160,13 @@ export function TaskCreateForm({
         <Select
           id="task-create-assignee"
           value={assigneeId}
-          onChange={(e) => setAssigneeId(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setAssigneeId(next);
+            if (canAttachProjects) {
+              setProjectId(agents.find((a) => a.id === next)?.default_project_id ?? null);
+            }
+          }}
           disabled={submitting}
         >
           <option value="">Unassigned</option>
@@ -202,11 +229,21 @@ export function TaskCreateForm({
           </div>
 
           {projects.length > 0 ? (
-            <Field label="Project" htmlFor="task-create-project">
+            <Field
+              label="Project"
+              htmlFor="task-create-project"
+              hint={
+                canAttachProjects &&
+                projectId !== null &&
+                projectId === defaultProjectIdOfAgent
+                  ? "Pre-filled from the assignee's default project."
+                  : undefined
+              }
+            >
               <Select
                 id="task-create-project"
-                value={projectId}
-                onChange={(e) => setProjectId(e.target.value)}
+                value={projectId ?? ""}
+                onChange={(e) => setProjectId(e.target.value || null)}
                 disabled={submitting}
               >
                 <option value="">No project</option>

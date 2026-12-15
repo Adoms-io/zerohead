@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Agent, Project, Task } from "../api/types";
@@ -31,6 +31,13 @@ const PROJECTS: Project[] = [
     updated_at: 1,
   },
 ];
+
+/** An agent with a default project, for the API level 50 project behaviour. */
+const ADA_WITH_DEFAULT: Agent = {
+  ...AGENTS[0]!,
+  project_ids: ["proj-1"],
+  default_project_id: "proj-1",
+};
 
 const EXISTING_TASKS: Task[] = [
   {
@@ -125,6 +132,62 @@ describe("TaskCreateForm", () => {
       priority: "medium",
       kind: "work",
       assignee_agent_id: "agent-1",
+    });
+  });
+
+  it("at level 50 sends an explicit null when the owner picks No project", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TaskCreateForm
+        companyId="comp-1"
+        agents={[ADA_WITH_DEFAULT]}
+        projects={PROJECTS}
+        tasks={EXISTING_TASKS}
+        defaultAssigneeId="agent-1"
+        canAttachProjects
+        defaultProjectId={undefined}
+        onSubmit={onSubmit}
+      />,
+    );
+    // The assignee's default project is chosen for the owner; they change it to No project.
+    expect(screen.getByLabelText("Project")).toHaveValue("proj-1");
+    await user.type(screen.getByLabelText("Title"), "Ship it{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith({
+      company_id: "comp-1",
+      title: "Ship it",
+      status: "todo",
+      priority: "medium",
+      kind: "work",
+      assignee_agent_id: "agent-1",
+      project_id: "proj-1",
+    });
+
+    // Opening the sheet with the owner's own No project choice sends an explicit null, never
+    // "inherit the assignee's default".
+    cleanup();
+    const nullSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TaskCreateForm
+        companyId="comp-1"
+        agents={[ADA_WITH_DEFAULT]}
+        projects={PROJECTS}
+        tasks={EXISTING_TASKS}
+        defaultAssigneeId="agent-1"
+        canAttachProjects
+        defaultProjectId={null}
+        onSubmit={nullSubmit}
+      />,
+    );
+    await user.type(screen.getByLabelText("Title"), "Ship it{Enter}");
+    expect(nullSubmit).toHaveBeenCalledWith({
+      company_id: "comp-1",
+      title: "Ship it",
+      status: "todo",
+      priority: "medium",
+      kind: "work",
+      assignee_agent_id: "agent-1",
+      project_id: null,
     });
   });
 });

@@ -41,6 +41,22 @@ impl Engine {
             Some(assignee) => Some(db.get_working_agent(assignee)?),
             None => None,
         };
+        // A work task created without a project inherits the assignee's `default_project_id`
+        // (API level 50); an explicit `null` or a chat never does.
+        let new = NewTask {
+            project_id: match (
+                new.kind,
+                &new.project_id,
+                new.inherit_default_project,
+                &assignee,
+            ) {
+                (kind, None, true, Some(agent)) if kind != TaskKind::Chat => {
+                    agent.default_project_id.clone()
+                }
+                _ => new.project_id.clone(),
+            },
+            ..new
+        };
         let (model_override, effort_override) = normalize_overrides(
             new.model_override.as_deref(),
             new.effort_override.as_deref(),

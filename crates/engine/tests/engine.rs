@@ -195,6 +195,8 @@ impl Harness {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         };
         change(&mut new);
         self.db.create_agent(new).unwrap()
@@ -276,6 +278,7 @@ fn new_task(title: &str, assignee: Option<&Agent>, created_by: Actor) -> NewTask
         model_override: None,
         effort_override: None,
         model_override_set_by: None,
+        inherit_default_project: true,
     }
 }
 
@@ -1688,6 +1691,8 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
 
@@ -1711,6 +1716,7 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();
@@ -1826,6 +1832,8 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
 
@@ -1857,6 +1865,7 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();
@@ -2000,6 +2009,8 @@ async fn low_trust_runs_write_no_handoff_or_proposal() {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     let _low_task = h.task("Low trust work", Some(&junior));
@@ -2062,6 +2073,8 @@ async fn an_unconnected_harness_starts_no_run_and_connecting_it_lets_the_wakeup_
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     let task = engine
@@ -2152,6 +2165,8 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
             instructions: String::new(),
             paused: false,
             independent: true,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     assert!(bo.independent);
@@ -2207,6 +2222,7 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             },
         )
         .unwrap();
@@ -2746,6 +2762,8 @@ async fn an_introduction_stays_open_until_the_agent_has_instructions() {
         instructions: String::new(),
         paused: false,
         independent: false,
+        project_ids: vec![],
+        default_project_id: None,
     };
     let (_agent, intro) =
         h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")
@@ -2775,6 +2793,8 @@ async fn an_introduction_is_done_once_the_agent_wrote_its_instructions() {
         instructions: String::new(),
         paused: false,
         independent: false,
+        project_ids: vec![],
+        default_project_id: None,
     };
     let (agent, intro) =
         h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")

@@ -404,6 +404,16 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// The projects attached to this agent (API level 50), the default first and then by
+    /// `created_at`, `project_id`. Empty is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub project_ids: Vec<ProjectId>,
+    /// The project a work task without an explicit project belongs to (API level 50). Left out
+    /// when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_project_id: Option<ProjectId>,
     pub created_at: i64,
     pub updated_at: i64,
 }

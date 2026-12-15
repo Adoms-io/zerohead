@@ -3,6 +3,7 @@ import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentTrust } from "./AgentTrust";
 import type { CompanyId } from "./CompanyId";
+import type { ProjectId } from "./ProjectId";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type AgentsCreateParams = { company_id: CompanyId, name: string, title: string, reports_to?: AgentId, adapter: AdapterKind, adapter_config?: JsonValue, 
@@ -23,4 +24,14 @@ independent?: boolean,
  * When true, the agent is created paused (`plan/16`): with `introduce`, its introduction
  * task and wakeup are made and wait until the owner resumes it. Defaults to false.
  */
-paused?: boolean, };
+paused?: boolean, 
+/**
+ * The projects to attach to the agent (API level 50). The default project, when set, must
+ * be in this list; with exactly one project it becomes the default.
+ */
+project_ids?: Array<ProjectId>, 
+/**
+ * The project a work task without an explicit project belongs to (API level 50). It must be
+ * in `project_ids` when that is set.
+ */
+default_project_id?: ProjectId, };

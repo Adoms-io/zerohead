@@ -62,6 +62,16 @@ pub struct HireRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub team_name: Option<String>,
+    /// The projects to attach to the new agent (API level 50), the default first. Left out when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub project_ids: Vec<ProjectId>,
+    /// The project the new agent's work tasks without an explicit project belong to (API level
+    /// 50). Left out when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_project_id: Option<ProjectId>,
     /// The first draft of the new agent's instructions.
     pub instructions: String,
     /// Why the agent that asked needs it.

@@ -705,6 +705,8 @@ fn apply_import_in_staging(
             instructions,
             independent: spec.independent,
             paused: true,
+            project_ids: Vec::new(),
+            default_project_id: None,
         };
         let agent = if introduce_on_resume {
             let (intro_title, intro_desc) = if spec.independent {
@@ -856,7 +858,8 @@ fn apply_import_in_staging(
             status: task.status,
             kind: TaskKind::Work,
             priority: task.priority,
-            project_id,
+            project_id: project_id.clone(),
+            inherit_default_project: project_id.is_none(),
             assignee_agent_id,
             assignee_team_id,
             parent_task_id: None,
@@ -2950,6 +2953,8 @@ mod tests {
                 instructions: "Lead Engineering.".into(),
                 independent: false,
                 paused: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap();
 
@@ -2970,6 +2975,8 @@ mod tests {
                 instructions: "Research alone.".into(),
                 independent: true,
                 paused: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap();
         solo.can_edit_own_instructions = Some(true);
@@ -2987,6 +2994,8 @@ mod tests {
                 instructions: "Old instructions".into(),
                 independent: false,
                 paused: true,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap();
         db.archive_agent(&archived.id).unwrap();
@@ -3008,6 +3017,7 @@ mod tests {
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            inherit_default_project: true,
         })
         .unwrap();
 
@@ -3249,6 +3259,8 @@ mod tests {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 paused: true,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap();
         let team = src_db
@@ -3277,6 +3289,7 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                inherit_default_project: true,
             })
             .unwrap();
 

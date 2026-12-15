@@ -714,6 +714,8 @@ mod tests {
                 updated_at: 1,
             }],
             agents: vec![Agent {
+                project_ids: Vec::new(),
+                default_project_id: None,
                 id: AgentId::from("ada"),
                 name: "Ada".into(),
                 title: "Engineer".into(),

@@ -1426,6 +1426,7 @@ fn handle_quick_task(
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: true,
                 assignee_agent_id: target_agent.map(|a| a.id),
                 assignee_team_id: target_team.map(|t| t.id),
                 parent_task_id: None,

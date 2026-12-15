@@ -3025,7 +3025,8 @@ impl AppState {
 
         // Active modal dialog owns all input (except Ctrl-C above).
         if let Some(dialog) = self.dialog.as_mut() {
-            return match dialog.handle_key(key) {
+            let agents = self.company_data.agents.clone();
+            return match dialog.handle_key(&agents, key) {
                 DialogOutcome::None => KeyAction::None,
                 DialogOutcome::Close => {
                     self.dialog = None;
@@ -3562,9 +3563,10 @@ impl AppState {
             &self.company_data.agents,
             &self.company_data.projects,
             self.company_data.projects_known,
+            self.api_level,
         );
         if let Some(agent_id) = assignee {
-            dialog.select_assignee(agent_id);
+            dialog.select_assignee(&self.company_data.agents, agent_id);
         }
         dialog.parent_task_id = parent;
         dialog.parent_label = parent_label;
@@ -5210,6 +5212,8 @@ mod tests {
 
     fn make_agent(id: &str, name: &str, holds: Vec<AgentHold>) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: "Engineer".into(),

@@ -206,6 +206,8 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
         .call(
             "agents.create",
             &AgentsCreateParams {
+                project_ids: None,
+                default_project_id: None,
                 company_id: company_id.clone(),
                 name: "Ada".into(),
                 title: "Engineer".into(),

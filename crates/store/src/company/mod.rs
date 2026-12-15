@@ -86,6 +86,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0030_connector_tool_controls.sql"),
     include_str!("../../migrations/company/0031_attachments.sql"),
     include_str!("../../migrations/company/0032_task_model_override.sql"),
+    include_str!("../../migrations/company/0033_agent_projects.sql"),
 ];
 
 pub struct CompanyDb {
@@ -106,6 +107,140 @@ pub struct NewAgent {
     pub independent: bool,
     /// Made paused (`plan/16`): nothing runs for it until the owner resumes it.
     pub paused: bool,
+    /// The projects to attach to the new agent (API level 50). The default, when set, must be
+    /// in this list; with exactly one project it becomes the default. Empty attaches none.
+    pub project_ids: Vec<ProjectId>,
+    /// The project a work task without an explicit project belongs to (API level 50). When set
+    /// it must be in `project_ids`.
+    pub default_project_id: Option<ProjectId>,
+}
+
+/// Works out the (project ids, default) an attachment change asks for, from the ids given (or
+/// none, when only the default was patched), the default patch (`None` leaves it alone,
+/// `Some(None)` clears it), and what the agent has now. Dedups `project_ids` keeping order.
+///
+/// Refusals: a default outside the given ids; a default set with an empty id list.
+pub fn normalize_agent_projects(
+    project_ids: Option<Vec<ProjectId>>,
+    default_project_id: Option<Option<ProjectId>>,
+    current_ids: &[ProjectId],
+    current_default: Option<&ProjectId>,
+) -> Result<(Vec<ProjectId>, Option<ProjectId>)> {
+    let Some(ids) = project_ids else {
+        // Only the default was patched: keep the attached set.
+        return match default_project_id {
+            Some(Some(default)) => {
+                let mut kept = current_ids.to_vec();
+                if !kept.contains(&default) {
+                    kept.push(default.clone());
+                }
+                Ok((kept, Some(default)))
+            }
+            Some(None) => Ok((current_ids.to_vec(), None)),
+            None => Ok((current_ids.to_vec(), current_default.cloned())),
+        };
+    };
+    let mut deduped: Vec<ProjectId> = Vec::new();
+    for id in ids {
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    if deduped.is_empty() {
+        if matches!(default_project_id, Some(Some(_))) {
+            return Err(StoreError::Invalid(
+                "default_project_id cannot be set when project_ids is empty".into(),
+            ));
+        }
+        return Ok((Vec::new(), None));
+    }
+    let default = match default_project_id {
+        Some(Some(default)) => {
+            if !deduped.contains(&default) {
+                return Err(StoreError::Invalid(
+                    "default_project_id must be in project_ids".into(),
+                ));
+            }
+            Some(default)
+        }
+        Some(None) => None,
+        None => {
+            if deduped.len() == 1 {
+                Some(deduped[0].clone())
+            } else {
+                current_default
+                    .filter(|current| deduped.contains(current))
+                    .cloned()
+            }
+        }
+    };
+    Ok((deduped, default))
+}
+
+/// Verifies every project exists, then replaces `agent_id`'s attachments with `ids`/`default`.
+/// Callers must run this inside their own transaction.
+pub(super) fn set_agent_projects_in(
+    conn: &Connection,
+    agent_id: &AgentId,
+    ids: &[ProjectId],
+    default: Option<&ProjectId>,
+    now: i64,
+) -> Result<()> {
+    for id in ids {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("project {id}")));
+        }
+    }
+    conn.execute(
+        "DELETE FROM agent_projects WHERE agent_id = ?1",
+        [agent_id.as_str()],
+    )?;
+    for id in ids {
+        conn.execute(
+            "INSERT INTO agent_projects (agent_id, project_id, is_default, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                agent_id.as_str(),
+                id.as_str(),
+                i64::from(default == Some(id)),
+                now,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The agent's attached projects (API level 50), the default first and then by `created_at`,
+/// `project_id`, and its default project.
+pub(super) fn read_agent_projects(
+    conn: &Connection,
+    agent_id: &AgentId,
+) -> Result<(Vec<ProjectId>, Option<ProjectId>)> {
+    let mut statement = conn.prepare(
+        "SELECT project_id, is_default FROM agent_projects WHERE agent_id = ?1
+         ORDER BY is_default DESC, created_at ASC, project_id ASC",
+    )?;
+    let rows = statement.query_map([agent_id.as_str()], |row| {
+        Ok((
+            ProjectId::from(row.get::<_, String>(0)?),
+            row.get::<_, i64>(1)? != 0,
+        ))
+    })?;
+    let mut ids: Vec<ProjectId> = Vec::new();
+    let mut default: Option<ProjectId> = None;
+    for row in rows {
+        let (id, is_default) = row?;
+        if is_default {
+            default = Some(id.clone());
+        }
+        ids.push(id);
+    }
+    Ok((ids, default))
 }
 
 /// The status a new agent starts with.
@@ -264,29 +399,56 @@ impl CompanyDb {
         } else {
             (Some(Actor::User.to_string()), Some(now))
         };
-        self.conn().execute(
-            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
-                 heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 independent, created_at, updated_at, heartbeat_set_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
-            params![
-                id.as_str(),
-                new.name,
-                new.title,
-                new.reports_to.as_ref().map(AgentId::as_str),
-                enum_str(&new.adapter),
-                new.adapter_config.to_string(),
-                enum_str(&new.trust),
-                new.heartbeat_interval_s,
-                new.instructions,
-                author,
-                updated_at,
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
+                     heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
+                     independent, created_at, updated_at, heartbeat_set_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
+                params![
+                    id.as_str(),
+                    new.name,
+                    new.title,
+                    new.reports_to.as_ref().map(AgentId::as_str),
+                    enum_str(&new.adapter),
+                    new.adapter_config.to_string(),
+                    enum_str(&new.trust),
+                    new.heartbeat_interval_s,
+                    new.instructions,
+                    author,
+                    updated_at,
+                    now,
+                    new.independent,
+                    enum_str(&new_status(new.paused)),
+                ],
+            )?;
+            set_agent_projects_in(
+                &tx,
+                &id,
+                &new.project_ids,
+                new.default_project_id.as_ref(),
                 now,
-                new.independent,
-                enum_str(&new_status(new.paused)),
-            ],
-        )?;
+            )?;
+            tx.commit()?;
+        }
         self.get_agent(&id)
+    }
+
+    /// Replaces the projects attached to an agent (API level 50), verifying each exists, in one
+    /// transaction. The default, when set, must be in the list.
+    pub fn set_agent_projects(
+        &self,
+        agent_id: &AgentId,
+        ids: &[ProjectId],
+        default: Option<&ProjectId>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_agent_projects_in(&tx, agent_id, ids, default, now_ms())?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Creates the agent, its introduction task (assigned to it and marked on `agents.intro_task_id`),
@@ -404,13 +566,7 @@ impl CompanyDb {
             serde_json::json!({"run_id": run_id, "ok": true, "error": null}),
             now,
         )?;
-        let agent = tx
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [agent_id.as_str()],
-                agent_from_row,
-            )
-            .optional()?
+        let agent = read_agent_with_projects(&tx, agent_id)?
             .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
         tx.commit()?;
         Ok(Some(agent))
@@ -531,19 +687,16 @@ impl CompanyDb {
         let mut statement = conn.prepare(
             "SELECT * FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
         )?;
-        let agents = statement.query_map([], agent_from_row)?;
-        Ok(agents.collect::<rusqlite::Result<_>>()?)
+        let mut agents = statement
+            .query_map([], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        hydrate_agents_projects(&conn, &mut agents)?;
+        Ok(agents)
     }
 
     /// Any agent, archived or deleted ones too, so a past record can show its name.
     pub fn get_agent(&self, id: &AgentId) -> Result<Agent> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [id.as_str()],
-                agent_from_row,
-            )
-            .optional()?
+        read_agent_with_projects(&self.conn(), id)?
             .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
     }
 
@@ -895,6 +1048,13 @@ pub(super) fn insert_agent_with_introduction(
             enum_str(&new_status(new.paused)),
         ],
     )?;
+    set_agent_projects_in(
+        conn,
+        &agent_id,
+        &new.project_ids,
+        new.default_project_id.as_ref(),
+        now,
+    )?;
     tasks::insert_activity(
         conn,
         &Actor::User,
@@ -941,13 +1101,7 @@ pub(super) fn insert_agent_with_introduction(
         now,
     )?;
     tasks::insert_wakeup(conn, &agent_id, Some(&task_id), WakeReason::Assignment, now)?;
-    let agent = conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [agent_id.as_str()],
-            agent_from_row,
-        )
-        .optional()?
+    let agent = read_agent_with_projects(conn, &agent_id)?
         .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
     let task = tasks::get_task(conn, &task_id)?;
     Ok((agent, task))
@@ -1012,6 +1166,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
     let fallback_chain =
         serde_json::to_string(&agent.fallback_chain).unwrap_or_else(|_| "[]".to_owned());
     let fallback_mode = agent.fallback_mode.map(|mode| enum_str(&mode));
+    let now = now_ms();
     conn.execute(
         "UPDATE agents SET name = ?2, title = ?3,
              reports_to = CASE WHEN team_id IS NULL THEN ?4 ELSE reports_to END, adapter = ?5,
@@ -1034,7 +1189,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             agent.instructions,
             agent.instructions_author.as_ref().map(ToString::to_string),
             agent.instructions_updated_at,
-            now_ms(),
+            now,
             agent.independent,
             agent.can_edit_own_instructions,
             agent.use_all_connectors,
@@ -1043,17 +1198,20 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             agent.workspace_mode.as_ref().map(enum_str),
         ],
     )?;
+    // The attachments travel with the agent, so write them whenever it was read hydrated; a
+    // non-hydrated `Agent` carries empty lists and no default, which clears them.
+    set_agent_projects_in(
+        conn,
+        &agent.id,
+        &agent.project_ids,
+        agent.default_project_id.as_ref(),
+        now,
+    )?;
     Ok(())
 }
 
 pub(super) fn get_working_agent_in(conn: &Connection, id: &AgentId) -> Result<Agent> {
-    let agent = conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [id.as_str()],
-            agent_from_row,
-        )
-        .optional()?
+    let agent = read_agent_with_projects(conn, id)?
         .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
     if agent.deleted_at.is_some() {
         return Err(StoreError::NotFound(format!("agent {id}")));
@@ -1067,7 +1225,71 @@ pub(super) fn get_working_agent_in(conn: &Connection, id: &AgentId) -> Result<Ag
     Ok(agent)
 }
 
-pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
+/// Fills in an agent's attached projects (API level 50) on a connection, one read per agent.
+pub(super) fn hydrate_agent_projects(conn: &Connection, agent: &mut Agent) -> Result<()> {
+    let (ids, default) = read_agent_projects(conn, &agent.id)?;
+    agent.project_ids = ids;
+    agent.default_project_id = default;
+    Ok(())
+}
+
+/// Fills in every agent's attached projects (API level 50) in one read.
+pub(super) fn hydrate_agents_projects(conn: &Connection, agents: &mut [Agent]) -> Result<()> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let mut placeholders = Vec::with_capacity(agents.len());
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(agents.len());
+    for (index, agent) in agents.iter().enumerate() {
+        placeholders.push(format!("?{}", index + 1));
+        values.push(rusqlite::types::Value::Text(agent.id.as_str().to_owned()));
+    }
+    let sql = format!(
+        "SELECT agent_id, project_id, is_default FROM agent_projects
+         WHERE agent_id IN ({}) ORDER BY is_default DESC, created_at ASC, project_id ASC",
+        placeholders.join(", ")
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
+    let mut by_agent: std::collections::HashMap<String, (Vec<ProjectId>, Option<ProjectId>)> =
+        std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let agent: String = row.get(0)?;
+        let project = ProjectId::from(row.get::<_, String>(1)?);
+        let is_default = row.get::<_, i64>(2)? != 0;
+        let entry = by_agent.entry(agent).or_default();
+        if is_default {
+            entry.1 = Some(project.clone());
+        }
+        entry.0.push(project);
+    }
+    for agent in agents.iter_mut() {
+        if let Some((ids, default)) = by_agent.remove(agent.id.as_str()) {
+            agent.project_ids = ids;
+            agent.default_project_id = default;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the agent with its attached projects (API level 50) filled in, or `None`. The `Agent`
+/// row alone never carries them: they live in `agent_projects`, and a read that goes through the
+/// `agents` table without this helper would hand out an agent with no attachments.
+pub(super) fn read_agent_with_projects(conn: &Connection, id: &AgentId) -> Result<Option<Agent>> {
+    let mut agent = conn
+        .query_row(
+            "SELECT * FROM agents WHERE id = ?1",
+            [id.as_str()],
+            agent_from_row,
+        )
+        .optional()?;
+    if let Some(agent) = agent.as_mut() {
+        hydrate_agent_projects(conn, agent)?;
+    }
+    Ok(agent)
+}
+
+fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
     let fallback_json: String = row.get("fallback_chain")?;
@@ -1114,6 +1336,8 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
             .get::<_, Option<String>>("workspace_mode")?
             .map(|s| parse_enum::<WorkspaceMode>(&s).ok_or_else(|| bad_value("workspace_mode", &s)))
             .transpose()?,
+        project_ids: Vec::new(),
+        default_project_id: None,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -1147,6 +1371,8 @@ pub(crate) mod tests {
             name: name.to_owned(),
             title: "Engineer".to_owned(),
             reports_to: reports_to.cloned(),
+            project_ids: Vec::new(),
+            default_project_id: None,
             adapter: AdapterKind::ClaudeCode,
             adapter_config: json!({}),
             trust: AgentTrust::Trusted,
@@ -1576,6 +1802,96 @@ pub(crate) mod tests {
         let paused = db.set_agent_status(&boss.id, AgentStatus::Paused).unwrap();
         assert_eq!(paused.status, AgentStatus::Paused);
         assert_eq!(db.list_agents().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn agent_project_attachments_round_trip_through_the_database() {
+        let (_dir, db) = company_db();
+        let alpha = db.create_project("Alpha", "/tmp/alpha").unwrap();
+        let beta = db.create_project("Beta", "/tmp/beta").unwrap();
+        let boss = db.create_agent(new_agent("Boss", None)).unwrap();
+        let mut new = new_agent("Worker", Some(&boss.id));
+        new.project_ids = vec![alpha.id.clone(), beta.id.clone()];
+        new.default_project_id = Some(alpha.id.clone());
+        let worker = db.create_agent(new).unwrap();
+        assert_eq!(worker.project_ids, vec![alpha.id.clone(), beta.id.clone()]);
+        assert_eq!(worker.default_project_id, Some(alpha.id.clone()));
+
+        db.set_agent_projects(&worker.id, &[], None).unwrap();
+        let cleared = db.get_agent(&worker.id).unwrap();
+        assert!(cleared.project_ids.is_empty());
+        assert_eq!(cleared.default_project_id, None);
+
+        db.set_agent_projects(&worker.id, &[alpha.id.clone()], None)
+            .unwrap();
+        let single = db.get_agent(&worker.id).unwrap();
+        assert_eq!(single.project_ids, vec![alpha.id.clone()]);
+        assert_eq!(single.default_project_id, None);
+
+        assert!(matches!(
+            db.set_agent_projects(&worker.id, &[ProjectId::from("nope")], None),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn routine_task_inherits_default_project_and_chat_task_never_inherits() {
+        let (_dir, db) = company_db();
+        let alpha = db.create_project("Alpha", "/tmp/alpha").unwrap();
+        let mut new = new_agent("Worker", None);
+        new.project_ids = vec![alpha.id.clone()];
+        new.default_project_id = Some(alpha.id.clone());
+        let worker = db.create_agent(new).unwrap();
+
+        let routine = db
+            .create_routine(
+                NewRoutine {
+                    title: "Daily check".into(),
+                    instructions: "Check repo.".into(),
+                    agent_id: worker.id.clone(),
+                    schedule: zerohead_core::RoutineSchedule::EveryHours { hours: 4 },
+                    time_zone: "UTC".into(),
+                    paused: false,
+                    notify: zerohead_core::RoutineNotify::default(),
+                    anchor_at: 1_000,
+                },
+                1_000,
+                &|_, _, _| Some(2_000),
+            )
+            .unwrap();
+        let fired = db
+            .fire_routine(
+                &routine.id,
+                &RoutineFire {
+                    due_at: Some(2_000),
+                    next_due_at: Some(16_400_000),
+                    slot_at: 2_000,
+                    agent_id: worker.id.clone(),
+                    routine_title: routine.title.clone(),
+                    time_zone: "UTC".into(),
+                    block: None,
+                    title: "Daily check".into(),
+                    now: 2_000,
+                },
+            )
+            .unwrap();
+        let task = match fired {
+            RoutineFired::Created { task, .. } => task,
+            other => panic!("expected routine to create a task, got {other:?}"),
+        };
+        assert_eq!(task.project_id, Some(alpha.id.clone()));
+
+        // Independent assistant chat thread never inherits default_project_id even when attached.
+        let mut assistant_new = new_agent("Aide", None);
+        assistant_new.independent = true;
+        assistant_new.project_ids = vec![alpha.id.clone()];
+        assistant_new.default_project_id = Some(alpha.id.clone());
+        let assistant = db.create_agent(assistant_new).unwrap();
+        let (thread, _) = db
+            .create_chat_thread(&assistant.id, "Morning chat", None)
+            .unwrap();
+        assert_eq!(thread.kind, TaskKind::Chat);
+        assert_eq!(thread.project_id, None);
     }
 
     #[test]

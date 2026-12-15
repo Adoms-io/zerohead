@@ -114,6 +114,8 @@ impl Harness {
                 instructions: String::new(),
                 paused: false,
                 independent: true,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap()
     }
@@ -183,6 +185,8 @@ async fn assistant_replies_and_other_agent_comments_are_quoted_and_accurately_la
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
 

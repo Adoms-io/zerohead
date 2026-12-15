@@ -19,6 +19,7 @@ import type {
   CompanyId,
   HarnessInfo,
   OpenRouterModelsResult,
+  Project,
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS } from "../lib/format";
@@ -141,6 +142,10 @@ export interface NewAgentDialogProps {
   everyTool?: boolean;
   /** The computer is at `INDEPENDENT_API_LEVEL`: the "Works on its own" switch shows. */
   canWorkOnItsOwn?: boolean;
+  /** The company's projects (API level 50, `AGENT_PROJECTS_API_LEVEL`). With them and at least
+   * one project, the last step offers the projects to attach. Left out below it or with no
+   * project, and then there is no projects picker. */
+  projects?: Project[] | undefined;
   /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set (`keySet` is
    * undefined while `openrouter.status` loads or when it failed). Left out below it, and then
    * there is no OpenRouter card. */
@@ -181,6 +186,7 @@ function NewAgentDialogBody({
   canWait = false,
   everyTool = false,
   canWorkOnItsOwn = false,
+  projects,
   openRouter,
   openRouterCatalog,
   onRefreshOpenRouterModels,
@@ -247,6 +253,8 @@ function NewAgentDialogBody({
   const [through, setThrough] = useState<AdapterKind | null>(null);
   const [reportsTo, setReportsTo] = useState<string>(firstRootId);
   const [onItsOwn, setOnItsOwn] = useState(false);
+  const [projectIds, setProjectIds] = useState<string[]>([]);
+  const [defaultProjectId, setDefaultProjectId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const activePaneRef = useRef<HTMLDivElement>(null);
@@ -328,6 +336,9 @@ function NewAgentDialogBody({
     !noToolAvailable &&
     manager === null &&
     (step === "manager" || (!steps.includes("manager") && isLastStep));
+  // The projects to attach: the picker on the last step (`plan/50`, API level 50).
+  const canAttachProjects =
+    projects !== undefined && projects.length > 0 && !noToolAvailable && isLastStep;
   // Why its first run does not start at once, when that is so.
   const waits = toolsUnknown
     ? "It waits if Claude Code is not connected."
@@ -524,6 +535,9 @@ function NewAgentDialogBody({
         ...(independent ? { independent: true } : {}),
         ...(introduces ? { introduce: true } : {}),
         ...(paused ? { paused: true } : {}),
+        ...(canAttachProjects && projectIds.length > 0
+          ? { project_ids: projectIds, default_project_id: defaultProjectId ?? undefined }
+          : {}),
       });
       // The latch stays closed: the agent exists, and nothing may send a second create.
       setUnsavedGuard(false);
@@ -979,6 +993,70 @@ function NewAgentDialogBody({
                             </span>
                           </label>
                         </fieldset>
+                      ) : null}
+
+                      {canAttachProjects ? (
+                        <div className="onboard-projects">
+                          <p className="onboard-projects-label">Projects</p>
+                          <fieldset className="onboard-ticks">
+                            <legend className="sr-only">Projects</legend>
+                            {projects!.map((project) => {
+                              const checked = projectIds.includes(project.id);
+                              return (
+                                <label
+                                  key={project.id}
+                                  className="onboard-tick"
+                                  data-selected={checked ? "true" : undefined}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="sr-only"
+                                    checked={checked}
+                                    onChange={() => {
+                                      setProjectIds((ids) =>
+                                        checked
+                                          ? ids.filter((id) => id !== project.id)
+                                          : [...ids, project.id],
+                                      );
+                                      setDefaultProjectId((current) =>
+                                        checked && current === project.id ? null : current,
+                                      );
+                                    }}
+                                    disabled={submitting}
+                                  />
+                                  <span className="onboard-tick-box" aria-hidden="true">
+                                    <Check />
+                                  </span>
+                                  <span className="onboard-tick-name">{project.name}</span>
+                                  {projectIds.length > 1 ? (
+                                    <button
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={defaultProjectId === project.id}
+                                      aria-label={`Make ${project.name} the default project`}
+                                      className="onboard-tick-default"
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        setDefaultProjectId((current) =>
+                                          current === project.id ? null : project.id,
+                                        );
+                                      }}
+                                      disabled={submitting}
+                                    >
+                                      Default
+                                    </button>
+                                  ) : null}
+                                </label>
+                              );
+                            })}
+                          </fieldset>
+                          {projectIds.length === 1 ? (
+                            <p className="onboard-note">
+                              It is the default project: a task without a project of its own joins
+                              it.
+                            </p>
+                          ) : null}
+                        </div>
                       ) : null}
 
                       {offersOwnWay ? (

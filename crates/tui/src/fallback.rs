@@ -331,6 +331,8 @@ pub fn fallback_key(d: &mut FallbackDialog, key: KeyEvent, company_id: &CompanyI
                 fallback_chain: Some(d.chain.clone()),
                 workspace_mode: None,
                 fallback_mode: Some(Some(d.mode)),
+                project_ids: None,
+                default_project_id: None,
             })))
         }
         _ => FallbackKey::Stay,
@@ -411,6 +413,8 @@ mod tests {
     #[test]
     fn summarizes_agent_fallback_modes() {
         let mut agent = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),
@@ -470,6 +474,8 @@ mod tests {
         use crossterm::event::KeyModifiers;
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let agent = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),

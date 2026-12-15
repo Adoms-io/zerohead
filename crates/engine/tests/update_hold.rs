@@ -133,6 +133,8 @@ impl Fixture {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: vec![],
+                default_project_id: None,
             })
             .unwrap()
     }
@@ -157,6 +159,7 @@ impl Fixture {
                     model_override: None,
                     effort_override: None,
                     model_override_set_by: None,
+                    inherit_default_project: true,
                 },
             )
             .unwrap();

@@ -36,6 +36,7 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
+  hasAgentProjects,
   hasAllConnectors,
   hasAntigravity,
   hasArchive,
@@ -131,7 +132,9 @@ export function AgentDetailPage() {
   const knownQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId, agentId ? { assignee_agent_id: agentId } : undefined);
   const allTasksQuery = useTasks(activeCompanyId);
-  const projectsQuery = useProjects(activeCompanyId);
+  const projectsQuery = useProjects(
+    hasAgentProjects(connection.server) ? activeCompanyId : null,
+  );
   const runsQuery = useRuns(activeCompanyId, agentId ? { agent_id: agentId, limit: 20 } : undefined);
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const month = useThisMonth();
@@ -186,6 +189,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [taskProjectId, setTaskProjectId] = useState<string | null>(null);
   const [createdTask, setCreatedTask] = useState<Awaited<ReturnType<typeof createTask.mutateAsync>> | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
@@ -204,6 +208,7 @@ export function AgentDetailPage() {
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
   const canArchive = hasArchive(connection.server);
+  const canAttachProjects = hasAgentProjects(connection.server);
 
   const agent = agentQuery.data;
   const crumb = (
@@ -664,6 +669,7 @@ export function AgentDetailPage() {
               onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+              projects={canAttachProjects ? projects : undefined}
               canModelCatalog={hasModelCatalog(connection.server)}
               canAntigravity={hasAntigravity(connection.server)}
               modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
@@ -876,10 +882,15 @@ export function AgentDetailPage() {
           fixedAssignee={{ agentId: agent.id, name: agent.name }}
           agents={agents}
           teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+          canAttachProjects={canAttachProjects}
+          projects={projects}
           createdTask={createdTask}
           isPending={createTask.isPending}
           onCreateTask={(params) => createTask.mutateAsync(params)}
-          onOpenDetails={({ title }) => setTaskTitle(title)}
+          onOpenDetails={({ title, projectId }) => {
+            setTaskProjectId(projectId);
+            setTaskTitle(title);
+          }}
         />
       )}
 
@@ -927,7 +938,10 @@ export function AgentDetailPage() {
         <Sheet
           open
           onOpenChange={(open) => {
-            if (!open) setTaskTitle(null);
+            if (!open) {
+              setTaskTitle(null);
+              setTaskProjectId(null);
+            }
           }}
           title={`New task for ${agent.name}`}
         >
@@ -938,14 +952,20 @@ export function AgentDetailPage() {
             tasks={allTasks}
             defaultAssigneeId={agent.id}
             defaultTitle={taskTitle}
+            defaultProjectId={taskProjectId}
+            canAttachProjects={canAttachProjects}
             submitting={createTask.isPending}
             onSubmit={async (params) => {
               const task = await createTask.mutateAsync(params);
               setDraft("");
               setTaskTitle(null);
+              setTaskProjectId(null);
               setCreatedTask(task);
             }}
-            onCancel={() => setTaskTitle(null)}
+            onCancel={() => {
+              setTaskTitle(null);
+              setTaskProjectId(null);
+            }}
           />
         </Sheet>
       ) : null}

@@ -1,6 +1,6 @@
 import { UserPlus } from "lucide-react";
 import { Link } from "react-router";
-import type { HireRequest } from "../api/types";
+import type { HireRequest, Project } from "../api/types";
 import { hireFacts } from "../lib/hiring";
 import { Card } from "./ui";
 
@@ -9,7 +9,16 @@ import { Card } from "./ui";
  * on, why, and its first instructions, all as plain text. Approving makes it paused, reporting to
  * the agent that asked; once made it links to its page.
  */
-export function HireCard({ hire, askedBy }: { hire: HireRequest; askedBy: string }) {
+export function HireCard({
+  hire,
+  askedBy,
+  projects,
+}: {
+  hire: HireRequest;
+  askedBy: string;
+  /** The company's projects (API level 50): the names of the ones a hire attaches. */
+  projects?: Project[];
+}) {
   return (
     <div data-testid="hire-request">
       <Card className="space-y-3 p-4">
@@ -18,7 +27,7 @@ export function HireCard({ hire, askedBy }: { hire: HireRequest; askedBy: string
           {askedBy} asks to hire an agent
         </h2>
         <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
-          {hireFacts(hire).map((fact) => (
+          {hireFacts(hire, projects).map((fact) => (
             <div key={fact.label} className={fact.label === "Why" ? "sm:col-span-2" : undefined}>
               <dt className="text-xs text-[var(--text-muted)]">{fact.label}</dt>
               <dd className="mt-0.5 break-words whitespace-pre-wrap text-[var(--text)]">{fact.value}</dd>

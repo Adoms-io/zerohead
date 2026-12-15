@@ -127,7 +127,12 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `Task.model_override_set_by`, `TasksCreateParams`/`TasksUpdateParams` override fields, the
 /// `ModelSource` enum and `Run.model_source`), and `Run.effective_adapter` /
 /// `Run.effective_model` / `Run.effective_effort` populated for every run, not only fallbacks.
-pub const API_LEVEL: u32 = 49;
+/// 50: agent project attachments (`Agent.project_ids`, `Agent.default_project_id`,
+/// `HireRequest.project_ids`, `HireRequest.default_project_id`, the project attachment fields on
+/// `AgentsCreateParams` and `AgentsUpdateParams`, and `TasksCreateParams.project_id` distinguishing
+/// an omitted value from an explicit `null` so a work task may opt out of inheriting its
+/// assignee's `default_project_id`).
+pub const API_LEVEL: u32 = 50;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

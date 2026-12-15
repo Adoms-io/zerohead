@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useCreateTask, useTaskTeams, useTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasAgentProjects } from "../api/serverInfo";
 import type { Task, TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
@@ -46,6 +47,7 @@ const EMPTY_WORDS: Record<TaskFilter, string> = {
  */
 export function TasksPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
+  const canAttachProjects = hasAgentProjects(connection.server);
   const [params, setParams] = useSearchParams();
   const filter = parseTaskFilter(params.get("show"));
   const statusParam = params.get("status") ?? "";
@@ -61,7 +63,11 @@ export function TasksPage() {
   const facts = useTaskRowFacts(companyId);
   const { tasksQuery, projects, state, now, agentsById, waiting, runningIds } = facts;
   const createTask = useCreateTask();
-  const [createSheet, setCreateSheet] = useState<{ title: string; assigneeId: string } | null>(null);
+  const [createSheet, setCreateSheet] = useState<{
+    title: string;
+    assigneeId: string;
+    projectId: string | null;
+  } | null>(null);
   const [createdTask, setCreatedTask] = useState<Task | null>(null);
   const [draft, setDraft] = useState("");
   const [grouping, setGrouping] = useState<TaskGrouping>(readTaskGrouping);
@@ -340,10 +346,12 @@ export function TasksPage() {
         agents={state.agents}
         teams={taskTeams}
         preferredAssignee={extra.agent && extra.agent !== UNASSIGNED ? extra.agent : undefined}
+        canAttachProjects={canAttachProjects}
+        projects={projects}
         createdTask={createdTask}
         isPending={createTask.isPending}
         onCreateTask={(params) => createTask.mutateAsync(params)}
-        onOpenDetails={({ title, assigneeId }) => setCreateSheet({ title, assigneeId })}
+        onOpenDetails={({ title, assigneeId, projectId }) => setCreateSheet({ title, assigneeId, projectId })}
       />
 
       {createSheet !== null ? (
@@ -362,6 +370,8 @@ export function TasksPage() {
             tasks={allTasks ?? []}
             defaultTitle={createSheet.title}
             defaultAssigneeId={createSheet.assigneeId}
+            defaultProjectId={createSheet.projectId}
+            canAttachProjects={canAttachProjects}
             submitting={createTask.isPending}
             onSubmit={async (params) => {
               const task = await createTask.mutateAsync(params);

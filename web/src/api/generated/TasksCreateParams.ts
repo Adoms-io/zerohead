@@ -21,7 +21,12 @@ kind?: TaskKind,
 /**
  * Defaults to `medium`.
  */
-priority?: TaskPriority, project_id?: ProjectId, assignee_agent_id?: AgentId, 
+priority?: TaskPriority, 
+/**
+ * The project this task belongs to (API level 50): omitted, a work task inherits its
+ * assignee's `default_project_id`; an explicit `null` makes it projectless; an id sets it.
+ */
+project_id?: ProjectId | null, assignee_agent_id?: AgentId, 
 /**
  * Gives the task to a team instead of an agent (API level 21).
  */

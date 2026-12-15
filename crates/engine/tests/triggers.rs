@@ -118,6 +118,8 @@ fn rig() -> Rig {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
         })
         .unwrap();
     Rig {

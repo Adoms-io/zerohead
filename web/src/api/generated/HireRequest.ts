@@ -2,6 +2,7 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentTrust } from "./AgentTrust";
+import type { ProjectId } from "./ProjectId";
 import type { TeamId } from "./TeamId";
 import type { JsonValue } from "./serde_json/JsonValue";
 
@@ -15,6 +16,16 @@ export type HireRequest = { name: string, title: string, adapter: AdapterKind, m
  * Adapter settings (`adapter_config`), with secrets masked as `{"set": true}` on clients.
  */
 adapter_config?: JsonValue, heartbeat_interval_s?: number, trust?: AgentTrust, can_edit_own_instructions?: boolean, use_all_connectors?: boolean, team_id?: TeamId, team_name?: string, 
+/**
+ * The projects to attach to the new agent (API level 50), the default first. Left out when
+ * empty.
+ */
+project_ids?: Array<ProjectId>, 
+/**
+ * The project the new agent's work tasks without an explicit project belong to (API level
+ * 50). Left out when none.
+ */
+default_project_id?: ProjectId, 
 /**
  * The first draft of the new agent's instructions.
  */

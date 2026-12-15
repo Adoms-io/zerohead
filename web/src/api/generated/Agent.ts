@@ -7,6 +7,7 @@ import type { AgentStatus } from "./AgentStatus";
 import type { AgentTrust } from "./AgentTrust";
 import type { FallbackMode } from "./FallbackMode";
 import type { FallbackTarget } from "./FallbackTarget";
+import type { ProjectId } from "./ProjectId";
 import type { TeamId } from "./TeamId";
 import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -90,4 +91,14 @@ fallback_mode?: FallbackMode,
 /**
  * Optional per-agent workspace mode override (`plan/34`, API level 39).
  */
-workspace_mode?: WorkspaceMode, created_at: number, updated_at: number, };
+workspace_mode?: WorkspaceMode, 
+/**
+ * The projects attached to this agent (API level 50), the default first and then by
+ * `created_at`, `project_id`. Empty is left out.
+ */
+project_ids?: Array<ProjectId>, 
+/**
+ * The project a work task without an explicit project belongs to (API level 50). Left out
+ * when none.
+ */
+default_project_id?: ProjectId, created_at: number, updated_at: number, };

@@ -25,7 +25,10 @@ use zerohead_engine::memory::{
 };
 use zerohead_engine::{EngineError, agent_config, tree};
 use zerohead_memory::MemoryError;
-use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch};
+use zerohead_store::{
+    CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch,
+    normalize_agent_projects,
+};
 
 use crate::AppState;
 
@@ -823,6 +826,13 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         ))
         .into());
     }
+    let (project_ids, default_project_id) = normalize_agent_projects(
+        p.project_ids.clone(),
+        p.default_project_id.map(Some),
+        &[],
+        None,
+    )
+    .map_err(Failure::from)?;
     let new = NewAgent {
         name,
         title: title.clone(),
@@ -834,6 +844,8 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         instructions: p.instructions.unwrap_or_default(),
         independent,
         paused: p.paused == Some(true),
+        project_ids,
+        default_project_id,
     };
     let agent = if p.introduce == Some(true) {
         let (intro_title, description) = if independent {
@@ -885,6 +897,8 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         && p.fallback_chain.is_none()
         && p.fallback_mode.is_none()
         && p.workspace_mode.is_none()
+        && p.project_ids.is_none()
+        && p.default_project_id.is_none()
     {
         let agent = state
             .engine
@@ -960,6 +974,17 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(ws_mode) = p.workspace_mode {
         agent.workspace_mode = ws_mode;
+    }
+    if p.project_ids.is_some() || p.default_project_id.is_some() {
+        let (project_ids, default_project_id) = normalize_agent_projects(
+            p.project_ids.clone(),
+            p.default_project_id,
+            &agent.project_ids,
+            agent.default_project_id.as_ref(),
+        )
+        .map_err(Failure::from)?;
+        agent.project_ids = project_ids;
+        agent.default_project_id = default_project_id;
     }
     let turning_on = p.independent == Some(true) && !agent.independent;
     if let Some(independent) = p.independent {
@@ -1252,7 +1277,8 @@ fn assistants_promote_to_task(
         status: TaskStatus::Todo,
         kind: TaskKind::Work,
         priority: p.priority.unwrap_or(TaskPriority::Medium),
-        project_id: p.project_id,
+        project_id: p.project_id.clone(),
+        inherit_default_project: p.project_id.is_none(),
         assignee_agent_id: p.assignee_agent_id,
         assignee_team_id: p.assignee_team_id,
         parent_task_id: None,
@@ -1288,7 +1314,8 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         status: p.status.unwrap_or(TaskStatus::Todo),
         kind: p.kind.unwrap_or(TaskKind::Work),
         priority: p.priority.unwrap_or(TaskPriority::Medium),
-        project_id: p.project_id,
+        project_id: p.project_id.clone().flatten(),
+        inherit_default_project: p.project_id.is_none(),
         assignee_agent_id: p.assignee_agent_id,
         assignee_team_id: p.assignee_team_id,
         parent_task_id: p.parent_task_id,
