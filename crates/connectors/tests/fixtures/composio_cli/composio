@@ -76,6 +76,10 @@ Then run this command to complete login:
     ;;
   link)
     toolkit="${1:-gmail}"
+    if [ -f "$state/bare_link" ]; then
+      printf '%s\n' "https://dashboard.composio.dev/ada/~/connect/apps/${toolkit}?open=true"
+      exit 0
+    fi
     printf '%s\n' "{\"status\":\"pending\",\"message\":\"Complete authorization by opening the URL\",\"connected_account_id\":\"ca_test\",\"redirect_url\":\"https://connect.composio.dev/link/test\",\"toolkit\":\"${toolkit}\",\"project_type\":\"CONSUMER\"}"
     exit 0
     ;;
@@ -144,6 +148,11 @@ Then run this command to complete login:
       exit 0
     fi
     if [ "$sub" = "list" ]; then
+      if [ -f "$state/accounts.json" ]; then
+        cat "$state/accounts.json"
+        printf '\n'
+        exit 0
+      fi
       printf '%s\n' "{\"gmail\":[{\"id\":\"ca_test\",\"status\":\"ACTIVE\",\"display_name\":\"ada@example.com\",\"word_id\":\"castle\",\"permission_group\":null}]}"
       exit 0
     fi

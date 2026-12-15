@@ -18,9 +18,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::composio::{
-    COMPOSIO_UNREACHABLE_MSG, ComposioAccountInfo, ComposioConnectLink, ComposioToolkitInfo,
-};
+use crate::composio::{COMPOSIO_UNREACHABLE_MSG, ComposioAccountInfo, ComposioToolkitInfo};
 
 /// The only CLI version zerohead will install or run.
 pub const PINNED_CLI_VERSION: &str = "0.6.6";
@@ -61,6 +59,16 @@ impl std::fmt::Debug for LoginStart {
 pub struct Whoami {
     pub email: Option<String>,
     pub org: Option<String>,
+}
+
+/// The sign-in link `composio link --no-browser --no-wait` printed.
+///
+/// `@composio/cli@0.6.6` prints a bare dashboard URL (`https://dashboard.composio.dev/...`)
+/// without a pre-created `connected_account_id`; older/legacy shapes printed JSON with both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliConnectLink {
+    pub redirect_url: String,
+    pub connected_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +317,7 @@ impl Cli {
         &self,
         toolkit: &str,
         cancel: &CancellationToken,
-    ) -> Result<ComposioConnectLink, CliError> {
+    ) -> Result<CliConnectLink, CliError> {
         let ran = self
             .run(
                 &[
@@ -326,7 +334,12 @@ impl Cli {
         if !ran.success {
             return Err(CliError::unreachable());
         }
-        parse_link(&ran.stdout).ok_or_else(CliError::unreachable)
+        parse_link(&ran.stdout)
+            .or_else(|| parse_link(&ran.stderr))
+            .ok_or_else(|| {
+                tracing::warn!(toolkit, "composio link returned no redirect URL");
+                CliError::unreachable()
+            })
     }
 
     pub async fn toolkits(
@@ -617,7 +630,7 @@ pub fn parse_whoami(text: &str) -> Option<Whoami> {
     None
 }
 
-pub fn parse_link(text: &str) -> Option<ComposioConnectLink> {
+pub fn parse_link(text: &str) -> Option<CliConnectLink> {
     for value in json_values(text) {
         let Some(obj) = value.as_object() else {
             continue;
@@ -625,18 +638,37 @@ pub fn parse_link(text: &str) -> Option<ComposioConnectLink> {
         let Some(url) = obj.get("redirect_url").and_then(Value::as_str) else {
             continue;
         };
-        let Some(id) = obj.get("connected_account_id").and_then(Value::as_str) else {
+        if !is_safe_https_url(url) {
             continue;
-        };
-        if url.starts_with("https://") && !id.is_empty() {
-            return Some(ComposioConnectLink {
-                redirect_url: url.to_owned(),
-                connected_account_id: id.to_owned(),
-                expires_at: None,
+        }
+        let id = obj
+            .get("connected_account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(CliConnectLink {
+            redirect_url: url.to_owned(),
+            connected_account_id: id,
+        });
+    }
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ')' | '('));
+        if is_safe_https_url(token) {
+            return Some(CliConnectLink {
+                redirect_url: token.to_owned(),
+                connected_account_id: None,
             });
         }
     }
     None
+}
+
+fn is_safe_https_url(text: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(text) else {
+        return false;
+    };
+    url.scheme() == "https" && url.host_str().is_some()
 }
 
 pub fn parse_toolkits(text: &str) -> Option<Vec<ComposioToolkitInfo>> {
@@ -924,7 +956,27 @@ mod tests {
             r#"{"status":"pending","message":"Complete authorization by opening the URL","connected_account_id":"ca_test","redirect_url":"https://connect.composio.dev/link/test","toolkit":"gmail","project_type":"CONSUMER"}"#,
         )
         .unwrap();
-        assert_eq!(link.connected_account_id, "ca_test");
+        assert_eq!(link.connected_account_id.as_deref(), Some("ca_test"));
+
+        let bare_link =
+            parse_link("https://dashboard.composio.dev/jawad/~/connect/apps/twitter?open=true\n")
+                .unwrap();
+        assert_eq!(
+            bare_link.redirect_url,
+            "https://dashboard.composio.dev/jawad/~/connect/apps/twitter?open=true"
+        );
+        assert_eq!(bare_link.connected_account_id, None);
+
+        let prose_link = parse_link(
+            "Open this URL in your browser:\n\n  https://dashboard.composio.dev/org/~/connect/apps/gmail?open=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            prose_link.redirect_url,
+            "https://dashboard.composio.dev/org/~/connect/apps/gmail?open=true"
+        );
+        assert_eq!(prose_link.connected_account_id, None);
+        assert!(parse_link("http://example.com/not-https").is_none());
 
         let tools = parse_tools(
             r#"[{"slug":"GMAIL_SEND_EMAIL","name":"Send","description":"Send an email","tags":[]}]"#,
@@ -1022,7 +1074,7 @@ mod tests {
         assert_eq!(gmail_only.len(), 1);
         assert_eq!(gmail_only[0].slug, "gmail");
         let link = cli.link("gmail", &cancel).await.unwrap();
-        assert_eq!(link.connected_account_id, "ca_test");
+        assert_eq!(link.connected_account_id.as_deref(), Some("ca_test"));
         let accounts = cli.accounts(&cancel).await.unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, "ca_test");

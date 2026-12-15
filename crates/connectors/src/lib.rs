@@ -39,9 +39,9 @@ pub use composio::{
     verify_composio_webhook, webhook_timestamp_fits,
 };
 pub use composio_cli::{
-    CLI_INSTALL_COMMAND, CLI_USER_ID, Cli as ComposioCli, CliError, LOGIN_WAIT, LoginStart,
-    PINNED_CLI_VERSION, locate as locate_composio_cli, platform_name, redact as redact_cli,
-    sign_in_offered, version_ok, version_words,
+    CLI_INSTALL_COMMAND, CLI_USER_ID, Cli as ComposioCli, CliConnectLink, CliError, LOGIN_WAIT,
+    LoginStart, PINNED_CLI_VERSION, locate as locate_composio_cli, platform_name,
+    redact as redact_cli, sign_in_offered, version_ok, version_words,
 };
 pub use config::{
     Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,

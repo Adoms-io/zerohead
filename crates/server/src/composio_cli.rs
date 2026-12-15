@@ -6,6 +6,7 @@
 //! It is not stored, logged or returned. The address the owner opens is returned while the wait
 //! is on, and nowhere else.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex as StdMutex;
@@ -278,6 +279,20 @@ pub(crate) async fn connect(
         .unwrap_or(&info.name)
         .to_owned();
     let account_id = link.connected_account_id.clone();
+    let prior_active_ids: HashSet<String> = if account_id.is_none() {
+        cli.accounts(cancel)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| {
+                a.toolkit_slug.eq_ignore_ascii_case(&toolkit_slug)
+                    && composio::map_status(&a.status) == ComposioAccountStatus::Active
+            })
+            .map(|a| a.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let redirect = link.redirect_url.clone();
     let (connector, created) = {
         let store = state.store.clone();
@@ -299,7 +314,7 @@ pub(crate) async fn connect(
                 let updated = db.update_composio_connector(
                     &prev.connector.id,
                     ComposioConnectorPatch {
-                        account_id: Some(Some(account_id)),
+                        account_id: Some(account_id),
                         account_status: Some(ComposioAccountStatus::Pending),
                         user_id: Some(Some(zc::CLI_USER_ID.to_owned())),
                         retire_approvals: true,
@@ -322,7 +337,7 @@ pub(crate) async fn connect(
                     name: display_name,
                     toolkit,
                     version: pinned,
-                    account_id: Some(account_id),
+                    account_id,
                     account_status: ComposioAccountStatus::Pending,
                     auth_config_id: None,
                     user_id: Some(zc::CLI_USER_ID.to_owned()),
@@ -360,12 +375,14 @@ pub(crate) async fn connect(
         state.clone(),
         p.company_id.clone(),
         connector.id.clone(),
+        toolkit_slug,
         account_id.clone(),
+        prior_active_ids,
     );
     Ok(ComposioConnectResult {
         connector,
         redirect_url: Some(redirect),
-        connected_account_id: Some(account_id),
+        connected_account_id: account_id,
         status: ComposioAccountStatus::Pending,
     })
 }
@@ -419,6 +436,10 @@ pub(crate) async fn refresh_accounts(
         Ok(items) => items,
         Err(_) => return Ok(()),
     };
+    let mut bound_ids: HashSet<String> = connectors
+        .iter()
+        .filter_map(|conn| conn.composio.as_ref()?.account_id.clone())
+        .collect();
     for conn in connectors.iter_mut() {
         let Some(comp) = conn.composio.as_ref() else {
             continue;
@@ -426,10 +447,31 @@ pub(crate) async fn refresh_accounts(
         if comp.user_id.as_deref() != Some(zc::CLI_USER_ID) {
             continue;
         }
-        let Some(acct_id) = comp.account_id.as_deref() else {
-            continue;
-        };
-        let Some(found) = remote.iter().find(|item| item.id == acct_id) else {
+        let (found, bind_id) = if let Some(acct_id) = comp.account_id.as_deref() {
+            let Some(found) = remote.iter().find(|item| item.id == acct_id) else {
+                continue;
+            };
+            (found, None)
+        } else if comp.account_status == ComposioAccountStatus::Pending {
+            let found = remote
+                .iter()
+                .find(|item| {
+                    item.toolkit_slug.eq_ignore_ascii_case(&comp.toolkit)
+                        && composio::map_status(&item.status) == ComposioAccountStatus::Active
+                        && !bound_ids.contains(&item.id)
+                })
+                .or_else(|| {
+                    remote.iter().find(|item| {
+                        item.toolkit_slug.eq_ignore_ascii_case(&comp.toolkit)
+                            && composio::map_status(&item.status) == ComposioAccountStatus::Active
+                    })
+                });
+            let Some(found) = found else {
+                continue;
+            };
+            bound_ids.insert(found.id.clone());
+            (found, Some(found.id.clone()))
+        } else {
             continue;
         };
         let mut next = composio::map_status(&found.status);
@@ -441,7 +483,7 @@ pub(crate) async fn refresh_accounts(
         {
             next = ComposioAccountStatus::Failed;
         }
-        if next == comp.account_status {
+        if next == comp.account_status && bind_id.is_none() {
             continue;
         }
         let store = state.store.clone();
@@ -452,6 +494,7 @@ pub(crate) async fn refresh_accounts(
             Ok(db.update_composio_connector(
                 &kid,
                 ComposioConnectorPatch {
+                    account_id: bind_id.map(Some),
                     account_status: Some(next),
                     ..ComposioConnectorPatch::default()
                 },
@@ -672,7 +715,9 @@ fn spawn_cli_poller(
     state: AppState,
     company_id: zerohead_core::CompanyId,
     connector_id: ConnectorId,
-    account_id: String,
+    toolkit_slug: String,
+    account_id: Option<String>,
+    prior_active_ids: HashSet<String>,
 ) {
     let (poll_id, token) = state
         .composio
@@ -692,13 +737,23 @@ fn spawn_cli_poller(
             let Ok(accounts) = cli.accounts(&cancel).await else {
                 continue;
             };
-            let Some(found) = accounts.into_iter().find(|item| item.id == account_id) else {
+            let found = if let Some(ref expected_id) = account_id {
+                accounts.into_iter().find(|item| item.id == *expected_id)
+            } else {
+                accounts.into_iter().find(|item| {
+                    item.toolkit_slug.eq_ignore_ascii_case(&toolkit_slug)
+                        && composio::map_status(&item.status) == ComposioAccountStatus::Active
+                        && !prior_active_ids.contains(&item.id)
+                })
+            };
+            let Some(found) = found else {
                 continue;
             };
             let status = composio::map_status(&found.status);
             if status == ComposioAccountStatus::Pending {
                 continue;
             }
+            let found_id = found.id;
             let store = state.store.clone();
             let cid = company_id.clone();
             let kid = connector_id.clone();
@@ -707,6 +762,7 @@ fn spawn_cli_poller(
                 Ok(db.update_composio_connector(
                     &kid,
                     ComposioConnectorPatch {
+                        account_id: Some(Some(found_id)),
                         account_status: Some(status),
                         ..ComposioConnectorPatch::default()
                     },
