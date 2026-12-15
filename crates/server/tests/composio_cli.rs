@@ -132,3 +132,72 @@ async fn sign_in_install_and_connect_go_through_the_stand_in() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn bare_url_link_output_connects_and_discovers_account_via_poller() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = stand_in(home.path());
+    let state_dir = home.path().join("state");
+    std::fs::write(state_dir.join("bare_link"), "1").unwrap();
+    std::fs::write(state_dir.join("accounts.json"), "{}").unwrap();
+
+    let server = TestServer::start_unconnected_with({
+        let bin = bin.clone();
+        move |config| {
+            config.composio_cli.program = Some(bin);
+            config.composio_cli.search_path = false;
+        }
+    })
+    .await;
+    let mut client = server.client().await;
+
+    let started = client.ok("composio.cli_login", json!({})).await;
+    assert_eq!(started["phase"], "waiting");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = client.ok("composio.cli_status", json!({})).await;
+        if st["phase"] == "signed_in" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{st}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let company = client.ok("companies.create", json!({"name": "Ada"})).await;
+    let company_id = company["company"]["id"].clone();
+    let connected = client
+        .ok(
+            "composio.connect",
+            json!({"company_id": company_id, "toolkit": "slack"}),
+        )
+        .await;
+    assert_eq!(
+        connected["redirect_url"],
+        "https://dashboard.composio.dev/ada/~/connect/apps/slack?open=true"
+    );
+    assert!(connected["connected_account_id"].is_null());
+    assert_eq!(connected["status"], "pending");
+
+    // Simulate the owner finishing OAuth in the browser.
+    std::fs::write(
+        state_dir.join("accounts.json"),
+        r#"{"slack":[{"id":"ca_slack_new","status":"ACTIVE","display_name":"ada@example.com"}]}"#,
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let list = client
+            .ok("connectors.list", json!({"company_id": company_id}))
+            .await;
+        let conn = &list["connectors"][0];
+        if conn["composio"]["account_status"] == "active" {
+            assert_eq!(conn["composio"]["account_id"], "ca_slack_new");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{list}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    server.stop().await;
+}

@@ -1,11 +1,17 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.20.2, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.20.3, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.20.3 — 2026-12-15
+
+### Fixed
+
+- **Composio CLI (`0.6.6`) app sign-in links:** Fixed connecting apps through `@composio/cli@0.6.6` when `composio link --no-browser --no-wait` returns a bare dashboard sign-in URL without a pre-created account ID; zerohead now opens the link and binds the newly active account automatically once sign-in finishes.
 
 ## 0.20.2 — 2026-12-14
 

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.3] - 2026-12-15
+
+### Fixed
+- **Composio CLI (`0.6.6`) bare-URL `link` output:** Updated `parse_link` and `composio_cli::connect` to accept the bare dashboard sign-in URL printed by `@composio/cli@0.6.6` (`composio link <toolkit> --no-browser --no-wait`) without a pre-created `connected_account_id`, and updated the CLI poller and account refresh to discover and bind the newly active account once sign-in finishes in the browser.
+
 ## [0.20.2] - 2026-12-14
 
 ### Improved
