@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.5] - 2026-12-15
+
+### Improved
+- **Composio multi-account note:** Clarified in Settings → Composio (Web and TUI) and the Composio docs that CLI sign-in connects one account per app for tools, while triggers and multiple accounts for the same app require a Composio project API key.
+
 ## [0.20.4] - 2026-12-15
 
 ### Improved

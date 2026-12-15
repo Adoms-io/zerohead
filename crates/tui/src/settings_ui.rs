@@ -849,7 +849,7 @@ fn composio(
     {
         lines.push(text_line("s  Use a project key instead", palette));
         lines.push(muted_line(
-            "   CLI sign-in connects apps and tools, not triggers. Triggers need a project key.",
+            "   CLI sign-in connects one account per app for tools. Triggers and multiple accounts per app need a project key.",
             palette,
         ));
     } else {

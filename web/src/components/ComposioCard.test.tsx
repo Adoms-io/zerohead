@@ -164,7 +164,7 @@ describe("Settings → Composio", () => {
     );
     expect(
       screen.getByText(
-        "CLI sign-in connects apps and tools, not triggers. Triggers need a Composio project API key.",
+        "CLI sign-in connects one account per app for tools, not triggers. Triggers and multiple accounts for the same app need a Composio project API key.",
       ),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Use a project key instead" }));
