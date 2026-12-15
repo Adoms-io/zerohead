@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.4] - 2026-12-15
+
+### Improved
+- **Composio settings card triggers note:** Clarified in Settings → Composio (Web and TUI) that CLI sign-in connects apps and tools, not triggers, and that triggers require a Composio project API key.
+
 ## [0.20.3] - 2026-12-15
 
 ### Fixed
