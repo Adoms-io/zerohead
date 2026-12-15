@@ -150,6 +150,9 @@ impl Harness {
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
                     workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
                 },
             )
             .unwrap()
@@ -449,6 +452,9 @@ fn task_for(h: &Harness, title: &str, agent: &Agent) -> Task {
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap()

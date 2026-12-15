@@ -409,6 +409,9 @@ mod tests {
             last_message_at: None,
             promoted_from_task_id: None,
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             worktree: Some(TaskWorktree {
                 task_id: TaskId::from("t1"),
                 project_id: ProjectId::from("p1"),

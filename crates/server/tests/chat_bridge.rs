@@ -482,6 +482,9 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             created_by: Actor::User,
             blocked_by: vec![],
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })
         .unwrap();
     let flagged = db
@@ -561,6 +564,9 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             created_by: Actor::User,
             blocked_by: vec![],
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })
         .unwrap();
     let act_flagged = db
@@ -1011,6 +1017,9 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();

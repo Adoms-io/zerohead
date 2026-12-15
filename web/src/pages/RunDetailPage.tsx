@@ -24,7 +24,7 @@ import { Parts, Story } from "../components/run/Story";
 import { ErrorState, LoadingState, OfflineState } from "../components/ui";
 import { clockTime } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import { formatFallbackRunSentence } from "../lib/fallback";
+import { formatFallbackRunSentence, formatTaskOverrideRunSentence } from "../lib/fallback";
 import { ADAPTER_LABELS } from "../lib/format";
 import { agentMemoryBase } from "../lib/memoryScope";
 import { formatMoneyE7 } from "../lib/money";
@@ -193,6 +193,22 @@ export function RunDetailPage() {
           : null;
   const taskHref = run.task_id ? `/tasks/${run.task_id}` : null;
   const fallbackSentence = formatFallbackRunSentence(run, agent?.adapter);
+  const taskOverrideSentence = formatTaskOverrideRunSentence(run, agent?.adapter);
+  const modelSourceLabel =
+    run.model_source === "task_override"
+      ? "Task override"
+      : run.model_source === "fallback"
+        ? "Fallback"
+        : run.model_source === "agent_default"
+          ? "Agent default"
+          : null;
+  const effectiveModelSummary = [
+    run.effective_adapter ? (ADAPTER_LABELS[run.effective_adapter] ?? run.effective_adapter) : null,
+    run.effective_model ?? null,
+    run.effective_effort ? `(${run.effective_effort})` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const session = raw.tech.session ?? run.session_id;
   const process = [raw.tech.pid !== null ? `pid ${raw.tech.pid}` : null, run.exit_code !== null ? `exit ${run.exit_code}` : null]
     .filter(Boolean)
@@ -240,8 +256,10 @@ export function RunDetailPage() {
               </span>
               {tokens ? <span>{tokens}</span> : null}
               {cost ? <span>{cost}</span> : null}
-              {run.effective_adapter ? (
-                <span>{ADAPTER_LABELS[run.effective_adapter] ?? run.effective_adapter} (fallback)</span>
+              {fallbackSentence ? (
+                <span>
+                  {ADAPTER_LABELS[run.effective_adapter!] ?? run.effective_adapter} (fallback)
+                </span>
               ) : null}
               {taskHref ? <Link to={taskHref}>Open the task</Link> : null}
               {/* The computer stops a run that is running, not one that has not started. */}
@@ -256,6 +274,10 @@ export function RunDetailPage() {
           {fallbackSentence ? (
             <p className="lead-note" data-testid="fallback-run-note">
               {fallbackSentence}
+            </p>
+          ) : taskOverrideSentence ? (
+            <p className="lead-note" data-testid="task-override-run-note">
+              {taskOverrideSentence}
             </p>
           ) : null}
 
@@ -349,6 +371,18 @@ export function RunDetailPage() {
             <dl>
               <dt>Run</dt>
               <dd>{run.id.slice(0, 8)}</dd>
+              {effectiveModelSummary ? (
+                <>
+                  <dt>Model</dt>
+                  <dd>{effectiveModelSummary}</dd>
+                </>
+              ) : null}
+              {modelSourceLabel ? (
+                <>
+                  <dt>Model source</dt>
+                  <dd>{modelSourceLabel}</dd>
+                </>
+              ) : null}
               {session ? (
                 <>
                   <dt>Session</dt>

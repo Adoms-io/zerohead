@@ -1259,6 +1259,9 @@ fn assistants_promote_to_task(
         created_by: Actor::User,
         blocked_by: Vec::new(),
         workspace_mode: None,
+        model_override: None,
+        effort_override: None,
+        model_override_set_by: None,
     };
     let task = db.promote_chat_to_task(&p.thread_id, new)?;
     state
@@ -1292,6 +1295,10 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         created_by: Actor::User,
         blocked_by: p.blocked_by.unwrap_or_default(),
         workspace_mode: p.workspace_mode,
+        model_override: p.model_override.clone(),
+        effort_override: p.effort_override.clone(),
+        model_override_set_by: (p.model_override.is_some() || p.effort_override.is_some())
+            .then_some(Actor::User),
     };
     Ok(TaskResult {
         task: state.engine.create_task(&p.company_id, new)?,
@@ -1310,6 +1317,8 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
         parent_task_id: p.parent_task_id,
         blocked_by: p.blocked_by,
         workspace_mode: p.workspace_mode,
+        model_override: p.model_override,
+        effort_override: p.effort_override,
         include_subtasks: p.include_subtasks,
     };
     let task = state

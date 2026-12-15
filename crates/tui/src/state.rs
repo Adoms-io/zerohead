@@ -2815,6 +2815,7 @@ impl AppState {
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
             teams: task_teams(self.api_level, &self.company_data),
+            model_catalogs: &self.model_catalogs,
         }
     }
 
@@ -2837,6 +2838,7 @@ impl AppState {
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
             teams: task_teams(self.api_level, &self.company_data),
+            model_catalogs: &self.model_catalogs,
         };
         browse::reload_open(&mut self.browse, &view)
     }
@@ -3635,6 +3637,7 @@ impl AppState {
                 projects_known: self.company_data.projects_known,
                 run_logs: &self.company_data.run_logs,
                 teams: task_teams(self.api_level, &self.company_data),
+                model_catalogs: &self.model_catalogs,
             };
             browse::on_key(&mut self.browse, key, &view)?
         };
@@ -3746,6 +3749,7 @@ impl AppState {
                         projects_known: self.company_data.projects_known,
                         run_logs: &self.company_data.run_logs,
                         teams: task_teams(self.api_level, &self.company_data),
+                        model_catalogs: &self.model_catalogs,
                     };
                     browse::open_task(&mut self.browse, &view, &task.id)
                 };
@@ -5258,6 +5262,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,
@@ -8009,6 +8014,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: 1,
             updated_at: 1,
         }];

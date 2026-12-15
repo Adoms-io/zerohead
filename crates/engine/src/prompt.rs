@@ -739,7 +739,10 @@ fn how_to_work(prompt: &mut String, own: bool, cli: bool) {
     } else {
         (
             "create a task for yourself, for someone who reports to you, or for a team below \
-you (optionally with project_id, parent_task_id, blocked_by, priority, or workspace_mode).",
+you (optionally with project_id, parent_task_id, blocked_by, priority, workspace_mode, \
+model_override or effort_override). A manager can set model_override (the model the task runs \
+on instead of the agent's default) and effort_override (an effort level) on tasks below; \
+agents cannot change the overrides on their own tasks.",
             "company memory",
             "- task_list_below: list tasks assigned to subordinate agents or teams below you \
 (filterable by status, assignee_agent_id, assignee_team_id, project_id, parent_task_id, limit).\n\
@@ -773,8 +776,9 @@ already keep a parent task open while delegated work runs — do not mark a pare
 because child tasks are open.
 - task_create: {create}
 - task_update: update a task in your scope (title, description, priority, status, assignee, \
-project_id, parent_task_id, blocked_by, workspace_mode, or `include_subtasks: true` with \
-`status: done`; blockers must stay acyclic).
+project_id, parent_task_id, blocked_by, workspace_mode, model_override or effort_override, or \
+`include_subtasks: true` with `status: done`; blockers must stay acyclic; pass null to clear an \
+override).
 - project_list: list available projects (read-only metadata).
 - run_list_recent: list recent runs in your scope (filterable by agent_id, task_id, status, limit).
 - routine_list / routine_create / routine_update / routine_pause / routine_resume / routine_delete / \
@@ -919,6 +923,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: 0,
             updated_at: 0,
         }

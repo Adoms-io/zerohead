@@ -393,6 +393,7 @@ export type { InboxMarkReadParams } from "./generated/InboxMarkReadParams";
 export type { InboxMarkReadResult } from "./generated/InboxMarkReadResult";
 export type { EffortLevel } from "./generated/EffortLevel";
 export type { ModelSource } from "./generated/ModelSource";
+export type { RunModelSource } from "./generated/RunModelSource";
 export type { ModelOption } from "./generated/ModelOption";
 export type { HarnessModels } from "./generated/HarnessModels";
 export type { HarnessModelsParams } from "./generated/HarnessModelsParams";

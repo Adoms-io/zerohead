@@ -465,7 +465,7 @@ impl Engine {
         }
         let mut fallback_exhausted = false;
         if has_chain {
-            match self.resolve_target(db, agent, &[], now)? {
+            match self.resolve_target(db, agent, None, &[], now)? {
                 crate::fallback::Resolution::Use(_) => {
                     // Primary or an available fallback can cover; do not hold on usage window.
                     usage_limited_until = None;

@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use zerohead_core::{AdapterKind, EffortLevel, HarnessModels, ModelOption, ModelSource, now_ms};
+use zerohead_core::harness::ModelSource;
+use zerohead_core::{AdapterKind, EffortLevel, HarnessModels, ModelOption, now_ms};
 
 use crate::platform;
 

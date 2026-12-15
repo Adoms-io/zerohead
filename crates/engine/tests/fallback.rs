@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::broadcast;
+use zerohead_core::model::ModelSource;
 use zerohead_core::{
     AdapterKind, AgentHold, AgentTrust, BudgetScope, BudgetsSetParams, Event, FallbackMode,
     FallbackReason, FallbackTarget, Run, RunEvent, RunOutcome, RunStatus, WakeReason, now_ms,
@@ -239,8 +240,12 @@ async fn usage_window_prestart_uses_fallback_and_returns_to_primary_after_reset(
     rig.engine.tick_at(resets_at + 1_000).await.unwrap();
     let run2 = next_finished(&mut events).await;
     assert_eq!(run2.status, RunStatus::Succeeded);
-    assert_eq!(run2.effective_adapter, None);
+    // A run always records its effective adapter now (`plan/49`); back on the primary means
+    // the primary's adapter and no fallback reason.
+    assert_eq!(run2.effective_adapter, Some(AdapterKind::ClaudeCode));
     assert_eq!(run2.fallback_reason, None);
+    assert_eq!(run2.fallback_index, None);
+    assert_eq!(run2.model_source, Some(ModelSource::AgentDefault));
     assert_eq!(rig.claude.specs().len(), 1);
 }
 
@@ -750,6 +755,9 @@ async fn exhausted_handed_off_wakeup_releases_team_ask_and_records_inbox_and_com
                 blocked_by: Vec::new(),
                 kind: zerohead_core::TaskKind::Work,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();
@@ -898,4 +906,213 @@ async fn antigravity_five_hour_limit_falls_back_to_same_tool_different_model() {
     assert_eq!(cooldowns[0].adapter, AdapterKind::Antigravity);
     assert_eq!(cooldowns[0].model_key, "claude-opus-5-5");
     assert_eq!(cooldowns[0].reason, FallbackReason::QuotaOverloaded);
+}
+
+#[tokio::test]
+async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldowns() {
+    let rig = Rig::new(false);
+    let company = rig.store.create_company("Acme").unwrap();
+    let db = rig.store.company(&company.id).unwrap();
+
+    let mut agent = db
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({"model": "claude-sonnet-4-5", "effort": "medium"}),
+            instructions: String::new(),
+            heartbeat_interval_s: None,
+            trust: AgentTrust::Trusted,
+            independent: false,
+            paused: false,
+        })
+        .unwrap();
+    agent.fallback_chain = vec![
+        FallbackTarget {
+            adapter: AdapterKind::ClaudeCode,
+            model: Some("claude-opus-4-6".into()),
+            provider: None,
+            effort: Some("high".into()),
+        },
+        FallbackTarget {
+            adapter: AdapterKind::Codex,
+            model: Some("o3".into()),
+            provider: None,
+            effort: None,
+        },
+    ];
+    agent.fallback_mode = Some(FallbackMode::Custom);
+    let agent = db.save_agent(&agent).unwrap();
+    let original_config = agent.adapter_config.clone();
+
+    // Reject empty strings, invalid effort, and overrides on HTTP agents.
+    let err_empty = rig
+        .engine
+        .create_task(
+            &company.id,
+            zerohead_store::NewTask {
+                title: "Bad empty".into(),
+                description: String::new(),
+                project_id: None,
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+                kind: zerohead_core::TaskKind::Work,
+                workspace_mode: None,
+                model_override: Some("   ".into()),
+                effort_override: None,
+                model_override_set_by: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err_empty.to_string().contains("cannot be empty"),
+        "{err_empty}"
+    );
+
+    let err_effort = rig
+        .engine
+        .create_task(
+            &company.id,
+            zerohead_store::NewTask {
+                title: "Bad effort".into(),
+                description: String::new(),
+                project_id: None,
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+                kind: zerohead_core::TaskKind::Work,
+                workspace_mode: None,
+                model_override: None,
+                effort_override: Some("super-duper".into()),
+                model_override_set_by: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err_effort.to_string().contains("unknown effort"),
+        "{err_effort}"
+    );
+
+    // 1. Effort-only override keeps the agent's default model and sets TaskOverride.
+    let effort_only = rig
+        .engine
+        .create_task(
+            &company.id,
+            zerohead_store::NewTask {
+                title: "Quick triage".into(),
+                description: String::new(),
+                project_id: None,
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+                kind: zerohead_core::TaskKind::Work,
+                workspace_mode: None,
+                model_override: None,
+                effort_override: Some("low".into()),
+                model_override_set_by: None,
+            },
+        )
+        .unwrap();
+
+    let mut events = rig.engine.subscribe();
+    rig.claude.push(ok_events(vec![RunEvent::Usage {
+        input_tokens: 100,
+        output_tokens: 50,
+        cost_e7: Some(10_000),
+    }]));
+
+    let now = now_ms();
+    rig.engine.tick_at(now).await.unwrap();
+    let run1 = next_finished(&mut events).await;
+    assert_eq!(run1.status, RunStatus::Succeeded);
+    assert_eq!(run1.effective_adapter, Some(AdapterKind::ClaudeCode));
+    assert_eq!(run1.effective_model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(run1.effective_effort.as_deref(), Some("low"));
+    assert_eq!(run1.model_source, Some(ModelSource::TaskOverride));
+    assert_eq!(run1.fallback_index, None);
+    let spec1 = rig.claude.specs().pop().unwrap();
+    assert_eq!(spec1.config["model"], "claude-sonnet-4-5");
+    assert_eq!(spec1.config["effort"], "low");
+    // Stored agent config is byte-identical.
+    assert_eq!(
+        db.get_agent(&agent.id).unwrap().adapter_config,
+        original_config
+    );
+    let _ = db.update_task_with_side_effects(
+        &effort_only.id,
+        zerohead_store::TaskPatch {
+            status: Some(zerohead_core::TaskStatus::Done),
+            ..Default::default()
+        },
+        &zerohead_core::Actor::User,
+    );
+
+    // 2. Model-only override preserves agent's default effort ("medium"), cools down only the
+    // overridden model on 429, and fallback skips the matching claude-opus-4-6 entry to reach Codex(o3).
+    let _model_task = rig
+        .engine
+        .create_task(
+            &company.id,
+            zerohead_store::NewTask {
+                title: "Deep design".into(),
+                description: String::new(),
+                project_id: None,
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: Vec::new(),
+                kind: zerohead_core::TaskKind::Work,
+                workspace_mode: None,
+                model_override: Some("claude-opus-4-6".into()),
+                effort_override: None,
+                model_override_set_by: None,
+            },
+        )
+        .unwrap();
+
+    rig.claude
+        .push(fail_events(vec![], "HTTP 429 Too Many Requests"));
+    rig.codex.push(ok_events(vec![]));
+
+    rig.engine.tick_at(now + 1_000).await.unwrap();
+    let run2 = next_finished(&mut events).await;
+    assert_eq!(run2.status, RunStatus::Failed);
+    assert_eq!(run2.effective_model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(run2.effective_effort.as_deref(), Some("medium"));
+    assert_eq!(run2.model_source, Some(ModelSource::TaskOverride));
+
+    // Cooldown must isolate claude-opus-4-6, NOT claude-sonnet-4-5.
+    let cooldowns = rig.store.list_adapter_cooldowns(now + 1_100).unwrap();
+    assert_eq!(cooldowns.len(), 1);
+    assert_eq!(cooldowns[0].model_key, "claude-opus-4-6");
+
+    // Next tick skips fallback #1 (claude-opus-4-6, already tried / same as override) and runs #2 Codex(o3).
+    rig.engine.tick_at(now + 1_200).await.unwrap();
+    let run3 = next_finished(&mut events).await;
+    assert_eq!(run3.status, RunStatus::Succeeded);
+    assert_eq!(run3.effective_adapter, Some(AdapterKind::Codex));
+    assert_eq!(run3.effective_model.as_deref(), Some("o3"));
+    assert_eq!(run3.fallback_index, Some(2));
+    assert_eq!(run3.model_source, Some(ModelSource::Fallback));
+    assert_eq!(
+        db.get_agent(&agent.id).unwrap().adapter_config,
+        original_config
+    );
 }

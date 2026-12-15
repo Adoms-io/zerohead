@@ -435,7 +435,13 @@ impl Engine {
             // Pre-start target resolution (`plan/32` §2): walks [primary, fallback_1..N], skipping
             // targets whose usage window is full or on cooldown, while never routing around a
             // deliberately disconnected primary harness or missing primary OpenRouter key.
-            let target = match self.resolve_target(db, &agent, &wakeup.attempted_fallbacks, now) {
+            let target = match self.resolve_target(
+                db,
+                &agent,
+                task.as_ref(),
+                &wakeup.attempted_fallbacks,
+                now,
+            ) {
                 Ok(Resolution::Use(target)) => target,
                 Ok(Resolution::PrimaryBlocked) | Ok(Resolution::HoldUntil { .. }) => continue,
                 Ok(Resolution::Exhausted) => {
@@ -482,11 +488,12 @@ impl Engine {
             };
             let target_info = RunTargetInfo {
                 target_key: target.target_key.clone(),
-                effective_adapter: target.fallback_index.map(|_| target.adapter),
-                effective_model: target.fallback_index.and_then(|_| target.model.clone()),
-                effective_effort: target.fallback_index.and_then(|_| target.effort.clone()),
+                effective_adapter: Some(target.adapter),
+                effective_model: target.model.clone(),
+                effective_effort: target.effort.clone(),
                 fallback_reason: target.fallback_reason,
                 fallback_index: target.fallback_index,
+                model_source: Some(target.model_source),
             };
             // Checks the task out. `None` means another run still holds it: try again later.
             let Some(run) = db.claim_wakeup_with_target(&wakeup, Some(&target_info))? else {
@@ -506,6 +513,7 @@ impl Engine {
                         "effective_effort": target.effort,
                         "fallback_reason": target.fallback_reason,
                         "fallback_index": target.fallback_index,
+                        "model_source": target.model_source,
                     }),
                 );
             }
@@ -1330,7 +1338,17 @@ impl Engine {
                     && let Ok(agent) = db.get_agent(&context.agent_id)
                     && let Ok(attempted) = db.wakeup_attempted_for_run(&context.run_id)
                     && matches!(
-                        self.resolve_target(db, &agent, &attempted, clock),
+                        self.resolve_target(
+                            db,
+                            &agent,
+                            context
+                                .task_id
+                                .as_ref()
+                                .and_then(|id| db.get_task(id).ok())
+                                .as_ref(),
+                            &attempted,
+                            clock,
+                        ),
                         Ok(Resolution::Use(_))
                     )
                 {
@@ -1387,7 +1405,14 @@ impl Engine {
             "run.finished",
             "run",
             run.id.as_str(),
-            json!({"agent_id": run.agent_id, "status": run.status, "error": run.error}),
+            json!({
+                "agent_id": run.agent_id,
+                "status": run.status,
+                "error": run.error,
+                "effective_model": run.effective_model,
+                "effective_effort": run.effective_effort,
+                "model_source": run.model_source,
+            }),
         )?;
         self.publish(company_id, Event::RunFinished { run: run.clone() });
         if requeued_for_fallback {
@@ -1945,6 +1970,7 @@ mod tests {
             config: routed.adapter_config.clone(),
             fallback_reason: None,
             fallback_index: None,
+            model_source: zerohead_core::model::ModelSource::AgentDefault,
         };
         let error = engine
             .start_adapter(

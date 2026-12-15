@@ -218,20 +218,21 @@ const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_create",
         description: "Create a task for yourself (the default), a direct report, or a team below \
-                      you. Optionally set project_id, parent_task_id, blocked_by, priority, or \
-                      workspace_mode.",
-        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}}"#,
+                      you. Optionally set project_id, parent_task_id, blocked_by, priority, \
+                      workspace_mode, model_override (a model for the task instead of the agent's \
+                      default) or effort_override (an effort level for the task).",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}, "model_override": {"type": "string", "description": "Model for this task instead of the agent's default, e.g. anthropic/claude-sonnet-4-5 for OpenRouter."}, "effort_override": {"type": "string", "description": "Effort level for this task: off, minimal, low, medium, high, xhigh, max or ultra."}}"#,
         required: &["title"],
     },
     Tool {
         name: "task_update",
         description: "Update a task strictly within your scope (yours, a subordinate's, or a team \
                       below you). Supports title, description, priority, status, assignee_agent_id, \
-                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, and \
-                      include_subtasks (with status \"done\" to atomically mark open in-scope \
-                      subtasks done). Reassignments, parents, and blockers must remain within your \
-                      scope and acyclic.",
-        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
+                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, \
+                      model_override and effort_override, and include_subtasks (with status \
+                      \"done\" to atomically mark open in-scope subtasks done). Reassignments, \
+                      parents, and blockers must remain within your scope and acyclic.",
+        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "model_override": {"type": ["string", "null"], "description": "Set a model for this task; pass null to follow the agent's default again."}, "effort_override": {"type": ["string", "null"], "description": "Set an effort level (off, minimal, low, medium, high, xhigh, max, ultra) for this task; pass null to follow the agent again."}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
         required: &["task_id"],
     },
     Tool {
@@ -345,8 +346,9 @@ const TOOLS: [Tool; 47] = [
         name: "task_assign",
         description: "Give a task that was given to a team under you to one of its people (or \
                       to someone in a team inside it). Only a task you were asked about, and \
-                      never to yourself. The agent you pick is woken once.",
-        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}}"#,
+                      never to yourself. Optionally set model_override or effort_override for the \
+                      task as it changes hands. The agent you pick is woken once.",
+        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}, "model_override": {"type": "string"}, "effort_override": {"type": "string"}}"#,
         required: &["task_id", "agent_id"],
     },
     Tool {
@@ -774,6 +776,10 @@ struct TaskCreate {
     priority: Option<String>,
     blocked_by: Option<Vec<TaskId>>,
     workspace_mode: Option<String>,
+    #[serde(default)]
+    model_override: Option<String>,
+    #[serde(default)]
+    effort_override: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +815,10 @@ struct TaskUpdateArgs {
     blocked_by: Option<Vec<TaskId>>,
     #[serde(default, deserialize_with = "patch")]
     workspace_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    model_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    effort_override: Option<Option<String>>,
     #[serde(default)]
     include_subtasks: bool,
 }
@@ -919,6 +929,10 @@ struct AgentUpdateArgs {
 struct TaskAssignArgs {
     task_id: TaskId,
     agent_id: AgentId,
+    #[serde(default)]
+    model_override: Option<String>,
+    #[serde(default)]
+    effort_override: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1978,6 +1992,8 @@ impl Caller<'_> {
             .map_err(|error| error.to_string())?;
         let patch = TaskPatch {
             assignee_agent_id: Some(Some(args.agent_id.clone())),
+            model_override: args.model_override.map(Some),
+            effort_override: args.effort_override.map(Some),
             ..TaskPatch::default()
         };
         self.state
@@ -2248,6 +2264,8 @@ impl Caller<'_> {
                     "cost_e7": run.cost_e7,
                     "effective_adapter": run.effective_adapter,
                     "effective_model": run.effective_model,
+                    "effective_effort": run.effective_effort,
+                    "model_source": run.model_source,
                     "worktree_branch": run.worktree_branch,
                     "created_at": run.created_at,
                 })
@@ -2347,6 +2365,7 @@ impl Caller<'_> {
         if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
             return Err("A task goes to an agent or to a team, not both.".into());
         }
+        let has_overrides = args.model_override.is_some() || args.effort_override.is_some();
         let (assignee_agent_id, assignee_team_id) =
             match (args.assignee_agent_id, args.assignee_team_id) {
                 (None, Some(team_id)) => {
@@ -2374,6 +2393,13 @@ impl Caller<'_> {
                 }
                 (Some(_), Some(_)) => unreachable!("checked above"),
             };
+        if has_overrides && assignee_agent_id.as_ref() == Some(me) {
+            return Err(
+                "You cannot override your own task's model or effort; assign the task to someone \
+                 or a team below you."
+                    .into(),
+            );
+        }
         if let Some(ref project_id) = args.project_id {
             self.db
                 .get_project(project_id)
@@ -2408,6 +2434,9 @@ impl Caller<'_> {
             created_by: self.actor(),
             blocked_by,
             workspace_mode,
+            model_override: args.model_override,
+            effort_override: args.effort_override,
+            model_override_set_by: None,
         };
         let engine = &self.state.engine;
         let task = engine
@@ -2463,6 +2492,16 @@ impl Caller<'_> {
         if next_agent.is_none() && next_team.is_none() {
             return Err(
                 "a task updated by an agent must remain assigned to an agent or team in your scope"
+                    .into(),
+            );
+        }
+        if (args.model_override.is_some() || args.effort_override.is_some())
+            && (task.assignee_agent_id.as_ref() == Some(&self.context.agent_id)
+                || next_agent.as_ref() == Some(&self.context.agent_id))
+        {
+            return Err(
+                "You cannot change model or effort overrides on your own task; ask your manager \
+                 or the owner."
                     .into(),
             );
         }
@@ -2537,6 +2576,8 @@ impl Caller<'_> {
             parent_task_id: args.parent_task_id,
             blocked_by,
             workspace_mode,
+            model_override: args.model_override,
+            effort_override: args.effort_override,
             include_subtasks: args.include_subtasks,
         };
         let updated = self
@@ -3446,6 +3487,9 @@ fn summary(task: &Task) -> Value {
         "parent_task_id": task.parent_task_id,
         "blocked_by": task.blocked_by,
         "workspace_mode": task.workspace_mode,
+        "model_override": task.model_override,
+        "effort_override": task.effort_override,
+        "model_override_set_by": task.model_override_set_by,
     })
 }
 

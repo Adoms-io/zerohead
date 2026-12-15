@@ -306,6 +306,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
 
@@ -427,6 +430,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_wakeup(
@@ -502,6 +508,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_wakeup(

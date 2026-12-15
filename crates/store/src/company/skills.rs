@@ -646,6 +646,9 @@ mod tests {
                 kind: TaskKind::Work,
                 created_by: Actor::User,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let _ = db

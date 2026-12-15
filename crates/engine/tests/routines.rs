@@ -656,6 +656,9 @@ async fn a_routine_never_makes_more_than_its_day_allows() {
                     created_by: zerohead_core::Actor::User,
                     blocked_by: Vec::new(),
                     workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
                 },
             )
             .unwrap();

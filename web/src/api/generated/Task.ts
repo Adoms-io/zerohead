@@ -51,6 +51,20 @@ promoted_from_task_id?: TaskId,
  */
 workspace_mode?: WorkspaceMode, 
 /**
+ * Per-task model override: the model slug the run uses instead of the agent's configured
+ * model (`plan/49`, API level 49).
+ */
+model_override?: string, 
+/**
+ * Per-task effort override: the reasoning effort the run uses instead of the agent's
+ * configured effort (`plan/49`, API level 49).
+ */
+effort_override?: string, 
+/**
+ * Who set the model or effort override last, or `None` when the task carries none.
+ */
+model_override_set_by?: Actor, 
+/**
  * Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
  */
 worktree?: TaskWorktree, created_at: number, updated_at: number, };

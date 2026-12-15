@@ -134,7 +134,16 @@ pub(crate) enum TaskAction {
         include_subtasks: bool,
     },
     /// Give a task that was given to a team under you to one of its people (`task_assign`).
-    Assign { task_id: String, agent_id: String },
+    Assign {
+        task_id: String,
+        agent_id: String,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override")]
+        model_override: Option<String>,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override")]
+        effort_override: Option<String>,
+    },
     /// Create a task (`task_create`).
     Create {
         #[arg(long)]
@@ -161,6 +170,12 @@ pub(crate) enum TaskAction {
         /// Workspace mode override (`in_place` or `worktree`).
         #[arg(long = "workspace-mode")]
         workspace_mode: Option<String>,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override")]
+        model_override: Option<String>,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override")]
+        effort_override: Option<String>,
     },
     /// List tasks assigned to subordinate agents or teams below you (`task_list_below`).
     Below {
@@ -216,6 +231,18 @@ pub(crate) enum TaskAction {
         workspace_mode: Option<String>,
         #[arg(long = "clear-workspace-mode")]
         clear_workspace_mode: bool,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override", conflicts_with = "clear_model_override")]
+        model_override: Option<String>,
+        /// Follow the agent's default model again.
+        #[arg(long = "clear-model-override")]
+        clear_model_override: bool,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override", conflicts_with = "clear_effort_override")]
+        effort_override: Option<String>,
+        /// Follow the agent's default effort again.
+        #[arg(long = "clear-effort-override")]
+        clear_effort_override: bool,
         /// When set with `--status done`, atomically marks all open in-scope subtasks done too.
         #[arg(long = "include-subtasks")]
         include_subtasks: bool,
@@ -498,10 +525,22 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 }
                 ("task_set_status".into(), arguments)
             }
-            TaskAction::Assign { task_id, agent_id } => (
-                "task_assign".into(),
-                json!({"task_id": task_id, "agent_id": agent_id}),
-            ),
+            TaskAction::Assign {
+                task_id,
+                agent_id,
+                model_override,
+                effort_override,
+            } => {
+                let mut arguments =
+                    object([("task_id", Some(task_id)), ("agent_id", Some(agent_id))]);
+                if let Some(model) = model_override {
+                    arguments["model_override"] = json!(model);
+                }
+                if let Some(effort) = effort_override {
+                    arguments["effort_override"] = json!(effort);
+                }
+                ("task_assign".into(), arguments)
+            }
             TaskAction::Create {
                 title,
                 description,
@@ -512,6 +551,8 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 priority,
                 blocked_by,
                 workspace_mode,
+                model_override,
+                effort_override,
             } => {
                 let mut arguments = object([
                     ("title", Some(title)),
@@ -522,6 +563,8 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                     ("parent_task_id", parent),
                     ("priority", priority),
                     ("workspace_mode", workspace_mode),
+                    ("model_override", model_override),
+                    ("effort_override", effort_override),
                 ]);
                 if !blocked_by.is_empty() {
                     arguments["blocked_by"] = json!(blocked_by);
@@ -564,6 +607,10 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 clear_blocked_by,
                 workspace_mode,
                 clear_workspace_mode,
+                model_override,
+                clear_model_override,
+                effort_override,
+                clear_effort_override,
                 include_subtasks,
             } => {
                 let mut arguments = object([
@@ -577,6 +624,8 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                     ("project_id", project),
                     ("parent_task_id", parent),
                     ("workspace_mode", workspace_mode),
+                    ("model_override", model_override),
+                    ("effort_override", effort_override),
                 ]);
                 if clear_project {
                     arguments["project_id"] = Value::Null;
@@ -591,6 +640,12 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 }
                 if clear_workspace_mode {
                     arguments["workspace_mode"] = Value::Null;
+                }
+                if clear_model_override {
+                    arguments["model_override"] = Value::Null;
+                }
+                if clear_effort_override {
+                    arguments["effort_override"] = Value::Null;
                 }
                 if include_subtasks {
                     arguments["include_subtasks"] = json!(true);
@@ -1188,6 +1243,78 @@ fn is_this_computer(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_overrides_cli_flags_are_accepted_and_conflicts_refused() {
+        use crate::Cli;
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let task = command
+            .find_subcommand_mut("agent")
+            .expect("agent subcommand")
+            .find_subcommand_mut("task")
+            .expect("task subcommand")
+            .clone();
+
+        // The flags parse.
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "create",
+                    "--title",
+                    "Ship",
+                    "--model-override",
+                    "anthropic/claude-sonnet-4-5",
+                    "--effort-override",
+                    "high",
+                ])
+                .is_ok()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--clear-model-override",
+                    "--effort-override",
+                    "low",
+                ])
+                .is_ok()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from(["task", "assign", "t1", "a1", "--model-override", "m"])
+                .is_ok()
+        );
+
+        // Conflicting pairs are refused.
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--model-override",
+                    "m",
+                    "--clear-model-override",
+                ])
+                .is_err()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--effort-override",
+                    "low",
+                    "--clear-effort-override",
+                ])
+                .is_err()
+        );
+    }
 
     #[test]
     fn only_the_given_fields_are_sent() {

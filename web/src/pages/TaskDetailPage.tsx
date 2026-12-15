@@ -24,6 +24,7 @@ import {
   useTasks,
   useUpdateTask,
   useTaskTeams,
+  useHarnessModels,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Agent, Approval, Run, TaskId } from "../api/types";
@@ -64,7 +65,7 @@ import { taskLinks } from "../lib/taskLinks";
 import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone } from "../api/serverInfo";
+import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone, hasTaskModelOverride } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
 import {
   needsFromYou,
@@ -229,6 +230,17 @@ export function TaskDetailPage() {
   const taskTeams = useTaskTeams(activeCompanyId);
   // A task given to a team that waits for the owner to pick an agent (Home's "Pick an agent in Design").
   const agentsState = useAgentsState(activeCompanyId);
+  // Per-task model and effort overrides (plan/49): the assignee's model catalog for the menu.
+  const assigneeAgent = agentsById.get(task?.assignee_agent_id ?? "") ?? null;
+  const canOverrideModel =
+    hasTaskModelOverride(connection.server) && task != null && task.kind !== "chat";
+  const overrideCatalog = useHarnessModels(
+    assigneeAgent?.adapter,
+    canOverrideModel && assigneeAgent !== null,
+  );
+  const overrideModels =
+    overrideCatalog.data?.find((c) => assigneeAgent && c.harness === assigneeAgent.adapter)?.models ??
+    overrideCatalog.data?.[0]?.models;
   const { teamTasks } = agentsState;
   const teamsById = useMemo(
     () => new Map((taskTeams ?? agentsState.teams).map((t) => [t.id, t])),
@@ -727,6 +739,12 @@ export function TaskDetailPage() {
                 <span className="who-words">{pageState.text}</span>
               </span>
               <span>{facts}</span>
+              {canOverrideModel && (task.model_override || task.effort_override) ? (
+                <span data-testid="task-override-fact">
+                  Override:{" "}
+                  {[task.model_override, task.effort_override].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
               {going || !isClosed ? (
                 <div className="task-head-actions meta-end">
                   {going ? (
@@ -1101,6 +1119,8 @@ export function TaskDetailPage() {
                 runningNow={runAgentNow.isPending}
                 onPatch={patch}
                 onRunAssignee={handleRunAssignee}
+                modelCatalog={overrideModels}
+                canOverrideModel={canOverrideModel}
               />
 
               <TaskSubtasksCard

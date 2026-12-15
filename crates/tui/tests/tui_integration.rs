@@ -190,6 +190,8 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
             },
         )
         .await
@@ -293,6 +295,8 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
             },
         )
         .await

@@ -1704,6 +1704,9 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
             created_by: Actor::User,
             blocked_by: Vec::new(),
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         };
         let task = db.create_task(new_task("Was running")).unwrap();
         let waiting = db.create_task(new_task("Was waiting")).unwrap();

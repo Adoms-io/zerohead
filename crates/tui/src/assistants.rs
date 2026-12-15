@@ -1336,6 +1336,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,

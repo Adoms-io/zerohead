@@ -2301,3 +2301,133 @@ async fn mcp_cascade_done_enforces_org_tree_scope_and_blockers_atomically() {
 
     org.server.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_task_model_and_effort_overrides_enforce_subordinate_scope_and_block_self_override() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+
+    // 1. Self-override blocked on task_create (both omitted assignee and explicit self assignee).
+    let self_default_err = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Self override default", "model_override": "claude-opus-4-6"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_default_err.contains("cannot override"),
+        "{self_default_err}"
+    );
+
+    let self_explicit_err = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Self override explicit",
+                "assignee_agent_id": boss_id,
+                "effort_override": "high"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_explicit_err.contains("cannot override"),
+        "{self_explicit_err}"
+    );
+
+    // 2. Boss creates a subordinate task for Worker with model_override + effort_override.
+    let created: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Delegated with override",
+                "assignee_agent_id": worker_id,
+                "model_override": "claude-opus-4-6",
+                "effort_override": "high"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created["model_override"], "claude-opus-4-6");
+    assert_eq!(created["effort_override"], "high");
+    assert_eq!(created["model_override_set_by"], format!("agent:{boss_id}"));
+    let task_id = created["id"].as_str().unwrap().to_owned();
+
+    // 3. Worker CANNOT change or clear overrides on its own task...
+    let worker_clear_err = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": task_id, "model_override": null}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        worker_clear_err.contains("cannot change model or effort"),
+        "{worker_clear_err}"
+    );
+
+    // ...but Worker CAN still update status/description without passing override fields.
+    let worker_status: Value = serde_json::from_str(
+        &org.tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": task_id, "status": "in_progress"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(worker_status["status"], "in_progress");
+    assert_eq!(worker_status["model_override"], "claude-opus-4-6");
+
+    // 4. Boss CANNOT simultaneously reassign Worker's task to Boss AND change its override.
+    let self_reassign_err = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({
+                "task_id": task_id,
+                "assignee_agent_id": boss_id,
+                "effort_override": "low"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_reassign_err.contains("cannot change model or effort"),
+        "{self_reassign_err}"
+    );
+
+    // 5. Boss CAN update and clear overrides on Worker's subordinate task.
+    let updated: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "model_override": null, "effort_override": "low"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(updated["model_override"].is_null());
+    assert_eq!(updated["effort_override"], "low");
+
+    let fetched = org
+        .client
+        .ok("tasks.get", json!({"company_id": c, "task_id": task_id}))
+        .await["task"]
+        .clone();
+    assert!(fetched.get("model_override").is_none());
+    assert_eq!(fetched["effort_override"], "low");
+
+    org.server.stop().await;
+}

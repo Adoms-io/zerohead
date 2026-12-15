@@ -1,7 +1,8 @@
 //! Cached model catalogs for harnesses and OpenRouter (`plan/30`, instance migration 0015).
 
 use rusqlite::{OptionalExtension, Row, params};
-use zerohead_core::{ModelOption, ModelSource, enum_str, parse_enum};
+use zerohead_core::harness::ModelSource;
+use zerohead_core::{ModelOption, enum_str, parse_enum};
 
 use crate::Result;
 use crate::db::bad_value;

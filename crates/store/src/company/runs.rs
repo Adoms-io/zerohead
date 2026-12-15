@@ -1,6 +1,7 @@
 //! Wakeups and runs.
 
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
+use zerohead_core::model::ModelSource;
 use zerohead_core::{
     AdapterKind, AgentId, FallbackReason, Run, RunId, RunStatus, TaskId, WakeReason, Wakeup,
     WakeupId, enum_str, now_ms, parse_enum,
@@ -11,7 +12,7 @@ use super::tasks::checkout;
 use crate::db::{bad_value, get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
 
-/// Target metadata recorded on a claimed run (`plan/32`).
+/// Target metadata recorded on a claimed run (`plan/32`, extended in `plan/49`).
 #[derive(Debug, Clone)]
 pub struct RunTargetInfo {
     /// Canonical identity key for this target (e.g. `"claude_code:claude-opus-4-6"`).
@@ -22,6 +23,9 @@ pub struct RunTargetInfo {
     pub fallback_reason: Option<FallbackReason>,
     /// 1-based index in the fallback chain (`None` for primary).
     pub fallback_index: Option<i64>,
+    /// Where the model came from: the agent's own setting, a task override, or the fallback chain
+    /// (`plan/49`).
+    pub model_source: Option<ModelSource>,
 }
 
 /// Which runs `list_runs` returns. Empty means all of them.
@@ -198,13 +202,14 @@ impl CompanyDb {
         let eff_effort = target.and_then(|t| t.effective_effort.as_deref());
         let fb_reason = target.and_then(|t| t.fallback_reason).map(|r| enum_str(&r));
         let fb_index = target.and_then(|t| t.fallback_index);
+        let model_source = target.and_then(|t| t.model_source).map(|s| enum_str(&s));
         tx.execute(
             "INSERT INTO runs (
                  id, agent_id, task_id, status,
                  effective_adapter, effective_model, effective_effort,
-                 fallback_reason, fallback_index,
+                 fallback_reason, fallback_index, model_source,
                  created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 run_id.as_str(),
                 wakeup.agent_id.as_str(),
@@ -214,6 +219,7 @@ impl CompanyDb {
                 eff_effort,
                 fb_reason,
                 fb_index,
+                model_source,
                 now,
             ],
         )?;
@@ -772,6 +778,11 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         Some(raw) => Some(parse_enum(&raw).ok_or_else(|| bad_value("fallback_reason", &raw))?),
         None => None,
     };
+    let model_source_raw: Option<String> = row.get("model_source")?;
+    let model_source = match model_source_raw {
+        Some(raw) => Some(parse_enum(&raw).ok_or_else(|| bad_value("model_source", &raw))?),
+        None => None,
+    };
     Ok(Run {
         id: get_id(row, "id")?,
         agent_id: get_id(row, "agent_id")?,
@@ -793,6 +804,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         effective_effort: row.get("effective_effort")?,
         fallback_reason,
         fallback_index: row.get("fallback_index")?,
+        model_source,
         worktree_branch: row.get("worktree_branch")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,

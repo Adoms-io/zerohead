@@ -29,4 +29,12 @@ assignee_team_id?: TeamId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>,
 /**
  * Optional per-task workspace mode override (`plan/34`, API level 34).
  */
-workspace_mode?: WorkspaceMode, };
+workspace_mode?: WorkspaceMode, 
+/**
+ * Per-task model override (`plan/49`, API level 49).
+ */
+model_override?: string, 
+/**
+ * Per-task effort override (`plan/49`, API level 49).
+ */
+effort_override?: string, };

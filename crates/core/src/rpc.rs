@@ -783,6 +783,12 @@ pub struct TasksCreateParams {
     /// Optional per-task workspace mode override (`plan/34`, API level 34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Per-task model override (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    /// Per-task effort override (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -841,6 +847,22 @@ pub struct TasksUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// Per-task model override, or `null` to follow the agent (`plan/49`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<String>")]
+    pub model_override: Option<Option<String>>,
+    /// Per-task effort override, or `null` to follow the agent (`plan/49`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<String>")]
+    pub effort_override: Option<Option<String>>,
     /// When `true` alongside `status: "done"`, atomically marks all open non-chat descendant
     /// subtasks `done` in the same transaction (API level 48). Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

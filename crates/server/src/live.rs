@@ -1807,6 +1807,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1840,6 +1843,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&t_action.id, &agent_actor, "Start local Redis to continue.")
@@ -1870,6 +1876,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1902,6 +1911,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let t_dep = db
@@ -1918,6 +1930,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![t_dep_blocker.id.clone()],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&t_dep.id, &agent_actor, "Waiting on upstream.")
@@ -1947,6 +1962,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let wakeup = db
@@ -1992,6 +2010,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(

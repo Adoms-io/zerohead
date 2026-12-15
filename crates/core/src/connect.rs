@@ -123,7 +123,11 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// 48: transactional subtask cascade on `tasks.update` (`include_subtasks`: when `true` alongside
 /// `status: "done"`, atomically marks the task and all open non-chat descendants `done`, rejecting
 /// external open blockers and emitting `task.updated` for every transitioned task).
-pub const API_LEVEL: u32 = 48;
+/// 49: per-task model and effort overrides (`Task.model_override`, `Task.effort_override`,
+/// `Task.model_override_set_by`, `TasksCreateParams`/`TasksUpdateParams` override fields, the
+/// `ModelSource` enum and `Run.model_source`), and `Run.effective_adapter` /
+/// `Run.effective_model` / `Run.effective_effort` populated for every run, not only fallbacks.
+pub const API_LEVEL: u32 = 49;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

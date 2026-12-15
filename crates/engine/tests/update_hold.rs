@@ -154,6 +154,9 @@ impl Fixture {
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
                     workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
                 },
             )
             .unwrap();

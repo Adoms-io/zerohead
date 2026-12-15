@@ -100,12 +100,18 @@ export function formatCooldownReason(reason: FallbackReason): string {
 
 /**
  * Plain-language sentence shown at the top of a fallback run's "What happened" and Run detail
- * (`plan/32` §6). Returns `null` for primary runs.
+ * (`plan/32` §6). Returns `null` for primary runs. A run whose model source is known is a fallback
+ * only when the source says `fallback` (`plan/49`); with no source (an older computer) the
+ * `fallback_reason` still decides.
  */
 export function formatFallbackRunSentence(
-  run: Pick<Run, "effective_adapter" | "effective_model" | "effective_effort" | "fallback_reason">,
+  run: Pick<
+    Run,
+    "effective_adapter" | "effective_model" | "effective_effort" | "fallback_reason" | "model_source"
+  >,
   primaryAdapter?: AdapterKind | null,
 ): string | null {
+  if (run.model_source && run.model_source !== "fallback") return null;
   if (!run.effective_adapter || !run.fallback_reason) return null;
   const effTarget: FallbackTarget = {
     adapter: run.effective_adapter,
@@ -124,6 +130,31 @@ export function formatFallbackRunSentence(
     case "quota_overloaded":
       return `Ran on ${effectiveLabel} instead of ${primaryLabel} because ${primaryLabel} was rate-limited.`;
   }
+}
+
+/**
+ * Plain-language sentence for a run that ran a task's model or effort override (`plan/49`, API
+ * level 49). Returns `null` for runs that did not come from a task override, or when nothing ran
+ * differently from the agent.
+ */
+export function formatTaskOverrideRunSentence(
+  run: Pick<
+    Run,
+    "effective_adapter" | "effective_model" | "effective_effort" | "model_source"
+  >,
+  primaryAdapter?: AdapterKind | null,
+): string | null {
+  if (run.model_source !== "task_override") return null;
+  const target: FallbackTarget = {
+    adapter: run.effective_adapter ?? primaryAdapter ?? "claude_code",
+    model: run.effective_model ?? undefined,
+    effort: run.effective_effort ?? undefined,
+  };
+  const label = fallbackTargetLabel(target);
+  const primaryLabel = primaryAdapter
+    ? (ADAPTER_LABELS[primaryAdapter] ?? primaryAdapter)
+    : "its primary tool";
+  return `Ran on ${label} from the task's override instead of ${primaryLabel}.`;
 }
 
 /** Finds an active cooldown covering `adapter` (optionally matching `model`). */

@@ -2361,6 +2361,9 @@ impl CompanyDb {
                 created_by: Actor::Agent(agent.id.clone()),
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
             None,
             now,
@@ -2651,6 +2654,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
 
@@ -3021,6 +3027,7 @@ mod tests {
                 effective_effort: None,
                 fallback_reason: None,
                 fallback_index: None,
+                model_source: None,
                 worktree_branch: None,
                 created_at: 100,
                 updated_at: 106,
@@ -3061,6 +3068,9 @@ mod tests {
                 promoted_from_task_id: None,
                 workspace_mode: None,
                 worktree: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
                 created_at: 100,
                 updated_at: 108,
             };
@@ -3170,6 +3180,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let _child = db
@@ -3186,6 +3199,9 @@ mod tests {
                 created_by: agent_actor.clone(),
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&parent.id, &agent_actor, "Waiting on child task?")
@@ -3224,6 +3240,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(
@@ -3289,6 +3308,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -3341,6 +3363,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(
@@ -3406,6 +3431,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&parent_later.id, &agent_actor, "Ready to split this up?")
@@ -3440,6 +3468,9 @@ mod tests {
             created_by: agent_actor,
             blocked_by: vec![],
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })
         .unwrap();
         assert!(
@@ -3504,6 +3535,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let wakeup = db
@@ -3585,6 +3619,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let dep = db
@@ -3601,6 +3638,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![blocker.id.clone()],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&dep.id, &emp_actor, "Waiting on upstream task.")
@@ -3639,6 +3679,9 @@ mod tests {
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let outcome = db

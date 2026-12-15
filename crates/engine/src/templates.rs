@@ -863,6 +863,9 @@ fn apply_import_in_staging(
             created_by: zerohead_core::Actor::User,
             blocked_by: Vec::new(),
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })?;
         counts.tasks += 1;
     }
@@ -3002,6 +3005,9 @@ mod tests {
             created_by: zerohead_core::Actor::User,
             blocked_by: Vec::new(),
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })
         .unwrap();
 
@@ -3268,6 +3274,9 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
 

@@ -112,6 +112,23 @@ pub enum WakeupStatus {
     Done,
 }
 
+/// Where a run's model and effort came from (`plan/49`, API level 49). The name `ModelSource`
+/// already belongs to the catalog source in `harness`; this is a different type, exported under
+/// its own name in TypeScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export, rename = "RunModelSource")]
+pub enum ModelSource {
+    /// The run ran the agent's own configured model.
+    #[serde(rename = "agent_default")]
+    AgentDefault,
+    /// The task carried a model or effort override (`plan/49`).
+    #[serde(rename = "task_override")]
+    TaskOverride,
+    /// The run ran a fallback target (`plan/32`).
+    #[serde(rename = "fallback")]
+    Fallback,
+}
+
 /// Who did something: the user, zerohead itself, or an agent. On the wire and in the database it
 /// is the string `user`, `system` or `agent:<agent id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -434,6 +451,20 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Per-task model override: the model slug the run uses instead of the agent's configured
+    /// model (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_override: Option<String>,
+    /// Per-task effort override: the reasoning effort the run uses instead of the agent's
+    /// configured effort (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort_override: Option<String>,
+    /// Who set the model or effort override last, or `None` when the task carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_override_set_by: Option<Actor>,
     /// Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -494,18 +525,25 @@ pub struct Run {
     /// needs the owner until this is set. Omitted from the API while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<i64>,
-    /// The adapter that actually ran when a fallback was used (`plan/32`, API level 33).
+    /// The adapter that actually ran when a fallback was used (`plan/32`, API level 33). Populated
+    /// for every run: it is the agent's own adapter when no override or fallback changed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_adapter: Option<AdapterKind>,
-    /// The model slug that actually ran when a fallback was used (`plan/32`, API level 33).
+    /// The model slug that actually ran, whatever the source: the agent's configured model, the
+    /// task override, or the fallback target. Populated for every run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_model: Option<String>,
-    /// The reasoning/thinking effort that actually ran when a fallback was used (`plan/32`).
+    /// The reasoning/thinking effort that actually ran (`plan/32`). Populated for every run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_effort: Option<String>,
+    /// Where this run's model and effort came from: the agent's own configuration, a task
+    /// override, or a fallback target (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_source: Option<ModelSource>,
     /// Why this run used a fallback instead of the agent's primary (`plan/32`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

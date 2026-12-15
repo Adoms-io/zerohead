@@ -222,6 +222,9 @@ impl Harness {
                     created_by: Actor::User,
                     blocked_by: Vec::new(),
                     workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
                 },
             )
             .unwrap()
@@ -244,6 +247,9 @@ impl Harness {
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
     }
@@ -1583,6 +1589,9 @@ async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();

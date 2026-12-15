@@ -1374,6 +1374,8 @@ impl TaskCreateDialog {
             parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
         })
     }
 
@@ -1916,6 +1918,8 @@ mod tests {
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
             })
         );
         assert!(dialog.submitting);

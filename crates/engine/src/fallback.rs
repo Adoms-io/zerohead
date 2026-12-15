@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
+use zerohead_core::model::ModelSource;
 use zerohead_core::{
     Actor, AdapterCooldown, AdapterKind, Agent, CompanySettings, Event, FallbackMode,
-    FallbackReason, FallbackTarget, MAX_FALLBACK_CHAIN, enum_str, now_ms,
+    FallbackReason, FallbackTarget, MAX_FALLBACK_CHAIN, Task, enum_str, now_ms,
 };
 use zerohead_store::CompanyDb;
 
@@ -230,7 +231,99 @@ pub fn sanitize_cooldown_detail(raw: &str) -> String {
     }
 }
 
+/// Like [`target_config_for_agent`], but inherits from a task-overridden primary config
+/// (`plan/49`), so a same-tool fallback keeps the run's overrides that the target does not set.
+pub fn target_config_for_agent_with_primary(
+    agent: &Agent,
+    target: &FallbackTarget,
+    primary_config: &Value,
+) -> Value {
+    if target.adapter != agent.adapter {
+        return target_to_config(target);
+    }
+    let mut map = primary_config.as_object().cloned().unwrap_or_default();
+    match target
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(model) => {
+            map.insert("model".to_owned(), Value::String(model.to_owned()));
+        }
+        None => {
+            map.remove("model");
+        }
+    }
+    match target
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(provider) => {
+            map.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        }
+        None => {
+            map.remove("provider");
+        }
+    }
+    match target
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(effort) => {
+            map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+            map.remove("thinking");
+        }
+        None => {
+            map.remove("effort");
+            map.remove("thinking");
+        }
+    }
+    Value::Object(map)
+}
+
 /// Effective fallback chain for `agent` given `settings`.
+/// Copies `agent.adapter_config` in memory and overlays any per-task model and/or effort
+/// override (API level 49). Never mutates the stored agent: the task's overrides apply only to
+/// this run, and each override is independent (overriding only effort keeps the agent's model;
+/// overriding only model keeps the agent's effort). When `effort_override` is set, legacy
+/// `thinking` is cleared so Pi's effort takes effect cleanly.
+pub fn overlay_task_overrides(agent: &Agent, task: Option<&Task>) -> (Value, bool) {
+    let Some(task) = task else {
+        return (agent.adapter_config.clone(), false);
+    };
+    let model_override = task
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort_override = task
+        .effort_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if model_override.is_none() && effort_override.is_none() {
+        return (agent.adapter_config.clone(), false);
+    }
+    let mut map = agent
+        .adapter_config
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(model) = model_override {
+        map.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    if let Some(effort) = effort_override {
+        map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        map.remove("thinking");
+    }
+    (Value::Object(map), true)
+}
+
 pub fn effective_chain(agent: &Agent, settings: &CompanySettings) -> Vec<FallbackTarget> {
     match agent.fallback_mode.unwrap_or(FallbackMode::Inherit) {
         FallbackMode::Off => Vec::new(),
@@ -438,6 +531,9 @@ pub struct ResolvedTarget {
     pub fallback_reason: Option<FallbackReason>,
     /// 1-based index in the effective fallback chain (`None` for primary).
     pub fallback_index: Option<i64>,
+    /// Where the model came from (`plan/49`): the agent's own setting, a task override, or the
+    /// fallback chain.
+    pub model_source: ModelSource,
 }
 
 /// Outcome of pre-start target resolution.
@@ -547,36 +643,41 @@ impl Engine {
         Ok(out)
     }
 
-    /// Resolves which target (primary or fallback) should run for `agent` right now.
+    /// Resolves which target (primary or fallback) should run for `agent` right now. `task`
+    /// carries the task's per-task model and effort override (`plan/49`), which is layered over
+    /// the agent's own settings before resolution and never written back to the agent.
     pub(crate) fn resolve_target(
         &self,
         db: &CompanyDb,
         agent: &Agent,
+        task: Option<&Task>,
         attempted: &[String],
         now: i64,
     ) -> Result<Resolution> {
+        let (effective_config, task_overridden) = overlay_task_overrides(agent, task);
         // Deliberately disconnected primary harness or missing primary OpenRouter key:
         // never route around an owner stop.
-        if self.harness_block(agent.adapter)?.is_some() || self.openrouter_block(agent)?.is_some() {
+        if self.harness_block(agent.adapter)?.is_some()
+            || self
+                .openrouter_block_for_config(agent.adapter, &effective_config)?
+                .is_some()
+        {
             return Ok(Resolution::PrimaryBlocked);
         }
 
         let cooldowns = self.inner.store.list_adapter_cooldowns(now)?;
-        let primary_key = target_attempt_key(agent.adapter, &agent.adapter_config);
-        let primary_model_key = model_key_from_config(&agent.adapter_config);
-        let primary_is_openrouter =
-            openrouter::uses_openrouter(agent.adapter, &agent.adapter_config);
-        let primary_model = agent
-            .adapter_config
+        let primary_key = target_attempt_key(agent.adapter, &effective_config);
+        let primary_model_key = model_key_from_config(&effective_config);
+        let primary_is_openrouter = openrouter::uses_openrouter(agent.adapter, &effective_config);
+        let primary_model = effective_config
             .get("model")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let primary_effort = agent
-            .adapter_config
+        let primary_effort = effective_config
             .get("effort")
-            .or_else(|| agent.adapter_config.get("thinking"))
+            .or_else(|| effective_config.get("thinking"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -590,13 +691,18 @@ impl Engine {
         if !attempted.contains(&primary_key) {
             if !is_harness_adapter(agent.adapter) {
                 return Ok(Resolution::Use(ResolvedTarget {
-                    target_key: primary_key,
+                    target_key: primary_key.clone(),
                     adapter: agent.adapter,
-                    model: primary_model,
-                    effort: primary_effort,
-                    config: agent.adapter_config.clone(),
+                    model: primary_model.clone(),
+                    effort: primary_effort.clone(),
+                    config: effective_config.clone(),
                     fallback_reason: None,
                     fallback_index: None,
+                    model_source: if task_overridden {
+                        ModelSource::TaskOverride
+                    } else {
+                        ModelSource::AgentDefault
+                    },
                 }));
             }
             if let Some((label, resets_at)) = self.usage_hold(agent.adapter, now)? {
@@ -624,13 +730,18 @@ impl Engine {
                 reasons.push(format!("{} {why}", adapter_display_name(agent.adapter)));
             } else {
                 return Ok(Resolution::Use(ResolvedTarget {
-                    target_key: primary_key,
+                    target_key: primary_key.clone(),
                     adapter: agent.adapter,
-                    model: primary_model,
-                    effort: primary_effort,
-                    config: agent.adapter_config.clone(),
+                    model: primary_model.clone(),
+                    effort: primary_effort.clone(),
+                    config: effective_config.clone(),
                     fallback_reason: None,
                     fallback_index: None,
+                    model_source: if task_overridden {
+                        ModelSource::TaskOverride
+                    } else {
+                        ModelSource::AgentDefault
+                    },
                 }));
             }
         } else {
@@ -655,14 +766,14 @@ impl Engine {
 
         let settings = db.company_settings()?;
         let chain = effective_chain(agent, &settings);
-        let primary_id = target_identity(agent.adapter, &agent.adapter_config);
+        let primary_id = target_identity(agent.adapter, &effective_config);
         let reason_for_fallback = primary_skip_reason.unwrap_or(FallbackReason::QuotaOverloaded);
 
         for (i, target) in chain.iter().enumerate() {
             if !is_harness_adapter(target.adapter) {
                 continue;
             }
-            let cfg = target_config_for_agent(agent, target);
+            let cfg = target_config_for_agent_with_primary(agent, target, &effective_config);
             // Skip inherited company default entry that matches this agent's primary.
             if target_identity(target.adapter, &cfg) == primary_id {
                 continue;
@@ -718,6 +829,7 @@ impl Engine {
                 config: cfg,
                 fallback_reason: Some(reason_for_fallback),
                 fallback_index: Some((i + 1) as i64),
+                model_source: ModelSource::Fallback,
             }));
         }
 

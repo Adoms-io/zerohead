@@ -85,6 +85,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0029_task_worktrees.sql"),
     include_str!("../../migrations/company/0030_connector_tool_controls.sql"),
     include_str!("../../migrations/company/0031_attachments.sql"),
+    include_str!("../../migrations/company/0032_task_model_override.sql"),
 ];
 
 pub struct CompanyDb {

@@ -13,11 +13,11 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use zerohead_connectors as zc;
+use zerohead_core::harness::ModelSource;
 use zerohead_core::{
-    Actor, AgentStatus, CompanyId, EffortLevel, Event, ModelOption, ModelSource,
-    OpenRouterModelsParams, OpenRouterModelsResult, OpenRouterSetKeyResult, OpenRouterStatus,
-    OpenRouterTestKeyResult, OpenRouterWaiting, OpenRouterWaitingParams, OpenRouterWaitingResult,
-    RpcError, now_ms,
+    Actor, AgentStatus, CompanyId, EffortLevel, Event, ModelOption, OpenRouterModelsParams,
+    OpenRouterModelsResult, OpenRouterSetKeyResult, OpenRouterStatus, OpenRouterTestKeyResult,
+    OpenRouterWaiting, OpenRouterWaitingParams, OpenRouterWaitingResult, RpcError, now_ms,
 };
 use zerohead_engine::OpenRouterKeySource;
 use zerohead_engine::openrouter::needs_install_key;

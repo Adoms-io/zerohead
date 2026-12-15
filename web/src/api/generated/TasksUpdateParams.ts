@@ -28,6 +28,14 @@ blocked_by?: Array<TaskId>,
  */
 workspace_mode?: WorkspaceMode | null, 
 /**
+ * Per-task model override, or `null` to follow the agent (`plan/49`).
+ */
+model_override?: string | null, 
+/**
+ * Per-task effort override, or `null` to follow the agent (`plan/49`).
+ */
+effort_override?: string | null, 
+/**
  * When `true` alongside `status: "done"`, atomically marks all open non-chat descendant
  * subtasks `done` in the same transaction (API level 48). Defaults to `false`.
  */

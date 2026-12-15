@@ -3,6 +3,7 @@ import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { FallbackReason } from "./FallbackReason";
 import type { RunId } from "./RunId";
+import type { RunModelSource } from "./RunModelSource";
 import type { RunStatus } from "./RunStatus";
 import type { TaskId } from "./TaskId";
 
@@ -22,17 +23,24 @@ estimated_cost_e7?: number | null,
  */
 seen_at?: number | null, 
 /**
- * The adapter that actually ran when a fallback was used (`plan/32`, API level 33).
+ * The adapter that actually ran when a fallback was used (`plan/32`, API level 33). Populated
+ * for every run: it is the agent's own adapter when no override or fallback changed it.
  */
 effective_adapter?: AdapterKind, 
 /**
- * The model slug that actually ran when a fallback was used (`plan/32`, API level 33).
+ * The model slug that actually ran, whatever the source: the agent's configured model, the
+ * task override, or the fallback target. Populated for every run.
  */
 effective_model?: string, 
 /**
- * The reasoning/thinking effort that actually ran when a fallback was used (`plan/32`).
+ * The reasoning/thinking effort that actually ran (`plan/32`). Populated for every run.
  */
 effective_effort?: string, 
+/**
+ * Where this run's model and effort came from: the agent's own configuration, a task
+ * override, or a fallback target (`plan/49`, API level 49).
+ */
+model_source?: RunModelSource, 
 /**
  * Why this run used a fallback instead of the agent's primary (`plan/32`).
  */

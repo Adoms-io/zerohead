@@ -273,6 +273,9 @@ fn new_task(title: &str, assignee: Option<&Agent>, created_by: Actor) -> NewTask
         created_by,
         blocked_by: Vec::new(),
         workspace_mode: None,
+        model_override: None,
+        effort_override: None,
+        model_override_set_by: None,
     }
 }
 
@@ -1705,6 +1708,9 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();
@@ -1848,6 +1854,9 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();
@@ -2195,6 +2204,9 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
                 created_by: Actor::User,
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .unwrap();
