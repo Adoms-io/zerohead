@@ -162,6 +162,11 @@ describe("Settings → Composio", () => {
       "href",
       "https://dashboard.composio.dev/?cliKey=sess_test",
     );
+    expect(
+      screen.getByText(
+        "CLI sign-in connects apps and tools, not triggers. Triggers need a Composio project API key.",
+      ),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Use a project key instead" }));
     expect(screen.getByLabelText("Composio API key")).toBeInTheDocument();
   });

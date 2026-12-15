@@ -848,6 +848,10 @@ fn composio(
         && s.composio_cli.as_ref().is_some_and(|cli| cli.offered)
     {
         lines.push(text_line("s  Use a project key instead", palette));
+        lines.push(muted_line(
+            "   CLI sign-in connects apps and tools, not triggers. Triggers need a project key.",
+            palette,
+        ));
     } else {
         lines.push(text_line("s  Add your Composio API key", palette));
     }
