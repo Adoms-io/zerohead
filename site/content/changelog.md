@@ -1,11 +1,17 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.20.4, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.20.5, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.20.5 — 2026-12-15
+
+### Improved
+
+- **Composio multi-account clarity:** Noted in Settings → [Composio](/docs/using-zerohead/composio) (web and terminal UI) and the Composio docs that CLI sign-in connects one account per app for tools, while triggers and multiple accounts for the same app require a Composio project API key.
 
 ## 0.20.4 — 2026-12-15
 
