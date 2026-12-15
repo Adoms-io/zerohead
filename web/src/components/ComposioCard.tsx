@@ -275,10 +275,18 @@ export function ComposioCard() {
       {problem ? <InlineAlert>{problem}</InlineAlert> : null}
       {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
 
-      {cliOffered && mayChange && !keySet && !replacing && !showKey ? (
-        <Button size="sm" variant="ghost" onClick={() => setShowKey(true)}>
-          Use a project key instead
-        </Button>
+      {cliOffered && !keySet && !replacing && !showKey ? (
+        <div className="space-y-1.5 border-t border-[var(--border)] pt-3">
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            CLI sign-in connects apps and tools, not triggers. Triggers need a Composio project
+            API key.
+          </p>
+          {mayChange ? (
+            <Button size="sm" variant="ghost" onClick={() => setShowKey(true)}>
+              Use a project key instead
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       {!mayChange ? (
