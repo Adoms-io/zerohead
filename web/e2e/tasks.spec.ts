@@ -50,7 +50,7 @@ const main = (page: Page) => page.getByRole("main");
  * order, with whether a focus ring could be seen (the element's own outline, or its wrapper's,
  * as the box at the bottom draws it).
  */
-async function tabThrough(page: Page, count: number) {
+async function tabThrough(page: Page, count: number, until?: string) {
   const seen: { name: string; ring: boolean }[] = [];
   for (let i = 0; i < count; i += 1) {
     await page.keyboard.press("Tab");
@@ -71,6 +71,7 @@ async function tabThrough(page: Page, count: number) {
         return { name: label.replace(/\s+/g, " ").trim(), ring: shown(el) || shown(el.closest(".write")) };
       }),
     );
+    if (seen.at(-1)?.name === until) break;
   }
   return seen;
 }
@@ -341,7 +342,7 @@ for (const size of SIZES) {
       ).toBe(true);
       await shoot(page, size, "agent-its-tasks");
 
-      // Runs is in no menu now.
+      // Runs has a direct sidebar link and a workspace search entry.
       await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
       await expect(page.getByRole("menuitem", { name: "Projects", exact: true })).toBeVisible();
       await expect(page.getByRole("menuitem", { name: "Runs", exact: true })).toHaveCount(0);
@@ -389,7 +390,7 @@ for (const size of SIZES) {
       // Keyboard: from the crumb, Tab reaches the map, the card's buttons and its reply box, then
       // the fold, the raw log and Details, in that order, each with a focus ring.
       await main(page).getByRole("link", { name: "Tasks", exact: true }).focus();
-      const tabbed = await tabThrough(page, size.isPhone ? 9 : 8);
+      const tabbed = await tabThrough(page, 24, "Details");
       // Every element the keyboard reaches shows its focus ring.
       expect(tabbed.filter((o) => !o.ring).map((o) => o.name)).toEqual([]);
       const order = tabbed.map((o) => o.name);

@@ -18,6 +18,15 @@ const TOKENS_CSS = readFileSync(here("../tokens.css"), "utf8");
 // "dark" is the `:root` block; "light" is the `:root[data-theme="light"]` block (the media-query
 // copy is checked against it below).
 const COLOUR_TOKENS = {
+  "pine": ["dark", "--pine"],
+  "pine-text": ["dark", "--pine-text"],
+  "pine-muted": ["dark", "--pine-muted"],
+  "pine-current": ["dark", "--pine-current"],
+  "pine-water": ["dark", "--pine-water"],
+  "pine-light": ["dark", "--pine-light"],
+  "sun": ["dark", "--sun"],
+  "editorial": ["alpineDark", "--editorial"],
+  "light-editorial": ["alpineLight", "--editorial"],
   "stone-page": ["dark", "--working-page"],
   "stone-side": ["dark", "--working-side"],
   "stone-raised": ["dark", "--working-raised"],
@@ -67,6 +76,12 @@ const COLOUR_TOKENS = {
   "light-action-hover": ["light", "--action-hover"],
   "light-field-line": ["light", "--field-line"],
 };
+
+// Both designs expose the same surface, text and control roles.
+for (const [key, [mode, token]] of Object.entries(COLOUR_TOKENS)) {
+  if (key.startsWith("pine") || key === "sun" || token === "--editorial") continue;
+  COLOUR_TOKENS["alpine-" + key] = [mode === "light" ? "alpineLight" : "alpineDark", token];
+}
 
 // Corners, spacing and motion: DESIGN.md section and key -> token (both themes share them).
 const OTHER_TOKENS = {
@@ -175,6 +190,8 @@ const SELECTORS = {
 const theme = {
   dark: blocks[SELECTORS.dark],
   light: blocks[SELECTORS.light],
+  alpineDark: blocks[':root[data-design="alpine"]'],
+  alpineLight: blocks[':root[data-design="alpine"][data-theme="light"]'],
 };
 
 // --- 1. DESIGN.md and tokens.css agree -----------------------------------------------------------
@@ -221,6 +238,8 @@ test("the light theme is the same whether the system or the owner picks it", () 
     "the system's light theme must sit inside @media (prefers-color-scheme: light)",
   );
   assert.deepEqual(blocks[SELECTORS.lightSystem], theme.light);
+  assert.deepEqual(blocks[':root[data-design="alpine"]:not([data-theme="dark"])'], theme.alpineLight);
+  assert.deepEqual(Object.keys(theme.alpineDark).sort(), Object.keys(theme.alpineLight).sort());
 });
 
 test("both themes set the same tokens", () => {
@@ -297,12 +316,22 @@ test("the app's old names point at the right tokens, in both themes", () => {
 
 // --- 2. Contrast ---------------------------------------------------------------------------------
 
+test("contrast on the persistent navigation and platform band", () => {
+  const colour = (name) => parseColour(theme.dark[name]);
+  for (const surface of ["--pine", "--pine-current"]) {
+    for (const token of ["--pine-text", "--pine-muted", "--pine-light", "--pine-water"]) {
+      const ratio = contrast(colour(token), colour(surface));
+      assert.ok(ratio >= (token === "--pine-water" ? 3 : 4.5), `${token} on ${surface}: ${ratio.toFixed(2)}`);
+    }
+  }
+});
+
 const TEXT_TOKENS = ["--text", "--text-secondary", "--text-muted", "--light"];
 
 /** The lowest ratio measured for each colour, per theme (reported by the last test). */
-const lowest = { dark: {}, light: {} };
+const lowest = Object.fromEntries(Object.keys(theme).map((name) => [name, {}]));
 
-for (const which of ["dark", "light"]) {
+for (const which of Object.keys(theme)) {
   for (const state of STATES) {
     test(`contrast: ${which} theme, ${state}`, () => {
       const t = theme[which];
@@ -323,6 +352,7 @@ for (const which of ["dark", "light"]) {
       for (const [surfaceName, surface] of Object.entries(surfaces)) {
         for (const [under, bg] of [["", surface], ["current over ", over(colour("--current"), surface)]]) {
           for (const name of TEXT_TOKENS) need(`${name} on ${under}${surfaceName}`, colour(name), bg, 4.5, name);
+          if (t["--editorial"]) need(`--editorial on ${under}${surfaceName}`, colour("--editorial"), bg, 4.5, "--editorial");
           need(`--water on ${under}${surfaceName}`, colour("--water"), bg, 3, "--water");
         }
         // The edge of every field and outline button, wherever it sits.
@@ -346,7 +376,7 @@ for (const which of ["dark", "light"]) {
 }
 
 test("the lowest contrast measured (for DESIGN.md)", (t) => {
-  for (const which of ["dark", "light"]) {
+  for (const which of Object.keys(theme)) {
     const figures = Object.entries(lowest[which]).map(([name, ratio]) => `${name} ${ratio.toFixed(2)}:1`);
     assert.ok(figures.length >= 7, "the contrast tests did not run first");
     t.diagnostic(`${which}: ${figures.join(", ")}`);

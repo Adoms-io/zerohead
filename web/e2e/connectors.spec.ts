@@ -16,6 +16,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  fillProjectFolder,
   openSection,
   openNewTaskForm,
   createAgent,
@@ -100,7 +101,7 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await openSection(page, vp.isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Core Platform");
-  await page.getByLabel("Working folder").fill(server.projectDir);
+  await fillProjectFolder(page, server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByText("Core Platform")).toBeVisible();
 
@@ -206,7 +207,7 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Test connection" }).click();
       const tools = page.getByTestId("connector-tools-write");
       await expect(tools).toBeVisible();
-      await expect(tools.getByTestId("connector-tool").first()).toContainText("echo");
+      await expect(tools.getByTestId("connector-tool").filter({ hasText: "echo" })).toHaveCount(1);
       // Toggle description on and off via per-tool info button and top Show descriptions button.
       const infoBtn = tools.getByRole("button", { name: "Description for echo" });
       await expect(infoBtn).toHaveAttribute("aria-expanded", "false");

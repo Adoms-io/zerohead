@@ -72,6 +72,13 @@
 .settings-nav-item[aria-current="page"] .settings-nav-icon {
   color: var(--text);
 }
+[data-design="alpine"] .settings-nav-item[aria-current="page"] {
+  background: var(--action);
+  color: var(--action-text);
+}
+[data-design="alpine"] .settings-nav-item[aria-current="page"] :is(.settings-nav-sub, .settings-nav-icon) {
+  color: var(--action-text);
+}
 
 .settings-nav-text {
   min-width: 0;
@@ -198,6 +205,15 @@
   .settings-nav-item {
     min-height: 44px;
     padding: 0 12px;
+  }
+
+  .settings-cards [role="tab"],
+  .settings-cards select {
+    min-height: 44px;
+  }
+
+  .settings-cards select {
+    font-size: 16px;
   }
 
   .settings-empty-link {

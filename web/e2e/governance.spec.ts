@@ -17,6 +17,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  fillProjectFolder,
   openSection,
   openNewTaskForm,
   createAgent,
@@ -51,7 +52,7 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await openSection(page, vp.isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Core Platform");
-  await page.getByLabel("Working folder").fill(server.projectDir);
+  await fillProjectFolder(page, server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByText("Core Platform")).toBeVisible();
 
@@ -486,6 +487,7 @@ for (const vp of VIEWPORTS) {
 
       // Notifications on this device: a plain state, and no push service is ever contacted.
       await openSection(page, vp.isPhone, "Settings");
+      await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Notifications/ }).click();
       await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
       const state = page.getByTestId("notifications-state");
       await expect(state).toBeVisible();

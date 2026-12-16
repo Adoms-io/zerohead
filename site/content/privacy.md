@@ -17,7 +17,7 @@ Once a day, zerohead checks for a new version. It asks our download server which
 
 ## This website
 
-zerohead.app is a static site hosted by Cloudflare. It sets no cookies and has no forms.
+zerohead.app is a static site hosted by Cloudflare. It sets no cookies. Your browser stores your website appearance preferences locally. Change them with the design and light or dark buttons at the top of the page.
 
 Cloudflare Web Analytics counts visits to the site. It sets no cookie and does not follow you to other sites. Cloudflare also keeps request logs, which include your IP address, as part of running the site. Downloads of zerohead come from Cloudflare's storage in the same way. When you download a release archive, our download server increments an aggregate daily counter in Cloudflare D1 grouped by release version, platform, and the country code Cloudflare attaches to the request (shown on [/stats](/stats)); no IP address, cookie, or identifier is stored in those counts.
 

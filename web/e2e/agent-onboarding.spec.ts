@@ -212,12 +212,11 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByTestId("agent-instructions")).toContainText(/Written by Cy on /, {
         timeout: 30_000,
       });
-      const tasks = (await rpc(page, "tasks.list", { company_id: companyId })) as {
-        tasks: { title: string }[];
-      };
-      expect(tasks.tasks.map((t) => t.title)).toContain(
-        "Get to know the owner and write your instructions",
-      );
+      // Independent introductions belong to the assistant's chats, outside the work list.
+      const { threads } = await rpc<{ threads: { title: string }[] }>(page, "assistants.list_threads", {
+        company_id: companyId,
+      });
+      expect(threads.map((thread) => thread.title)).toContain("Meet Cy");
 
       // Wait before its first run (`plan/16`): the agent is made paused, its page opens and
       // says what Resume starts, and nothing runs until then.

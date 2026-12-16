@@ -105,13 +105,13 @@ export default defineConfig(({ mode }) => {
             // hosted app is always the latest one, and no route is registered for the service's
             // own addresses (/v1, /api, the relay socket): a request the worker has no route for
             // is not touched by it.
-            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg", "favicon-working.svg", "theme-boot.js"],
+            globPatterns: ["assets/*.{js,css,woff2,webp}", "icons/*.png", "favicon.svg", "favicon-working.svg", "theme-boot.js"],
             importScripts: ["push-sw.js"],
             navigateFallback: null,
             cleanupOutdatedCaches: true,
           }
         : {
-            globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
+            globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2,webp}"],
             // Push and notification-tap handlers (see public/push-sw.js).
             importScripts: ["push-sw.js"],
             navigateFallback: "/index.html",

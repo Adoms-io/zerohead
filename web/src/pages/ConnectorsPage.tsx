@@ -329,7 +329,7 @@ export function ConnectorsPage() {
                             aria-label={`Rename ${connector.name}`}
                             title="Rename connector"
                             onClick={() => startRename(connector)}
-                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--surface-hover)] hover:text-[var(--text)] focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
+                            className="flex h-11 w-11 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] sm:opacity-0 transition-opacity hover:bg-[var(--surface-hover)] hover:text-[var(--text)] sm:focus-visible:opacity-100 sm:group-hover:opacity-100 cursor-pointer"
                           >
                             <Pencil className="h-3 w-3" aria-hidden="true" />
                           </button>

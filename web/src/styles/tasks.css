@@ -116,6 +116,19 @@
   font-size: 16px;
 }
 
+[data-design="alpine"] .task-list {
+  margin-top: 12px;
+  padding-inline: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+}
+[data-design="alpine"] .task-row {
+  padding-block: 14px;
+}
+[data-design="alpine"] .task-list > li:last-child .task-row {
+  border-bottom: 0;
+}
 .task-list {
   margin-top: 10px;
   border-top: 1px solid var(--line);

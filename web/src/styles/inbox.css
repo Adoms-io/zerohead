@@ -214,3 +214,10 @@
     min-height: 44px;
   }
 }
+
+[data-design="alpine"] .inbox-list[data-kind="needs"] {
+  gap: 10px;
+}
+[data-design="alpine"] .inbox-item[data-needs="true"] {
+  border: 1px solid var(--line);
+}

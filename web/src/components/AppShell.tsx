@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   Download,
+  FolderGit2,
+  Play,
+  Wallet,
   House,
   Inbox,
   ListChecks,
@@ -44,6 +47,7 @@ import { AddComputerSheet } from "./AddComputerSheet";
 import { AgentFace } from "./AgentFace";
 import { CompanySwitcher } from "./CompanySwitcher";
 import { ComputerSwitcher } from "./ComputerSwitcher";
+import { WorkspaceBar } from "./WorkspaceBar";
 import { MoreMenu } from "./MoreMenu";
 import { SetupSheet, useSetupSteps } from "./SetupSteps";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
@@ -158,6 +162,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
     if (!costsQuery.data) return null;
     const totals = totalCosts(costsQuery.data);
     const budget = state.budgets.budgets.find((b) => b.scope === "company");
+    if (totals.hasUnpriced && !totals.countedE7) return "Unpriced usage this month";
     const amount = formatMoneyE7(totals.countedE7);
     return `${budget ? `${amount} of ${formatMoneyE7(budget.limit_e7)}` : amount} this month${
       totals.hasUnpriced ? ", some unpriced" : ""
@@ -393,19 +398,32 @@ export function AppShell({ companies }: { companies: Company[] }) {
               <CompanySwitcher companies={companies} />
 
               <nav className="nav" aria-label="Main navigation">
+                <p className="side-label">Workspace</p>
                 {navItems.map(({ to, label, icon: Icon, end, count }) => (
-                  <NavLink key={to} to={to} end={end} className="nav-item">
-                    <Icon className="icon" aria-hidden="true" />
-                    {label}
-                    {to === "/" ? (
-                      needsCount > 0 ? (
-                        <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
-                      ) : null
-                    ) : count !== null ? (
-                      <NavCount count={count} words={countWords(label, count)} />
-                    ) : null}
-                  </NavLink>
+                  <Fragment key={to}>
+                    {to === "/agents" ? <p className="side-label">Company</p> : null}
+                    <NavLink to={to} end={end} className="nav-item">
+                      <Icon className="icon" aria-hidden="true" />
+                      {label}
+                      {to === "/" ? (
+                        needsCount > 0 ? (
+                          <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
+                        ) : null
+                      ) : count !== null ? (
+                        <NavCount count={count} words={countWords(label, count)} />
+                      ) : null}
+                    </NavLink>
+                  </Fragment>
                 ))}
+                <NavLink className="nav-item" to="/projects">
+                  <FolderGit2 className="icon" aria-hidden="true" />Projects
+                </NavLink>
+                <NavLink className="nav-item" to="/runs">
+                  <Play className="icon" aria-hidden="true" />Runs
+                </NavLink>
+                <NavLink className="nav-item" to="/budgets">
+                  <Wallet className="icon" aria-hidden="true" />Spending
+                </NavLink>
               </nav>
 
               <div className="side-agents">
@@ -578,6 +596,15 @@ export function AppShell({ companies }: { companies: Company[] }) {
 
           <UpdateNotice />
 
+          <WorkspaceBar
+            key={activeCompanyId ?? "none"}
+            companyId={activeCompanyId}
+            companyName={companies.find((company) => company.id === activeCompanyId)?.name}
+            navigation={navItems}
+            agents={state.agents}
+            tasks={tasks ?? []}
+          />
+
           <main id="content" tabIndex={-1} className="main-area">
             {drawn ? (
               <Outlet key={isStandaloneChat ? "standalone-chat" : (activeCompanyId ?? "none")} />
@@ -590,8 +617,9 @@ export function AppShell({ companies }: { companies: Company[] }) {
         </div>
 
         <nav className="tabs" aria-label="Primary navigation">
-          {tabItems.map(({ to, label, end, count }) => (
+          {tabItems.map(({ to, label, icon: Icon, end, count }) => (
             <NavLink key={to} to={to} end={end} className="tab">
+              <Icon className="icon" aria-hidden="true" />
               {label}
               {to === "/" && needsCount > 0 ? (
                 <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-mobile" />

@@ -158,6 +158,50 @@ describe("the app shell", () => {
     expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
   });
 
+  it("finds current work and navigates by keyboard without exposing unavailable screens", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/tasks",
+      routes: ROUTES,
+      serverApiLevel: 3,
+      handlers: {
+        "tasks.list": () => ({ tasks: [task("t1", "in_progress", "Review invoices")] }),
+      },
+    });
+    const nav = screen.getByRole("navigation", { name: "Main navigation" });
+    await within(nav).findByRole("link", { name: "Tasks 1 open task" });
+    expect(within(nav).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    const search = within(dialog).getByRole("searchbox");
+    expect(search).toHaveFocus();
+    expect(within(dialog).queryByText("Skills")).toBeNull();
+    expect(within(dialog).queryByText("Chat")).toBeNull();
+    await user.type(search, "INVOICE");
+    expect(within(dialog).getByRole("link")).toHaveAttribute("href", "/tasks/t1");
+    await user.clear(search);
+    await user.type(search, "runs");
+    await user.keyboard("{Tab}{Enter}");
+    expect(await screen.findByText("Runs page")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("opens the real task form from the workspace bar", async () => {
+    const user = userEvent.setup();
+    await renderInShell({ entry: "/agents", routes: ROUTES, handlers: {} });
+    const trigger = screen.getByRole("button", { name: "New task" });
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "New task" });
+    expect(within(dialog).getByLabelText("Title")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trigger).toHaveFocus();
+    await user.keyboard("{Control>}k{/Control}");
+    expect(await screen.findByRole("searchbox")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(trigger).toHaveFocus();
+  });
+
   it("opens More by keyboard, in order, and goes where an item points", async () => {
     const user = userEvent.setup();
     const { router } = await renderInShell({ entry: "/tasks", routes: ROUTES, handlers: {} });
@@ -165,7 +209,7 @@ describe("the app shell", () => {
     more.focus();
     await user.keyboard("{Enter}");
     const menu = await screen.findByRole("menu");
-    // Runs is not here: a run is reached from its task or its agent.
+    // Runs has its own shortcut in the sidebar and the directory.
     expect(within(menu).getAllByRole("menuitem").map((i) => i.textContent)).toEqual([
       "Projects",
       "Spending",

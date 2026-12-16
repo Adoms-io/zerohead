@@ -8,11 +8,18 @@
   var choice = null;
   try {
     choice = window.localStorage.getItem(KEY);
+    if (window.localStorage.getItem("zerohead.design") === "alpine") {
+      document.documentElement.setAttribute("data-design", "alpine");
+      PAGE = { dark: "#152724", light: "#faf9f3" };
+    }
   } catch (e) {
     // Storage cannot be read: the system's theme applies.
   }
-  if (choice !== "dark" && choice !== "light") return;
-  document.documentElement.setAttribute("data-theme", choice);
+  if (choice === "dark" || choice === "light") document.documentElement.setAttribute("data-theme", choice);
+  else choice = null;
   var metas = document.querySelectorAll('meta[name="theme-color"]');
-  for (var i = 0; i < metas.length; i++) metas[i].setAttribute("content", PAGE[choice]);
+  for (var i = 0; i < metas.length; i++) {
+    var system = metas[i].media.indexOf("light") >= 0 ? "light" : "dark";
+    metas[i].setAttribute("content", PAGE[choice || system]);
+  }
 })();

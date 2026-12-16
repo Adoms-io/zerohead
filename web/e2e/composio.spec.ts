@@ -14,6 +14,7 @@ import {
   blockPushSubscribe,
   ensureScreenshotDirs,
   openNewTaskForm,
+  fillProjectFolder,
   openSection,
   watchPage,
   type Viewport,
@@ -111,7 +112,7 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await openSection(page, vp.isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Ops");
-  await page.getByLabel("Working folder").fill(server.projectDir);
+  await fillProjectFolder(page, server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByText("Ops")).toBeVisible();
 
@@ -185,9 +186,11 @@ test("Composio key, Connect Link, tool picker, approval-gated execution, version
 
     // 1. Settings → Composio: save key once, never shown again.
     await openSection(page, vp.isPhone, "Settings");
+    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Tools/ }).click();
     const card = page.getByTestId("composio-card");
     await expect(card).toBeVisible();
     await expect(card.getByTestId("composio-key-state")).toHaveText("Not set");
+    await card.getByRole("button", { name: "Use a project key instead" }).click();
     await card.getByLabel("Composio API key").fill(COMPOSIO_KEY);
     await card.getByRole("button", { name: "Save and test key" }).click();
     await expect(card.getByTestId("composio-key-state")).toHaveText("Set");
@@ -327,6 +330,7 @@ test("Composio key, Connect Link, tool picker, approval-gated execution, version
     await expect(page.getByText("From your Composio project")).toBeVisible();
 
     await openSection(page, vp.isPhone, "Settings");
+    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Company/ }).click();
     const outsideSwitch = page.getByRole("switch", { name: "Ask me before outside tool calls" });
     await expect(outsideSwitch).toBeChecked();
     await outsideSwitch.click();

@@ -1,5 +1,5 @@
 /*
- * The app shell and Home, after plan/07-mockups/app.html (its sizes, gaps and corners).
+ * The app shell and Home.
  * Colours, fonts and corners come only from @zerohead/design (tokens.css). The surfaces follow
  * the agents' state through data-agents-state on <html>.
  */
@@ -45,6 +45,21 @@
 }
 
 /* ---------- sidebar ---------- */
+[data-design="alpine"] .side {
+  /* The portalled menus keep the page palette. */
+  --side: var(--pine);
+  --raised: var(--pine-current);
+  --text: var(--pine-text);
+  --text-secondary: var(--pine-text);
+  --text-muted: var(--pine-muted);
+  --hover: var(--pine-current);
+  --current: var(--pine-current);
+  --line: var(--pine-current);
+  --light: var(--pine-light);
+  --water: var(--pine-water);
+  --accent: var(--pine-text);
+  color: var(--text);
+}
 .side {
   position: sticky;
   top: 0;
@@ -204,7 +219,7 @@
 }
 
 .nav {
-  margin-top: 14px;
+  margin-top: 6px;
   display: grid;
   gap: 2px;
 }
@@ -260,7 +275,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 22px 0 6px;
+  margin: 12px 0 6px;
 }
 .side-head .side-label {
   margin: 0 8px;
@@ -416,6 +431,82 @@
   color: var(--text-secondary);
 }
 
+/* Keep the company controls reachable when the window is short. */
+@media (min-width: 600px) {
+  .side {
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .side > * {
+    flex-shrink: 0;
+  }
+  .side-agents {
+    min-height: 112px;
+  }
+}
+
+/* ---------- workspace actions and directory ---------- */
+.workspace-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 4%;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.workspace-bar .btn {
+  gap: 7px;
+  min-height: 38px;
+  flex-shrink: 0;
+  min-width: 44px;
+}
+.main:not(:has(.main-area .btn-main)) .workspace-create {
+  background: var(--action);
+  color: var(--action-text);
+}
+.main:not(:has(.main-area .btn-main)) .workspace-create .icon {
+  stroke: var(--action-text);
+}
+.main:not(:has(.main-area .btn-main)) .workspace-create:hover {
+  background: var(--action-hover);
+}
+.workspace-where {
+  margin-right: auto;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.workspace-where > span {
+  color: var(--text-muted);
+  margin-left: 6px;
+}
+.workspace-results input {
+  min-height: 44px;
+  font-size: 16px;
+  width: 100%;
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-input);
+  padding: 10px 12px;
+}
+.workspace-results h3 {
+  margin: 20px 8px 6px;
+  font: 13px var(--font-code);
+  color: var(--text-muted);
+}
+.workspace-results a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 8px;
+  gap: 12px;
+  border-radius: var(--rounded-control);
+  overflow-wrap: anywhere;
+}
+.workspace-results a:hover {
+  background: var(--hover);
+}
+
 /* ---------- working area ---------- */
 .main {
   position: relative;
@@ -513,6 +604,109 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+:where([data-design="alpine"]) .overview .col {
+  max-width: 1000px;
+}
+:where([data-design="alpine"]) .overview-heading {
+  padding-block: 14px 28px;
+  position: relative;
+  border-bottom: 1px solid var(--line);
+}
+@media (min-width: 940px) {
+  :where([data-design="alpine"]) .overview-heading {
+    padding-right: 35%;
+    min-height: 140px;
+  }
+  :where([data-design="alpine"]) .overview-heading::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0 auto;
+    width: 34%;
+    aspect-ratio: 380 / 143;
+    background: url("@zerohead/design/ridge-small.webp") right bottom / contain no-repeat;
+    mask-image: linear-gradient(to right, transparent, black 26%);
+  }
+}
+:where([data-design="alpine"]) .overview .slips,
+:where([data-design="alpine"]) .overview .rows-end,
+.monthly-spend {
+  margin: 0;
+  gap: 0;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: var(--rounded-card);
+}
+:where([data-design="alpine"]) .overview .slips > li + li,
+:where([data-design="alpine"]) .overview .rows-end > li + li {
+  border-top: 1px solid var(--line);
+}
+:where([data-design="alpine"]) .overview .slip,
+:where([data-design="alpine"]) .overview .run-row {
+  padding: 17px 18px;
+  border: 0;
+  border-radius: var(--rounded-card);
+}
+.overview .slip-icon {
+  display: none;
+}
+:where([data-design="alpine"]) .overview .slip-icon {
+  display: block;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  color: var(--light);
+}
+:where([data-design="alpine"]) .overview .run-time {
+  font: 13px var(--font-code);
+}
+:where([data-design="alpine"]) .overview .more-toggle {
+  padding: 6px;
+}
+.overview-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 1090px) {
+  .overview-summary:has(section + section) {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+    gap: 26px;
+  }
+}
+.monthly-spend {
+  display: grid;
+  gap: 5px;
+  padding: 18px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.monthly-spend:hover {
+  border-color: var(--field-line);
+}
+.monthly-spend strong {
+  font: 500 34px/1.15 var(--font-title);
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.monthly-spend progress {
+  width: 100%;
+  height: 9px;
+  margin: 8px 0;
+  appearance: none;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: var(--current);
+}
+.monthly-spend progress::-webkit-progress-bar {
+  background: transparent;
+}
+.monthly-spend progress::-webkit-progress-value {
+  background: var(--action);
+}
+.monthly-spend progress::-moz-progress-bar {
+  background: var(--action);
 }
 .home-body {
   flex: 1;
@@ -919,6 +1113,52 @@
   }
 }
 
+/* Alpine typography and navigation. Keep workspace actions in both designs. */
+[data-design="alpine"] .shell {
+  font-size: 15px;
+}
+[data-design="alpine"] .brand {
+  font: 750 24px var(--font-body);
+  letter-spacing: -0.04em;
+}
+[data-design="alpine"] .mark {
+  width: 30px;
+  height: 30px;
+}
+[data-design="alpine"] .mark:not([data-running="true"]) .life {
+  fill: var(--sun);
+}
+[data-design="alpine"] .nav-item {
+  height: 36px;
+  padding: 0 10px;
+  font-size: 15px;
+}
+[data-design="alpine"] .side-label {
+  margin: 10px 8px 4px;
+  font: 12px/1.5 var(--font-code);
+  text-transform: uppercase;
+  letter-spacing: 0.075em;
+}
+[data-design="alpine"] .side-head .side-label {
+  margin: 0 8px;
+}
+[data-design="alpine"] .label {
+  margin: 26px 0 10px;
+  font-size: 19px;
+  letter-spacing: -0.025em;
+  font-weight: 650;
+  color: var(--text);
+}
+[data-design="alpine"] :is(.say, .screen-title) {
+  font: 500 clamp(36px, 3.4vw, 48px)/1.09 var(--font-title);
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+[data-design="alpine"] .overview-heading .say {
+  font-size: clamp(36px, 3.7vw, 56px);
+}
+
 /* ---------- narrower windows ---------- */
 @media (max-width: 900px) {
   .shell {
@@ -950,6 +1190,33 @@
     flex-wrap: wrap;
     align-items: center;
     padding: 6px 12px 6px;
+  }
+  [data-design="alpine"] .brand {
+    font-size: 20px;
+  }
+  .workspace-bar {
+    justify-content: flex-end;
+    padding: 6px 14px;
+    gap: 5px;
+  }
+  .workspace-where span {
+    margin: 0;
+    color: var(--text);
+    font-weight: 650;
+  }
+  .workspace-where strong,
+  .workspace-where .divider {
+    display: none;
+  }
+  :where([data-design="alpine"]) .overview-heading {
+    padding-block: 0 16px;
+  }
+  :where([data-design="alpine"]) .overview .slip,
+  :where([data-design="alpine"]) .overview .run-row {
+    padding: 14px 12px;
+  }
+  .overview .slip-icon {
+    display: none;
   }
   .brand {
     min-height: 44px;
@@ -1031,6 +1298,8 @@
   }
   .tab {
     display: inline-flex;
+    flex-direction: column;
+    position: relative;
     align-items: center;
     justify-content: center;
     gap: 5px;
@@ -1041,7 +1310,13 @@
     cursor: pointer;
   }
   .tab .nav-count {
-    margin-left: 0;
+    position: absolute;
+    top: 1px;
+    left: 60%;
+    padding: 0 3px;
+    font-size: 11px;
+    border-radius: var(--rounded-control);
+    background: var(--raised);
   }
   .menu-item {
     min-height: 44px;

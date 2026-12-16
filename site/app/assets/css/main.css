@@ -1,6 +1,6 @@
 /*
  * The site's styles. Colours, fonts and corners come only from @zerohead/design (DESIGN.md);
- * no colour value is typed here. Sizes and gaps follow plan/07-mockups/site.html.
+ * no colour value is typed here.
  */
 @import "tailwindcss";
 @import "@nuxt/ui";
@@ -38,10 +38,10 @@
   --ui-warning: var(--light);
 
   --ui-radius: var(--rounded-control);
-  --ui-container: 1120px;
+  --ui-container: var(--col);
   --ui-header-height: 60px;
 
-  /* The site's layout values (the mockup's). */
+  /* Shared layout for the site and docs. */
   --col: 1120px;
   --gut: clamp(20px, 5vw, 56px);
 }
@@ -125,6 +125,11 @@ svg.i {
   padding: 0 var(--gut);
 }
 
+:root[data-design="alpine"] {
+  --col: 1320px;
+  --ui-header-height: 76px;
+}
+
 /* ---------- Top bar ---------- */
 .bar {
   position: sticky;
@@ -137,7 +142,7 @@ svg.i {
   display: flex;
   align-items: center;
   gap: 28px;
-  height: 60px;
+  height: var(--ui-header-height);
 }
 .brand {
   display: inline-flex;
@@ -162,6 +167,17 @@ svg.i {
 .mark .life {
   stroke: none;
   fill: var(--water);
+}
+[data-design="alpine"] .brand {
+  font: 750 25px var(--font-body);
+  letter-spacing: -0.045em;
+}
+[data-design="alpine"] .mark {
+  width: 32px;
+  height: 32px;
+}
+[data-design="alpine"] .mark .life {
+  fill: var(--sun);
 }
 .links {
   display: flex;
@@ -243,37 +259,7 @@ svg.i {
   font-size: 14px;
 }
 
-/* ---------- The running line: the app sidebar's edge, down the left of the page ---------- */
-.runline {
-  position: absolute;
-  top: 60px;
-  bottom: 0;
-  left: max(calc(var(--gut) / 2), calc(50% - var(--col) / 2 + var(--gut) / 2 - 1px));
-  width: 1px;
-  background: var(--line);
-  pointer-events: none;
-  overflow: hidden;
-}
-.runline::after {
-  content: "";
-  position: absolute;
-  left: -0.5px;
-  width: 2px;
-  height: 120px;
-  top: -120px;
-  background: var(--water);
-  animation: run 9s linear infinite;
-}
-@keyframes run {
-  from {
-    top: -120px;
-  }
-  to {
-    top: 100%;
-  }
-}
-
-/* ---------- Home ---------- */
+/* The illustration is decorative. Narrow screens put the ridge below both links. */
 .hero {
   padding: 52px 0 32px;
 }
@@ -286,6 +272,81 @@ svg.i {
   line-height: 1.04;
   letter-spacing: -0.022em;
   text-wrap: balance;
+}
+:where([data-design="alpine"]) .hero {
+  background: url("@zerohead/design/ridge.webp") center bottom / 100% auto no-repeat;
+  min-height: 44vw;
+  padding: clamp(64px, 7vw, 104px) 0 clamp(150px, 15vw, 218px);
+}
+:where([data-design="alpine"]) .hero h1 {
+  max-width: 6.5em;
+  margin: 24px 0 16px;
+  font: 500 clamp(48px, 6.95vw, 102px)/0.98 var(--font-title);
+  letter-spacing: -0.045em;
+}
+:where([data-design="alpine"]) .hero .lede {
+  max-width: min(46%, 520px);
+  font-size: clamp(18px, 1.5vw, 22px);
+  line-height: 1.45;
+}
+:where([data-design="alpine"]) .hero .acts {
+  gap: 22px;
+  align-items: center;
+}
+:where([data-design="alpine"]) .hero .btn {
+  height: 50px;
+  font-size: 16px;
+}
+:where([data-design="alpine"]) .edition, :where([data-design="alpine"]) .tree .group, :where([data-design="alpine"]) .article .crumb {
+  color: var(--editorial);
+  font: 13px/1.5 var(--font-code);
+  text-transform: uppercase;
+  letter-spacing: 0.065em;
+}
+:where([data-design="alpine"]) .edition::before, :where([data-design="alpine"]) .article .crumb::before {
+  content: "";
+  display: inline-block;
+  background: currentColor;
+  width: 26px;
+  height: 2px;
+  margin: 0 10px 4px 0;
+}
+.platforms {
+  background: var(--side);
+  color: var(--text);
+}
+[data-design="alpine"] .platforms {
+  background: var(--pine);
+  color: var(--pine-text);
+  --text-muted: var(--pine-muted);
+}
+.platforms .inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-block: 20px;
+  font-weight: 650;
+}
+.platforms span {
+  color: var(--text-muted);
+  font: 13px var(--font-code);
+}
+.platforms a {
+  padding-block: 5px;
+}
+.platforms a:focus-visible {
+  outline-color: currentColor;
+}
+.platforms a:hover, .edition:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+@media (min-width: 701px) and (max-width: 930px) {
+  .hero .acts {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
 }
 .lede {
   margin: 18px 0 0;
@@ -335,13 +396,6 @@ svg.i {
 .hero-copy:hover {
   background: var(--hover);
   color: var(--text);
-}
-.hero-explore-row {
-  margin-top: 14px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 22px;
 }
 .hero-action-link {
   display: inline-flex;
@@ -419,7 +473,18 @@ svg.i {
   scroll-margin-top: 84px;
 }
 .stage-section {
-  padding: 4px 0 76px;
+  padding: 32px 0 76px;
+}
+[data-design="alpine"] .stage-section {
+  padding-top: 64px;
+}
+.stage-section h2 {
+  margin-bottom: 24px;
+  font: 400 32px/1.12 var(--font-title);
+}
+[data-design="alpine"] .stage-section h2 {
+  font: 500 clamp(36px, 4vw, 60px)/1.05 var(--font-title);
+  letter-spacing: -0.04em;
 }
 .stage-window {
   border: 1px solid var(--line);
@@ -432,8 +497,19 @@ svg.i {
   grid-template-columns: 232px minmax(0, 1fr);
   min-height: 410px;
 }
+:where([data-design="alpine"]) .stage-sidebar {
+  --text: var(--pine-text);
+  --text-secondary: var(--pine-muted);
+  --text-muted: var(--pine-muted);
+  --water: var(--pine-water);
+  --light: var(--pine-light);
+  --raised: var(--pine-current);
+  --line: var(--pine-current);
+  --side: var(--pine);
+}
 .stage-sidebar {
   background: var(--side);
+  color: var(--text);
   border-right: 1px solid var(--line);
   padding: 18px 16px;
   display: flex;
@@ -1632,13 +1708,29 @@ svg.i {
   color: var(--text);
   font-weight: 600;
 }
+[data-design="alpine"] .tree a[aria-current] {
+  background: var(--action);
+  color: var(--action-text);
+  font-weight: 600;
+}
 .tree-wrap {
   position: sticky;
-  top: 84px;
+  top: calc(var(--ui-header-height) + 18px);
+  max-height: calc(100dvh - 110px);
+  overflow-y: auto;
+  margin-left: -14px;
+  padding: 5px 10px 12px 14px;
   align-self: start;
 }
 .article {
   max-width: 68ch;
+  min-width: 0;
+}
+[data-design="alpine"] .article {
+  max-width: 72ch;
+  font-size: 17px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 /* Editorial and legal pages: one column, the docs page's top and bottom spacing. */
@@ -1671,6 +1763,46 @@ svg.i {
 .article .lede {
   font-size: 18px;
   margin-top: 14px;
+}
+:where([data-design="alpine"]) .article h1 {
+  margin: 16px 0;
+  font: 500 clamp(40px, 4.5vw, 68px)/1.06 var(--font-title);
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+:where([data-design="alpine"]) .article .lede {
+  font-size: clamp(18px, 1.6vw, 21px);
+  padding-bottom: 26px;
+  margin-bottom: 28px;
+  border-bottom: 1px solid var(--line);
+}
+:where([data-design="alpine"]) .guide-index .prose ul:first-of-type {
+  counter-reset: guide;
+  padding: 0;
+}
+:where([data-design="alpine"]) .guide-index .prose ul:first-of-type > li {
+  counter-increment: guide;
+  padding: 24px 0 24px 46px;
+  margin: 0;
+  position: relative;
+  border-top: 1px solid var(--line);
+}
+:where([data-design="alpine"]) .guide-index .prose ul:first-of-type > li::before {
+  content: counter(guide, decimal-leading-zero);
+  color: var(--editorial);
+  font: 14px var(--font-code);
+  position: absolute;
+  inset: 30px auto auto 0;
+  background: transparent;
+}
+:where([data-design="alpine"]) .guide-index li strong:first-child {
+  display: block;
+  font-size: 21px;
+}
+:where([data-design="alpine"]) .release-log .prose h2 {
+  border-top: 1px solid var(--line);
+  padding-top: 30px;
+  color: var(--editorial);
 }
 .pager {
   margin-top: 48px;
@@ -1737,6 +1869,10 @@ svg.i {
   letter-spacing: -0.005em;
   color: var(--text);
   scroll-margin-top: 84px;
+}
+[data-design="alpine"] .prose h2 {
+  font: 500 clamp(29px, 3vw, 37px)/1.16 var(--font-title);
+  letter-spacing: -0.03em;
 }
 .prose h3 {
   margin: 28px 0 0;
@@ -1886,10 +2022,72 @@ svg.i {
   margin-top: 0;
 }
 
+/* ---------- Design and colour mode ---------- */
+.appearance-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  gap: 6px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: var(--rounded-control);
+  cursor: pointer;
+}
+.appearance-toggle:hover {
+  background: var(--hover);
+}
+.appearance-toggle .i {
+  width: 18px;
+  height: 18px;
+}
+.appearance-toggle .to-classic,
+[data-design="alpine"] .appearance-toggle .to-alpine,
+.appearance-toggle .to-dark,
+[data-theme="light"] .appearance-toggle .to-light {
+  display: none;
+}
+[data-design="alpine"] .appearance-toggle .to-classic,
+[data-theme="light"] .appearance-toggle .to-dark {
+  display: inline-flex;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .appearance-toggle .to-light {
+    display: none;
+  }
+  :root:not([data-theme]) .appearance-toggle .to-dark {
+    display: inline-flex;
+  }
+}
+@media (max-width: 640px) {
+  .bar .inner, .bar-end {
+    gap: 2px;
+  }
+  .appearance-toggle {
+    padding-inline: 4px;
+  }
+  .appearance-toggle .landscape {
+    display: none;
+  }
+}
+@media (max-width: 380px) {
+  .bar .brand {
+    gap: 4px;
+    font-size: 19px;
+  }
+  .bar .mark {
+    width: 23px;
+    height: 23px;
+  }
+}
+
 /* ---------- Phone menu ---------- */
 .sheet {
   position: fixed;
-  top: 60px;
+  top: var(--ui-header-height);
   left: 0;
   right: 0;
   bottom: 0;
@@ -1991,6 +2189,10 @@ svg.i {
   font-weight: 500;
   line-height: 1.1;
   color: var(--text);
+}
+[data-design="alpine"] .stats-card-value {
+  font-family: var(--font-title);
+  font-size: 36px;
 }
 .stats-section {
   margin-top: 44px;
@@ -2151,10 +2353,10 @@ svg.i {
     max-width: 56ch;
   }
 }
-@media (max-width: 700px) {
+@media (max-width: 1140px) {
   .links,
-  .bar-end .search,
-  .bar-end .btn {
+  .bar-end > .search,
+  .bar-end > .btn {
     display: none;
   }
   .menu-btn {
@@ -2168,8 +2370,51 @@ svg.i {
     color: var(--text-secondary);
     cursor: pointer;
   }
+}
+@media (max-width: 700px) {
+  :root[data-design="alpine"] {
+    --ui-header-height: 62px;
+  }
   .hero {
     padding: 40px 0 28px;
+  }
+  :where([data-design="alpine"]) .hero {
+    background-image: url("@zerohead/design/ridge-mobile.webp");
+    padding: 42px 0 calc(58.75vw + 13px);
+  }
+  :where([data-design="alpine"]) .hero h1 {
+    font-size: clamp(38px, 11.5vw, 68px);
+    margin: 18px 0 10px;
+  }
+  :where([data-design="alpine"]) .hero .lede {
+    max-width: 32em;
+    font-size: 17px;
+  }
+  :where([data-design="alpine"]) .hero .acts {
+    gap: 12px;
+    margin-top: 20px;
+  }
+  :where([data-design="alpine"]) .hero .btn, :where([data-design="alpine"]) .hero-action-link {
+    font-size: 14px;
+    height: 44px;
+  }
+  :where([data-design="alpine"]) .hero .btn {
+    padding-inline: 11px;
+  }
+  .platforms .inner {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    text-align: center;
+    gap: 5px;
+    font-size: 14px;
+  }
+  .platforms a {
+    display: grid;
+    place-items: center;
+    min-height: 44px;
+  }
+  .platforms span {
+    grid-column: 1 / -1;
   }
   .lede {
     font-size: 16.5px;
@@ -2232,9 +2477,7 @@ svg.i {
   .article h1 {
     font-size: 34px;
   }
-  .runline {
-    display: none;
-  }
+
   .btn {
     height: 44px;
   }
@@ -2251,10 +2494,6 @@ svg.i {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .runline::after {
-    animation: none;
-    opacity: 0;
-  }
   .status-dot-pulse {
     animation: none;
     opacity: 1;

@@ -272,7 +272,8 @@ export function AssistantsPage() {
     [agentThreads],
   );
 
-  const [composingNew, setComposingNew] = useState(false);
+  const [composingFor, setComposingFor] = useState<string | null>(null);
+  const composingNew = composingFor === selectedAgent?.id;
   const [mobileView, setMobileView] = useState<"rail" | "chat">(
     paramAgentId || paramThreadId ? "chat" : "rail",
   );
@@ -284,11 +285,9 @@ export function AssistantsPage() {
   }, [composingNew, openThreads, paramThreadId]);
 
   useEffect(() => {
-    if (paramThreadId) {
-      setComposingNew(false);
-      setMobileView("chat");
-    }
-  }, [paramThreadId]);
+    if (paramThreadId) setComposingFor(null);
+    if (paramAgentId || paramThreadId) setMobileView("chat");
+  }, [paramAgentId, paramThreadId]);
 
   const taskQuery = useTask(activeCompanyId, selectedThreadId);
   const commentsQuery = useTaskComments(activeCompanyId, selectedThreadId);
@@ -317,7 +316,13 @@ export function AssistantsPage() {
   const promoteToTask = usePromoteAssistantThread();
   const cancelRun = useCancelRun();
 
-  const [draft, setDraft] = useState("");
+  // Workspace search can change the recipient without unmounting the composer.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftKey = selectedThreadId ?? "new:" + selectedAgent?.id;
+  const draft = drafts[draftKey] ?? "";
+  function setDraft(value: string) {
+    setDrafts((previous) => ({ ...previous, [draftKey]: value }));
+  }
   const [sendError, setSendError] = useState<string | null>(null);
   const sendingRef = useRef(false);
 
@@ -466,7 +471,7 @@ export function AssistantsPage() {
           message: body,
         });
         setDraft("");
-        setComposingNew(false);
+        setComposingFor(null);
         void navigate(`/assistants/${selectedAgent.id}/${res.thread.id}`);
       } else {
         await sendMessage.mutateAsync({
@@ -613,7 +618,7 @@ export function AssistantsPage() {
                   className="assistants-agent-btn"
                   data-active={active ? "true" : undefined}
                   onClick={() => {
-                    setComposingNew(false);
+                    setComposingFor(null);
                     setMobileView("chat");
                   }}
                 >
@@ -639,7 +644,7 @@ export function AssistantsPage() {
                 className="btn-plain inline-flex items-center gap-1"
                 disabled={isArchivedAgent}
                 onClick={() => {
-                  setComposingNew(true);
+                  setComposingFor(selectedAgent.id);
                   setMobileView("chat");
                   void navigate(`/assistants/${selectedAgent.id}`);
                 }}
@@ -663,7 +668,7 @@ export function AssistantsPage() {
                         className="assistants-thread-link"
                         data-active={active ? "true" : undefined}
                         onClick={() => {
-                          setComposingNew(false);
+                          setComposingFor(null);
                           setMobileView("chat");
                         }}
                       >
@@ -705,7 +710,7 @@ export function AssistantsPage() {
                           className="assistants-thread-link"
                           data-active={active ? "true" : undefined}
                           onClick={() => {
-                            setComposingNew(false);
+                            setComposingFor(null);
                             setMobileView("chat");
                           }}
                         >

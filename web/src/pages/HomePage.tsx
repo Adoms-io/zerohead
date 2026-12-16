@@ -1,7 +1,7 @@
 import { heldTriggerSentence } from "../lib/triggers";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { AlertTriangle, ChevronDown, ChevronRight, X } from "lucide-react";
+import { AlertTriangle, CircleAlert, ChevronDown, ChevronRight, X } from "lucide-react";
 import {
   useAcknowledgeSpendFault,
   useAssistantThreads,
@@ -50,7 +50,7 @@ import {
   type NeedItem,
 } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import { utcMonthStart } from "../lib/governance";
+import { budgetStatus, totalCosts, utcMonthStart } from "../lib/governance";
 import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
@@ -63,7 +63,7 @@ import {
   shouldShowPostUpdateBanner,
 } from "../lib/updates";
 import { errorWords, latestStep } from "../lib/whatHappened";
-import { formatMoneyE7, sumE7 } from "../lib/money";
+import { E7_PER_DOLLAR, formatMoneyE7, sumE7 } from "../lib/money";
 import { teamPeople } from "../lib/teams";
 import { useAgentsState } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
@@ -76,6 +76,14 @@ type Dialog =
   | { type: "acknowledge"; fault: SpendFault }
   | { type: "task"; title: string; assigneeId: string; projectId: string | null | undefined }
   | null;
+
+// Costs round up to cents. Round available funds down so the summary never
+// claims a cent the owner cannot spend.
+function remainingBudget(e7: number): string {
+  const cent = E7_PER_DOLLAR / 100;
+  if (e7 > 0 && e7 < cent) return "Less than $0.01 remaining";
+  return formatMoneyE7(e7 - (e7 % cent)) + " remaining";
+}
 
 /**
  * Home: the inbox. One sentence says the agents' state, then what needs the owner (at most three
@@ -157,6 +165,9 @@ export function HomePage() {
     );
   }
 
+  const companyBudget = state.budgets.budgets.find((b) => b.scope === "company");
+  const totals = costsQuery.data ? totalCosts(costsQuery.data) : null;
+  const monthly = companyBudget && totals ? budgetStatus(companyBudget, totals.countedE7) : null;
   const spentByAgent = (agentId: string): number | null => {
     const row = costsQuery.data?.find((r) => r.agent_id === agentId);
     return row ? sumE7([row.cost_e7, row.estimated_cost_e7]) : null;
@@ -443,10 +454,10 @@ export function HomePage() {
   }
 
   return (
-    <div className="home">
+    <div className="home overview">
       <div className="home-body">
         <div className="col">
-          <header>
+          <header className="overview-heading">
             <h1 className="say">
               {sentence ? (
                 <>
@@ -518,6 +529,7 @@ export function HomePage() {
 
           {result && result.needs.length > 0 ? (
             <section aria-label="What needs you">
+              <h2 className="label">Needs your attention</h2>
               <ul className="slips">
                 {shown.map((item, index) => (
                   <li key={item.key}>{card(item, index === 0)}</li>
@@ -538,31 +550,59 @@ export function HomePage() {
             </section>
           ) : null}
 
-          {result && result.running.length > 0 ? (
-            <section aria-labelledby="running-now">
-              <h2 className="label" id="running-now">
-                Running now
-              </h2>
-              <ul className="rows-end">
-                {result.running.map((run) => {
-                  const task = run.task_id ? tasksById.get(run.task_id) : undefined;
-                  return (
-                    <RunningRow
-                      key={run.id}
-                      companyId={companyId}
-                      run={run}
-                      name={nameOf(run.agent_id)}
-                      adapter={agentsById.get(run.agent_id)?.adapter ?? null}
-                      task={task}
-                      chatHref={chatHrefFor(run.task_id)}
-                      projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
-                      now={now}
-                    />
-                  );
-                })}
-              </ul>
-            </section>
-          ) : null}
+          <div className="overview-summary">
+            {result && result.running.length > 0 ? (
+              <section aria-labelledby="running-now">
+                <h2 className="label" id="running-now">
+                  Running now
+                </h2>
+                <ul className="rows-end">
+                  {result.running.map((run) => {
+                    const task = run.task_id ? tasksById.get(run.task_id) : undefined;
+                    return (
+                      <RunningRow
+                        key={run.id}
+                        companyId={companyId}
+                        run={run}
+                        name={nameOf(run.agent_id)}
+                        adapter={agentsById.get(run.agent_id)?.adapter ?? null}
+                        task={task}
+                        chatHref={chatHrefFor(run.task_id)}
+                        projectPath={projectPaths.get(task?.project_id ?? "") ?? null}
+                        now={now}
+                      />
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : null}
+
+            {result && totals && (companyBudget || totals.countedE7 > 0 || totals.hasUnpriced) ? (
+              <section aria-labelledby="monthly-spend">
+                <h2 className="label" id="monthly-spend">Monthly spend</h2>
+                <Link className="monthly-spend" to="/budgets">
+                  <strong>
+                    {totals.hasUnpriced && !totals.countedE7 ? "Unpriced" : formatMoneyE7(totals.countedE7)}
+                  </strong>
+                  {companyBudget && monthly ? (
+                    <>
+                      <span>of {formatMoneyE7(companyBudget.limit_e7)} company budget</span>
+                      <progress aria-label="Company budget used" max={100} value={Math.min(100, monthly.percent)} />
+                      <span>
+                        {monthly.blocksNewRuns
+                          ? "New runs held"
+                          : monthly.level === "over"
+                            ? "Limit reached"
+                            : remainingBudget(monthly.remainingE7)}
+                      </span>
+                    </>
+                  ) : null}
+                  {totals.hasEstimated ? <span>Includes estimates</span> : null}
+                  {totals.hasUnpriced ? <span>Unpriced usage excluded</span> : null}
+                </Link>
+              </section>
+            ) : null}
+          </div>
 
           {/* What finished stays on the screen whatever else is on it; the note that nothing
               finished is said only when the screen would otherwise be empty. */}
@@ -697,6 +737,7 @@ export function HomePage() {
 function Slip({ say, meta, children }: { say: ReactNode; meta: ReactNode; children: ReactNode }) {
   return (
     <div className="slip">
+      <CircleAlert className="slip-icon" aria-hidden="true" />
       <div className="slip-body">
         <p className="slip-say">{say}</p>
         <p className="slip-meta">{meta}</p>

@@ -13,6 +13,7 @@ useSeoMeta({ title: () => (lost.value ? 'Page not found · zerohead' : 'Somethin
       <header class="bar">
         <div class="inner">
           <NuxtLink class="brand" to="/"><SiteMark />zerohead</NuxtLink>
+          <div class="bar-end"><SiteAppearance /></div>
         </div>
       </header>
       <NotFound :lost="lost" />

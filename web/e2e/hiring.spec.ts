@@ -99,6 +99,7 @@ for (const vp of VIEWPORTS) {
 
       // Settings: turn it on for every agent.
       await openSection(page, vp.isPhone, "Settings");
+      await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Company/ }).click();
       const toggle = page.getByRole("switch", { name: "Agents can change their own instructions" });
       await expect(toggle).toBeEnabled();
       await expect(toggle).not.toBeChecked();

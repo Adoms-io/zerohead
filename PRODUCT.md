@@ -37,7 +37,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 - The hosted build of the app runs under a strict Content-Security-Policy: no inline script or style, nothing from another address, no `data:` images. Fonts, icons and images ship as files from the same address.
 - Secrets never reach a client: an agent's `env` and `headers` values show as "set".
 - Terminology: company, agent, task, run, company memory (pages), approval, budget, usage window, connector, the owner.
-- The app has a dark theme (the default) and a light theme. Undecided: paid tiers. The owner sets up the website's domain and Cloudflare account.
+- The app and website each offer Classic (the default) and Alpine. Both designs support light and dark. The app keeps appearance controls in Settings and the website keeps them in the top bar. Undecided: paid tiers. The owner sets up the website's domain and Cloudflare account.
 
 ## Brand Commitments
 

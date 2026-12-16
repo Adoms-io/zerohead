@@ -50,6 +50,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("button", { name: "Switch computer" })).toHaveCount(0);
 
       await openSection(page, vp.isPhone, "Settings");
+      await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Devices/ }).click();
       const card = page.getByTestId("other-computers");
       await expect(card).toBeVisible();
       await expect(card).toContainText("Add another zerohead computer with a pairing code");
@@ -265,8 +266,10 @@ test("ComputerSwitcher, remote Settings guards, and RemoteProblemView in both th
 
     // Open Settings on the remote: Pair a device hidden, Notifications guarded, Other computers shown.
     await openSection(page, false, "Settings");
+    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Notifications/ }).click();
     await expect(page.getByTestId("pair-device")).toHaveCount(0);
     await expect(page.getByTestId("notifications-state")).toHaveAttribute("data-state", "remote");
+    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Devices/ }).click();
     await expect(page.getByTestId("other-computers")).toBeVisible();
     await saveScreenshot(page, "remote-settings-light.png");
     await saveDarkScreenshot(page, "remote-settings-dark.png");

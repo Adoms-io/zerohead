@@ -143,7 +143,7 @@ describe("Plan 32: fallback models", () => {
       },
     });
 
-    await waitFor(() => expect(screen.getByText("Settings")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Settings", level: 1 })).toBeInTheDocument());
     expect(screen.queryByText("Default fallback models")).not.toBeInTheDocument();
     expect(calls.some((c) => c.method.startsWith("fallback."))).toBe(false);
   });

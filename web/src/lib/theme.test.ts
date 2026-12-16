@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyTheme, setTheme, storedTheme, THEME_KEY, THEME_PAGE } from "./theme";
+import { ALPINE_PAGE, applyTheme, DESIGN_KEY, setDesign, setTheme, storedTheme, THEME_KEY, THEME_PAGE } from "./theme";
 
 const root = document.documentElement;
 
 afterEach(() => {
   window.localStorage.clear();
   root.removeAttribute("data-theme");
+  root.removeAttribute("data-design");
   document.head.querySelectorAll('meta[name="theme-color"]').forEach((meta) => meta.remove());
   vi.restoreAllMocks();
 });
@@ -98,6 +99,18 @@ describe("theme-boot.js (before the first paint)", () => {
     const lightStart = tokens.indexOf("@media (prefers-color-scheme: light)");
     expect(tokens.slice(0, lightStart)).toContain(`--working-page: ${THEME_PAGE.dark};`);
     expect(tokens.slice(lightStart)).toContain(`--working-page: ${THEME_PAGE.light};`);
+  });
+
+  it("paints Alpine in system mode and updates the browser colour when switching back", async () => {
+    const [light, dark] = addThemeColorMetas();
+    localStorage.setItem(DESIGN_KEY, "alpine");
+    await runBootScript();
+    expect(root.dataset.design).toBe("alpine");
+    expect([light.content, dark.content]).toEqual([ALPINE_PAGE.light, ALPINE_PAGE.dark]);
+    setTheme("dark");
+    expect([light.content, dark.content]).toEqual([ALPINE_PAGE.dark, ALPINE_PAGE.dark]);
+    setDesign("classic");
+    expect([light.content, dark.content]).toEqual([THEME_PAGE.dark, THEME_PAGE.dark]);
   });
 
   it("is a plain script in <head>, before the stylesheet and the app", async () => {
