@@ -927,6 +927,7 @@ fn send_comment(browse: &mut Browse, view: &View<'_>, task: &Task) -> Effect {
     browse.comment_held = true;
     Effect::Calls(vec![Call::Comment {
         params: TasksCommentParams {
+            staged_upload_ids: None,
             company_id: view.company_id.clone(),
             task_id: task.id.clone(),
             body,

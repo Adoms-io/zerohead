@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
   Agent,
@@ -25,6 +25,7 @@ import {
 import { ChevronRight } from "lucide-react";
 import { TEAM_ASSIGNEE } from "../lib/teams";
 import { AssigneeOptions } from "./task/TaskMetadataCard";
+import { Sheet } from "./Sheet";
 import { Button, Field, Input, Select, Textarea } from "./ui";
 
 export interface TaskCreateFormProps {
@@ -49,6 +50,19 @@ export interface TaskCreateFormProps {
   onSubmit: (params: TasksCreateParams) => Promise<Task>;
   onCreated?: (task: Task) => void;
   onCancel?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}
+
+export function TaskCreateSheet({ title, onCancel, ...form }: Omit<TaskCreateFormProps, "onBusyChange" | "onCancel"> & {
+  title: string;
+  onCancel: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Sheet open title={title} busy={busy || form.submitting} onOpenChange={(open) => { if (!open) onCancel(); }}>
+      <TaskCreateForm {...form} onCancel={onCancel} onBusyChange={setBusy} />
+    </Sheet>
+  );
 }
 
 export function TaskCreateForm({
@@ -66,10 +80,12 @@ export function TaskCreateForm({
   onCreated,
   onSubmit,
   onCancel,
+  onBusyChange,
 }: TaskCreateFormProps) {
   const media = useMediaUploads(companyId);
-  const submitting = saving || !!media.progress;
-  const [created, setCreated] = useState<Task | null>(null);
+  const [pending, setPending] = useState(false);
+  const sending = useRef(false);
+  const submitting = saving || pending;
   const [title, setTitle] = useState(defaultTitle ?? "");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<TaskStatus>("todo");
@@ -98,7 +114,7 @@ export function TaskCreateForm({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (submitting || created) return;
+    if (submitting || sending.current) return;
     const trimmed = title.trim();
     if (!trimmed) {
       setError("Title is required.");
@@ -128,26 +144,22 @@ export function TaskCreateForm({
       ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
     };
 
+    sending.current = true;
+    setPending(true);
+    onBusyChange?.(true);
     try {
-      const task = await onSubmit(params);
-      if (media.files.length && !(await media.upload(task.id))) {
-        setCreated(task);
-        return;
-      }
+      const task = await media.submitStaged((ids) => onSubmit({
+        ...params,
+        ...(ids && { staged_upload_ids: ids }),
+      }));
       onCreated?.(task);
     } catch (err) {
       setError(formatErrorMessage(err, "Could not create task."));
+    } finally {
+      sending.current = false;
+      setPending(false);
+      onBusyChange?.(false);
     }
-  }
-
-  if (created) {
-    return (
-      <div className="space-y-3">
-        <p role="alert">Task #{created.number} was created. Some files were not attached.</p>
-        {media.errors.map((error, index) => <p key={index}>{error}</p>)}
-        <button type="button" className="btn" onClick={() => onCreated?.(created)}>Done</button>
-      </div>
-    );
   }
 
   return (

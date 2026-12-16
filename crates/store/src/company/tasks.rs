@@ -8,12 +8,13 @@ use rusqlite::{
 };
 use serde_json::json;
 use zerohead_core::{
-    ActivityId, Actor, AgentId, CommentId, ProjectId, Run, RunId, Task, TaskComment, TaskId,
-    TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId, WorkspaceMode,
-    enum_str, now_ms, parse_enum,
+    ActivityId, Actor, AgentId, Attachment, CommentId, ProjectId, Run, RunId, Task, TaskComment,
+    TaskId, TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId,
+    WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 
-use super::{CompanyDb, get_actor};
+use super::attachments::insert_owner_uploads;
+use super::{CompanyDb, OwnerUpload, get_actor};
 use crate::db::{bad_value, get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
 
@@ -103,23 +104,42 @@ pub struct TaskFilter {
     pub include_chat: bool,
 }
 
+type CommentBundle = (
+    TaskComment,
+    Option<super::ReportReplyPropagation>,
+    Vec<Attachment>,
+);
+
 impl CompanyDb {
     /// Creates a task and records its activity and assignment wakeup atomically.
     pub fn create_task_with_side_effects(&self, new: NewTask) -> Result<Task> {
-        self.create_task_bundle(new, None)
+        Ok(self.create_task_bundle(new, None, &[])?.0)
     }
 
     pub fn create_task_with_tool_activity(&self, new: NewTask, run_id: &RunId) -> Result<Task> {
-        self.create_task_bundle(new, Some(run_id))
+        Ok(self.create_task_bundle(new, Some(run_id), &[])?.0)
     }
 
-    fn create_task_bundle(&self, new: NewTask, tool_run: Option<&RunId>) -> Result<Task> {
+    pub fn create_task_with_uploads(
+        &self,
+        new: NewTask,
+        uploads: &[OwnerUpload],
+    ) -> Result<(Task, Vec<Attachment>)> {
+        self.create_task_bundle(new, None, uploads)
+    }
+
+    fn create_task_bundle(
+        &self,
+        new: NewTask,
+        tool_run: Option<&RunId>,
+        uploads: &[OwnerUpload],
+    ) -> Result<(Task, Vec<Attachment>)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = insert_task_bundle(&tx, &new, tool_run, now_ms())?;
-        let task = get_task(&tx, &id)?;
+        let (task, attachments) =
+            insert_task_bundle_with_uploads(&tx, &new, tool_run, now_ms(), uploads)?;
         tx.commit()?;
-        Ok(task)
+        Ok((task, attachments))
     }
 
     /// Creates the task with the company's next number.
@@ -632,7 +652,7 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
     ) -> Result<TaskComment> {
-        Ok(self.add_comment_bundle(task_id, actor, body, None)?.0)
+        Ok(self.add_comment_bundle(task_id, actor, body, None, &[])?.0)
     }
 
     /// Like [`Self::add_comment_with_side_effects`], also returning any propagated reply to an
@@ -644,7 +664,8 @@ impl CompanyDb {
         body: &str,
         tool_run: Option<&RunId>,
     ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
-        self.add_comment_bundle(task_id, actor, body, tool_run)
+        let (comment, reply, _) = self.add_comment_bundle(task_id, actor, body, tool_run, &[])?;
+        Ok((comment, reply))
     }
 
     pub fn add_comment_with_tool_activity(
@@ -655,8 +676,18 @@ impl CompanyDb {
         run_id: &RunId,
     ) -> Result<TaskComment> {
         Ok(self
-            .add_comment_bundle(task_id, actor, body, Some(run_id))?
+            .add_comment_bundle(task_id, actor, body, Some(run_id), &[])?
             .0)
+    }
+
+    pub fn add_comment_with_uploads(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        uploads: &[OwnerUpload],
+    ) -> Result<CommentBundle> {
+        self.add_comment_bundle(task_id, actor, body, None, uploads)
     }
 
     fn add_comment_bundle(
@@ -665,7 +696,8 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
         tool_run: Option<&RunId>,
-    ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
+        uploads: &[OwnerUpload],
+    ) -> Result<CommentBundle> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = get_task(&tx, task_id)?;
@@ -680,6 +712,7 @@ impl CompanyDb {
             "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![comment.id.as_str(), task_id.as_str(), actor.to_string(), body, comment.created_at],
         )?;
+        let attachments = insert_owner_uploads(&tx, uploads, task_id, Some(&comment.id))?;
         if task.kind == TaskKind::Chat {
             tx.execute(
                 "UPDATE tasks SET last_message_at = ?2, updated_at = ?2 WHERE id = ?1",
@@ -730,7 +763,7 @@ impl CompanyDb {
             comment.created_at,
         )?;
         tx.commit()?;
-        Ok((comment, propagated))
+        Ok((comment, propagated, attachments))
     }
     /// Checks the task out for a run. One atomic update that only succeeds while nobody else has
     /// it, so `false` means another run holds the task.
@@ -790,6 +823,20 @@ pub(super) fn insert_task_bundle(
     tool_run: Option<&RunId>,
     now: i64,
 ) -> Result<TaskId> {
+    Ok(
+        insert_task_bundle_with_uploads(tx, new, tool_run, now, &[])?
+            .0
+            .id,
+    )
+}
+
+fn insert_task_bundle_with_uploads(
+    tx: &Transaction<'_>,
+    new: &NewTask,
+    tool_run: Option<&RunId>,
+    now: i64,
+    uploads: &[OwnerUpload],
+) -> Result<(Task, Vec<Attachment>)> {
     let id = TaskId::new();
     if new.assignee_agent_id.is_some() && new.assignee_team_id.is_some() {
         return Err(StoreError::Invalid(
@@ -882,6 +929,7 @@ pub(super) fn insert_task_bundle(
             now,
         )?;
     }
+    let attachments = insert_owner_uploads(tx, uploads, &id, None)?;
     if let Some(agent) = &new.assignee_agent_id
         && new.created_by.agent_id() != Some(agent)
     {
@@ -897,7 +945,7 @@ pub(super) fn insert_task_bundle(
     let created = get_task(tx, &id)?;
     super::assistants::validate_chat_invariant(tx, &created)?;
     super::inbox::sync_task_inbox(tx, None, &created, &new.created_by, now)?;
-    Ok(id)
+    Ok((created, attachments))
 }
 
 pub(super) fn update_task_inner(

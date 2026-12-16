@@ -6,8 +6,7 @@ import { hasAgentProjects } from "../api/serverInfo";
 import type { Task, TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
-import { Sheet } from "../components/Sheet";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
 import { ErrorState, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
@@ -355,33 +354,26 @@ export function TasksPage() {
       />
 
       {createSheet !== null ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) setCreateSheet(null);
-          }}
+        <TaskCreateSheet
           title="New task"
-        >
-          <TaskCreateForm
-            companyId={companyId}
-            agents={state.agents}
-            teams={taskTeams}
-            projects={projects}
-            tasks={allTasks ?? []}
-            defaultTitle={createSheet.title}
-            defaultAssigneeId={createSheet.assigneeId}
-            defaultProjectId={createSheet.projectId}
-            canAttachProjects={canAttachProjects}
-            submitting={createTask.isPending}
-            onSubmit={(params) => createTask.mutateAsync(params)}
-            onCreated={(task) => {
-              setDraft("");
-              setCreateSheet(null);
-              setCreatedTask(task);
-            }}
-            onCancel={() => setCreateSheet(null)}
-          />
-        </Sheet>
+          companyId={companyId}
+          agents={state.agents}
+          teams={taskTeams}
+          projects={projects}
+          tasks={allTasks ?? []}
+          defaultTitle={createSheet.title}
+          defaultAssigneeId={createSheet.assigneeId}
+          defaultProjectId={createSheet.projectId}
+          canAttachProjects={canAttachProjects}
+          submitting={createTask.isPending}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={(task) => {
+            setDraft("");
+            setCreateSheet(null);
+            setCreatedTask(task);
+          }}
+          onCancel={() => setCreateSheet(null)}
+        />
       ) : null}
     </div>
   );

@@ -1428,6 +1428,7 @@ impl TaskCreateDialog {
             }
         };
         DialogOutcome::CreateTask(TasksCreateParams {
+            staged_upload_ids: None,
             company_id: self.company_id.clone(),
             title: trimmed.to_owned(),
             description: (!desc.is_empty()).then(|| self.description.clone()),
@@ -1986,6 +1987,7 @@ mod tests {
         assert_eq!(
             outcome,
             DialogOutcome::CreateTask(TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: CompanyId::from("c1"),
                 title: "Write release notes".into(),
                 description: None,
@@ -2244,6 +2246,7 @@ mod tests {
         assert_eq!(
             dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
             DialogOutcome::CreateTask(TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: CompanyId::from("c1"),
                 title: "Write release notes".into(),
                 description: None,
@@ -2278,6 +2281,7 @@ mod tests {
         assert_eq!(
             dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
             DialogOutcome::CreateTask(TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: CompanyId::from("c1"),
                 title: "Write release notes".into(),
                 description: None,
@@ -2319,6 +2323,7 @@ mod tests {
         assert_eq!(
             dialog.handle_key(std::slice::from_ref(&ada), key(KeyCode::Enter)),
             DialogOutcome::CreateTask(TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: CompanyId::from("c1"),
                 title: "Write release notes".into(),
                 description: None,

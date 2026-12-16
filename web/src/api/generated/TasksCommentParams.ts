@@ -2,4 +2,4 @@
 import type { CompanyId } from "./CompanyId";
 import type { TaskId } from "./TaskId";
 
-export type TasksCommentParams = { company_id: CompanyId, task_id: TaskId, body: string, };
+export type TasksCommentParams = { staged_upload_ids?: Array<string>, company_id: CompanyId, task_id: TaskId, body: string, };

@@ -20,7 +20,9 @@ mod standalone_chat;
 mod update;
 mod usage;
 
-pub use attachments::{NewStandaloneChatAttachment, StandaloneLibraryAttachment};
+pub use attachments::{
+    MediaLibraryQuery, NewStandaloneChatAttachment, StandaloneLibraryAttachment,
+};
 pub use chat::{
     CHAT_CALLBACK_RETENTION_MS, CHAT_DELIVERY_RETENTION_MS, CHAT_PAIR_CODE_LIFETIME_MS,
     CHAT_RATE_LIMIT_WINDOW_MS, ConsumeCallbackOutcome, NewChatCallback, NewChatDelivery,
@@ -32,10 +34,10 @@ pub use company::{
     ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
     MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewCompanyAttachment,
     NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine,
-    NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome, RecordedProcess, RecordedRuntime,
-    ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired, RoutinePatch,
-    RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment, StoredConnector,
-    TaskFilter, TaskPatch, TaskUpdateOutcome, TeamsChanged, UpsertTaskWorktree,
+    NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome, OwnerUpload, RecordedProcess,
+    RecordedRuntime, ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired,
+    RoutinePatch, RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment,
+    StoredConnector, TaskFilter, TaskPatch, TaskUpdateOutcome, TeamsChanged, UpsertTaskWorktree,
     normalize_agent_projects,
 };
 pub use company::{

@@ -57,9 +57,8 @@ import { AgentLines } from "../components/agent/AgentLines";
 import { FallbackChainEditor } from "../components/agent/FallbackChainEditor";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
-import { Sheet } from "../components/Sheet";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
 import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
 import { nextWords, scheduleWords } from "../lib/routines";
@@ -943,39 +942,29 @@ export function AgentDetailPage() {
       ) : null}
 
       {taskTitle !== null ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) {
-              setTaskTitle(null);
-              setTaskProjectId(null);
-            }
-          }}
+        <TaskCreateSheet
           title={`New task for ${agent.name}`}
-        >
-          <TaskCreateForm
-            companyId={activeCompanyId}
-            agents={agents}
-            projects={projects}
-            tasks={allTasks}
-            defaultAssigneeId={agent.id}
-            defaultTitle={taskTitle}
-            defaultProjectId={taskProjectId}
-            canAttachProjects={canAttachProjects}
-            submitting={createTask.isPending}
-            onSubmit={(params) => createTask.mutateAsync(params)}
-            onCreated={(task) => {
-              setDraft("");
-              setTaskTitle(null);
-              setTaskProjectId(null);
-              setCreatedTask(task);
-            }}
-            onCancel={() => {
-              setTaskTitle(null);
-              setTaskProjectId(null);
-            }}
-          />
-        </Sheet>
+          companyId={activeCompanyId}
+          agents={agents}
+          projects={projects}
+          tasks={allTasks}
+          defaultAssigneeId={agent.id}
+          defaultTitle={taskTitle}
+          defaultProjectId={taskProjectId}
+          canAttachProjects={canAttachProjects}
+          submitting={createTask.isPending}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={(task) => {
+            setDraft("");
+            setTaskTitle(null);
+            setTaskProjectId(null);
+            setCreatedTask(task);
+          }}
+          onCancel={() => {
+            setTaskTitle(null);
+            setTaskProjectId(null);
+          }}
+        />
       ) : null}
     </div>
   );

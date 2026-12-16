@@ -7,14 +7,14 @@ use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentStatus, CompanyId, EffortLevel, Event, RunId, Task,
     TaskComment, TaskId, TaskKind, TaskStatus, WakeReason, enum_str, now_ms,
 };
-use zerohead_store::{CompanyDb, NewTask, TaskPatch, TaskUpdateOutcome};
+use zerohead_store::{CompanyDb, NewTask, OwnerUpload, TaskPatch, TaskUpdateOutcome};
 
 use crate::{Engine, EngineError, Result, agent_config, openrouter};
 
 impl Engine {
     /// Creates a task and wakes its assignee.
     pub fn create_task(&self, company_id: &CompanyId, new: NewTask) -> Result<Task> {
-        self.create_task_inner(company_id, new, None)
+        self.create_task_with_uploads(company_id, new, &[])
     }
 
     pub fn create_task_for_tool(
@@ -23,7 +23,16 @@ impl Engine {
         new: NewTask,
         run_id: &RunId,
     ) -> Result<Task> {
-        self.create_task_inner(company_id, new, Some(run_id))
+        self.create_task_inner(company_id, new, Some(run_id), &[])
+    }
+
+    pub fn create_task_with_uploads(
+        &self,
+        company_id: &CompanyId,
+        new: NewTask,
+        uploads: &[OwnerUpload],
+    ) -> Result<Task> {
+        self.create_task_inner(company_id, new, None, uploads)
     }
 
     fn create_task_inner(
@@ -31,6 +40,7 @@ impl Engine {
         company_id: &CompanyId,
         new: NewTask,
         tool_run: Option<&RunId>,
+        uploads: &[OwnerUpload],
     ) -> Result<Task> {
         let db = self.inner.store.company(company_id)?;
         check_title(&new.title)?;
@@ -80,22 +90,25 @@ impl Engine {
                 .then(|| new.created_by.clone()),
             ..new
         };
-        let task = match tool_run {
-            Some(run_id) => {
-                db.create_task_with_tool_activity(new, run_id)
-                    .map_err(|err| match err {
-                        zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
-                        other => EngineError::Store(other),
-                    })?
-            }
-            None => db
-                .create_task_with_side_effects(new)
-                .map_err(|err| match err {
-                    zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
-                    other => EngineError::Store(other),
-                })?,
-        };
+        let (task, attachments) = match tool_run {
+            Some(run_id) => db
+                .create_task_with_tool_activity(new, run_id)
+                .map(|task| (task, Vec::new())),
+            None => db.create_task_with_uploads(new, uploads),
+        }
+        .map_err(|err| match err {
+            zerohead_store::StoreError::Invalid(msg) => EngineError::Invalid(msg),
+            other => EngineError::Store(other),
+        })?;
         self.publish(company_id, Event::TaskCreated { task: task.clone() });
+        for attachment in attachments {
+            self.publish(
+                company_id,
+                Event::AttachmentCreated {
+                    attachment: Box::new(attachment),
+                },
+            );
+        }
         Ok(task)
     }
 
@@ -277,7 +290,7 @@ impl Engine {
         task_id: &TaskId,
         body: &str,
     ) -> Result<TaskComment> {
-        self.add_comment_inner(company_id, actor, task_id, body, None)
+        self.add_comment_with_uploads(company_id, actor, task_id, body, &[])
     }
 
     pub fn add_comment_for_tool(
@@ -288,7 +301,18 @@ impl Engine {
         body: &str,
         run_id: &RunId,
     ) -> Result<TaskComment> {
-        self.add_comment_inner(company_id, actor, task_id, body, Some(run_id))
+        self.add_comment_inner(company_id, actor, task_id, body, Some(run_id), &[])
+    }
+
+    pub fn add_comment_with_uploads(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        body: &str,
+        uploads: &[OwnerUpload],
+    ) -> Result<TaskComment> {
+        self.add_comment_inner(company_id, actor, task_id, body, None, uploads)
     }
 
     fn add_comment_inner(
@@ -298,13 +322,20 @@ impl Engine {
         task_id: &TaskId,
         body: &str,
         tool_run: Option<&RunId>,
+        uploads: &[OwnerUpload],
     ) -> Result<TaskComment> {
         let db = self.inner.store.company(company_id)?;
         if body.trim().is_empty() {
             return Err(EngineError::Invalid("a comment needs some text".into()));
         }
-        let (comment, propagated) =
-            db.add_comment_with_report_reply(task_id, actor, body, tool_run)?;
+        let (comment, propagated, attachments) = match tool_run {
+            Some(run_id) => {
+                let (comment, propagated) =
+                    db.add_comment_with_report_reply(task_id, actor, body, Some(run_id))?;
+                (comment, propagated, Vec::new())
+            }
+            None => db.add_comment_with_uploads(task_id, actor, body, uploads)?,
+        };
         self.publish(
             company_id,
             Event::CommentCreated {
@@ -322,6 +353,14 @@ impl Engine {
                 company_id,
                 Event::TaskUpdated {
                     task: prop.source_task,
+                },
+            );
+        }
+        for attachment in attachments {
+            self.publish(
+                company_id,
+                Event::AttachmentCreated {
+                    attachment: Box::new(attachment),
                 },
             );
         }

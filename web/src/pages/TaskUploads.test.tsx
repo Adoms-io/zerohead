@@ -1,10 +1,11 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAddTaskComment, useCreateTask, useTaskAttachments, useTaskComments } from "../api/hooks";
 import type { Attachment, Task } from "../api/types";
 import { TaskComments } from "../components/TaskComments";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { clearAttachmentMediaCache } from "../lib/useAttachmentMedia";
 import { COMPANY, NEVER_ANSWERED, renderInShell, RpcFailure, type RpcHandlers } from "../test/harness";
 import { CONNECT_STATUS, mountHosted, SERVER_INFO } from "../test/hostedHarness";
@@ -24,8 +25,10 @@ const invalid = new File(["abc"], "bad.svg", { type: "image/svg+xml" });
 
 function Create({ onCreated }: { onCreated: (task: Task) => void }) {
   const create = useCreateTask();
-  return <TaskCreateForm companyId={company_id} agents={[]} projects={[]} tasks={[]}
-    defaultTitle={task.title} submitting={create.isPending}
+  const [open, setOpen] = useState(true);
+  if (!open) return null;
+  return <TaskCreateSheet title="New task" companyId={company_id} agents={[]} projects={[]} tasks={[]}
+    defaultTitle={task.title} submitting={create.isPending} onCancel={() => setOpen(false)}
     onSubmit={(params) => create.mutateAsync(params)} onCreated={onCreated} />;
 }
 
@@ -35,13 +38,23 @@ function Comments() {
   const attachments = useTaskAttachments(company_id, task_id);
   return <TaskComments companyId={company_id} agentsById={new Map()}
     comments={comments.data ?? []} attachments={attachments.data} submitting={post.isPending}
-    onAddComment={(body) => post.mutateAsync({ company_id, task_id, body })} />;
+    onAddComment={(body, staged_upload_ids) => post.mutateAsync({ company_id, task_id, body, staged_upload_ids })} />;
 }
 
 async function setup(entry = "/tasks/task", handlers: RpcHandlers = {}, serverApiLevel = 52) {
   const onCreated = vi.fn();
-  let pending: Record<string, unknown> = {};
+  const pending = new Map<string, Record<string, unknown>>();
   let files: Attachment[] = [];
+  function finish(id: string, commentId?: string) {
+    const upload = pending.get(id)!;
+    pending.delete(id);
+    const attachment = {
+      id: upload.file_name, title: upload.file_name, kind: upload.kind,
+      task_id, comment_id: commentId ?? upload.comment_id, created_at: 3, bytes: 3,
+    } as Attachment;
+    files = [...files, attachment];
+    return { attachment };
+  }
   const harness = await renderInShell({
     entry, serverApiLevel,
     routes: [
@@ -51,24 +64,24 @@ async function setup(entry = "/tasks/task", handlers: RpcHandlers = {}, serverAp
     ],
     handlers: {
       "tasks.get": () => ({ task }),
-      "tasks.create": () => ({ task }),
+      "tasks.create": ({ staged_upload_ids }) => {
+        (staged_upload_ids as string[] | undefined)?.forEach((id) => finish(id));
+        return { task };
+      },
       "tasks.comments": () => ({ comments: [] }),
-      "tasks.comment": ({ body }) => ({ comment: { id: "comment", task_id, body, author: "user", created_at: 2 } }),
+      "tasks.comment": ({ body, staged_upload_ids }) => {
+        (staged_upload_ids as string[] | undefined)?.forEach((id) => finish(id, "comment"));
+        return { comment: { id: "comment", task_id, body, author: "user", created_at: 2 } };
+      },
       "attachments.list": () => ({ attachments: files }),
       "attachments.upload_start": (params) => {
-        pending = params;
-        return { upload_id: "up", chunk_size: 2 };
+        const id = String(params.file_name);
+        pending.set(id, params);
+        return { upload_id: id, chunk_size: 2 };
       },
       "attachments.upload_chunk": ({ offset }) => ({ received_bytes: offset === 0 ? 2 : 3 }),
-      "attachments.upload_finish": () => {
-        const attachment = {
-          id: pending.file_name, title: pending.file_name, kind: pending.kind,
-          task_id, comment_id: pending.comment_id, created_at: 3, bytes: 3,
-        } as Attachment;
-        files = [...files, attachment];
-        return { attachment };
-      },
-      "attachments.upload_abort": () => ({ aborted: true }),
+      "attachments.upload_finish": ({ upload_id }) => finish(String(upload_id)),
+      "attachments.upload_abort": ({ upload_id }) => ({ aborted: pending.delete(String(upload_id)) }),
       "attachments.delete": ({ attachment_id }) => {
         files = files.filter((file) => file.id !== attachment_id);
         return { deleted: true };
@@ -100,7 +113,6 @@ describe("Owner attachments", () => {
         if (method === "tasks.create") return { task };
         if (method === "attachments.upload_start") return { upload_id: "up", chunk_size: 3 };
         if (method === "attachments.upload_chunk") return { received_bytes: 3 };
-        if (method === "attachments.upload_finish") return { attachment: { task_id, id: "image" } };
       },
     });
     await open();
@@ -110,6 +122,10 @@ describe("Owner attachments", () => {
     expect(calls).toContainEqual({
       method: "attachments.upload_chunk", params: { upload_id: "up", offset: 0, data_base64: "YWJj" },
     });
+    expect(calls.filter(({ method }) => method === "tasks.create" || method.startsWith("attachments.upload"))
+      .map(({ method }) => method)).toEqual(["attachments.upload_start", "attachments.upload_chunk", "tasks.create"]);
+    expect(calls.find(({ method }) => method === "tasks.create")?.params)
+      .toMatchObject({ staged_upload_ids: ["up"] });
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -154,7 +170,7 @@ describe("Owner attachments", () => {
     const section = await screen.findByRole("region", { name: "Task attachments" });
     choose("Attach media", image);
     expect(await within(section).findByText("sample.jpg · 0%")).toBeInTheDocument();
-    await user.click(within(section).getByText("Cancel"));
+    await user.click(within(section).getByText("Cancel upload"));
     const socket = sockets[0]!;
     const frame = socket.sent.find((frame) => frame.method === "attachments.upload_start")!;
     socket.replyOk(frame.id, { upload_id: "u", chunk_size: 1 });
@@ -163,7 +179,7 @@ describe("Owner attachments", () => {
     expect(calls.some((call) => call.method === "attachments.upload_chunk")).toBe(false);
   });
 
-  it.each(["/tasks/task", "/comments"])("posts before uploading queued comment files on %s", async (entry) => {
+  it.each(["/tasks/task", "/comments"])("stages queued comment files before posting on %s", async (entry) => {
     const user = userEvent.setup();
     const { calls } = await setup(entry);
     await screen.findByRole("button", { name: "Attach to comment" });
@@ -180,53 +196,86 @@ describe("Owner attachments", () => {
     expect(await within(section).findByText("sample.jpg")).toBeInTheDocument();
     expect(within(section).getByText("My reference")).toBeInTheDocument();
     const sent = calls.filter(({ method }) => method === "tasks.comment" || method === "attachments.upload_start");
-    expect(sent.map((call) => call.method)).toEqual(["tasks.comment", "attachments.upload_start"]);
-    expect(sent[1]!.params).toMatchObject({ task_id, company_id, comment_id: "comment", file_name: image.name });
+    expect(sent.map((call) => call.method)).toEqual(["attachments.upload_start", "tasks.comment"]);
+    expect(sent[0]!.params).toEqual({ company_id, file_name: image.name, total_bytes: 3, kind: "image" });
+    expect(sent[1]!.params).toEqual({ company_id, task_id, body: "My reference", staged_upload_ids: [image.name] });
   });
 
-  it("keeps a saved comment and reports failed media without resending it", async () => {
+  it("preserves the comment draft and skips posting if a chunk fails", async () => {
     const user = userEvent.setup();
     const { calls } = await setup("/comments", {
-      "attachments.upload_finish": () => { throw new RpcFailure("invalid", "Bad image"); },
+      "attachments.upload_chunk": () => { throw new RpcFailure("invalid", "Bad image"); },
     });
     await screen.findByRole("button", { name: "Attach to comment" });
     choose("Attach to comment", image);
     await user.type(screen.getByLabelText("Add a comment"), "Keep me");
     await user.click(screen.getByRole("button", { name: "Comment" }));
-    expect(await screen.findByText(/Comment saved/)).toBeInTheDocument();
-    expect(screen.getByText(/Bad image/)).toBeInTheDocument();
-    expect(screen.getByText("Keep me")).toBeInTheDocument();
-    expect(screen.getByLabelText("Add a comment")).toHaveValue("");
-    expect(calls.filter(({ method }) => method === "tasks.comment")).toHaveLength(1);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Bad image");
+    expect(screen.getByLabelText("Add a comment")).toHaveValue("Keep me");
+    expect(calls.some(({ method }) => method === "tasks.comment")).toBe(false);
+    expect(calls).toContainEqual({ method: "attachments.upload_abort", params: { upload_id: image.name } });
   });
 
-  it("finishes each queued file before announcing creation", async () => {
+  it("passes the whole staged batch to task creation", async () => {
     const user = userEvent.setup();
     const { calls, onCreated } = await setup("/create");
     choose("Attach photos or videos", image, invalid, video);
     expect(screen.getByText(/SVG files/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Create task" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(task));
-    expect(calls.map(({ method }) => method).filter((name) => name === "tasks.create" || name.startsWith("attachments.upload"))).toEqual([
-      "tasks.create", ...Array(2).fill(["attachments.upload_start", "attachments.upload_chunk",
-        "attachments.upload_chunk", "attachments.upload_finish"]).flat(),
+    const uploadCalls = calls.filter(({ method }) => method === "tasks.create" || method.startsWith("attachments.upload"));
+    expect(uploadCalls.map(({ method }) => method)).toEqual([
+      ...Array(2).fill(["attachments.upload_start", "attachments.upload_chunk", "attachments.upload_chunk"]).flat(),
+      "tasks.create",
     ]);
+    expect(uploadCalls.at(-1)?.params).toMatchObject({ staged_upload_ids: [image.name, video.name] });
   });
 
-  it("offers a single exit after a saved task's media fails", async () => {
+  it("aborts the earlier staged files after a later upload fails", async () => {
     const user = userEvent.setup();
     const { onCreated, calls } = await setup("/create", {
-      "attachments.upload_start": () => { throw new RpcFailure("internal", "Out of space"); },
+      "attachments.upload_start": ({ file_name }) => {
+        if (file_name === video.name) throw new RpcFailure("internal", "Out of space");
+        return { upload_id: "first", chunk_size: 2 };
+      },
     });
+    choose("Attach photos or videos", image, video);
+    await user.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Out of space");
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(calls).toContainEqual({ method: "attachments.upload_abort", params: { upload_id: "first" } });
+    expect(calls.some(({ method }) => method === "tasks.create")).toBe(false);
+    expect(screen.getByRole("button", { name: "Create task" })).toBeEnabled();
+  });
+
+  it("keeps the sheet open while staging and lets the owner explicitly cancel", async () => {
+    const user = userEvent.setup();
+    const { calls, sockets } = await setup("/create", { "attachments.upload_start": () => NEVER_ANSWERED });
     choose("Attach photos or videos", image);
     await user.click(screen.getByRole("button", { name: "Create task" }));
-    await screen.findByText(/Task #19 was created/);
-    expect(screen.getByText(/Out of space/)).toBeInTheDocument();
-    expect(onCreated).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: "Create task" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Done" }));
-    expect(onCreated).toHaveBeenCalledWith(task);
-    expect(calls.filter(({ method }) => method === "tasks.create")).toHaveLength(1);
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Close" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    fireEvent.pointerDown(dialog.previousElementSibling!, { button: 0 });
+    expect(dialog).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel upload" }));
+    const socket = sockets[0]!;
+    const frame = socket.sent.find((frame) => frame.method === "attachments.upload_start")!;
+    await act(async () => socket.replyOk(frame.id, { upload_id: "u", chunk_size: 2 }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Upload cancelled.");
+    expect(calls).toContainEqual({ method: "attachments.upload_abort", params: { upload_id: "u" } });
+    expect(calls.some(({ method }) => method === "tasks.create")).toBe(false);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the sheet open while the task creation RPC is pending", async () => {
+    const user = userEvent.setup();
+    const { calls } = await setup("/create", { "tasks.create": () => NEVER_ANSWERED });
+    await user.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(calls.some(({ method }) => method === "tasks.create")).toBe(true));
+    await user.keyboard("{Escape}");
+    expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" })).toBeDisabled();
   });
 
   it.each(["/tasks/task", "/create", "/comments"])("hides pickers on level 51 at %s", async (entry) => {

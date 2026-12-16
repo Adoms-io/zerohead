@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MediaLibraryItem } from "../api/types";
@@ -16,8 +16,8 @@ const movie: MediaLibraryItem = {
   attachment: { id: "video", chat_id: "ch", title: "Walkthrough", kind: "video", bytes: 4000, created_at: 2000 },
 };
 const assistant: MediaLibraryItem = {
-  ...photo, source_kind: "assistant", agent_name: ADA.name, task_title: "Drawings",
-  attachment: { ...photo.attachment, id: "a", title: "Drawing", agent_id: ADA.id },
+  ...photo, source_kind: "assistant", assistant_id: ADA.id, agent_name: ADA.name, task_title: "Drawings",
+  attachment: { ...photo.attachment, id: "a", title: "Drawing", agent_id: "different-uploader" },
 };
 
 function setup(handlers: RpcHandlers, serverApiLevel = 52) {
@@ -70,6 +70,51 @@ describe("Media", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("releases hosted tile blobs as they leave the viewport", async () => {
+    const visibility = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: IntersectionObserverCallback, readonly options: IntersectionObserverInit) {}
+      observe(target: Element) {
+        visibility.set(target, (visible) => this.callback(
+          [{ target, isIntersecting: visible } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver,
+        ));
+      }
+      disconnect() {}
+    });
+    let nextUrl = 0;
+    URL.createObjectURL = vi.fn(() => `blob:preview-${++nextUrl}`);
+    const bytes = 10 * 1024 * 1024;
+    const items = Array.from({ length: 7 }, (_, i) => ({
+      ...photo, attachment: { ...photo.attachment, title: `Tile ${i}`, id: `tile-${i}`, bytes },
+    }));
+    window.localStorage.setItem("zerohead.active_company_id", COMPANY.id);
+    const { open } = mountHosted(<MediaPage />, {
+      respond(method) {
+        if (method === "connect.status") return { status: CONNECT_STATUS, server: { ...SERVER_INFO, api_level: 52 } };
+        if (method === "agents.list") return { agents: [] };
+        if (method === "attachments.list_company") return { items, total_count: items.length };
+        if (method === "attachments.read") return {
+          mime_type: "image/png", data_base64: "YWJj", offset: 0, bytes_read: 3, total_bytes: bytes, done: true,
+        };
+      },
+    });
+    await open();
+    await screen.findByRole("button", { name: "Open image: Tile 6" });
+    expect(screen.queryByAltText("Tile 0")).toBeNull();
+    const tiles = [...visibility.values()];
+    for (const [i, show] of tiles.entries()) {
+      act(() => show(true));
+      await screen.findByAltText(`Tile ${i}`);
+    }
+    const first = screen.getByAltText("Tile 0").getAttribute("src");
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    act(() => tiles[0]!(false));
+    expect(screen.queryByAltText("Tile 0")).toBeNull();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(first);
+    expect(screen.getByAltText("Tile 6")).toBeInTheDocument();
+  });
+
   it("appends pages, links back to sources and navigates previews across scopes", async () => {
     const user = userEvent.setup();
     const list = vi.fn(({ cursor }) => cursor
@@ -83,8 +128,8 @@ describe("Media", () => {
     expect(await screen.findByText("Walkthrough")).toBeInTheDocument();
     expect(list).toHaveBeenLastCalledWith({ company_id: COMPANY.id, media_only: true, cursor: "next" });
     expect(screen.getByText("#42 Review")).toHaveAttribute("href", "/tasks/t");
-    expect(screen.getByText("Planning")).toHaveAttribute("href", "/chat");
-    expect(screen.getByText("Drawings")).toHaveAttribute("href", "/assistants");
+    expect(screen.getByText("Planning")).toHaveAttribute("href", "/chat/ch");
+    expect(screen.getByText("Drawings")).toHaveAttribute("href", `/assistants/${ADA.id}/t`);
     expect(screen.queryByText("Load more")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Open image: Sketch" }));
     const dialog = screen.getByRole("dialog");
@@ -92,6 +137,16 @@ describe("Media", () => {
     await user.keyboard("{ArrowRight}");
     expect(await within(dialog).findByLabelText("Walkthrough")).toHaveAttribute("src", "/api/attachments/chat/ch/video");
     expect(within(dialog).getByText("Download").closest("a")).toHaveAttribute("href", "/api/attachments/chat/ch/video?download=1");
+    expect(within(dialog).getByRole("link", { name: "Planning" })).toHaveAttribute("href", "/chat/ch");
+    expect(within(dialog).getByRole("button", { name: "Delete Walkthrough" })).toBeInTheDocument();
+    const player = within(dialog).getByLabelText("Walkthrough");
+    player.focus();
+    expect(player).toHaveFocus();
+    await user.keyboard("{ArrowLeft}");
+    expect(within(dialog).getByLabelText("Walkthrough")).toBe(player);
+    await user.keyboard("{ArrowRight}");
+    expect(player).toHaveFocus();
+    expect(within(dialog).getByLabelText("Walkthrough")).toBe(player);
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -149,6 +204,24 @@ describe("Media", () => {
     await user.click(screen.getByText("Confirm delete"));
     expect(remove).toHaveBeenCalledWith({ chat_id: "ch", attachment_id: "video" });
     expect(await screen.findByText("No media in this company yet")).toBeInTheDocument();
+  });
+
+  it("refreshes on standalone chat rename, reassignment and deletion", async () => {
+    let items: MediaLibraryItem[] = [movie];
+    const { emitInstall } = await setup({ "attachments.list_company": () => ({ items, total_count: items.length }) });
+    await screen.findByRole("link", { name: "Planning" });
+    items = [{ ...movie, chat_title: "Renamed" }];
+    await emitInstall("standalone_chat.updated", { chat: { id: "ch", title: "Renamed", company_id: COMPANY.id } });
+    await screen.findByRole("link", { name: "Renamed" });
+    items = [];
+    await emitInstall("standalone_chat.updated", { chat: { id: "ch", title: "Renamed", company_id: "other" } });
+    await screen.findByText("0 items");
+    items = [movie];
+    await emitInstall("standalone_chat.updated", { chat: { id: "ch", title: "Planning", company_id: COMPANY.id } });
+    await screen.findByRole("link", { name: "Planning" });
+    items = [];
+    await emitInstall("standalone_chat.deleted", { chat_id: "ch" });
+    await screen.findByText("0 items");
   });
 
   it("refreshes on company and standalone chat attachment events", async () => {

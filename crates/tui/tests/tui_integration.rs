@@ -181,6 +181,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .call(
             "tasks.create",
             &TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: company_id.clone(),
                 title: "Trigger a failure".into(),
                 description: None,
@@ -286,6 +287,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .call(
             "tasks.create",
             &TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: company_id.clone(),
                 title: "A note with nobody assigned".into(),
                 description: None,
@@ -307,6 +309,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
     let body = "Written with nobody assigned, so nobody is woken.";
     let comment = client
         .comment_task(&TasksCommentParams {
+            staged_upload_ids: None,
             company_id: company_id.clone(),
             task_id: quiet.task.id.clone(),
             body: body.into(),

@@ -7,7 +7,7 @@ import { useAgents } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasMediaLibrary } from "../api/serverInfo";
 import type { AttachmentsListCompanyParams, MediaLibraryItem, MediaSourceKind } from "../api/types";
-import { useInViewOnce } from "../components/attachments/AttachmentGallery";
+import { useMediaInView } from "../components/attachments/AttachmentGallery";
 import { AttachmentLightbox } from "../components/attachments/AttachmentLightbox";
 import { DeleteAttachment } from "../components/attachments/DeleteAttachment";
 import { formatErrorMessage } from "../lib/errors";
@@ -40,8 +40,8 @@ function MediaTile({ item, companyId, onOpen }: {
   const { attachment, agent_name, source_kind } = item;
   const { title, kind, created_at, caption } = attachment;
   const scope = scopeFor(item, companyId);
-  const [ref, visible] = useInViewOnce();
   const { hosted, isRemote } = useApi();
+  const [ref, visible] = useMediaInView(hosted || isRemote);
   const [downloading, setDownloading] = useState(false);
   const download = useRef<HTMLAnchorElement>(null);
   const media = useAttachmentMedia(attachment, scope, {
@@ -222,6 +222,12 @@ function Library({ companyId }: { companyId: string }) {
           index={index}
           onIndexChange={(next) => setOpenId(previews[next]!.attachment.id)}
           onClose={() => setOpenId(null)}
+          actions={<>
+            <Link className="attachment-btn" to={mediaSourceRoute(current)} onClick={() => setOpenId(null)}>
+              {sourceLabel(current)}
+            </Link>
+            <DeleteAttachment key={current.attachment.id} attachment={current.attachment} scope={scopeFor(current, companyId)} />
+          </>}
         />
       )}
     </>

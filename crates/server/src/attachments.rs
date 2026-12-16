@@ -40,7 +40,7 @@ use zerohead_core::{
     StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult, StandaloneChatId, TaskKind,
     now_ms,
 };
-use zerohead_store::{NewCompanyAttachment, StoredAttachment};
+use zerohead_store::{MediaLibraryQuery, OwnerUpload, StoredAttachment};
 
 use crate::AppState;
 use crate::composio::blocking;
@@ -1142,7 +1142,7 @@ struct UploadInner {
 
 struct PendingUpload {
     company_id: CompanyId,
-    task_id: zerohead_core::TaskId,
+    task_id: Option<zerohead_core::TaskId>,
     comment_id: Option<zerohead_core::CommentId>,
     kind: AttachmentKind,
     title: Option<String>,
@@ -1153,7 +1153,7 @@ struct PendingUpload {
 
 struct UploadSession {
     company_id: CompanyId,
-    task_id: zerohead_core::TaskId,
+    task_id: Option<zerohead_core::TaskId>,
     comment_id: Option<zerohead_core::CommentId>,
     kind: AttachmentKind,
     title: Option<String>,
@@ -1164,7 +1164,7 @@ struct UploadSession {
     header: Vec<u8>,
     hasher: Sha256,
     file: Option<File>,
-    staging_path: PathBuf,
+    staging_path: UploadPath,
     updated_at: Instant,
     sniffed_ok: bool,
 }
@@ -1208,7 +1208,7 @@ impl AttachmentUploadManager {
                 header: Vec::new(),
                 hasher: Sha256::new(),
                 file: Some(file),
-                staging_path,
+                staging_path: UploadPath(Some(staging_path)),
                 updated_at: Instant::now(),
                 sniffed_ok: false,
             },
@@ -1276,7 +1276,7 @@ impl AttachmentUploadManager {
             if let Err(message) = sniff_media(kind, &header) {
                 if let Some(session) = inner.sessions.remove(upload_id) {
                     drop(inner);
-                    discard_session(session);
+                    drop(session);
                 }
                 return Err(ChunkWriteError::Invalid(message));
             }
@@ -1301,7 +1301,7 @@ impl AttachmentUploadManager {
         if let Err(error) = write_result {
             if let Some(session) = inner.sessions.remove(upload_id) {
                 drop(inner);
-                discard_session(session);
+                drop(session);
             }
             return Err(ChunkWriteError::Invalid(format!(
                 "could not write upload: {error}"
@@ -1323,14 +1323,36 @@ impl AttachmentUploadManager {
         inner.sessions.remove(upload_id)
     }
 
+    fn take_staged(&self, company_id: &CompanyId, ids: &[String]) -> Outcome<Vec<UploadSession>> {
+        let mut inner = self.lock();
+        sweep_expired(&mut inner);
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(RpcError::invalid("staged upload IDs must be unique").into());
+            }
+            let session = inner
+                .sessions
+                .get(id)
+                .filter(|session| &session.company_id == company_id && session.task_id.is_none())
+                .ok_or_else(|| RpcError::invalid("staged upload not found for this company"))?;
+            validate_complete_upload(session)?;
+        }
+        // Claim the whole batch under one lock so concurrent finish/abort requests cannot split it.
+        Ok(ids
+            .iter()
+            .map(|id| inner.sessions.remove(id).expect("validated under the lock"))
+            .collect())
+    }
+
     fn abort(&self, upload_id: &str) -> bool {
         let mut inner = self.lock();
         sweep_expired(&mut inner);
-        let Some(session) = inner.sessions.remove(upload_id) else {
-            return false;
-        };
-        discard_session(session);
-        true
+        inner.sessions.remove(upload_id).is_some()
+    }
+
+    fn expire(&self) {
+        sweep_expired(&mut self.lock());
     }
 }
 
@@ -1342,23 +1364,73 @@ enum ChunkWriteError {
 
 fn sweep_expired(inner: &mut UploadInner) {
     let now = Instant::now();
-    let expired: Vec<String> = inner
+    inner
         .sessions
-        .iter()
-        .filter(|(_, session)| now.duration_since(session.updated_at) >= UPLOAD_TTL)
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in expired {
-        if let Some(session) = inner.sessions.remove(&id) {
-            discard_session(session);
+        .retain(|_, session| now.duration_since(session.updated_at) < UPLOAD_TTL);
+}
+
+/// Removes an uncommitted file when its session or task submission is dropped.
+struct UploadPath(Option<PathBuf>);
+
+impl UploadPath {
+    fn keep(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for UploadPath {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
 
-fn discard_session(mut session: UploadSession) {
-    let path = session.staging_path;
-    session.file.take();
-    let _ = std::fs::remove_file(path);
+pub(crate) fn sweep_orphaned_uploads(store: &zerohead_store::Store) -> zerohead_store::Result<()> {
+    for company in store.list_companies()? {
+        let directory = uploads_dir(store, &company.id);
+        if !directory
+            .ancestors()
+            .take(2)
+            .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        {
+            continue;
+        }
+        match std::fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "part")
+                        && let Err(error) = std::fs::remove_file(&path)
+                    {
+                        tracing::warn!(%error, ?path, "could not remove abandoned upload");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, ?directory, "could not scan abandoned uploads"),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn expire_uploads(
+    uploads: std::sync::Arc<AttachmentUploadManager>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = timer.tick() => {
+                if let Err(error) = tokio::task::spawn_blocking({
+                    let uploads = uploads.clone();
+                    move || uploads.expire()
+                }).await {
+                    tracing::warn!(%error, "upload expiry failed");
+                }
+            }
+        }
+    }
 }
 
 fn plain_file_name(raw: Option<&str>) -> Option<String> {
@@ -1683,16 +1755,17 @@ pub(crate) async fn rpc_upload_start(
     let uploads = state.uploads.clone();
     let started = blocking(move || {
         let db = store.company(&params.company_id).map_err(Failure::from)?;
-        db.get_task(&params.task_id).map_err(Failure::from)?;
-        if let Some(comment_id) = &params.comment_id {
-            let belongs = db
-                .comment_belongs_to_task(comment_id, &params.task_id)
-                .map_err(Failure::from)?;
-            if !belongs {
-                return Err(Failure::from(RpcError::invalid(
-                    "comment does not belong to this task",
-                )));
+        if let Some(task_id) = &params.task_id {
+            db.get_task(task_id).map_err(Failure::from)?;
+            if let Some(comment_id) = &params.comment_id
+                && !db
+                    .comment_belongs_to_task(comment_id, task_id)
+                    .map_err(Failure::from)?
+            {
+                return Err(RpcError::invalid("comment does not belong to this task").into());
             }
+        } else if params.comment_id.is_some() {
+            return Err(RpcError::invalid("comment_id requires a task_id").into());
         }
         let title = params.title.as_deref().and_then(|raw| {
             if raw.trim().is_empty() {
@@ -1800,140 +1873,127 @@ fn finish_upload(
     upload_id: &str,
     remote: bool,
 ) -> Outcome<FinishedUpload> {
-    let Some(mut session) = uploads.take(upload_id) else {
-        return Err(Failure::from(RpcError::not_found(
-            "upload not found or expired",
-        )));
-    };
-    let fail = |session: UploadSession, error: Failure| -> Outcome<FinishedUpload> {
-        discard_session(session);
-        Err(error)
-    };
-    if session.received_bytes != session.total_bytes || session.total_bytes == 0 {
-        return fail(
-            session,
-            Failure::from(RpcError::invalid("upload is incomplete")),
-        );
-    }
-    let sniffed = match sniff_media(session.kind, &session.header) {
-        Ok(sniffed) => sniffed,
-        Err(message) => return fail(session, Failure::from(RpcError::invalid(message))),
-    };
-    if session.total_bytes > sniffed.max_bytes {
-        return fail(
-            session,
-            Failure::from(RpcError::invalid(format!(
-                "file exceeds maximum size of {} MiB",
-                sniffed.max_bytes / (1024 * 1024)
-            ))),
-        );
-    }
-    if let Some(file) = session.file.as_mut()
-        && let Err(error) = file.flush().and_then(|_| file.sync_all())
-    {
-        return fail(
-            session,
-            Failure::from(RpcError::invalid(format!(
-                "could not store upload: {error}"
-            ))),
-        );
-    }
-    session.file.take();
-    let digest = session.hasher.clone().finalize();
-    let sha256 = hex_lower(&digest);
-    let id = AttachmentId::new();
-    let file_name = format!("{id}.{}", sniffed.ext);
-    let dest_dir = store.company_attachments_dir(&session.company_id);
-    if let Err(error) = std::fs::create_dir_all(&dest_dir) {
-        discard_session(session);
-        return Err(Failure::from(RpcError::invalid(format!(
-            "could not create attachments directory: {error}"
-        ))));
-    }
-    let final_path = dest_dir.join(&file_name);
-    if let Err(error) = std::fs::rename(&session.staging_path, &final_path) {
-        discard_session(session);
-        return Err(Failure::from(RpcError::invalid(format!(
-            "could not store upload: {error}"
-        ))));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) =
-            std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&final_path);
-            return Err(Failure::from(RpcError::invalid(format!(
-                "could not store upload: {error}"
-            ))));
-        }
-    }
+    let session = uploads
+        .take(upload_id)
+        .ok_or_else(|| RpcError::not_found("upload not found or expired"))?;
     let company_id = session.company_id.clone();
-    let task_id = session.task_id.clone();
+    let task_id = session
+        .task_id
+        .clone()
+        .ok_or_else(|| RpcError::invalid("submit a staged upload with a task or comment"))?;
     let comment_id = session.comment_id.clone();
-    let db = match store.company(&company_id) {
-        Ok(db) => db,
-        Err(error) => {
-            let _ = std::fs::remove_file(&final_path);
-            return Err(Failure::from(error));
-        }
-    };
-    if let Err(error) = db.get_task(&task_id) {
-        let _ = std::fs::remove_file(&final_path);
-        return Err(Failure::from(error));
+    let db = store.company(&company_id)?;
+    db.get_task(&task_id)?;
+    if let Some(comment_id) = &comment_id
+        && !db.comment_belongs_to_task(comment_id, &task_id)?
+    {
+        return Err(RpcError::invalid("comment does not belong to this task").into());
     }
-    if let Some(comment_id) = &comment_id {
-        match db.comment_belongs_to_task(comment_id, &task_id) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = std::fs::remove_file(&final_path);
-                return Err(Failure::from(RpcError::invalid(
-                    "comment does not belong to this task",
-                )));
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&final_path);
-                return Err(Failure::from(error));
-            }
-        }
-    }
-    let title = sanitize_title(
-        session.title.as_deref(),
-        session.file_name.as_deref().unwrap_or("Attachment"),
-    );
-    let inserted = match db.insert_attachment(NewCompanyAttachment {
-        id,
-        task_id,
-        run_id: None,
-        agent_id: None,
-        comment_id,
-        kind: session.kind,
-        title,
-        caption: session.caption.clone(),
-        mime_type: Some(sniffed.mime_type.to_owned()),
-        file_name: Some(file_name),
-        bytes: Some(session.total_bytes),
-        sha256: Some(sha256),
-        url: None,
-    }) {
-        Ok(stored) => stored,
-        Err(error) => {
-            let _ = std::fs::remove_file(&final_path);
-            return Err(Failure::from(error));
-        }
-    };
-    let mut response = hydrate_attachment(inserted, &dest_dir, !remote);
+    let dest_dir = store.company_attachments_dir(&company_id);
+    let (upload, path) = prepare_upload(session, &dest_dir)?;
+    let inserted = db.insert_attachment(upload.for_task(&task_id, comment_id.as_ref()))?;
+    path.keep();
+    let response = hydrate_attachment(inserted, &dest_dir, !remote);
     let mut event_attachment = response.clone();
     event_attachment.local_path = None;
-    if remote {
-        response.local_path = None;
-    }
     Ok(FinishedUpload {
         company_id,
         event_attachment,
         response_attachment: response,
     })
+}
+
+fn validate_complete_upload(session: &UploadSession) -> Outcome<SniffedFormat> {
+    if !session.sniffed_ok || session.received_bytes != session.total_bytes {
+        return Err(RpcError::invalid("upload is incomplete").into());
+    }
+    let sniffed = sniff_media(session.kind, &session.header).map_err(RpcError::invalid)?;
+    if session.total_bytes > sniffed.max_bytes {
+        return Err(RpcError::invalid(format!(
+            "file exceeds maximum size of {} MiB",
+            sniffed.max_bytes / (1024 * 1024)
+        ))
+        .into());
+    }
+    Ok(sniffed)
+}
+
+fn prepare_upload(
+    mut session: UploadSession,
+    dest_dir: &Path,
+) -> Outcome<(OwnerUpload, UploadPath)> {
+    let sniffed = validate_complete_upload(&session)?;
+    let io_failure = |error| RpcError::invalid(format!("could not store upload: {error}"));
+    if let Some(mut file) = session.file.take() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io_failure)?;
+        }
+        file.flush()
+            .and_then(|_| file.sync_all())
+            .map_err(io_failure)?;
+    }
+    let id = AttachmentId::new();
+    let file_name = format!("{id}.{}", sniffed.ext);
+    let final_path = dest_dir.join(&file_name);
+    // The staging file was created with mode 0600. Rename preserves it.
+    std::fs::rename(
+        session
+            .staging_path
+            .0
+            .as_ref()
+            .expect("session has a staging path"),
+        &final_path,
+    )
+    .map_err(io_failure)?;
+    session.staging_path.0 = None;
+    let upload = OwnerUpload {
+        id,
+        kind: session.kind,
+        title: sanitize_title(
+            session.title.as_deref(),
+            session.file_name.as_deref().unwrap_or("Attachment"),
+        ),
+        caption: session.caption,
+        mime_type: sniffed.mime_type.into(),
+        file_name,
+        bytes: session.total_bytes,
+        sha256: hex_lower(&session.hasher.finalize()),
+    };
+    Ok((upload, UploadPath(Some(final_path))))
+}
+
+#[derive(Default)]
+pub(crate) struct StagedUploads {
+    pub(crate) uploads: Vec<OwnerUpload>,
+    paths: Vec<UploadPath>,
+}
+
+impl StagedUploads {
+    pub(crate) fn prepare(
+        state: &AppState,
+        company_id: &CompanyId,
+        ids: Option<Vec<String>>,
+    ) -> Outcome<Self> {
+        let mut batch = Self::default();
+        if let Some(ids) = ids.filter(|ids| !ids.is_empty()) {
+            let dir = state.store.company_attachments_dir(company_id);
+            for session in state.uploads.take_staged(company_id, &ids)? {
+                let (upload, path) = prepare_upload(session, &dir)?;
+                batch.uploads.push(upload);
+                batch.paths.push(path);
+            }
+        }
+        Ok(batch)
+    }
+
+    pub(crate) fn commit(self) {
+        for path in self.paths {
+            path.keep();
+        }
+    }
 }
 
 pub(crate) async fn rpc_upload_abort(
@@ -1960,174 +2020,79 @@ fn list_company_media(
     params: &AttachmentsListCompanyParams,
     remote: bool,
 ) -> Outcome<AttachmentsListCompanyResult> {
-    let db = store.company(&params.company_id).map_err(Failure::from)?;
-    let mut items = Vec::new();
-    if params.source != Some(MediaSourceKind::StandaloneChat) {
-        let dir = store.company_attachments_dir(&params.company_id);
-        let rows = db.list_company_attachments().map_err(Failure::from)?;
-        for row in rows {
-            let source_kind = if row.task_kind == TaskKind::Chat {
-                MediaSourceKind::Assistant
-            } else {
-                MediaSourceKind::Task
-            };
-            let mut attachment = hydrate_attachment(row.stored, &dir, !remote);
-            if remote {
-                attachment.local_path = None;
-            }
-            items.push(MediaLibraryItem {
-                attachment,
-                source_kind,
+    let cursor = params
+        .cursor
+        .as_deref()
+        .map(parse_media_cursor)
+        .transpose()
+        .map_err(RpcError::invalid)?;
+    let limit = params
+        .limit
+        .unwrap_or(MEDIA_LIBRARY_DEFAULT_LIMIT)
+        .clamp(1, MEDIA_LIBRARY_MAX_LIMIT);
+    let query = MediaLibraryQuery {
+        params,
+        cursor,
+        limit,
+    };
+    let db = store.company(&params.company_id)?;
+    let (company, company_count) = db.list_company_attachments(&query)?;
+    let (chats, chat_count) = store.list_standalone_chat_attachments_for_company(&query)?;
+    let dir = store.company_attachments_dir(&params.company_id);
+    let mut items: Vec<_> = company
+        .into_iter()
+        .map(|row| {
+            let assistant = row.task_kind == TaskKind::Chat;
+            MediaLibraryItem {
+                attachment: hydrate_attachment(row.stored, &dir, !remote),
+                source_kind: if assistant {
+                    MediaSourceKind::Assistant
+                } else {
+                    MediaSourceKind::Task
+                },
+                assistant_id: row.assignee_agent_id.filter(|_| assistant),
                 task_number: Some(row.task_number),
                 task_title: Some(row.task_title),
                 agent_name: row.agent_name,
                 chat_title: None,
-            });
-        }
-    }
-    let include_standalone = matches!(params.source, None | Some(MediaSourceKind::StandaloneChat))
-        && params.agent_id.is_none()
-        && !params.owner_only.unwrap_or(false);
-    if include_standalone {
-        let rows = store
-            .list_standalone_chat_attachments_for_company(&params.company_id)
-            .map_err(Failure::from)?;
-        for row in rows {
-            let chat_id = row
-                .stored
-                .attachment
-                .chat_id
-                .clone()
-                .expect("standalone attachment has a chat id");
-            let dir = store
-                .standalone_chat_attachments_dir(&chat_id)
-                .map_err(Failure::from)?;
-            let mut attachment = hydrate_attachment(row.stored, &dir, !remote);
-            if remote {
-                attachment.local_path = None;
             }
-            items.push(MediaLibraryItem {
-                attachment,
-                source_kind: MediaSourceKind::StandaloneChat,
-                task_number: None,
-                task_title: None,
-                agent_name: None,
-                chat_title: Some(row.chat_title),
-            });
-        }
+        })
+        .collect();
+    for row in chats {
+        let chat_id = row
+            .stored
+            .attachment
+            .chat_id
+            .as_ref()
+            .expect("standalone attachment has a chat id");
+        let dir = store.standalone_chat_attachments_dir(chat_id)?;
+        items.push(MediaLibraryItem {
+            attachment: hydrate_attachment(row.stored, &dir, !remote),
+            source_kind: MediaSourceKind::StandaloneChat,
+            assistant_id: None,
+            task_number: None,
+            task_title: None,
+            agent_name: None,
+            chat_title: Some(row.chat_title),
+        });
     }
-    assemble_media_library(items, params)
-        .map_err(|message| Failure::from(RpcError::invalid(message)))
-}
-
-fn assemble_media_library(
-    mut items: Vec<MediaLibraryItem>,
-    params: &AttachmentsListCompanyParams,
-) -> Result<AttachmentsListCompanyResult, String> {
-    let query = params
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|query| !query.is_empty())
-        .map(str::to_lowercase);
-    items.retain(|item| library_item_matches(item, params, query.as_deref()));
     items.sort_by(|a, b| {
         b.attachment
             .created_at
             .cmp(&a.attachment.created_at)
             .then_with(|| b.attachment.id.as_str().cmp(a.attachment.id.as_str()))
     });
-    let total_count = items.len() as u64;
-    if let Some(cursor) = params.cursor.as_deref() {
-        let (created_at, id) = parse_media_cursor(cursor)?;
-        items.retain(|item| {
-            item.attachment.created_at < created_at
-                || (item.attachment.created_at == created_at && item.attachment.id.as_str() < id)
-        });
-    }
-    let limit = params
-        .limit
-        .unwrap_or(MEDIA_LIBRARY_DEFAULT_LIMIT)
-        .clamp(1, MEDIA_LIBRARY_MAX_LIMIT) as usize;
-    let has_more = items.len() > limit;
-    items.truncate(limit);
-    let next_cursor = if has_more {
-        items
-            .last()
-            .map(|item| format!("{}:{}", item.attachment.created_at, item.attachment.id))
-    } else {
-        None
-    };
+    let has_more = items.len() > limit as usize;
+    items.truncate(limit as usize);
+    let next_cursor = items
+        .last()
+        .filter(|_| has_more)
+        .map(|item| format!("{}:{}", item.attachment.created_at, item.attachment.id));
     Ok(AttachmentsListCompanyResult {
         items,
         next_cursor,
-        total_count,
+        total_count: company_count + chat_count,
     })
-}
-
-fn library_item_matches(
-    item: &MediaLibraryItem,
-    params: &AttachmentsListCompanyParams,
-    query: Option<&str>,
-) -> bool {
-    if let Some(kind) = params.kind
-        && item.attachment.kind != kind
-    {
-        return false;
-    }
-    if params.media_only == Some(true)
-        && !matches!(
-            item.attachment.kind,
-            AttachmentKind::Image | AttachmentKind::Video
-        )
-    {
-        return false;
-    }
-    if let Some(source) = params.source
-        && item.source_kind != source
-    {
-        return false;
-    }
-    if let Some(agent_id) = &params.agent_id
-        && item.attachment.agent_id.as_ref() != Some(agent_id)
-    {
-        return false;
-    }
-    if params.owner_only == Some(true)
-        && (item.source_kind == MediaSourceKind::StandaloneChat
-            || item.attachment.agent_id.is_some())
-    {
-        return false;
-    }
-    if let Some(from_ts) = params.from_ts
-        && item.attachment.created_at < from_ts
-    {
-        return false;
-    }
-    if let Some(to_ts) = params.to_ts
-        && item.attachment.created_at > to_ts
-    {
-        return false;
-    }
-    if let Some(query) = query {
-        let title = item.attachment.title.to_lowercase();
-        let caption = item
-            .attachment
-            .caption
-            .as_deref()
-            .unwrap_or("")
-            .to_lowercase();
-        let task_title = item.task_title.as_deref().unwrap_or("").to_lowercase();
-        let chat_title = item.chat_title.as_deref().unwrap_or("").to_lowercase();
-        if !title.contains(query)
-            && !caption.contains(query)
-            && !task_title.contains(query)
-            && !chat_title.contains(query)
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn parse_media_cursor(cursor: &str) -> Result<(i64, &str), String> {
@@ -2275,143 +2240,6 @@ mod tests {
         );
     }
 
-    fn library_attachment(
-        id: &str,
-        created_at: i64,
-        kind: AttachmentKind,
-        title: &str,
-        agent_id: Option<&str>,
-    ) -> Attachment {
-        Attachment {
-            id: AttachmentId::from(id.to_owned()),
-            task_id: Some(zerohead_core::TaskId::from("task".to_owned())),
-            run_id: None,
-            comment_id: None,
-            agent_id: agent_id.map(|id| zerohead_core::AgentId::from(id.to_owned())),
-            chat_id: None,
-            message_id: None,
-            kind,
-            title: title.to_owned(),
-            caption: None,
-            mime_type: Some("image/png".to_owned()),
-            bytes: Some(10),
-            url: None,
-            local_path: Some("/data/secret.png".to_owned()),
-            created_at,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn library_item(
-        id: &str,
-        created_at: i64,
-        kind: AttachmentKind,
-        title: &str,
-        source: MediaSourceKind,
-        agent_id: Option<&str>,
-        task_title: Option<&str>,
-        chat_title: Option<&str>,
-    ) -> MediaLibraryItem {
-        let mut attachment = library_attachment(id, created_at, kind, title, agent_id);
-        if source == MediaSourceKind::StandaloneChat {
-            attachment.task_id = None;
-            attachment.chat_id = Some(zerohead_core::StandaloneChatId::from("chat".to_owned()));
-            attachment.agent_id = None;
-            attachment.local_path = Some("/data/chats/secret.png".to_owned());
-        }
-        MediaLibraryItem {
-            attachment,
-            source_kind: source,
-            task_number: task_title.map(|_| 7),
-            task_title: task_title.map(str::to_owned),
-            agent_name: agent_id.map(|_| "Ada".to_owned()),
-            chat_title: chat_title.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn media_library_filters_cursor_and_counts_before_the_page() {
-        let items = vec![
-            library_item(
-                "a",
-                300,
-                AttachmentKind::Image,
-                "Owner chart",
-                MediaSourceKind::Task,
-                None,
-                Some("Quarterly report"),
-                None,
-            ),
-            library_item(
-                "b",
-                200,
-                AttachmentKind::Link,
-                "Docs",
-                MediaSourceKind::Assistant,
-                Some("ada"),
-                Some("Planning"),
-                None,
-            ),
-            library_item(
-                "c",
-                100,
-                AttachmentKind::Video,
-                "Demo",
-                MediaSourceKind::StandaloneChat,
-                None,
-                None,
-                Some("Linked notes"),
-            ),
-        ];
-        let params = AttachmentsListCompanyParams {
-            company_id: CompanyId::from("c".to_owned()),
-            kind: None,
-            media_only: Some(true),
-            source: None,
-            agent_id: None,
-            owner_only: None,
-            query: None,
-            from_ts: None,
-            to_ts: None,
-            cursor: None,
-            limit: Some(1),
-        };
-        let page = assemble_media_library(items.clone(), &params).unwrap();
-        assert_eq!(page.total_count, 2, "links are left out of media_only");
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].attachment.id.as_str(), "a");
-        assert_eq!(page.next_cursor.as_deref(), Some("300:a"));
-
-        let mut next = params.clone();
-        next.cursor = page.next_cursor.clone();
-        next.limit = Some(10);
-        let rest = assemble_media_library(items.clone(), &next).unwrap();
-        assert_eq!(rest.total_count, 2);
-        assert_eq!(rest.items.len(), 1);
-        assert_eq!(rest.items[0].attachment.id.as_str(), "c");
-        assert!(rest.next_cursor.is_none());
-
-        let mut owner = params.clone();
-        owner.media_only = None;
-        owner.owner_only = Some(true);
-        owner.limit = None;
-        let owners = assemble_media_library(items.clone(), &owner).unwrap();
-        assert_eq!(owners.items.len(), 1);
-        assert_eq!(owners.items[0].attachment.title, "Owner chart");
-
-        let mut by_chat = params.clone();
-        by_chat.media_only = None;
-        by_chat.query = Some("  linked  ".into());
-        by_chat.limit = Some(48);
-        let found = assemble_media_library(items.clone(), &by_chat).unwrap();
-        assert_eq!(found.items.len(), 1);
-        assert_eq!(found.items[0].chat_title.as_deref(), Some("Linked notes"));
-
-        let mut bad = params;
-        bad.cursor = Some("not-a-cursor".into());
-        assert!(assemble_media_library(items, &bad).is_err());
-    }
-
     #[test]
     fn remote_company_library_omits_local_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -2487,7 +2315,7 @@ mod tests {
         manager.begin(
             PendingUpload {
                 company_id: CompanyId::from("c"),
-                task_id: zerohead_core::TaskId::from("t"),
+                task_id: Some(zerohead_core::TaskId::from("t")),
                 comment_id: None,
                 kind,
                 title,
@@ -2499,11 +2327,11 @@ mod tests {
         )
     }
 
-    #[test]
-    fn upload_manager_rejects_svg_bad_offsets_and_expired_sessions() {
+    #[tokio::test]
+    async fn upload_manager_rejects_svg_bad_offsets_and_expires_when_idle() {
         let dir = tempfile::tempdir().unwrap();
         let uploads = dir.path().join("uploads");
-        let manager = AttachmentUploadManager::new();
+        let manager = std::sync::Arc::new(AttachmentUploadManager::new());
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         let (id, chunk_size) = open_upload(
             &manager,
@@ -2550,14 +2378,18 @@ mod tests {
             inner.sessions.get_mut(&id).unwrap().updated_at =
                 Instant::now() - UPLOAD_TTL - Duration::from_secs(1);
         }
-        let (fresh, _) =
-            open_upload(&manager, &uploads, AttachmentKind::Image, 4, None, None).unwrap();
-        assert!(
-            !staging.exists(),
-            "an expired upload's staging file is removed"
-        );
+        let stop = tokio_util::sync::CancellationToken::new();
+        let expiry = tokio::spawn(expire_uploads(manager.clone(), stop.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while staging.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle expiry removes the staging file");
+        stop.cancel();
+        expiry.await.unwrap();
         assert!(!manager.abort(&id));
-        assert!(manager.abort(&fresh));
 
         let mut ids = Vec::new();
         for _ in 0..MAX_ACTIVE_UPLOADS {

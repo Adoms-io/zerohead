@@ -3,13 +3,13 @@
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    AgentId, Attachment, AttachmentId, AttachmentKind, CommentId, RunId, TaskId, TaskKind,
-    enum_str, now_ms,
+    AgentId, Attachment, AttachmentId, AttachmentKind, CommentId, MediaSourceKind, RunId, TaskId,
+    TaskKind, enum_str, now_ms,
 };
 
 use crate::company::CompanyDb;
 use crate::db::{get_enum, get_id, get_opt_id};
-use crate::{Result, StoreError};
+use crate::{MediaLibraryQuery, Result, StoreError};
 
 /// Stored company attachment row including disk file name and content hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,62 @@ pub struct NewCompanyAttachment {
     pub url: Option<String>,
 }
 
+/// A prepared owner upload with its file already in the company attachments directory.
+pub struct OwnerUpload {
+    pub id: AttachmentId,
+    pub kind: AttachmentKind,
+    pub title: String,
+    pub caption: Option<String>,
+    pub mime_type: String,
+    pub file_name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+impl OwnerUpload {
+    pub fn for_task(
+        &self,
+        task_id: &TaskId,
+        comment_id: Option<&CommentId>,
+    ) -> NewCompanyAttachment {
+        NewCompanyAttachment {
+            id: self.id.clone(),
+            task_id: task_id.clone(),
+            comment_id: comment_id.cloned(),
+            run_id: None,
+            agent_id: None,
+            kind: self.kind,
+            title: self.title.clone(),
+            caption: self.caption.clone(),
+            mime_type: Some(self.mime_type.clone()),
+            file_name: Some(self.file_name.clone()),
+            bytes: Some(self.bytes),
+            sha256: Some(self.sha256.clone()),
+            url: None,
+        }
+    }
+}
+
+pub(super) fn insert_owner_uploads(
+    conn: &rusqlite::Connection,
+    uploads: &[OwnerUpload],
+    task_id: &TaskId,
+    comment_id: Option<&CommentId>,
+) -> Result<Vec<Attachment>> {
+    uploads
+        .iter()
+        .map(|upload| {
+            let input = upload.for_task(task_id, comment_id);
+            let bytes = i64::try_from(upload.bytes)
+                .map_err(|_| StoreError::Invalid("file too large".into()))?;
+            Ok(
+                insert_attachment_row(conn, &input, &enum_str(&input.kind), Some(bytes), now_ms())?
+                    .attachment,
+            )
+        })
+        .collect()
+}
+
 /// Per-run attachment count and total media bytes already stored for `run_id`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunAttachmentUsage {
@@ -51,6 +107,7 @@ pub struct CompanyLibraryRow {
     pub task_number: i64,
     pub task_title: String,
     pub task_kind: TaskKind,
+    pub assignee_agent_id: Option<AgentId>,
     pub agent_name: Option<String>,
 }
 
@@ -199,28 +256,38 @@ impl CompanyDb {
         Ok(out)
     }
 
-    /// Every company attachment, newest first, with the task it sits on and the attaching agent's name.
-    pub fn list_company_attachments(&self) -> Result<Vec<CompanyLibraryRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT a.id AS id, a.task_id AS task_id, a.run_id AS run_id,
-                    a.comment_id AS comment_id, a.agent_id AS agent_id, a.kind AS kind,
-                    a.title AS title, a.caption AS caption, a.mime_type AS mime_type,
-                    a.file_name AS file_name, a.bytes AS bytes, a.sha256 AS sha256,
-                    a.url AS url, a.created_at AS created_at,
-                    t.number AS task_number, t.title AS task_title, t.kind AS task_kind,
-                    ag.name AS agent_name
-             FROM attachments a
-             INNER JOIN tasks t ON t.id = a.task_id
-             LEFT JOIN agents ag ON ag.id = a.agent_id
-             ORDER BY a.created_at DESC, a.id DESC",
-        )?;
-        let rows = stmt.query_map([], read_company_library_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+    /// A filtered page of attachments on tasks and Personal Assistant threads.
+    pub fn list_company_attachments(
+        &self,
+        query: &MediaLibraryQuery<'_>,
+    ) -> Result<(Vec<CompanyLibraryRow>, u64)> {
+        let params = query.params;
+        let mut filters = Vec::new();
+        match params.source {
+            Some(MediaSourceKind::StandaloneChat) => return Ok((Vec::new(), 0)),
+            Some(source) => filters.push((
+                " AND (t.kind = 'chat') = ?",
+                (source == MediaSourceKind::Assistant).into(),
+            )),
+            None => {}
         }
-        Ok(out)
+        if let Some(agent) = &params.agent_id {
+            filters.push((" AND a.agent_id = ?", agent.to_string().into()));
+        }
+        filters.push((
+            " AND (? = 0 OR a.agent_id IS NULL)",
+            params.owner_only.unwrap_or(false).into(),
+        ));
+        query.page(
+            &self.conn(),
+            "a.*, t.number AS task_number, t.title AS task_title, t.kind AS task_kind,
+                t.assignee_agent_id, ag.name AS agent_name",
+            "FROM attachments a INNER JOIN tasks t ON t.id = a.task_id
+                LEFT JOIN agents ag ON ag.id = a.agent_id",
+            "t.title",
+            &filters,
+            read_company_library_row,
+        )
     }
 
     /// Deletes an attachment row, returning the deleted record if it existed.
@@ -295,6 +362,7 @@ fn read_company_library_row(row: &Row<'_>) -> rusqlite::Result<CompanyLibraryRow
         task_number: row.get("task_number")?,
         task_title: row.get("task_title")?,
         task_kind: get_enum(row, "task_kind")?,
+        assignee_agent_id: get_opt_id(row, "assignee_agent_id")?,
         agent_name: row.get("agent_name")?,
     })
 }
@@ -723,7 +791,26 @@ mod tests {
         })
         .unwrap();
 
-        let rows = db.list_company_attachments().unwrap();
+        let (rows, total) = db
+            .list_company_attachments(&MediaLibraryQuery {
+                params: &zerohead_core::AttachmentsListCompanyParams {
+                    company_id: company.id,
+                    kind: None,
+                    media_only: None,
+                    source: None,
+                    agent_id: None,
+                    owner_only: None,
+                    query: None,
+                    from_ts: None,
+                    to_ts: None,
+                    cursor: None,
+                    limit: None,
+                },
+                cursor: None,
+                limit: 48,
+            })
+            .unwrap();
+        assert_eq!(total, 2);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].task_kind, TaskKind::Chat);
         assert_eq!(rows[0].task_title, "Weekly planning");

@@ -806,6 +806,10 @@ export function useAddTaskComment() {
     mutationFn: async (params: TasksCommentParams) =>
       (await client.rpc("tasks.comment", params)).comment,
     onSuccess: (comment, params) => {
+      if (params.staged_upload_ids?.length) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.taskAttachments(params.company_id, params.task_id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibrary(params.company_id) });
+      }
       const key = queryKeys.taskComments(params.company_id, params.task_id);
       const existing = queryClient.getQueryData<TaskComment[]>(key);
       if (existing) {

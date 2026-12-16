@@ -196,6 +196,7 @@ export const queryKeys = {
   fsListDirsAll: () => ["fs-list-dirs"] as const,
   fsListDirs: (path: string | undefined, showHidden: boolean, query: string | undefined) =>
     ["fs-list-dirs", path ?? null, showHidden, query ?? ""] as const,
+  mediaLibraryAll: () => ["media-library"] as const,
   mediaLibrary: (companyId: CompanyId) => ["media-library", companyId] as const,
   taskAttachments: (companyId: CompanyId, taskId: TaskId) =>
     ["task-attachments", companyId, taskId] as const,
@@ -910,6 +911,7 @@ export function applyStandaloneChatUpdated(
   chat: StandaloneChatSummary,
   message?: StandaloneChatMessage,
 ): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibraryAll() });
   const lists = queryClient.getQueriesData<StandaloneChatSummary[]>({
     queryKey: queryKeys.standaloneChatsAll(),
   });
@@ -969,6 +971,7 @@ export function applyStandaloneChatDeleted(
   queryClient: QueryClient,
   chatId: StandaloneChatId,
 ): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibraryAll() });
   const lists = queryClient.getQueriesData<StandaloneChatSummary[]>({
     queryKey: queryKeys.standaloneChatsAll(),
   });
@@ -1002,7 +1005,7 @@ export function applyStandaloneChatAttachmentCreated(
   chatId: StandaloneChatId,
   attachment: Attachment,
 ): void {
-  void queryClient.invalidateQueries({ queryKey: ["media-library"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibraryAll() });
   queryClient.setQueryData<Attachment[]>(
     queryKeys.standaloneChatAttachments(chatId),
     (prev) => upsertIfLoaded(prev, attachment),
@@ -1014,7 +1017,7 @@ export function applyStandaloneChatAttachmentDeleted(
   chatId: StandaloneChatId,
   attachmentId: AttachmentId,
 ): void {
-  void queryClient.invalidateQueries({ queryKey: ["media-library"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibraryAll() });
   queryClient.setQueryData<Attachment[]>(
     queryKeys.standaloneChatAttachments(chatId),
     (prev) => removeIfLoaded(prev, attachmentId),

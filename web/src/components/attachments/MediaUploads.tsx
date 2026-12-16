@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { applyTaskAttachmentCreated } from "../../api/events";
 import { useApi } from "../../api/provider";
 import { hasMediaLibrary } from "../../api/serverInfo";
-import { classifyUploadFile, MEDIA_ACCEPT, uploadTaskAttachment } from "../../lib/attachmentUpload";
+import { abortAttachmentUpload, classifyUploadFile, MEDIA_ACCEPT, stageTaskAttachment, uploadTaskAttachment } from "../../lib/attachmentUpload";
 import { formatErrorMessage } from "../../lib/errors";
 import { formatAttachmentBytes } from "../../lib/useAttachmentMedia";
 import "../../styles/media.css";
@@ -14,7 +14,7 @@ interface Progress {
   percent: number;
 }
 
-/** Task files start immediately. New tasks and comments need a saved id first. */
+/** Uploads task files immediately or stages files for an atomic task/comment submission. */
 export function useMediaUploads(companyId?: string | null, taskId?: string) {
   const { client, connection, getSwitchGen } = useApi();
   const generation = getSwitchGen();
@@ -35,7 +35,7 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
     };
   }, [companyId, taskId, client]);
 
-  async function upload(id: string, commentId?: string, batch = files): Promise<boolean> {
+  async function upload(id: string, batch: File[]): Promise<boolean> {
     if (!batch.length) return true;
     if (!enabled || !companyId || active.current || generation !== getSwitchGen()) return false;
     const controller = new AbortController();
@@ -47,7 +47,7 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
       setProgress({ file, percent: 0 });
       try {
         const attachment = await uploadTaskAttachment({
-          client, companyId, taskId: id, commentId, file, signal: controller.signal,
+          client, companyId, taskId: id, file, signal: controller.signal,
           onProgress: (sent, total) => {
             if (!controller.signal.aborted) setProgress({ file, percent: Math.floor(100 * sent / total) });
           },
@@ -68,6 +68,44 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
     return failures.length === 0;
   }
 
+  async function submitStaged<T>(submit: (ids?: string[]) => Promise<T>): Promise<T> {
+    if (!files.length) return submit();
+    if (!enabled || !companyId || active.current || generation !== getSwitchGen()) {
+      throw new Error("Could not start the queued uploads.");
+    }
+    const controller = new AbortController();
+    active.current = controller;
+    const ids: string[] = [];
+    try {
+      for (const file of files) {
+        setProgress({ file, percent: 0 });
+        ids.push(await stageTaskAttachment({
+          client, companyId, file, signal: controller.signal,
+          onProgress: (sent, total) => {
+            if (!controller.signal.aborted) setProgress({ file, percent: Math.floor(100 * sent / total) });
+          },
+        }));
+      }
+      if (controller.signal.aborted || generation !== getSwitchGen()) throw new Error("Upload cancelled.");
+      setProgress(null);
+      const result = await submit(ids);
+      if (active.current === controller) setFiles([]);
+      return result;
+    } catch (error) {
+      // Upload IDs are single-use. Roll back every staged file if the batch is cancelled or rejected.
+      if (generation === getSwitchGen()) {
+        await Promise.all(ids.map((id) => abortAttachmentUpload(client, id)));
+      }
+      if (controller.signal.aborted) throw new Error("Upload cancelled.");
+      throw error;
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setProgress(null);
+      }
+    }
+  }
+
   function add(selection: FileList, immediate = false) {
     const valid: File[] = [];
     const rejected: string[] = [];
@@ -77,7 +115,7 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
       else rejected.push(file.name + " — " + result.error);
     }
     setErrors(rejected);
-    if (immediate && taskId) void upload(taskId, undefined, valid);
+    if (immediate && taskId) void upload(taskId, valid);
     else setFiles((prev) => [...prev, ...valid]);
   }
 
@@ -97,7 +135,7 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
   }
 
   return {
-    enabled, files, errors, progress, add, upload, dropTarget,
+    enabled, files, errors, progress, add, submitStaged, dropTarget,
     cancel: () => active.current?.abort(),
     remove: (index: number) => setFiles((prev) => prev.filter((_, i) => i !== index)),
   };
@@ -127,7 +165,7 @@ export function MediaUploads({
       {progress ? (
         <div className="media-chip">
           <span role="status">{progress.file.name} · {progress.percent}%</span>
-          <button type="button" className="btn btn-plain" onClick={queue.cancel}>Cancel</button>
+          <button type="button" className="btn btn-plain" onClick={queue.cancel}>Cancel upload</button>
         </div>
       ) : (
         <button type="button" className="btn" disabled={disabled} onClick={() => picker.current?.click()}>

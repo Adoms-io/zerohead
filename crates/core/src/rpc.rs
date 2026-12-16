@@ -837,6 +837,9 @@ pub struct TasksCreateParams {
     /// Per-task effort override (`plan/49`, API level 49).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub staged_upload_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -927,6 +930,9 @@ pub struct TaskResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TasksCommentParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub staged_upload_ids: Option<Vec<String>>,
     pub company_id: CompanyId,
     pub task_id: TaskId,
     pub body: String,

@@ -511,16 +511,15 @@ export function TaskDetailPage() {
     sending.current = true;
     setDockPending(true);
     try {
-      const comment = await addComment.mutateAsync({ company_id: targetCompanyId, task_id: targetTaskId, body });
+      await commentMedia.submitStaged((ids) => addComment.mutateAsync({
+        company_id: targetCompanyId, task_id: targetTaskId, body,
+        ...(ids && { staged_upload_ids: ids }),
+      }));
       if (isCurrent()) {
         setDraft("");
         if (!wasOnNewest) {
           setSearchParams({}, { replace: false });
         }
-      }
-      if (isCurrent() && commentMedia.files.length) {
-        const uploaded = await commentMedia.upload(targetTaskId, comment.id);
-        if (isCurrent() && !uploaded) setDockError("Comment saved. Some files were not attached.");
       }
       let reopenFailed = false;
       if (shouldReopen) {

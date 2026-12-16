@@ -5,6 +5,6 @@ import type { CompanyId } from "./CompanyId";
 import type { TaskId } from "./TaskId";
 
 /**
- * Starts a chunked owner upload of an image or video onto a company task.
+ * Starts an owner upload, optionally staged for a subsequent task or comment submission.
  */
-export type AttachmentsUploadStartParams = { company_id: CompanyId, task_id: TaskId, comment_id?: CommentId, kind: AttachmentKind, title?: string, caption?: string, file_name?: string, total_bytes: number, };
+export type AttachmentsUploadStartParams = { company_id: CompanyId, task_id?: TaskId, comment_id?: CommentId, kind: AttachmentKind, title?: string, caption?: string, file_name?: string, total_bytes: number, };

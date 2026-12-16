@@ -50,7 +50,7 @@ async function base64(slice: Blob): Promise<string> {
 interface UploadOptions {
   client: Pick<ZeroheadClient, "rpc">;
   companyId: CompanyId;
-  taskId: TaskId;
+  taskId?: TaskId;
   commentId?: CommentId;
   file: File;
   title?: string;
@@ -59,14 +59,15 @@ interface UploadOptions {
   signal?: AbortSignal;
 }
 
-export async function uploadTaskAttachment({
+export async function stageTaskAttachment({
   client, companyId, taskId, commentId, file, title, caption, onProgress, signal,
-}: UploadOptions): Promise<Attachment> {
+}: UploadOptions): Promise<string> {
   signal?.throwIfAborted();
   const result = classifyUploadFile(file);
   if (!result.ok) throw new Error(result.error);
   const { upload_id, chunk_size } = await client.rpc("attachments.upload_start", {
-    company_id: companyId, task_id: taskId, kind: result.kind,
+    company_id: companyId, kind: result.kind,
+    ...(taskId && { task_id: taskId }),
     file_name: file.name, total_bytes: file.size,
     ...(commentId && { comment_id: commentId }),
     ...(title && { title }),
@@ -87,13 +88,28 @@ export async function uploadTaskAttachment({
       onProgress?.(end, file.size);
     }
     signal?.throwIfAborted();
-    return (await client.rpc("attachments.upload_finish", { upload_id })).attachment;
+    return upload_id;
   } catch (error) {
-    try {
-      await client.rpc("attachments.upload_abort", { upload_id });
-    } catch {
-      // Preserve the original failure even if the connection has gone away.
-    }
+    await abortAttachmentUpload(client, upload_id);
+    throw error;
+  }
+}
+
+export async function abortAttachmentUpload(client: UploadOptions["client"], uploadId: string) {
+  try {
+    await client.rpc("attachments.upload_abort", { upload_id: uploadId });
+  } catch {
+    // Preserve the triggering error if the connection has gone away.
+  }
+}
+
+export async function uploadTaskAttachment(options: UploadOptions & { taskId: TaskId }): Promise<Attachment> {
+  const upload_id = await stageTaskAttachment(options);
+  try {
+    options.signal?.throwIfAborted();
+    return (await options.client.rpc("attachments.upload_finish", { upload_id })).attachment;
+  } catch (error) {
+    await abortAttachmentUpload(options.client, upload_id);
     throw error;
   }
 }

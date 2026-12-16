@@ -162,12 +162,14 @@ pub struct StandaloneChatAttachmentsResult {
     pub attachments: Vec<Attachment>,
 }
 
-/// Starts a chunked owner upload of an image or video onto a company task.
+/// Starts an owner upload, optionally staged for a subsequent task or comment submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields)]
 pub struct AttachmentsUploadStartParams {
     pub company_id: CompanyId,
-    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub comment_id: Option<CommentId>,
@@ -290,6 +292,9 @@ pub struct AttachmentsListCompanyParams {
 pub struct MediaLibraryItem {
     pub attachment: Attachment,
     pub source_kind: MediaSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assistant_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub task_number: Option<i64>,

@@ -42,4 +42,4 @@ model_override?: string,
 /**
  * Per-task effort override (`plan/49`, API level 49).
  */
-effort_override?: string, };
+effort_override?: string, staged_upload_ids?: Array<string>, };

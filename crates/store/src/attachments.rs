@@ -2,15 +2,102 @@
 
 use std::path::PathBuf;
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, functions::FunctionFlags, params, params_from_iter,
+    types::Value,
+};
 use zerohead_core::{
-    Attachment, AttachmentId, AttachmentKind, CompanyId, StandaloneChatId, StandaloneChatMessageId,
-    enum_str, now_ms,
+    Attachment, AttachmentId, AttachmentKind, AttachmentsListCompanyParams, CompanyId,
+    MediaSourceKind, StandaloneChatId, StandaloneChatMessageId, enum_str, now_ms,
 };
 
 use crate::company::StoredAttachment;
 use crate::db::{get_enum, get_id};
 use crate::{Result, Store, StoreError};
+
+/// Shared filters and keyset bounds for the two media library databases.
+pub struct MediaLibraryQuery<'a> {
+    pub params: &'a AttachmentsListCompanyParams,
+    pub cursor: Option<(i64, &'a str)>,
+    pub limit: u32,
+}
+
+impl MediaLibraryQuery<'_> {
+    pub(crate) fn page<T>(
+        &self,
+        conn: &Connection,
+        select: &str,
+        from: &str,
+        title: &str,
+        extra: &[(&str, Value)],
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<(Vec<T>, u64)> {
+        let mut sql = format!("{from} WHERE 1 = 1");
+        let mut values = Vec::new();
+        for (condition, value) in extra {
+            sql.push_str(condition);
+            values.push(value.clone());
+        }
+        if let Some(kind) = self.params.kind {
+            sql.push_str(" AND a.kind = ?");
+            values.push(enum_str(&kind).into());
+        }
+        if self.params.media_only == Some(true) {
+            sql.push_str(" AND a.kind IN ('image', 'video')");
+        }
+        if let Some(from) = self.params.from_ts {
+            sql.push_str(" AND a.created_at >= ?");
+            values.push(from.into());
+        }
+        if let Some(to) = self.params.to_ts {
+            sql.push_str(" AND a.created_at <= ?");
+            values.push(to.into());
+        }
+        if let Some(query) = self
+            .params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            // SQLite's built-in lower() handles ASCII only.
+            conn.create_scalar_function(
+                "zh_lower",
+                1,
+                FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| {
+                    Ok(ctx
+                        .get::<Option<String>>(0)?
+                        .map(|value| value.to_lowercase()))
+                },
+            )?;
+            let index = values.len() + 1;
+            sql.push_str(&format!(
+                " AND (instr(zh_lower(a.title), ?{index}) > 0
+                    OR instr(zh_lower(a.caption), ?{index}) > 0
+                    OR instr(zh_lower({title}), ?{index}) > 0)"
+            ));
+            values.push(query.to_lowercase().into());
+        }
+
+        let count = conn.query_row(
+            &format!("SELECT COUNT(*) {sql}"),
+            params_from_iter(&values),
+            |row| row.get::<_, i64>(0),
+        )?;
+        if let Some((created_at, id)) = self.cursor {
+            sql.push_str(" AND (a.created_at < ? OR (a.created_at = ? AND a.id < ?))");
+            values.extend([created_at.into(), created_at.into(), id.to_owned().into()]);
+        }
+        sql.push_str(" ORDER BY a.created_at DESC, a.id DESC LIMIT ?");
+        values.push((i64::from(self.limit) + 1).into());
+        let mut stmt = conn.prepare(&format!("SELECT {select} {sql}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(&values), read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rows, count as u64))
+    }
+}
 
 /// A standalone-chat attachment joined with the chat's title, for the company media library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,34 +266,34 @@ impl Store {
         Ok(existing)
     }
 
-    /// Attachments on standalone chats linked to `company_id`, newest first.
+    /// A filtered page of attachments on standalone chats linked to the company.
     pub fn list_standalone_chat_attachments_for_company(
         &self,
-        company_id: &CompanyId,
-    ) -> Result<Vec<StandaloneLibraryAttachment>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT a.id AS id, a.chat_id AS chat_id, a.message_id AS message_id,
-                    a.kind AS kind, a.title AS title, a.caption AS caption,
-                    a.mime_type AS mime_type, a.file_name AS file_name, a.bytes AS bytes,
-                    a.sha256 AS sha256, a.url AS url, a.created_at AS created_at,
-                    c.title AS chat_title
-             FROM standalone_chat_attachments a
-             INNER JOIN standalone_chats c ON c.id = a.chat_id
-             WHERE c.company_id = ?1
-             ORDER BY a.created_at DESC, a.id DESC",
-        )?;
-        let rows = stmt.query_map(params![company_id.as_str()], |row| {
-            Ok(StandaloneLibraryAttachment {
-                stored: read_standalone_attachment(row)?,
-                chat_title: row.get("chat_title")?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        query: &MediaLibraryQuery<'_>,
+    ) -> Result<(Vec<StandaloneLibraryAttachment>, u64)> {
+        let params = query.params;
+        if !matches!(params.source, None | Some(MediaSourceKind::StandaloneChat))
+            || params.agent_id.is_some()
+            || params.owner_only == Some(true)
+        {
+            return Ok((Vec::new(), 0));
         }
-        Ok(out)
+        query.page(
+            &self.conn(),
+            "a.*, c.title AS chat_title",
+            "FROM standalone_chat_attachments a INNER JOIN standalone_chats c ON c.id = a.chat_id",
+            "c.title",
+            &[(
+                " AND c.company_id = ?",
+                params.company_id.to_string().into(),
+            )],
+            |row| {
+                Ok(StandaloneLibraryAttachment {
+                    stored: read_standalone_attachment(row)?,
+                    chat_title: row.get("chat_title")?,
+                })
+            },
+        )
     }
 }
 
@@ -358,9 +445,26 @@ mod tests {
             })
             .unwrap();
 
-        let rows = store
-            .list_standalone_chat_attachments_for_company(&company.id)
+        let (rows, total) = store
+            .list_standalone_chat_attachments_for_company(&MediaLibraryQuery {
+                params: &AttachmentsListCompanyParams {
+                    company_id: company.id,
+                    kind: None,
+                    media_only: None,
+                    source: None,
+                    agent_id: None,
+                    owner_only: None,
+                    query: None,
+                    from_ts: None,
+                    to_ts: None,
+                    cursor: None,
+                    limit: None,
+                },
+                cursor: None,
+                limit: 48,
+            })
             .unwrap();
+        assert_eq!(total, 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].chat_title, "Linked notes");
         assert_eq!(rows[0].stored.attachment.title, "Chart");

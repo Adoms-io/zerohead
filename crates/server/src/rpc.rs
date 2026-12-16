@@ -1336,9 +1336,13 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         model_override_set_by: (p.model_override.is_some() || p.effort_override.is_some())
             .then_some(Actor::User),
     };
-    Ok(TaskResult {
-        task: state.engine.create_task(&p.company_id, new)?,
-    })
+    let staged =
+        crate::attachments::StagedUploads::prepare(state, &p.company_id, p.staged_upload_ids)?;
+    let task = state
+        .engine
+        .create_task_with_uploads(&p.company_id, new, &staged.uploads)?;
+    staged.commit();
+    Ok(TaskResult { task })
 }
 
 fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
@@ -1364,9 +1368,16 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
 }
 
 fn tasks_comment(state: &AppState, p: TasksCommentParams) -> Outcome<CommentResult> {
-    let comment = state
-        .engine
-        .add_comment(&p.company_id, &Actor::User, &p.task_id, &p.body)?;
+    let staged =
+        crate::attachments::StagedUploads::prepare(state, &p.company_id, p.staged_upload_ids)?;
+    let comment = state.engine.add_comment_with_uploads(
+        &p.company_id,
+        &Actor::User,
+        &p.task_id,
+        &p.body,
+        &staged.uploads,
+    )?;
+    staged.commit();
     Ok(CommentResult { comment })
 }
 

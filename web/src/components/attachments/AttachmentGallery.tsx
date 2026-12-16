@@ -18,31 +18,25 @@ export interface AttachmentGalleryProps {
   allowDelete?: boolean;
 }
 
-export function useInViewOnce(): [React.RefObject<HTMLDivElement | null>, boolean] {
+export function useMediaInView(trackExit = false): [React.RefObject<HTMLDivElement | null>, boolean] {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [visible, setVisible] = useState(
-    () => typeof IntersectionObserver === "undefined",
-  );
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
 
   useEffect(() => {
-    if (visible) return;
     const node = ref.current;
     if (!node || typeof IntersectionObserver === "undefined") {
       setVisible(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "200px" },
-    );
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.find((candidate) => candidate.target === node);
+      if (!entry) return;
+      if (trackExit || entry.isIntersecting) setVisible(entry.isIntersecting);
+      if (!trackExit && entry.isIntersecting) observer.disconnect();
+    }, { rootMargin: trackExit ? "400px" : "200px" });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [visible]);
+  }, [trackExit]);
 
   return [ref, visible];
 }
@@ -58,7 +52,7 @@ function ImageAttachmentTile({
   allowDelete?: boolean;
   onOpen: () => void;
 }) {
-  const [containerRef, inView] = useInViewOnce();
+  const [containerRef, inView] = useMediaInView();
   const media = useAttachmentMedia(attachment, scope, {
     enabled: inView,
     autoLoad: true,
@@ -131,7 +125,7 @@ function VideoAttachmentCard({
   allowDelete?: boolean;
   onOpen?: () => void;
 }) {
-  const [containerRef, inView] = useInViewOnce();
+  const [containerRef, inView] = useMediaInView();
   // Local videos auto-prepare the session cookie and stream via HTTP Range;
   // remote/Connect videos wait for an explicit click to protect bandwidth.
   const media = useAttachmentMedia(attachment, scope, {

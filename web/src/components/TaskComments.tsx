@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { Bot, MessageSquare, Send, Terminal, User } from "lucide-react";
 import type { Agent, AgentId, Attachment, CompanyId, TaskComment } from "../api/types";
@@ -17,7 +17,7 @@ export interface TaskCommentsProps {
   submitting?: boolean;
   /** The task's page writes from its docked box, so it asks for the list only. */
   listOnly?: boolean;
-  onAddComment?: (body: string) => Promise<TaskComment>;
+  onAddComment?: (body: string, stagedUploadIds?: string[]) => Promise<TaskComment>;
 }
 
 export function TaskComments({
@@ -31,26 +31,30 @@ export function TaskComments({
   onAddComment,
 }: TaskCommentsProps) {
   const media = useMediaUploads(companyId);
-  const submitting = saving || !!media.progress;
+  const sending = useRef(false);
+  const [pending, setPending] = useState(false);
+  const submitting = saving || pending;
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   async function submitComment() {
-    if (submitting) return;
+    if (submitting || sending.current || !onAddComment) return;
     const trimmed = body.trim();
     if (!trimmed) {
       setError("Write a comment before sending.");
       return;
     }
     setError(null);
+    sending.current = true;
+    setPending(true);
     try {
-      const comment = await onAddComment?.(trimmed);
+      await media.submitStaged((ids) => onAddComment(trimmed, ids));
       setBody("");
-      if (comment && !(await media.upload(comment.task_id, comment.id))) {
-        setError("Comment saved. Some files were not attached.");
-      }
     } catch (err) {
       setError(formatErrorMessage(err, "Could not post comment."));
+    } finally {
+      sending.current = false;
+      setPending(false);
     }
   }
 

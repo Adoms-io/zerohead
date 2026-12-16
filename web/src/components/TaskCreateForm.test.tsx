@@ -1,5 +1,5 @@
-import { cleanup, screen } from "@testing-library/react";
-import { renderWithApi as render } from "../test/harness";
+import { cleanup, screen, waitFor } from "@testing-library/react";
+import { COMPANY, renderInShell, renderWithApi as render } from "../test/harness";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Agent, Project, Task } from "../api/types";
@@ -106,6 +106,26 @@ describe("TaskCreateForm", () => {
       parent_task_id: "task-1",
       blocked_by: ["task-1"],
     });
+  });
+
+  it("submits the task form with IDs from completed staged uploads", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(EXISTING_TASKS[0]);
+    await renderInShell({
+      entry: "/create",
+      serverApiLevel: 52,
+      routes: [{ path: "create", element: <TaskCreateForm companyId={COMPANY.id}
+        agents={[]} projects={[]} tasks={[]} defaultTitle="Review" onSubmit={onSubmit} /> }],
+      handlers: {
+        "attachments.upload_start": () => ({ upload_id: "queued", chunk_size: 512 }),
+        "attachments.upload_chunk": () => ({ received_bytes: 3 }),
+      },
+    });
+    await user.upload(screen.getByLabelText("Attach photos or videos"), new File(["abc"], "ref.png", { type: "image/png" }));
+    await user.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Review", staged_upload_ids: ["queued"],
+    })));
   });
 
   it("asks for a title and an assignee; the rest waits under More options with its defaults", async () => {

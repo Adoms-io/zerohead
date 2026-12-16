@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
 import type { Attachment } from "../../api/types";
@@ -14,10 +14,11 @@ export interface AttachmentLightboxProps {
   scope: AttachmentScope;
   onIndexChange: (nextIndex: number) => void;
   onClose: () => void;
+  actions?: ReactNode;
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], video[controls], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function AttachmentLightbox({
   images,
@@ -25,9 +26,9 @@ export function AttachmentLightbox({
   scope,
   onIndexChange,
   onClose,
+  actions,
 }: AttachmentLightboxProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const current = images[index];
   const isVideo = current?.kind === "video";
   const navLabel = images.some((item) => item.kind === "video") ? "attachment" : "image";
@@ -51,10 +52,10 @@ export function AttachmentLightbox({
     }
   }, [images.length, index, onClose]);
 
-  // Focus close button on mount and restore focus to the triggering element on close.
+  // Focus the dialog so its navigation keys work immediately.
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    closeButtonRef.current?.focus();
+    dialogRef.current?.focus();
     return () => {
       previouslyFocused?.focus?.();
     };
@@ -66,12 +67,12 @@ export function AttachmentLightbox({
         event.preventDefault();
         event.stopPropagation();
         onClose();
-      } else if (event.key === "ArrowLeft" && hasMultiple) {
+      } else if (hasMultiple && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+        if (event.target instanceof Element &&
+            event.target.closest("video, input, textarea, select, button, [contenteditable]")) return;
         event.preventDefault();
-        onIndexChange((index - 1 + images.length) % images.length);
-      } else if (event.key === "ArrowRight" && hasMultiple) {
-        event.preventDefault();
-        onIndexChange((index + 1) % images.length);
+        const step = event.key === "ArrowLeft" ? -1 : 1;
+        onIndexChange((index + step + images.length) % images.length);
       } else if (event.key === "Tab") {
         const container = dialogRef.current;
         if (!container) return;
@@ -83,7 +84,7 @@ export function AttachmentLightbox({
         const last = focusables[focusables.length - 1]!;
         const active = document.activeElement as HTMLElement | null;
         if (event.shiftKey) {
-          if (!active || active === first || !container.contains(active)) {
+          if (!active || active === first || active === container || !container.contains(active)) {
             event.preventDefault();
             last.focus();
           }
@@ -110,6 +111,7 @@ export function AttachmentLightbox({
       ref={dialogRef}
       className="attachment-lightbox-backdrop"
       role="dialog"
+      tabIndex={-1}
       aria-modal="true"
       aria-label={current.title}
       onClick={(e) => {
@@ -138,8 +140,8 @@ export function AttachmentLightbox({
               <span>Download</span>
             </a>
           )}
+          {actions}
           <button
-            ref={closeButtonRef}
             type="button"
             className="attachment-btn"
             onClick={onClose}
@@ -173,6 +175,7 @@ export function AttachmentLightbox({
             <video
               className="attachment-lightbox-img"
               controls
+              tabIndex={0}
               playsInline
               src={media.url}
               aria-label={current.title}

@@ -34,7 +34,7 @@ use crate::{Result, StoreError};
 pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision};
 pub use archive::{Archived, Deleted};
 pub use attachments::{
-    CompanyLibraryRow, NewCompanyAttachment, RunAttachmentUsage, StoredAttachment,
+    CompanyLibraryRow, NewCompanyAttachment, OwnerUpload, RunAttachmentUsage, StoredAttachment,
 };
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,

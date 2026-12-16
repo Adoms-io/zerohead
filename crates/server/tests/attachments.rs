@@ -924,6 +924,243 @@ cat "{result}"
     server.stop().await;
 }
 
+async fn stage_png(
+    client: &mut common::Client,
+    company_id: &str,
+    name: &str,
+    complete: bool,
+) -> String {
+    let png = sample_png();
+    let started = client.ok("attachments.upload_start", json!({
+        "company_id": company_id, "kind": "image", "file_name": name, "total_bytes": png.len(),
+    })).await;
+    let id = started["upload_id"].as_str().unwrap().to_owned();
+    let data = if complete { &png[..] } else { &png[..8] };
+    client
+        .ok(
+            "attachments.upload_chunk",
+            json!({
+                "upload_id": id, "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(data),
+            }),
+        )
+        .await;
+    id
+}
+
+#[tokio::test]
+async fn staged_uploads_are_in_the_first_assignment_and_comment_runs() {
+    struct CapturePrompts(mpsc::UnboundedSender<String>);
+    #[async_trait]
+    impl AgentAdapter for CapturePrompts {
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::Process
+        }
+
+        async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+            self.0.send(spec.prompt).unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(RunEvent::Finished {
+                outcome: RunOutcome::Failed,
+                result_text: None,
+                exit_code: Some(1),
+                error: None,
+            })
+            .await
+            .unwrap();
+            Ok(RunHandle {
+                events: rx,
+                cancel: CancelHandle::new(),
+            })
+        }
+    }
+
+    let (send, mut prompts) = mpsc::unbounded_channel();
+    let server = TestServer::start_unconnected_with(|config| {
+        config.engine.adapters = Arc::new(move |_| Ok(Arc::new(CapturePrompts(send.clone()))));
+    })
+    .await;
+    let mut client = server.client().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let cid = company["company"]["id"].as_str().unwrap();
+    client
+        .ok("events.subscribe", json!({"company_id": cid}))
+        .await;
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": cid, "name": "Ada", "title": "Analyst", "adapter": "process",
+                "adapter_config": {"command": "true"}
+            }),
+        )
+        .await;
+    let agent_id = &agent["agent"]["id"];
+    let first = stage_png(&mut client, cid, "assignment.png", true).await;
+    let second = stage_png(&mut client, cid, "context.png", true).await;
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": cid, "title": "Review the uploads", "assignee_agent_id": agent_id,
+                "staged_upload_ids": [first, second],
+            }),
+        )
+        .await;
+    let task_id = &task["task"]["id"];
+    let assignment = tokio::time::timeout(common::PATIENCE, prompts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(assignment.contains("## Task attachments"), "{assignment}");
+    assert!(
+        assignment.contains("assignment.png") && assignment.contains("context.png"),
+        "{assignment}"
+    );
+
+    let staged = stage_png(&mut client, cid, "comment.png", true).await;
+    let comment = client
+        .ok(
+            "tasks.comment",
+            json!({
+                "company_id": cid, "task_id": task_id, "body": "Review this too",
+                "staged_upload_ids": [staged],
+            }),
+        )
+        .await;
+    let reply = tokio::time::timeout(common::PATIENCE, prompts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.contains("comment.png"), "{reply}");
+    let listed = client
+        .ok(
+            "attachments.list",
+            json!({"company_id": cid, "task_id": task_id}),
+        )
+        .await;
+    let rows = listed["attachments"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let attached = rows
+        .iter()
+        .find(|row| row["title"] == "comment.png")
+        .unwrap();
+    assert_eq!(attached["comment_id"], comment["comment"]["id"]);
+    assert!(attached.get("run_id").is_none() && attached.get("agent_id").is_none());
+    assert_eq!(
+        std::fs::read(attached["local_path"].as_str().unwrap()).unwrap(),
+        sample_png()
+    );
+    for _ in 0..3 {
+        let event = client.event_named("attachment.created").await;
+        assert!(event["data"]["attachment"].get("local_path").is_none());
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_staged_batches_and_database_failures_roll_back_task_and_comment() {
+    let server = TestServer::start_unconnected().await;
+    let mut client = server.client().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let other = client
+        .ok("companies.create", json!({"name": "Other"}))
+        .await;
+    let cid = company["company"]["id"].as_str().unwrap();
+    let foreign_id = other["company"]["id"].as_str().unwrap();
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": cid, "title": "Existing"}),
+        )
+        .await;
+    let task_id = &task["task"]["id"];
+    let valid = stage_png(&mut client, cid, "valid.png", true).await;
+    let incomplete = stage_png(&mut client, cid, "incomplete.png", false).await;
+    let foreign = stage_png(&mut client, foreign_id, "foreign.png", true).await;
+    for ids in [
+        vec![valid.as_str(), incomplete.as_str()],
+        vec![valid.as_str(), foreign.as_str()],
+        vec![valid.as_str(), "missing"],
+        vec![valid.as_str(), valid.as_str()],
+    ] {
+        let err = client
+            .call(
+                "tasks.create",
+                json!({
+                    "company_id": cid, "title": "Rejected", "staged_upload_ids": ids,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, zerohead_core::ErrorCode::Invalid);
+        let err = client.call("tasks.comment", json!({
+            "company_id": cid, "task_id": task_id, "body": "Rejected", "staged_upload_ids": ids,
+        })).await.unwrap_err();
+        assert_eq!(err.code, zerohead_core::ErrorCode::Invalid);
+    }
+    let store = server.server.store();
+    let company_id = zerohead_core::CompanyId::from(cid);
+    let dir = store.company_attachments_dir(&company_id);
+    let conn =
+        rusqlite::Connection::open(store.company_dir(&company_id).join("company.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_upload BEFORE INSERT ON attachments WHEN NEW.title = 'reject.png'
+         BEGIN SELECT RAISE(ABORT, 'forced attachment insert failure'); END;",
+    )
+    .unwrap();
+    let reject_task = stage_png(&mut client, cid, "reject.png", true).await;
+    client.call("tasks.create", json!({
+        "company_id": cid, "title": "Rolled back", "staged_upload_ids": [valid, reject_task],
+    })).await.unwrap_err();
+    let reject_comment = stage_png(&mut client, cid, "reject.png", true).await;
+    client.call("tasks.comment", json!({
+        "company_id": cid, "task_id": task_id, "body": "Rolled back", "staged_upload_ids": [reject_comment],
+    })).await.unwrap_err();
+
+    let tasks = client.ok("tasks.list", json!({"company_id": cid})).await;
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+    let comments = client
+        .ok(
+            "tasks.comments",
+            json!({"company_id": cid, "task_id": task_id}),
+        )
+        .await;
+    assert_eq!(comments["comments"], json!([]));
+    let library = client
+        .ok("attachments.list_company", json!({"company_id": cid}))
+        .await;
+    assert_eq!(library["total_count"], 0);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "only the staging directory remains"
+    );
+    for id in [&valid, &reject_task, &reject_comment] {
+        assert!(!dir.join(".uploads").join(format!("{id}.part")).exists());
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn startup_sweeps_orphaned_parts_before_accepting_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = zerohead_store::Store::open(dir.path()).unwrap();
+    let company = store.create_company("Acme").unwrap();
+    let files = store.company_attachments_dir(&company.id);
+    let staging = files.join(".uploads");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("orphan.part"), b"orphan").unwrap();
+    std::fs::write(files.join("permanent.png"), sample_png()).unwrap();
+    drop(store);
+
+    let server =
+        TestServer::start_unconnected_with(|config| config.home = dir.path().to_owned()).await;
+    assert!(!staging.join("orphan.part").exists());
+    assert!(files.join("permanent.png").is_file());
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn owner_upload_pipeline_and_company_media_library() {
     let server = TestServer::start_unconnected().await;
@@ -1015,7 +1252,7 @@ async fn owner_upload_pipeline_and_company_media_library() {
                 "comment_id": comment_id,
                 "kind": "image",
                 "title": "Revenue chart",
-                "caption": "Q4",
+                "caption": "Q4 ÉTÉ 100%",
                 "file_name": "../chart.png",
                 "total_bytes": png.len()
             }),
@@ -1066,7 +1303,7 @@ async fn owner_upload_pipeline_and_company_media_library() {
         .await;
     let attachment = &finished["attachment"];
     assert_eq!(attachment["title"], "Revenue chart");
-    assert_eq!(attachment["caption"], "Q4");
+    assert_eq!(attachment["caption"], "Q4 ÉTÉ 100%");
     assert_eq!(attachment["mime_type"], "image/png");
     assert_eq!(attachment["bytes"].as_u64().unwrap(), png.len() as u64);
     assert_eq!(attachment["comment_id"], comment_id);
@@ -1223,6 +1460,22 @@ async fn owner_upload_pipeline_and_company_media_library() {
         })
         .unwrap();
 
+    {
+        let store = server.server.store();
+        let company_db =
+            rusqlite::Connection::open(store.company_dir(&company_ref).join("company.sqlite"))
+                .unwrap();
+        company_db
+            .execute("UPDATE attachments SET created_at = 123", [])
+            .unwrap();
+        let instance_db = rusqlite::Connection::open(store.root().join("instance.sqlite")).unwrap();
+        instance_db
+            .execute(
+                "UPDATE standalone_chat_attachments SET created_at = 123",
+                [],
+            )
+            .unwrap();
+    }
     let library = client
         .ok(
             "attachments.list_company",
@@ -1265,6 +1518,28 @@ async fn owner_upload_pipeline_and_company_media_library() {
     assert_eq!(videos["total_count"].as_u64().unwrap(), 1);
     assert!(videos["items"][0]["attachment"].get("local_path").is_some());
 
+    let filtered = client
+        .ok(
+            "attachments.list_company",
+            json!({
+                "company_id": company_id, "kind": "image", "media_only": true, "source": "task",
+                "query": " été 100% ", "from_ts": 123, "to_ts": 123,
+            }),
+        )
+        .await;
+    assert_eq!(filtered["total_count"], 1);
+    assert_eq!(filtered["items"][0]["attachment"]["title"], "Revenue chart");
+    let only_agent = client
+        .ok(
+            "attachments.list_company",
+            json!({
+                "company_id": company_id, "agent_id": agent.id,
+            }),
+        )
+        .await;
+    assert_eq!(only_agent["total_count"], 1);
+    assert_eq!(only_agent["items"][0]["attachment"]["title"], "Ada link");
+
     let page = client
         .ok(
             "attachments.list_company",
@@ -1282,6 +1557,17 @@ async fn owner_upload_pipeline_and_company_media_library() {
         .await;
     assert_eq!(next["total_count"].as_u64().unwrap(), 3);
     assert_eq!(next["items"].as_array().unwrap().len(), 2);
+    assert!(cursor.starts_with("123:"));
+    let mut ordered = page["items"].as_array().unwrap().clone();
+    ordered.extend(next["items"].as_array().unwrap().iter().cloned());
+    assert_eq!(ordered, *items);
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| pair[0]["attachment"]["id"].as_str().unwrap()
+                > pair[1]["attachment"]["id"].as_str().unwrap())
+    );
+    assert!(next.get("next_cursor").is_none());
     let bad_cursor = client
         .call(
             "attachments.list_company",

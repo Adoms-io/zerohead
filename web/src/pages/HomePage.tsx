@@ -34,7 +34,7 @@ import { ApproveSheet, taskLabel } from "../components/ApproveSheet";
 import { ReleaseNotesView } from "../components/ReleaseNotesView";
 import { Sheet } from "../components/Sheet";
 import { BudgetForm } from "../components/spending/BudgetForm";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
 import { Button, InlineAlert } from "../components/ui";
 import {
@@ -669,33 +669,26 @@ export function HomePage() {
       ) : null}
 
       {dialog?.type === "task" ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) close();
-          }}
+        <TaskCreateSheet
           title="New task"
-        >
-          <TaskCreateForm
-            companyId={companyId}
-            agents={state.agents}
-            teams={taskTeams}
-            projects={projectsQuery.data ?? []}
-            tasks={tasksQuery.data ?? []}
-            defaultTitle={dialog.title}
-            defaultAssigneeId={dialog.assigneeId}
-            defaultProjectId={dialog.projectId}
-            canAttachProjects={canAttachProjects}
-            submitting={createTask.isPending}
-            onSubmit={(params) => createTask.mutateAsync(params)}
-            onCreated={(task) => {
-              setDraft("");
-              close();
-              setCreatedTask(task);
-            }}
-            onCancel={close}
-          />
-        </Sheet>
+          companyId={companyId}
+          agents={state.agents}
+          teams={taskTeams}
+          projects={projectsQuery.data ?? []}
+          tasks={tasksQuery.data ?? []}
+          defaultTitle={dialog.title}
+          defaultAssigneeId={dialog.assigneeId}
+          defaultProjectId={dialog.projectId}
+          canAttachProjects={canAttachProjects}
+          submitting={createTask.isPending}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={(task) => {
+            setDraft("");
+            close();
+            setCreatedTask(task);
+          }}
+          onCancel={close}
+        />
       ) : null}
     </div>
   );
