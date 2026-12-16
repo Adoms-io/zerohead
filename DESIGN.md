@@ -206,9 +206,9 @@ components:
 
 ## Overview
 
-Classic is the default. It keeps the original stone surfaces, compact type and neutral navigation. Alpine adds a mountain landscape, a pine navigation rail and warm paper or dark stone surfaces. The component and type examples above describe Alpine. Home opens with a sentence telling the owner what needs attention. Running work and spending follow the actions the owner can take.
+Classic is the default. It pairs stone surfaces, compact app typography and neutral navigation with a mountain landscape in warm greys. Alpine shows the ridge in full colour with a pine navigation rail and warm paper or dark stone surfaces. The component and type examples above describe Alpine. Home opens with a sentence telling the owner what needs attention. Running work and spending follow the actions the owner can take.
 
-The agents set a subtle page tint. Stopped takes priority over needs you, then working, then quiet. The Alpine sidebar stays pine in light and dark. Design and colour are independent. In Settings → General → Appearance the app offers Classic or Alpine, a light/dark switch and a way to resume following the system. The website has two buttons in the top bar. It follows the system colour scheme until the first manual colour change. Each origin stores its own preferences in the browser.
+The agents set a subtle page tint. Stopped takes priority over needs you, then working, then quiet. The Alpine sidebar stays pine in light and dark. Design and colour are independent. In Settings → General → Appearance the app offers Classic or Alpine, a light/dark switch and a way to resume following the system. The website has two buttons in the top bar. Its logo, navigation, buttons and hero keep the same positions in both designs. It follows the system colour scheme until the first manual colour change. Each origin stores its own preferences in the browser.
 
 When a choice changes, a circle of squares expands from the button across the viewport. Switch instantly for reduced motion or when the browser lacks View Transitions.
 

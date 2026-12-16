@@ -200,7 +200,8 @@ website with its docs (`site/`).
   Cloudflare Workers static assets. The homepage links to the sample workspace and ends with the
   install commands. Artwork, colours, fonts and corners come from `design/`, bridged to Nuxt UI's
   `--ui-*` variables in `site/app/assets/css/main.css`. The top bar (`SiteAppearance.vue`) switches
-  Classic/Alpine and light/dark. It follows the system colour scheme until the first manual toggle.
+  Classic/Alpine and light/dark. Both designs share header dimensions and ridge artwork (Classic uses
+  `--ridge-filter` on the website and app Home). The site follows the system colour scheme until the first manual toggle.
   `site/public/appearance.js` applies saved choices before paint. Icons from the installed Lucide set (`@iconify-json/lucide`), never the Iconify service. The built
   page loads nothing from another address, and `pnpm --dir site check` proves it. Every page, the 404 page
   included, is served with a Content-Security-Policy (`default-src 'self'`, no `'unsafe-inline'`, no

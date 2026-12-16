@@ -197,6 +197,11 @@
   }
 }
 
+/* Reserve space for the longer design label, even when the button says Alpine. */
+#appearance [role="group"] button {
+  min-width: 10rem;
+}
+
 @media (max-width: 599.98px) {
   .settings-shell {
     padding: 16px 16px 32px;

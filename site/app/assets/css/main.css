@@ -39,7 +39,7 @@
 
   --ui-radius: var(--rounded-control);
   --ui-container: var(--col);
-  --ui-header-height: 60px;
+  --ui-header-height: 76px;
 
   /* Shared layout for the site and docs. */
   --col: 1120px;
@@ -64,6 +64,7 @@
 
 /* ---------- Base ---------- */
 html {
+  overflow-y: scroll;
   background: var(--page);
 }
 body {
@@ -125,9 +126,12 @@ svg.i {
   padding: 0 var(--gut);
 }
 
-:root[data-design="alpine"] {
+/* Keep the masthead and the first screen aligned during a design change. */
+:root[data-design="alpine"],
+.bar,
+.hero,
+.platforms {
   --col: 1320px;
-  --ui-header-height: 76px;
 }
 
 /* ---------- Top bar ---------- */
@@ -168,11 +172,12 @@ svg.i {
   stroke: none;
   fill: var(--water);
 }
+.bar .brand,
 [data-design="alpine"] .brand {
   font: 750 25px var(--font-body);
   letter-spacing: -0.045em;
 }
-[data-design="alpine"] .mark {
+.bar .mark {
   width: 32px;
   height: 32px;
 }
@@ -182,6 +187,7 @@ svg.i {
 .links {
   display: flex;
   gap: 22px;
+  white-space: nowrap;
   font-size: 14.5px;
   color: var(--text-secondary);
 }
@@ -261,49 +267,50 @@ svg.i {
 
 /* The illustration is decorative. Narrow screens put the ridge below both links. */
 .hero {
-  padding: 52px 0 32px;
-}
-.hero h1 {
-  margin: 0;
-  max-width: 14em;
-  font-family: var(--font-title);
-  font-weight: 400;
-  font-size: clamp(38px, 5.4vw, 62px);
-  line-height: 1.04;
-  letter-spacing: -0.022em;
-  text-wrap: balance;
-}
-:where([data-design="alpine"]) .hero {
-  background: url("@zerohead/design/ridge.webp") center bottom / 100% auto no-repeat;
+  position: relative;
+  isolation: isolate;
   min-height: 44vw;
   padding: clamp(64px, 7vw, 104px) 0 clamp(150px, 15vw, 218px);
 }
-:where([data-design="alpine"]) .hero h1 {
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: url("@zerohead/design/ridge.webp") center bottom / 100% auto no-repeat;
+  filter: var(--ridge-filter, none);
+}
+.hero h1 {
   max-width: 6.5em;
   margin: 24px 0 16px;
   font: 500 clamp(48px, 6.95vw, 102px)/0.98 var(--font-title);
-  letter-spacing: -0.045em;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
 }
-:where([data-design="alpine"]) .hero .lede {
+.hero .lede {
   max-width: min(46%, 520px);
   font-size: clamp(18px, 1.5vw, 22px);
   line-height: 1.45;
 }
-:where([data-design="alpine"]) .hero .acts {
+.hero .acts {
   gap: 22px;
   align-items: center;
 }
-:where([data-design="alpine"]) .hero .btn {
+.hero .btn {
   height: 50px;
   font-size: 16px;
 }
-:where([data-design="alpine"]) .edition, :where([data-design="alpine"]) .tree .group, :where([data-design="alpine"]) .article .crumb {
-  color: var(--editorial);
+.edition,
+:where([data-design="alpine"]) .tree .group,
+:where([data-design="alpine"]) .article .crumb {
+  color: var(--editorial, var(--text-muted));
   font: 13px/1.5 var(--font-code);
   text-transform: uppercase;
   letter-spacing: 0.065em;
 }
-:where([data-design="alpine"]) .edition::before, :where([data-design="alpine"]) .article .crumb::before {
+.edition::before,
+:where([data-design="alpine"]) .article .crumb::before {
   content: "";
   display: inline-block;
   background: currentColor;
@@ -2037,6 +2044,11 @@ svg.i {
   border-radius: var(--rounded-control);
   cursor: pointer;
 }
+/* The target label changes length. Give its icon and text fixed columns. */
+.appearance-toggle:has(.landscape) {
+  width: 96px;
+  justify-content: flex-start;
+}
 .appearance-toggle:hover {
   background: var(--hover);
 }
@@ -2068,6 +2080,10 @@ svg.i {
   }
   .appearance-toggle {
     padding-inline: 4px;
+  }
+  .appearance-toggle:has(.landscape) {
+    width: 60px;
+    justify-content: center;
   }
   .appearance-toggle .landscape {
     display: none;
@@ -2299,22 +2315,24 @@ svg.i {
 }
 
 /* ---------- Narrow screens (the mockup's breakpoints) ---------- */
-@media (max-width: 1000px) {
+@media (min-width: 1141px) and (max-width: 1240px) {
   .bar .inner {
     gap: 18px;
   }
   .links {
     gap: 16px;
   }
+  .search {
+    width: 148px;
+  }
+}
+@media (max-width: 1000px) {
   .docs {
     grid-template-columns: 200px minmax(0, 1fr);
     gap: 36px;
   }
   .toc {
     display: none;
-  }
-  .search {
-    width: 148px;
   }
 }
 @media (max-width: 900px) {
@@ -2372,33 +2390,32 @@ svg.i {
   }
 }
 @media (max-width: 700px) {
-  :root[data-design="alpine"] {
+  :root {
     --ui-header-height: 62px;
   }
   .hero {
-    padding: 40px 0 28px;
-  }
-  :where([data-design="alpine"]) .hero {
-    background-image: url("@zerohead/design/ridge-mobile.webp");
     padding: 42px 0 calc(58.75vw + 13px);
   }
-  :where([data-design="alpine"]) .hero h1 {
+  .hero::before {
+    background-image: url("@zerohead/design/ridge-mobile.webp");
+  }
+  .hero h1 {
     font-size: clamp(38px, 11.5vw, 68px);
     margin: 18px 0 10px;
   }
-  :where([data-design="alpine"]) .hero .lede {
+  .hero .lede {
     max-width: 32em;
     font-size: 17px;
   }
-  :where([data-design="alpine"]) .hero .acts {
+  .hero .acts {
     gap: 12px;
     margin-top: 20px;
   }
-  :where([data-design="alpine"]) .hero .btn, :where([data-design="alpine"]) .hero-action-link {
+  .hero .btn, .hero-action-link {
     font-size: 14px;
     height: 44px;
   }
-  :where([data-design="alpine"]) .hero .btn {
+  .hero .btn {
     padding-inline: 11px;
   }
   .platforms .inner {

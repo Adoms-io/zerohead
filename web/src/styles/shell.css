@@ -608,24 +608,26 @@
 :where([data-design="alpine"]) .overview .col {
   max-width: 1000px;
 }
-:where([data-design="alpine"]) .overview-heading {
+.overview-heading {
   padding-block: 14px 28px;
   position: relative;
   border-bottom: 1px solid var(--line);
 }
 @media (min-width: 940px) {
-  :where([data-design="alpine"]) .overview-heading {
+  .overview-heading {
     padding-right: 35%;
     min-height: 140px;
   }
-  :where([data-design="alpine"]) .overview-heading::after {
+  .overview-heading::after {
     content: "";
     position: absolute;
     inset: auto 0 0 auto;
     width: 34%;
     aspect-ratio: 380 / 143;
     background: url("@zerohead/design/ridge-small.webp") right bottom / contain no-repeat;
-    mask-image: linear-gradient(to right, transparent, black 26%);
+    filter: var(--ridge-filter, none);
+    pointer-events: none;
+    mask-image: linear-gradient(to right, transparent, black 26% 94%, transparent);
   }
 }
 :where([data-design="alpine"]) .overview .slips,
@@ -1208,7 +1210,7 @@
   .workspace-where .divider {
     display: none;
   }
-  :where([data-design="alpine"]) .overview-heading {
+  .overview-heading {
     padding-block: 0 16px;
   }
   :where([data-design="alpine"]) .overview .slip,
