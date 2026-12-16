@@ -136,7 +136,10 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `Agent.full_subagent_control`, the same fields on `AgentsCreateParams`,
 /// `AgentsUpdateParams` and `CompanySettingsUpdateParams`, and the new `HireRequest` fields
 /// `fallback_mode`, `fallback_chain`, `workspace_mode` and `paused`).
-pub const API_LEVEL: u32 = 51;
+/// 52: owner photo and video uploads on a task (`attachments.upload_start`,
+/// `attachments.upload_chunk`, `attachments.upload_finish`, `attachments.upload_abort`) and the
+/// company media library (`attachments.list_company`, `MediaLibraryItem`, `MediaSourceKind`).
+pub const API_LEVEL: u32 = 52;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

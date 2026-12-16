@@ -6,9 +6,12 @@
 //! - Encrypted `/ws` RPC handlers (`attachments.list`, `attachments.read`, `attachments.delete`,
 //!   `standalone_chat.attachments`)
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -26,13 +29,18 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 use zerohead_core::{
     Attachment, AttachmentId, AttachmentKind, AttachmentsDeleteParams, AttachmentsDeleteResult,
-    AttachmentsListParams, AttachmentsListResult, AttachmentsReadParams, AttachmentsReadResult,
-    CompanyId, DeviceId, Event, InstallEvent, MAX_ATTACHMENT_CAPTION_CHARS,
-    MAX_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_TITLE_CHARS, MAX_ATTACHMENT_URL_BYTES,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_VIDEO_ATTACHMENT_BYTES, RpcError,
-    StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult, StandaloneChatId, now_ms,
+    AttachmentsListCompanyParams, AttachmentsListCompanyResult, AttachmentsListParams,
+    AttachmentsListResult, AttachmentsReadParams, AttachmentsReadResult,
+    AttachmentsUploadAbortParams, AttachmentsUploadAbortResult, AttachmentsUploadChunkParams,
+    AttachmentsUploadChunkResult, AttachmentsUploadFinishParams, AttachmentsUploadFinishResult,
+    AttachmentsUploadStartParams, AttachmentsUploadStartResult, CompanyId, DeviceId, Event,
+    InstallEvent, MAX_ATTACHMENT_CAPTION_CHARS, MAX_ATTACHMENT_CHUNK_BYTES,
+    MAX_ATTACHMENT_TITLE_CHARS, MAX_ATTACHMENT_URL_BYTES, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_VIDEO_ATTACHMENT_BYTES, MediaLibraryItem, MediaSourceKind, RpcError,
+    StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult, StandaloneChatId, TaskKind,
+    now_ms,
 };
-use zerohead_store::StoredAttachment;
+use zerohead_store::{NewCompanyAttachment, StoredAttachment};
 
 use crate::AppState;
 use crate::composio::blocking;
@@ -42,6 +50,16 @@ use crate::rpc::{Failure, Outcome};
 pub const MEDIA_COOKIE_NAME: &str = "zh_media";
 /// Media session cookie lifetime in seconds (15 minutes).
 const MEDIA_COOKIE_MAX_AGE_SECS: i64 = 900;
+/// Owner uploads kept in memory at once. A 17th start is refused until one finishes or expires.
+const MAX_ACTIVE_UPLOADS: usize = 16;
+/// An upload that receives no chunk for this long is deleted, including its staging file.
+const UPLOAD_TTL: Duration = Duration::from_secs(15 * 60);
+/// Bytes kept for magic-byte sniffing. Matches `ingest_media_file`.
+const SNIFF_HEADER_LEN: usize = 64;
+/// Default page size for `attachments.list_company`.
+const MEDIA_LIBRARY_DEFAULT_LIMIT: u32 = 48;
+/// Upper bound for `attachments.list_company`.
+const MEDIA_LIBRARY_MAX_LIMIT: u32 = 100;
 
 /// Sniffed format details from magic bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1110,6 +1128,265 @@ fn build_download_filename(title: &str, stored_file_name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Chunked owner uploads
+// ---------------------------------------------------------------------------
+
+/// In-memory owner uploads. Sessions live at most [`UPLOAD_TTL`] after the last chunk.
+pub(crate) struct AttachmentUploadManager {
+    inner: StdMutex<UploadInner>,
+}
+
+struct UploadInner {
+    sessions: HashMap<String, UploadSession>,
+}
+
+struct PendingUpload {
+    company_id: CompanyId,
+    task_id: zerohead_core::TaskId,
+    comment_id: Option<zerohead_core::CommentId>,
+    kind: AttachmentKind,
+    title: Option<String>,
+    caption: Option<String>,
+    file_name: Option<String>,
+    total_bytes: u64,
+}
+
+struct UploadSession {
+    company_id: CompanyId,
+    task_id: zerohead_core::TaskId,
+    comment_id: Option<zerohead_core::CommentId>,
+    kind: AttachmentKind,
+    title: Option<String>,
+    caption: Option<String>,
+    file_name: Option<String>,
+    total_bytes: u64,
+    received_bytes: u64,
+    header: Vec<u8>,
+    hasher: Sha256,
+    file: Option<File>,
+    staging_path: PathBuf,
+    updated_at: Instant,
+    sniffed_ok: bool,
+}
+
+impl AttachmentUploadManager {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: StdMutex::new(UploadInner {
+                sessions: HashMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, UploadInner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn begin(&self, upload: PendingUpload, uploads_dir: &Path) -> Result<(String, u32), String> {
+        let mut inner = self.lock();
+        sweep_expired(&mut inner);
+        if inner.sessions.len() >= MAX_ACTIVE_UPLOADS {
+            return Err("full".into());
+        }
+        std::fs::create_dir_all(uploads_dir)
+            .map_err(|e| format!("could not create upload directory: {e}"))?;
+        let upload_id = AttachmentId::new().as_str().to_owned();
+        let staging_path = uploads_dir.join(format!("{upload_id}.part"));
+        let file = create_private_file(&staging_path)?;
+        inner.sessions.insert(
+            upload_id.clone(),
+            UploadSession {
+                company_id: upload.company_id,
+                task_id: upload.task_id,
+                comment_id: upload.comment_id,
+                kind: upload.kind,
+                title: upload.title,
+                caption: upload.caption,
+                file_name: upload.file_name,
+                total_bytes: upload.total_bytes,
+                received_bytes: 0,
+                header: Vec::new(),
+                hasher: Sha256::new(),
+                file: Some(file),
+                staging_path,
+                updated_at: Instant::now(),
+                sniffed_ok: false,
+            },
+        );
+        Ok((upload_id, MAX_ATTACHMENT_CHUNK_BYTES))
+    }
+
+    fn write_chunk(
+        &self,
+        upload_id: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64, ChunkWriteError> {
+        let mut inner = self.lock();
+        sweep_expired(&mut inner);
+        let (kind, received, total, header_len, sniffed_ok) = {
+            let Some(session) = inner.sessions.get(upload_id) else {
+                return Err(ChunkWriteError::NotFound);
+            };
+            if offset != session.received_bytes {
+                return Err(ChunkWriteError::Invalid(
+                    "chunk offset does not match the bytes already received".into(),
+                ));
+            }
+            if data.is_empty() {
+                return Err(ChunkWriteError::Invalid("chunk is empty".into()));
+            }
+            if data.len() > MAX_ATTACHMENT_CHUNK_BYTES as usize {
+                return Err(ChunkWriteError::Invalid(
+                    "chunk exceeds the maximum chunk size".into(),
+                ));
+            }
+            (
+                session.kind,
+                session.received_bytes,
+                session.total_bytes,
+                session.header.len(),
+                session.sniffed_ok,
+            )
+        };
+        let Some(next) = received
+            .checked_add(data.len() as u64)
+            .filter(|n| *n <= total)
+        else {
+            return Err(ChunkWriteError::Invalid(
+                "chunk would exceed the declared upload size".into(),
+            ));
+        };
+        let room = SNIFF_HEADER_LEN.saturating_sub(header_len);
+        let header_extra: Vec<u8> = if room == 0 {
+            Vec::new()
+        } else {
+            data[..room.min(data.len())].to_vec()
+        };
+        let sniff_now =
+            !sniffed_ok && (header_len + header_extra.len() >= SNIFF_HEADER_LEN || next == total);
+        if sniff_now {
+            let mut header = inner
+                .sessions
+                .get(upload_id)
+                .expect("upload session remains")
+                .header
+                .clone();
+            header.extend_from_slice(&header_extra);
+            if let Err(message) = sniff_media(kind, &header) {
+                if let Some(session) = inner.sessions.remove(upload_id) {
+                    drop(inner);
+                    discard_session(session);
+                }
+                return Err(ChunkWriteError::Invalid(message));
+            }
+        }
+        let write_result = {
+            let session = inner
+                .sessions
+                .get_mut(upload_id)
+                .expect("upload session remains");
+            if !header_extra.is_empty() {
+                session.header.extend_from_slice(&header_extra);
+            }
+            if sniff_now {
+                session.sniffed_ok = true;
+            }
+            session
+                .file
+                .as_mut()
+                .expect("staging file stays open until finish")
+                .write_all(data)
+        };
+        if let Err(error) = write_result {
+            if let Some(session) = inner.sessions.remove(upload_id) {
+                drop(inner);
+                discard_session(session);
+            }
+            return Err(ChunkWriteError::Invalid(format!(
+                "could not write upload: {error}"
+            )));
+        }
+        let session = inner
+            .sessions
+            .get_mut(upload_id)
+            .expect("upload session remains");
+        session.hasher.update(data);
+        session.received_bytes = next;
+        session.updated_at = Instant::now();
+        Ok(next)
+    }
+
+    fn take(&self, upload_id: &str) -> Option<UploadSession> {
+        let mut inner = self.lock();
+        sweep_expired(&mut inner);
+        inner.sessions.remove(upload_id)
+    }
+
+    fn abort(&self, upload_id: &str) -> bool {
+        let mut inner = self.lock();
+        sweep_expired(&mut inner);
+        let Some(session) = inner.sessions.remove(upload_id) else {
+            return false;
+        };
+        discard_session(session);
+        true
+    }
+}
+
+#[derive(Debug)]
+enum ChunkWriteError {
+    NotFound,
+    Invalid(String),
+}
+
+fn sweep_expired(inner: &mut UploadInner) {
+    let now = Instant::now();
+    let expired: Vec<String> = inner
+        .sessions
+        .iter()
+        .filter(|(_, session)| now.duration_since(session.updated_at) >= UPLOAD_TTL)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        if let Some(session) = inner.sessions.remove(&id) {
+            discard_session(session);
+        }
+    }
+}
+
+fn discard_session(mut session: UploadSession) {
+    let path = session.staging_path;
+    session.file.take();
+    let _ = std::fs::remove_file(path);
+}
+
+fn plain_file_name(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !is_bidi_control(c) && !c.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(MAX_ATTACHMENT_TITLE_CHARS).collect())
+    }
+}
+
+fn uploads_dir(store: &zerohead_store::Store, company_id: &CompanyId) -> PathBuf {
+    store.company_attachments_dir(company_id).join(".uploads")
+}
+
+// ---------------------------------------------------------------------------
 // `/ws` RPC handlers
 // ---------------------------------------------------------------------------
 
@@ -1134,6 +1411,31 @@ pub(crate) async fn dispatch(
             let params: AttachmentsDeleteParams = serde_json::from_value(raw)
                 .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
             rpc_delete(state, params).await
+        }
+        "attachments.upload_start" => {
+            let params: AttachmentsUploadStartParams = serde_json::from_value(raw)
+                .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
+            rpc_upload_start(state, params).await
+        }
+        "attachments.upload_chunk" => {
+            let params: AttachmentsUploadChunkParams = serde_json::from_value(raw)
+                .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
+            rpc_upload_chunk(state, params).await
+        }
+        "attachments.upload_finish" => {
+            let params: AttachmentsUploadFinishParams = serde_json::from_value(raw)
+                .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
+            rpc_upload_finish(state, params, remote).await
+        }
+        "attachments.upload_abort" => {
+            let params: AttachmentsUploadAbortParams = serde_json::from_value(raw)
+                .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
+            rpc_upload_abort(state, params).await
+        }
+        "attachments.list_company" => {
+            let params: AttachmentsListCompanyParams = serde_json::from_value(raw)
+                .map_err(|e| Failure::from(RpcError::invalid(e.to_string())))?;
+            rpc_list_company(state, params, remote).await
         }
         "standalone_chat.attachments" => {
             let params: StandaloneChatAttachmentsParams = serde_json::from_value(raw)
@@ -1352,6 +1654,495 @@ pub(crate) async fn rpc_delete(
     }
 }
 
+pub(crate) async fn rpc_upload_start(
+    state: &AppState,
+    params: AttachmentsUploadStartParams,
+) -> Outcome<serde_json::Value> {
+    if params.kind == AttachmentKind::Link {
+        return Err(Failure::from(RpcError::invalid(
+            "owner uploads accept images and videos only",
+        )));
+    }
+    if params.total_bytes == 0 {
+        return Err(Failure::from(RpcError::invalid(
+            "upload must contain at least one byte",
+        )));
+    }
+    let max_bytes = match params.kind {
+        AttachmentKind::Image => MAX_IMAGE_ATTACHMENT_BYTES,
+        AttachmentKind::Video => MAX_VIDEO_ATTACHMENT_BYTES,
+        AttachmentKind::Link => 0,
+    };
+    if params.total_bytes > max_bytes {
+        return Err(Failure::from(RpcError::invalid(format!(
+            "file exceeds maximum size of {} MiB",
+            max_bytes / (1024 * 1024)
+        ))));
+    }
+    let store = state.store.clone();
+    let uploads = state.uploads.clone();
+    let started = blocking(move || {
+        let db = store.company(&params.company_id).map_err(Failure::from)?;
+        db.get_task(&params.task_id).map_err(Failure::from)?;
+        if let Some(comment_id) = &params.comment_id {
+            let belongs = db
+                .comment_belongs_to_task(comment_id, &params.task_id)
+                .map_err(Failure::from)?;
+            if !belongs {
+                return Err(Failure::from(RpcError::invalid(
+                    "comment does not belong to this task",
+                )));
+            }
+        }
+        let title = params.title.as_deref().and_then(|raw| {
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(sanitize_title(Some(raw), "Attachment"))
+            }
+        });
+        let caption = sanitize_caption(params.caption.as_deref());
+        let file_name = plain_file_name(params.file_name.as_deref());
+        let dir = uploads_dir(&store, &params.company_id);
+        match uploads.begin(
+            PendingUpload {
+                company_id: params.company_id,
+                task_id: params.task_id,
+                comment_id: params.comment_id,
+                kind: params.kind,
+                title,
+                caption,
+                file_name,
+                total_bytes: params.total_bytes,
+            },
+            &dir,
+        ) {
+            Ok((upload_id, chunk_size)) => Ok(AttachmentsUploadStartResult {
+                upload_id,
+                chunk_size,
+            }),
+            Err(message) if message == "full" => Err(Failure::from(RpcError::conflict(
+                "too many uploads are in progress; finish or abort one first",
+            ))),
+            Err(message) => Err(Failure::from(RpcError::invalid(message))),
+        }
+    })
+    .await?;
+    Ok(serde_json::to_value(started).unwrap())
+}
+
+pub(crate) async fn rpc_upload_chunk(
+    state: &AppState,
+    params: AttachmentsUploadChunkParams,
+) -> Outcome<serde_json::Value> {
+    if params.upload_id.trim().is_empty() {
+        return Err(Failure::from(RpcError::invalid("upload_id is required")));
+    }
+    let decoded = Base64::decode_to_vec(params.data_base64.as_bytes(), None)
+        .map_err(|_| Failure::from(RpcError::invalid("chunk is not valid base64")))?;
+    if decoded.is_empty() {
+        return Err(Failure::from(RpcError::invalid("chunk is empty")));
+    }
+    if decoded.len() > MAX_ATTACHMENT_CHUNK_BYTES as usize {
+        return Err(Failure::from(RpcError::invalid(
+            "chunk exceeds the maximum chunk size",
+        )));
+    }
+    let uploads = state.uploads.clone();
+    let upload_id = params.upload_id;
+    let offset = params.offset;
+    let received_bytes =
+        blocking(
+            move || match uploads.write_chunk(&upload_id, offset, &decoded) {
+                Ok(received_bytes) => Ok(received_bytes),
+                Err(ChunkWriteError::NotFound) => Err(Failure::from(RpcError::not_found(
+                    "upload not found or expired",
+                ))),
+                Err(ChunkWriteError::Invalid(message)) => {
+                    Err(Failure::from(RpcError::invalid(message)))
+                }
+            },
+        )
+        .await?;
+    Ok(serde_json::to_value(AttachmentsUploadChunkResult { received_bytes }).unwrap())
+}
+
+pub(crate) async fn rpc_upload_finish(
+    state: &AppState,
+    params: AttachmentsUploadFinishParams,
+    remote: bool,
+) -> Outcome<serde_json::Value> {
+    let store = state.store.clone();
+    let uploads = state.uploads.clone();
+    let upload_id = params.upload_id;
+    let finished = blocking(move || finish_upload(&store, &uploads, &upload_id, remote)).await?;
+    state.engine.publish(
+        &finished.company_id,
+        Event::AttachmentCreated {
+            attachment: Box::new(finished.event_attachment),
+        },
+    );
+    Ok(serde_json::to_value(AttachmentsUploadFinishResult {
+        attachment: finished.response_attachment,
+    })
+    .unwrap())
+}
+
+struct FinishedUpload {
+    company_id: CompanyId,
+    event_attachment: Attachment,
+    response_attachment: Attachment,
+}
+
+fn finish_upload(
+    store: &zerohead_store::Store,
+    uploads: &AttachmentUploadManager,
+    upload_id: &str,
+    remote: bool,
+) -> Outcome<FinishedUpload> {
+    let Some(mut session) = uploads.take(upload_id) else {
+        return Err(Failure::from(RpcError::not_found(
+            "upload not found or expired",
+        )));
+    };
+    let fail = |session: UploadSession, error: Failure| -> Outcome<FinishedUpload> {
+        discard_session(session);
+        Err(error)
+    };
+    if session.received_bytes != session.total_bytes || session.total_bytes == 0 {
+        return fail(
+            session,
+            Failure::from(RpcError::invalid("upload is incomplete")),
+        );
+    }
+    let sniffed = match sniff_media(session.kind, &session.header) {
+        Ok(sniffed) => sniffed,
+        Err(message) => return fail(session, Failure::from(RpcError::invalid(message))),
+    };
+    if session.total_bytes > sniffed.max_bytes {
+        return fail(
+            session,
+            Failure::from(RpcError::invalid(format!(
+                "file exceeds maximum size of {} MiB",
+                sniffed.max_bytes / (1024 * 1024)
+            ))),
+        );
+    }
+    if let Some(file) = session.file.as_mut()
+        && let Err(error) = file.flush().and_then(|_| file.sync_all())
+    {
+        return fail(
+            session,
+            Failure::from(RpcError::invalid(format!(
+                "could not store upload: {error}"
+            ))),
+        );
+    }
+    session.file.take();
+    let digest = session.hasher.clone().finalize();
+    let sha256 = hex_lower(&digest);
+    let id = AttachmentId::new();
+    let file_name = format!("{id}.{}", sniffed.ext);
+    let dest_dir = store.company_attachments_dir(&session.company_id);
+    if let Err(error) = std::fs::create_dir_all(&dest_dir) {
+        discard_session(session);
+        return Err(Failure::from(RpcError::invalid(format!(
+            "could not create attachments directory: {error}"
+        ))));
+    }
+    let final_path = dest_dir.join(&file_name);
+    if let Err(error) = std::fs::rename(&session.staging_path, &final_path) {
+        discard_session(session);
+        return Err(Failure::from(RpcError::invalid(format!(
+            "could not store upload: {error}"
+        ))));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) =
+            std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(Failure::from(RpcError::invalid(format!(
+                "could not store upload: {error}"
+            ))));
+        }
+    }
+    let company_id = session.company_id.clone();
+    let task_id = session.task_id.clone();
+    let comment_id = session.comment_id.clone();
+    let db = match store.company(&company_id) {
+        Ok(db) => db,
+        Err(error) => {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(Failure::from(error));
+        }
+    };
+    if let Err(error) = db.get_task(&task_id) {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(Failure::from(error));
+    }
+    if let Some(comment_id) = &comment_id {
+        match db.comment_belongs_to_task(comment_id, &task_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = std::fs::remove_file(&final_path);
+                return Err(Failure::from(RpcError::invalid(
+                    "comment does not belong to this task",
+                )));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&final_path);
+                return Err(Failure::from(error));
+            }
+        }
+    }
+    let title = sanitize_title(
+        session.title.as_deref(),
+        session.file_name.as_deref().unwrap_or("Attachment"),
+    );
+    let inserted = match db.insert_attachment(NewCompanyAttachment {
+        id,
+        task_id,
+        run_id: None,
+        agent_id: None,
+        comment_id,
+        kind: session.kind,
+        title,
+        caption: session.caption.clone(),
+        mime_type: Some(sniffed.mime_type.to_owned()),
+        file_name: Some(file_name),
+        bytes: Some(session.total_bytes),
+        sha256: Some(sha256),
+        url: None,
+    }) {
+        Ok(stored) => stored,
+        Err(error) => {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(Failure::from(error));
+        }
+    };
+    let mut response = hydrate_attachment(inserted, &dest_dir, !remote);
+    let mut event_attachment = response.clone();
+    event_attachment.local_path = None;
+    if remote {
+        response.local_path = None;
+    }
+    Ok(FinishedUpload {
+        company_id,
+        event_attachment,
+        response_attachment: response,
+    })
+}
+
+pub(crate) async fn rpc_upload_abort(
+    state: &AppState,
+    params: AttachmentsUploadAbortParams,
+) -> Outcome<serde_json::Value> {
+    let uploads = state.uploads.clone();
+    let aborted = blocking(move || Ok(uploads.abort(&params.upload_id))).await?;
+    Ok(serde_json::to_value(AttachmentsUploadAbortResult { aborted }).unwrap())
+}
+
+pub(crate) async fn rpc_list_company(
+    state: &AppState,
+    params: AttachmentsListCompanyParams,
+    remote: bool,
+) -> Outcome<serde_json::Value> {
+    let store = state.store.clone();
+    let listed = blocking(move || list_company_media(&store, &params, remote)).await?;
+    Ok(serde_json::to_value(listed).unwrap())
+}
+
+fn list_company_media(
+    store: &zerohead_store::Store,
+    params: &AttachmentsListCompanyParams,
+    remote: bool,
+) -> Outcome<AttachmentsListCompanyResult> {
+    let db = store.company(&params.company_id).map_err(Failure::from)?;
+    let mut items = Vec::new();
+    if params.source != Some(MediaSourceKind::StandaloneChat) {
+        let dir = store.company_attachments_dir(&params.company_id);
+        let rows = db.list_company_attachments().map_err(Failure::from)?;
+        for row in rows {
+            let source_kind = if row.task_kind == TaskKind::Chat {
+                MediaSourceKind::Assistant
+            } else {
+                MediaSourceKind::Task
+            };
+            let mut attachment = hydrate_attachment(row.stored, &dir, !remote);
+            if remote {
+                attachment.local_path = None;
+            }
+            items.push(MediaLibraryItem {
+                attachment,
+                source_kind,
+                task_number: Some(row.task_number),
+                task_title: Some(row.task_title),
+                agent_name: row.agent_name,
+                chat_title: None,
+            });
+        }
+    }
+    let include_standalone = matches!(params.source, None | Some(MediaSourceKind::StandaloneChat))
+        && params.agent_id.is_none()
+        && !params.owner_only.unwrap_or(false);
+    if include_standalone {
+        let rows = store
+            .list_standalone_chat_attachments_for_company(&params.company_id)
+            .map_err(Failure::from)?;
+        for row in rows {
+            let chat_id = row
+                .stored
+                .attachment
+                .chat_id
+                .clone()
+                .expect("standalone attachment has a chat id");
+            let dir = store
+                .standalone_chat_attachments_dir(&chat_id)
+                .map_err(Failure::from)?;
+            let mut attachment = hydrate_attachment(row.stored, &dir, !remote);
+            if remote {
+                attachment.local_path = None;
+            }
+            items.push(MediaLibraryItem {
+                attachment,
+                source_kind: MediaSourceKind::StandaloneChat,
+                task_number: None,
+                task_title: None,
+                agent_name: None,
+                chat_title: Some(row.chat_title),
+            });
+        }
+    }
+    assemble_media_library(items, params)
+        .map_err(|message| Failure::from(RpcError::invalid(message)))
+}
+
+fn assemble_media_library(
+    mut items: Vec<MediaLibraryItem>,
+    params: &AttachmentsListCompanyParams,
+) -> Result<AttachmentsListCompanyResult, String> {
+    let query = params
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_lowercase);
+    items.retain(|item| library_item_matches(item, params, query.as_deref()));
+    items.sort_by(|a, b| {
+        b.attachment
+            .created_at
+            .cmp(&a.attachment.created_at)
+            .then_with(|| b.attachment.id.as_str().cmp(a.attachment.id.as_str()))
+    });
+    let total_count = items.len() as u64;
+    if let Some(cursor) = params.cursor.as_deref() {
+        let (created_at, id) = parse_media_cursor(cursor)?;
+        items.retain(|item| {
+            item.attachment.created_at < created_at
+                || (item.attachment.created_at == created_at && item.attachment.id.as_str() < id)
+        });
+    }
+    let limit = params
+        .limit
+        .unwrap_or(MEDIA_LIBRARY_DEFAULT_LIMIT)
+        .clamp(1, MEDIA_LIBRARY_MAX_LIMIT) as usize;
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    let next_cursor = if has_more {
+        items
+            .last()
+            .map(|item| format!("{}:{}", item.attachment.created_at, item.attachment.id))
+    } else {
+        None
+    };
+    Ok(AttachmentsListCompanyResult {
+        items,
+        next_cursor,
+        total_count,
+    })
+}
+
+fn library_item_matches(
+    item: &MediaLibraryItem,
+    params: &AttachmentsListCompanyParams,
+    query: Option<&str>,
+) -> bool {
+    if let Some(kind) = params.kind
+        && item.attachment.kind != kind
+    {
+        return false;
+    }
+    if params.media_only == Some(true)
+        && !matches!(
+            item.attachment.kind,
+            AttachmentKind::Image | AttachmentKind::Video
+        )
+    {
+        return false;
+    }
+    if let Some(source) = params.source
+        && item.source_kind != source
+    {
+        return false;
+    }
+    if let Some(agent_id) = &params.agent_id
+        && item.attachment.agent_id.as_ref() != Some(agent_id)
+    {
+        return false;
+    }
+    if params.owner_only == Some(true)
+        && (item.source_kind == MediaSourceKind::StandaloneChat
+            || item.attachment.agent_id.is_some())
+    {
+        return false;
+    }
+    if let Some(from_ts) = params.from_ts
+        && item.attachment.created_at < from_ts
+    {
+        return false;
+    }
+    if let Some(to_ts) = params.to_ts
+        && item.attachment.created_at > to_ts
+    {
+        return false;
+    }
+    if let Some(query) = query {
+        let title = item.attachment.title.to_lowercase();
+        let caption = item
+            .attachment
+            .caption
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let task_title = item.task_title.as_deref().unwrap_or("").to_lowercase();
+        let chat_title = item.chat_title.as_deref().unwrap_or("").to_lowercase();
+        if !title.contains(query)
+            && !caption.contains(query)
+            && !task_title.contains(query)
+            && !chat_title.contains(query)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_media_cursor(cursor: &str) -> Result<(i64, &str), String> {
+    let Some((created_at, id)) = cursor.split_once(':') else {
+        return Err("cursor is not valid".into());
+    };
+    if created_at.is_empty() || id.is_empty() || id.contains(':') {
+        return Err("cursor is not valid".into());
+    }
+    let created_at: i64 = created_at
+        .parse()
+        .map_err(|_| "cursor is not valid".to_owned())?;
+    Ok((created_at, id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1482,5 +2273,301 @@ mod tests {
             verify_media_cookie(&key, &format!("{cookie}x"), 1_100),
             None
         );
+    }
+
+    fn library_attachment(
+        id: &str,
+        created_at: i64,
+        kind: AttachmentKind,
+        title: &str,
+        agent_id: Option<&str>,
+    ) -> Attachment {
+        Attachment {
+            id: AttachmentId::from(id.to_owned()),
+            task_id: Some(zerohead_core::TaskId::from("task".to_owned())),
+            run_id: None,
+            comment_id: None,
+            agent_id: agent_id.map(|id| zerohead_core::AgentId::from(id.to_owned())),
+            chat_id: None,
+            message_id: None,
+            kind,
+            title: title.to_owned(),
+            caption: None,
+            mime_type: Some("image/png".to_owned()),
+            bytes: Some(10),
+            url: None,
+            local_path: Some("/data/secret.png".to_owned()),
+            created_at,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn library_item(
+        id: &str,
+        created_at: i64,
+        kind: AttachmentKind,
+        title: &str,
+        source: MediaSourceKind,
+        agent_id: Option<&str>,
+        task_title: Option<&str>,
+        chat_title: Option<&str>,
+    ) -> MediaLibraryItem {
+        let mut attachment = library_attachment(id, created_at, kind, title, agent_id);
+        if source == MediaSourceKind::StandaloneChat {
+            attachment.task_id = None;
+            attachment.chat_id = Some(zerohead_core::StandaloneChatId::from("chat".to_owned()));
+            attachment.agent_id = None;
+            attachment.local_path = Some("/data/chats/secret.png".to_owned());
+        }
+        MediaLibraryItem {
+            attachment,
+            source_kind: source,
+            task_number: task_title.map(|_| 7),
+            task_title: task_title.map(str::to_owned),
+            agent_name: agent_id.map(|_| "Ada".to_owned()),
+            chat_title: chat_title.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn media_library_filters_cursor_and_counts_before_the_page() {
+        let items = vec![
+            library_item(
+                "a",
+                300,
+                AttachmentKind::Image,
+                "Owner chart",
+                MediaSourceKind::Task,
+                None,
+                Some("Quarterly report"),
+                None,
+            ),
+            library_item(
+                "b",
+                200,
+                AttachmentKind::Link,
+                "Docs",
+                MediaSourceKind::Assistant,
+                Some("ada"),
+                Some("Planning"),
+                None,
+            ),
+            library_item(
+                "c",
+                100,
+                AttachmentKind::Video,
+                "Demo",
+                MediaSourceKind::StandaloneChat,
+                None,
+                None,
+                Some("Linked notes"),
+            ),
+        ];
+        let params = AttachmentsListCompanyParams {
+            company_id: CompanyId::from("c".to_owned()),
+            kind: None,
+            media_only: Some(true),
+            source: None,
+            agent_id: None,
+            owner_only: None,
+            query: None,
+            from_ts: None,
+            to_ts: None,
+            cursor: None,
+            limit: Some(1),
+        };
+        let page = assemble_media_library(items.clone(), &params).unwrap();
+        assert_eq!(page.total_count, 2, "links are left out of media_only");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].attachment.id.as_str(), "a");
+        assert_eq!(page.next_cursor.as_deref(), Some("300:a"));
+
+        let mut next = params.clone();
+        next.cursor = page.next_cursor.clone();
+        next.limit = Some(10);
+        let rest = assemble_media_library(items.clone(), &next).unwrap();
+        assert_eq!(rest.total_count, 2);
+        assert_eq!(rest.items.len(), 1);
+        assert_eq!(rest.items[0].attachment.id.as_str(), "c");
+        assert!(rest.next_cursor.is_none());
+
+        let mut owner = params.clone();
+        owner.media_only = None;
+        owner.owner_only = Some(true);
+        owner.limit = None;
+        let owners = assemble_media_library(items.clone(), &owner).unwrap();
+        assert_eq!(owners.items.len(), 1);
+        assert_eq!(owners.items[0].attachment.title, "Owner chart");
+
+        let mut by_chat = params.clone();
+        by_chat.media_only = None;
+        by_chat.query = Some("  linked  ".into());
+        by_chat.limit = Some(48);
+        let found = assemble_media_library(items.clone(), &by_chat).unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].chat_title.as_deref(), Some("Linked notes"));
+
+        let mut bad = params;
+        bad.cursor = Some("not-a-cursor".into());
+        assert!(assemble_media_library(items, &bad).is_err());
+    }
+
+    #[test]
+    fn remote_company_library_omits_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zerohead_store::Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let task = db
+            .create_task(zerohead_store::NewTask {
+                title: "Report".into(),
+                description: String::new(),
+                status: zerohead_core::TaskStatus::Todo,
+                priority: zerohead_core::TaskPriority::Medium,
+                kind: TaskKind::Work,
+                project_id: None,
+                inherit_default_project: false,
+                assignee_agent_id: None,
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: zerohead_core::Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
+            })
+            .unwrap();
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: AttachmentId::new(),
+            task_id: task.id,
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: AttachmentKind::Image,
+            title: "Chart".into(),
+            caption: None,
+            mime_type: Some("image/png".into()),
+            file_name: Some("chart.png".into()),
+            bytes: Some(12),
+            sha256: Some("abc".into()),
+            url: None,
+        })
+        .unwrap();
+        let params = AttachmentsListCompanyParams {
+            company_id: company.id.clone(),
+            kind: None,
+            media_only: None,
+            source: None,
+            agent_id: None,
+            owner_only: None,
+            query: None,
+            from_ts: None,
+            to_ts: None,
+            cursor: None,
+            limit: None,
+        };
+        let local = list_company_media(&store, &params, false)
+            .unwrap_or_else(|error| panic!("local library failed: {}", error.0));
+        let path = local.items[0].attachment.local_path.clone().unwrap();
+        assert!(path.ends_with("chart.png"), "{path}");
+        let remote = list_company_media(&store, &params, true)
+            .unwrap_or_else(|error| panic!("remote library failed: {}", error.0));
+        assert!(remote.items[0].attachment.local_path.is_none());
+    }
+
+    fn open_upload(
+        manager: &AttachmentUploadManager,
+        uploads: &Path,
+        kind: AttachmentKind,
+        total_bytes: u64,
+        title: Option<String>,
+        file_name: Option<String>,
+    ) -> Result<(String, u32), String> {
+        manager.begin(
+            PendingUpload {
+                company_id: CompanyId::from("c"),
+                task_id: zerohead_core::TaskId::from("t"),
+                comment_id: None,
+                kind,
+                title,
+                caption: None,
+                file_name,
+                total_bytes,
+            },
+            uploads,
+        )
+    }
+
+    #[test]
+    fn upload_manager_rejects_svg_bad_offsets_and_expired_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().join("uploads");
+        let manager = AttachmentUploadManager::new();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let (id, chunk_size) = open_upload(
+            &manager,
+            &uploads,
+            AttachmentKind::Image,
+            png.len() as u64,
+            Some("Chart".into()),
+            Some("chart.png".into()),
+        )
+        .unwrap();
+        assert_eq!(chunk_size, MAX_ATTACHMENT_CHUNK_BYTES);
+        match manager.write_chunk(&id, 3, png) {
+            Err(ChunkWriteError::Invalid(message)) => {
+                assert!(message.contains("offset"), "{message}");
+            }
+            other => panic!("expected an offset error, got {other:?}"),
+        }
+        assert_eq!(manager.write_chunk(&id, 0, png).unwrap(), png.len() as u64);
+        let staging = uploads.join(format!("{id}.part"));
+        assert!(staging.is_file());
+
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let (svg_id, _) = open_upload(
+            &manager,
+            &uploads,
+            AttachmentKind::Image,
+            svg.len() as u64,
+            None,
+            None,
+        )
+        .unwrap();
+        match manager.write_chunk(&svg_id, 0, svg) {
+            Err(ChunkWriteError::Invalid(message)) => assert!(message.contains("SVG"), "{message}"),
+            other => panic!("expected SVG rejection, got {other:?}"),
+        }
+        assert!(!uploads.join(format!("{svg_id}.part")).exists());
+        assert!(matches!(
+            manager.write_chunk(&svg_id, 0, svg),
+            Err(ChunkWriteError::NotFound)
+        ));
+
+        {
+            let mut inner = manager.lock();
+            inner.sessions.get_mut(&id).unwrap().updated_at =
+                Instant::now() - UPLOAD_TTL - Duration::from_secs(1);
+        }
+        let (fresh, _) =
+            open_upload(&manager, &uploads, AttachmentKind::Image, 4, None, None).unwrap();
+        assert!(
+            !staging.exists(),
+            "an expired upload's staging file is removed"
+        );
+        assert!(!manager.abort(&id));
+        assert!(manager.abort(&fresh));
+
+        let mut ids = Vec::new();
+        for _ in 0..MAX_ACTIVE_UPLOADS {
+            let (upload_id, _) =
+                open_upload(&manager, &uploads, AttachmentKind::Image, 4, None, None).unwrap();
+            ids.push(upload_id);
+        }
+        let full = open_upload(&manager, &uploads, AttachmentKind::Image, 4, None, None);
+        assert_eq!(full.unwrap_err(), "full");
+        assert!(manager.abort(&ids[0]));
+        open_upload(&manager, &uploads, AttachmentKind::Video, 4, None, None).unwrap();
     }
 }

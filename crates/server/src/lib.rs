@@ -142,6 +142,8 @@ pub(crate) struct AppState {
     pub updates: Arc<update::Updates>,
     /// Ephemeral HMAC key for local `/api/attachments/*` session cookies (`plan/44`).
     pub media_cookie_key: [u8; 32],
+    /// In-progress owner photo and video uploads.
+    pub uploads: Arc<attachments::AttachmentUploadManager>,
 }
 
 pub(crate) struct PairingFailures {
@@ -412,6 +414,7 @@ impl Server {
             harnesses,
             updates: updates.clone(),
             media_cookie_key: attachments::new_media_cookie_key(),
+            uploads: Arc::new(attachments::AttachmentUploadManager::new()),
         };
         let _ = app_state_slot.set(state.clone());
         let updating = tokio::spawn(update::supervise(updates, on_trial));

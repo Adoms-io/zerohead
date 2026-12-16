@@ -3,7 +3,8 @@
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    AgentId, Attachment, AttachmentId, AttachmentKind, CommentId, RunId, TaskId, enum_str, now_ms,
+    AgentId, Attachment, AttachmentId, AttachmentKind, CommentId, RunId, TaskId, TaskKind,
+    enum_str, now_ms,
 };
 
 use crate::company::CompanyDb;
@@ -41,6 +42,16 @@ pub struct NewCompanyAttachment {
 pub struct RunAttachmentUsage {
     pub count: usize,
     pub media_bytes: u64,
+}
+
+/// One company attachment joined with its task and, when present, the agent who attached it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyLibraryRow {
+    pub stored: StoredAttachment,
+    pub task_number: i64,
+    pub task_title: String,
+    pub task_kind: TaskKind,
+    pub agent_name: Option<String>,
 }
 
 impl CompanyDb {
@@ -188,6 +199,30 @@ impl CompanyDb {
         Ok(out)
     }
 
+    /// Every company attachment, newest first, with the task it sits on and the attaching agent's name.
+    pub fn list_company_attachments(&self) -> Result<Vec<CompanyLibraryRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT a.id AS id, a.task_id AS task_id, a.run_id AS run_id,
+                    a.comment_id AS comment_id, a.agent_id AS agent_id, a.kind AS kind,
+                    a.title AS title, a.caption AS caption, a.mime_type AS mime_type,
+                    a.file_name AS file_name, a.bytes AS bytes, a.sha256 AS sha256,
+                    a.url AS url, a.created_at AS created_at,
+                    t.number AS task_number, t.title AS task_title, t.kind AS task_kind,
+                    ag.name AS agent_name
+             FROM attachments a
+             INNER JOIN tasks t ON t.id = a.task_id
+             LEFT JOIN agents ag ON ag.id = a.agent_id
+             ORDER BY a.created_at DESC, a.id DESC",
+        )?;
+        let rows = stmt.query_map([], read_company_library_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Deletes an attachment row, returning the deleted record if it existed.
     pub fn delete_attachment(&self, id: &AttachmentId) -> Result<Option<StoredAttachment>> {
         let conn = self.conn();
@@ -252,6 +287,16 @@ fn insert_attachment_row(
         .optional()?
         .ok_or_else(|| StoreError::NotFound(format!("attachment {}", input.id)))?;
     Ok(stored)
+}
+
+fn read_company_library_row(row: &Row<'_>) -> rusqlite::Result<CompanyLibraryRow> {
+    Ok(CompanyLibraryRow {
+        stored: read_stored_attachment(row)?,
+        task_number: row.get("task_number")?,
+        task_title: row.get("task_title")?,
+        task_kind: get_enum(row, "task_kind")?,
+        agent_name: row.get("agent_name")?,
+    })
 }
 
 fn read_stored_attachment(row: &Row<'_>) -> rusqlite::Result<StoredAttachment> {
@@ -577,5 +622,118 @@ mod tests {
             100 * 1024 * 1024,
         );
         assert!(over_cap.is_err());
+    }
+
+    #[test]
+    fn list_company_attachments_joins_task_and_agent_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(crate::NewAgent {
+                name: "Ada".into(),
+                title: "Analyst".into(),
+                adapter: zerohead_core::AdapterKind::Process,
+                adapter_config: serde_json::json!({"command": "true"}),
+                reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
+                independent: true,
+                trust: zerohead_core::AgentTrust::Trusted,
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+                paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
+            })
+            .unwrap();
+        let work = db
+            .create_task(NewTask {
+                title: "Generate report".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                priority: TaskPriority::Medium,
+                kind: TaskKind::Work,
+                project_id: None,
+                inherit_default_project: false,
+                assignee_agent_id: None,
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
+            })
+            .unwrap();
+        let chat = db
+            .create_task(NewTask {
+                title: "Weekly planning".into(),
+                description: String::new(),
+                status: TaskStatus::InProgress,
+                priority: TaskPriority::Medium,
+                kind: TaskKind::Chat,
+                project_id: None,
+                inherit_default_project: false,
+                assignee_agent_id: Some(agent.id.clone()),
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
+            })
+            .unwrap();
+        db.insert_attachment(NewCompanyAttachment {
+            id: AttachmentId::new(),
+            task_id: work.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: AttachmentKind::Image,
+            title: "Owner chart".into(),
+            caption: Some("Q4".into()),
+            mime_type: Some("image/png".into()),
+            file_name: Some("chart.png".into()),
+            bytes: Some(32),
+            sha256: Some("abc".into()),
+            url: None,
+        })
+        .unwrap();
+        db.insert_attachment(NewCompanyAttachment {
+            id: AttachmentId::new(),
+            task_id: chat.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: Some(agent.id.clone()),
+            kind: AttachmentKind::Link,
+            title: "Ada notes".into(),
+            caption: None,
+            mime_type: None,
+            file_name: None,
+            bytes: None,
+            sha256: None,
+            url: Some("https://example.com/notes".into()),
+        })
+        .unwrap();
+
+        let rows = db.list_company_attachments().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].task_kind, TaskKind::Chat);
+        assert_eq!(rows[0].task_title, "Weekly planning");
+        assert_eq!(rows[0].agent_name.as_deref(), Some("Ada"));
+        assert_eq!(rows[0].stored.attachment.agent_id.as_ref(), Some(&agent.id));
+        assert_eq!(rows[1].task_kind, TaskKind::Work);
+        assert_eq!(rows[1].task_title, "Generate report");
+        assert_eq!(rows[1].task_number, work.number);
+        assert!(rows[1].agent_name.is_none());
+        assert!(rows[1].stored.attachment.agent_id.is_none());
+        assert!(rows[0].stored.attachment.created_at >= rows[1].stored.attachment.created_at);
     }
 }

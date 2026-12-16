@@ -136,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 178] = [
+pub const METHODS: [&str; 183] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -314,6 +314,11 @@ pub const METHODS: [&str; 178] = [
     "attachments.list",
     "attachments.read",
     "attachments.delete",
+    "attachments.upload_start",
+    "attachments.upload_chunk",
+    "attachments.upload_finish",
+    "attachments.upload_abort",
+    "attachments.list_company",
     "standalone_chat.attachments",
 ];
 
@@ -1852,6 +1857,21 @@ pub struct Methods {
     pub attachments_read: MethodDef<AttachmentsReadParams, AttachmentsReadResult>,
     #[ts(rename = "attachments.delete")]
     pub attachments_delete: MethodDef<AttachmentsDeleteParams, AttachmentsDeleteResult>,
+    #[ts(rename = "attachments.upload_start")]
+    pub attachments_upload_start:
+        MethodDef<AttachmentsUploadStartParams, AttachmentsUploadStartResult>,
+    #[ts(rename = "attachments.upload_chunk")]
+    pub attachments_upload_chunk:
+        MethodDef<AttachmentsUploadChunkParams, AttachmentsUploadChunkResult>,
+    #[ts(rename = "attachments.upload_finish")]
+    pub attachments_upload_finish:
+        MethodDef<AttachmentsUploadFinishParams, AttachmentsUploadFinishResult>,
+    #[ts(rename = "attachments.upload_abort")]
+    pub attachments_upload_abort:
+        MethodDef<AttachmentsUploadAbortParams, AttachmentsUploadAbortResult>,
+    #[ts(rename = "attachments.list_company")]
+    pub attachments_list_company:
+        MethodDef<AttachmentsListCompanyParams, AttachmentsListCompanyResult>,
     #[ts(rename = "standalone_chat.attachments")]
     pub standalone_chat_attachments:
         MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,

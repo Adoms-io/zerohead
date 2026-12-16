@@ -1133,6 +1133,11 @@ async fn handle(
         "attachments.list"
         | "attachments.read"
         | "attachments.delete"
+        | "attachments.upload_start"
+        | "attachments.upload_chunk"
+        | "attachments.upload_finish"
+        | "attachments.upload_abort"
+        | "attachments.list_company"
         | "standalone_chat.attachments" => {
             let checked = state.clone();
             blocking(move || {

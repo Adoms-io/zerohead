@@ -33,7 +33,9 @@ use crate::{Result, StoreError};
 
 pub use approvals::{ApprovalRequest, Decided, ExternalRequest, HireDecision};
 pub use archive::{Archived, Deleted};
-pub use attachments::{NewCompanyAttachment, RunAttachmentUsage, StoredAttachment};
+pub use attachments::{
+    CompanyLibraryRow, NewCompanyAttachment, RunAttachmentUsage, StoredAttachment,
+};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
     StoredConnector,
@@ -88,6 +90,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0032_task_model_override.sql"),
     include_str!("../../migrations/company/0033_agent_projects.sql"),
     include_str!("../../migrations/company/0034_full_subagent_control.sql"),
+    include_str!("../../migrations/company/0035_media_library_index.sql"),
 ];
 
 pub struct CompanyDb {

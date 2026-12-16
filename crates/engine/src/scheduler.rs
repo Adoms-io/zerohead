@@ -634,6 +634,11 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
+                let sandboxed = project
+                    .as_ref()
+                    .is_some_and(|project| project.sandbox_mode != SandboxMode::Local);
+                let task_attachments =
+                    load_task_attachments(self, company_id, db, &task.id, sandboxed)?;
                 Some(TaskBrief {
                     comments,
                     blockers: if is_chat {
@@ -648,6 +653,7 @@ impl Engine {
                         team_task_brief(db, &task, &agent.id)?
                     },
                     chat_turns,
+                    task_attachments,
                     task,
                 })
             }
@@ -1691,6 +1697,50 @@ fn team_briefs(
         .collect())
 }
 
+/// Attachments already on the task. Local runs include the on-disk path; a Docker or SSH
+/// sandbox does not, because that run cannot read the host data directory.
+fn load_task_attachments(
+    engine: &Engine,
+    company_id: &CompanyId,
+    db: &CompanyDb,
+    task_id: &zerohead_core::TaskId,
+    sandboxed: bool,
+) -> Result<Vec<prompt::PromptAttachment>> {
+    let stored = db.list_attachments(task_id, None)?;
+    let attachments_dir = engine.inner.store.company_attachments_dir(company_id);
+    let mut names: HashMap<AgentId, Option<String>> = HashMap::new();
+    let mut out = Vec::with_capacity(stored.len());
+    for row in stored {
+        let attached_by_owner = row.attachment.agent_id.is_none();
+        let agent_name = match &row.attachment.agent_id {
+            None => None,
+            Some(agent_id) => names
+                .entry(agent_id.clone())
+                .or_insert_with(|| db.get_agent(agent_id).ok().map(|agent| agent.name))
+                .clone(),
+        };
+        let local_path = if sandboxed {
+            None
+        } else {
+            row.file_name
+                .as_ref()
+                .map(|name| attachments_dir.join(name).display().to_string())
+        };
+        out.push(prompt::PromptAttachment {
+            kind: row.attachment.kind,
+            title: row.attachment.title,
+            caption: row.attachment.caption,
+            mime_type: row.attachment.mime_type,
+            bytes: row.attachment.bytes,
+            url: row.attachment.url,
+            local_path,
+            attached_by_owner,
+            agent_name,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2046,5 +2096,181 @@ mod tests {
             .err()
             .expect("the launch fails");
         assert_eq!(error, crate::openrouter::MISSING_KEY);
+    }
+
+    #[test]
+    fn a_run_prompt_includes_owner_attachments_and_hides_paths_in_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
+        let engine = Engine::new(
+            store.clone(),
+            crate::EngineConfig {
+                require_connected_harness: false,
+                ..crate::EngineConfig::default()
+            },
+        );
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let new_agent = |name: &str| zerohead_store::NewAgent {
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            paused: false,
+            independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+        };
+        let local_agent = db.create_agent(new_agent("Ada")).unwrap();
+        let sandbox_agent = db.create_agent(new_agent("Bea")).unwrap();
+        let task_for =
+            |title: &str, agent: &Agent, project_id: Option<zerohead_core::ProjectId>| {
+                db.create_task(zerohead_store::NewTask {
+                    title: title.into(),
+                    description: String::new(),
+                    status: zerohead_core::TaskStatus::Todo,
+                    priority: zerohead_core::TaskPriority::Medium,
+                    kind: zerohead_core::TaskKind::Work,
+                    project_id,
+                    inherit_default_project: false,
+                    assignee_agent_id: Some(agent.id.clone()),
+                    assignee_team_id: None,
+                    parent_task_id: None,
+                    created_by: Actor::User,
+                    blocked_by: vec![],
+                    workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
+                })
+                .unwrap()
+            };
+        let local_task = task_for("Local report", &local_agent, None);
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: local_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Revenue chart".into(),
+            caption: Some("Q4".into()),
+            mime_type: Some("image/png".into()),
+            file_name: Some("chart.png".into()),
+            bytes: Some(2048),
+            sha256: Some("abc".into()),
+            url: None,
+        })
+        .unwrap();
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: local_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: Some(local_agent.id.clone()),
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Ada sketch".into(),
+            caption: None,
+            mime_type: Some("image/png".into()),
+            file_name: Some("sketch.png".into()),
+            bytes: Some(100),
+            sha256: Some("def".into()),
+            url: None,
+        })
+        .unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = db
+            .create_project_with_options(
+                "Sand",
+                project_dir.path().to_str().unwrap(),
+                WorkspaceMode::InPlace,
+                None,
+                SandboxMode::Docker,
+                None,
+            )
+            .unwrap();
+        let sandbox_task = task_for("Sandbox report", &sandbox_agent, Some(project.id.clone()));
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: sandbox_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Hidden chart".into(),
+            caption: None,
+            mime_type: Some("image/png".into()),
+            file_name: Some("hidden.png".into()),
+            bytes: Some(50),
+            sha256: Some("aaa".into()),
+            url: None,
+        })
+        .unwrap();
+        db.add_wakeup(
+            &local_agent.id,
+            Some(&local_task.id),
+            WakeReason::Assignment,
+        )
+        .unwrap();
+        db.add_wakeup(
+            &sandbox_agent.id,
+            Some(&sandbox_task.id),
+            WakeReason::Assignment,
+        )
+        .unwrap();
+        let listed = HashMap::from([
+            (local_agent.id.clone(), local_agent.clone()),
+            (sandbox_agent.id.clone(), sandbox_agent.clone()),
+        ]);
+        let (mut free, mut planned) = (4, Vec::new());
+        engine
+            .plan_wakeups(&company.id, &db, now_ms(), &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(planned.len(), 2, "both agents start");
+        let local_prompt = planned
+            .iter()
+            .find(|planned| planned.agent.id == local_agent.id)
+            .unwrap()
+            .prompt
+            .as_str();
+        assert!(
+            local_prompt.contains("## Task attachments"),
+            "{local_prompt}"
+        );
+        assert!(
+            local_prompt.contains("Image \"Revenue chart\" attached by Owner"),
+            "{local_prompt}"
+        );
+        assert!(local_prompt.contains("Caption: Q4"), "{local_prompt}");
+        assert!(
+            local_prompt.contains("chart.png"),
+            "a local run is given the file path:\n{local_prompt}"
+        );
+        assert!(
+            local_prompt.contains("Image \"Ada sketch\" attached by Ada"),
+            "{local_prompt}"
+        );
+        let sandbox_prompt = planned
+            .iter()
+            .find(|planned| planned.agent.id == sandbox_agent.id)
+            .unwrap()
+            .prompt
+            .as_str();
+        assert!(
+            sandbox_prompt.contains("Image \"Hidden chart\" attached by Owner"),
+            "{sandbox_prompt}"
+        );
+        assert!(
+            !sandbox_prompt.contains("Path:"),
+            "a sandboxed run is not given a host path:\n{sandbox_prompt}"
+        );
     }
 }

@@ -12,6 +12,13 @@ use crate::company::StoredAttachment;
 use crate::db::{get_enum, get_id};
 use crate::{Result, Store, StoreError};
 
+/// A standalone-chat attachment joined with the chat's title, for the company media library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneLibraryAttachment {
+    pub stored: StoredAttachment,
+    pub chat_title: String,
+}
+
 /// Parameters for inserting a validated standalone chat attachment.
 #[derive(Debug, Clone)]
 pub struct NewStandaloneChatAttachment {
@@ -171,6 +178,36 @@ impl Store {
         }
         Ok(existing)
     }
+
+    /// Attachments on standalone chats linked to `company_id`, newest first.
+    pub fn list_standalone_chat_attachments_for_company(
+        &self,
+        company_id: &CompanyId,
+    ) -> Result<Vec<StandaloneLibraryAttachment>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT a.id AS id, a.chat_id AS chat_id, a.message_id AS message_id,
+                    a.kind AS kind, a.title AS title, a.caption AS caption,
+                    a.mime_type AS mime_type, a.file_name AS file_name, a.bytes AS bytes,
+                    a.sha256 AS sha256, a.url AS url, a.created_at AS created_at,
+                    c.title AS chat_title
+             FROM standalone_chat_attachments a
+             INNER JOIN standalone_chats c ON c.id = a.chat_id
+             WHERE c.company_id = ?1
+             ORDER BY a.created_at DESC, a.id DESC",
+        )?;
+        let rows = stmt.query_map(params![company_id.as_str()], |row| {
+            Ok(StandaloneLibraryAttachment {
+                stored: read_standalone_attachment(row)?,
+                chat_title: row.get("chat_title")?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 fn read_standalone_attachment(row: &Row<'_>) -> rusqlite::Result<StoredAttachment> {
@@ -259,5 +296,74 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn list_standalone_chat_attachments_for_company_keeps_linked_chats_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let linked = store
+            .create_standalone_chat(NewStandaloneChat {
+                title: "Linked notes".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: None,
+                effort: None,
+                company_id: Some(company.id.clone()),
+            })
+            .unwrap();
+        let loose = store
+            .create_standalone_chat(NewStandaloneChat {
+                title: "Independent".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: None,
+                effort: None,
+                company_id: None,
+            })
+            .unwrap();
+        let (_summary, _user, assistant, _stored) = store
+            .begin_standalone_chat_turn(&linked.id, "show the chart", None)
+            .unwrap();
+        let (_summary, _user, loose_assistant, _stored) = store
+            .begin_standalone_chat_turn(&loose.id, "elsewhere", None)
+            .unwrap();
+        store
+            .insert_standalone_chat_attachment(NewStandaloneChatAttachment {
+                id: AttachmentId::new(),
+                chat_id: linked.id.clone(),
+                message_id: assistant.id,
+                kind: AttachmentKind::Image,
+                title: "Chart".into(),
+                caption: Some("from chat".into()),
+                mime_type: Some("image/png".into()),
+                file_name: Some("chart.png".into()),
+                bytes: Some(16),
+                sha256: Some("abc".into()),
+                url: None,
+            })
+            .unwrap();
+        store
+            .insert_standalone_chat_attachment(NewStandaloneChatAttachment {
+                id: AttachmentId::new(),
+                chat_id: loose.id.clone(),
+                message_id: loose_assistant.id,
+                kind: AttachmentKind::Image,
+                title: "Other".into(),
+                caption: None,
+                mime_type: Some("image/png".into()),
+                file_name: Some("other.png".into()),
+                bytes: Some(16),
+                sha256: Some("def".into()),
+                url: None,
+            })
+            .unwrap();
+
+        let rows = store
+            .list_standalone_chat_attachments_for_company(&company.id)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].chat_title, "Linked notes");
+        assert_eq!(rows[0].stored.attachment.title, "Chart");
+        assert_eq!(rows[0].stored.attachment.chat_id.as_ref(), Some(&linked.id));
     }
 }

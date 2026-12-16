@@ -923,3 +923,373 @@ cat "{result}"
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn owner_upload_pipeline_and_company_media_library() {
+    let server = TestServer::start_unconnected().await;
+    let mut client = server.client().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let company_id = company["company"]["id"].as_str().unwrap().to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Quarterly report"}),
+        )
+        .await;
+    let task_id = task["task"]["id"].as_str().unwrap().to_owned();
+    let other = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Other"}),
+        )
+        .await;
+    let other_id = other["task"]["id"].as_str().unwrap().to_owned();
+    let comment = client
+        .ok(
+            "tasks.comment",
+            json!({"company_id": company_id, "task_id": task_id, "body": "see the chart"}),
+        )
+        .await;
+    let comment_id = comment["comment"]["id"].as_str().unwrap().to_owned();
+    let foreign = client
+        .ok(
+            "tasks.comment",
+            json!({"company_id": company_id, "task_id": other_id, "body": "nope"}),
+        )
+        .await;
+    let foreign_id = foreign["comment"]["id"].as_str().unwrap().to_owned();
+
+    let rejected = client
+        .call(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "kind": "link",
+                "total_bytes": 12
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, zerohead_core::ErrorCode::Invalid);
+
+    let too_big = client
+        .call(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "kind": "image",
+                "total_bytes": 10 * 1024 * 1024 + 1
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(too_big.code, zerohead_core::ErrorCode::Invalid);
+
+    let wrong_comment = client
+        .call(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "comment_id": foreign_id,
+                "kind": "image",
+                "total_bytes": 8
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_comment.code, zerohead_core::ErrorCode::Invalid);
+
+    let png = sample_png();
+    let started = client
+        .ok(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "comment_id": comment_id,
+                "kind": "image",
+                "title": "Revenue chart",
+                "caption": "Q4",
+                "file_name": "../chart.png",
+                "total_bytes": png.len()
+            }),
+        )
+        .await;
+    let upload_id = started["upload_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["chunk_size"].as_u64().unwrap(), 512 * 1024);
+
+    let mismatch = client
+        .call(
+            "attachments.upload_chunk",
+            json!({
+                "upload_id": upload_id,
+                "offset": 4,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&png[..8])
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code, zerohead_core::ErrorCode::Invalid);
+
+    let split = png.len() / 2;
+    let first = client
+        .ok(
+            "attachments.upload_chunk",
+            json!({
+                "upload_id": upload_id,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&png[..split])
+            }),
+        )
+        .await;
+    assert_eq!(first["received_bytes"].as_u64().unwrap(), split as u64);
+    let second = client
+        .ok(
+            "attachments.upload_chunk",
+            json!({
+                "upload_id": upload_id,
+                "offset": split,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&png[split..])
+            }),
+        )
+        .await;
+    assert_eq!(second["received_bytes"].as_u64().unwrap(), png.len() as u64);
+
+    let finished = client
+        .ok("attachments.upload_finish", json!({"upload_id": upload_id}))
+        .await;
+    let attachment = &finished["attachment"];
+    assert_eq!(attachment["title"], "Revenue chart");
+    assert_eq!(attachment["caption"], "Q4");
+    assert_eq!(attachment["mime_type"], "image/png");
+    assert_eq!(attachment["bytes"].as_u64().unwrap(), png.len() as u64);
+    assert_eq!(attachment["comment_id"], comment_id);
+    assert!(attachment.get("run_id").is_none());
+    assert!(attachment.get("agent_id").is_none());
+    let local_path = attachment["local_path"].as_str().unwrap();
+    assert!(local_path.ends_with(".png"), "{local_path}");
+    assert!(!local_path.contains(".uploads"), "{local_path}");
+    let saved = std::fs::read(local_path).unwrap();
+    assert_eq!(saved, png);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(local_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let created = client.event_named("attachment.created").await;
+    assert!(
+        created["data"]["attachment"].get("local_path").is_none(),
+        "the live event does not include a host path: {created}"
+    );
+    let again = client
+        .call("attachments.upload_finish", json!({"upload_id": upload_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(again.code, zerohead_core::ErrorCode::NotFound);
+
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    let svg_start = client
+        .ok(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "kind": "image",
+                "total_bytes": svg.len()
+            }),
+        )
+        .await;
+    let svg_id = svg_start["upload_id"].as_str().unwrap();
+    let svg_err = client
+        .call(
+            "attachments.upload_chunk",
+            json!({
+                "upload_id": svg_id,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(svg)
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(svg_err.code, zerohead_core::ErrorCode::Invalid);
+    assert!(svg_err.message.contains("SVG"), "{}", svg_err.message);
+
+    let abort_start = client
+        .ok(
+            "attachments.upload_start",
+            json!({
+                "company_id": company_id,
+                "task_id": task_id,
+                "kind": "video",
+                "total_bytes": 32
+            }),
+        )
+        .await;
+    let abort_id = abort_start["upload_id"].as_str().unwrap().to_owned();
+    let uploads_dir = server
+        .server
+        .store()
+        .company_attachments_dir(&zerohead_core::CompanyId::from(company_id.clone()))
+        .join(".uploads");
+    let part = uploads_dir.join(format!("{abort_id}.part"));
+    assert!(part.is_file(), "{}", part.display());
+    let aborted = client
+        .ok("attachments.upload_abort", json!({"upload_id": abort_id}))
+        .await;
+    assert_eq!(aborted["aborted"], true);
+    assert!(!part.exists());
+    let aborted_again = client
+        .ok("attachments.upload_abort", json!({"upload_id": abort_id}))
+        .await;
+    assert_eq!(aborted_again["aborted"], false);
+
+    let company_ref = zerohead_core::CompanyId::from(company_id.clone());
+    let db = server.server.store().company(&company_ref).unwrap();
+    let agent = db
+        .create_agent(zerohead_store::NewAgent {
+            name: "Ada".into(),
+            title: "Analyst".into(),
+            reports_to: None,
+            adapter: zerohead_core::AdapterKind::Process,
+            adapter_config: json!({"command": "true"}),
+            trust: zerohead_core::AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            paused: true,
+            independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+        })
+        .unwrap();
+    db.insert_attachment(zerohead_store::NewCompanyAttachment {
+        id: zerohead_core::AttachmentId::new(),
+        task_id: zerohead_core::TaskId::from(task_id.clone()),
+        run_id: None,
+        comment_id: None,
+        agent_id: Some(agent.id.clone()),
+        kind: zerohead_core::AttachmentKind::Link,
+        title: "Ada link".into(),
+        caption: None,
+        mime_type: None,
+        file_name: None,
+        bytes: None,
+        sha256: None,
+        url: Some("https://example.com/ada".into()),
+    })
+    .unwrap();
+    drop(db);
+    let chat = server
+        .server
+        .store()
+        .create_standalone_chat(zerohead_store::NewStandaloneChat {
+            title: "Linked notes".into(),
+            adapter: zerohead_core::AdapterKind::ClaudeCode,
+            model: None,
+            effort: None,
+            company_id: Some(company_ref.clone()),
+        })
+        .unwrap();
+    let (_summary, _user, assistant, _stored) = server
+        .server
+        .store()
+        .begin_standalone_chat_turn(&chat.id, "hello", None)
+        .unwrap();
+    server
+        .server
+        .store()
+        .insert_standalone_chat_attachment(zerohead_store::NewStandaloneChatAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            chat_id: chat.id,
+            message_id: assistant.id,
+            kind: zerohead_core::AttachmentKind::Video,
+            title: "Walkthrough".into(),
+            caption: Some("from chat".into()),
+            mime_type: Some("video/mp4".into()),
+            file_name: Some("walk.mp4".into()),
+            bytes: Some(64),
+            sha256: Some("abc".into()),
+            url: None,
+        })
+        .unwrap();
+
+    let library = client
+        .ok(
+            "attachments.list_company",
+            json!({"company_id": company_id, "limit": 10}),
+        )
+        .await;
+    assert_eq!(library["total_count"].as_u64().unwrap(), 3);
+    let items = library["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["attachment"]["title"] == "Revenue chart"
+                && item["source_kind"] == "task"
+                && item["task_title"] == "Quarterly report"
+                && item["attachment"]["local_path"].is_string())
+    );
+    assert!(items.iter().any(
+        |item| item["source_kind"] == "standalone_chat" && item["chat_title"] == "Linked notes"
+    ));
+
+    let owners = client
+        .ok(
+            "attachments.list_company",
+            json!({"company_id": company_id, "owner_only": true}),
+        )
+        .await;
+    assert_eq!(owners["total_count"].as_u64().unwrap(), 1);
+    assert_eq!(owners["items"][0]["attachment"]["title"], "Revenue chart");
+
+    let videos = client
+        .ok(
+            "attachments.list_company",
+            json!({
+                "company_id": company_id,
+                "source": "standalone_chat",
+                "query": "walk"
+            }),
+        )
+        .await;
+    assert_eq!(videos["total_count"].as_u64().unwrap(), 1);
+    assert!(videos["items"][0]["attachment"].get("local_path").is_some());
+
+    let page = client
+        .ok(
+            "attachments.list_company",
+            json!({"company_id": company_id, "limit": 1}),
+        )
+        .await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["total_count"].as_u64().unwrap(), 3);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = client
+        .ok(
+            "attachments.list_company",
+            json!({"company_id": company_id, "limit": 10, "cursor": cursor}),
+        )
+        .await;
+    assert_eq!(next["total_count"].as_u64().unwrap(), 3);
+    assert_eq!(next["items"].as_array().unwrap().len(), 2);
+    let bad_cursor = client
+        .call(
+            "attachments.list_company",
+            json!({"company_id": company_id, "cursor": "nope"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_cursor.code, zerohead_core::ErrorCode::Invalid);
+
+    server.stop().await;
+}
