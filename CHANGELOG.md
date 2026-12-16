@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-16
+
+### Added
+- **Per-task model and effort overrides (API level 49):** Tasks now accept optional `model_override` and `effort_override` settings across the web app, terminal UI, MCP tools (`task_create`, `task_update`), and `zerohead agent task` CLI. Overrides apply per run without mutating the agent's default config, record `model_source` provenance on runs, and prevent agents from overriding their own tasks.
+- **Sub-agent project attachments and default inheritance (API level 50):** Attach one or more projects and an optional default project to any agent across the web app, terminal UI, hiring flow, and MCP tools. Work tasks (and non-chat work introductions) automatically inherit the assignee's default project, while managers stay scoped to projects attached to them.
+- **Toggle-gated full sub-agent control (API level 51):** Added an explicit owner-controlled setting in Settings → **Full sub-agent control** (off by default) plus per-agent tri-state overrides (Follow company / On / Off; always off for independent and low-trust agents). When enabled, managers unlock subordinate-scoped MCP tools (`agent_get`, `agent_update`, `agent_run_now`, `agent_connector_grants`, `agent_connector_grant_set`, `budget_list`, `budget_set`, `budget_delete`, `run_log`, `run_cancel`, `skill_list`) while preserving hard safety boundaries (downward org-tree scope, allowlisted adapter settings, no secret leakage, no widening connector revokes, bounded run logs, and orthogonal hire/delete approval gates).
+- **Owner photo/video task uploads and Company Media Library (API level 52):** Upload photos (PNG, JPEG, WebP, GIF up to 10 MiB; SVG rejected) and videos (MP4, WebM, MOV up to 50 MiB) when creating a task, on a task page, or on a task comment — locally and over zerohead Connect via chunked `/ws` uploads staged before agent wakeups. Browse all company media across tasks, Personal Assistants, and company-linked Standalone Chats on **More → Media** (`/media`) with filters, search, SQL-pushed keyset pagination, inline preview, download, deep source links, and delete. Task runs also receive a `## Task attachments` prompt section (with read-only local paths on non-sandboxed runs).
+
 ## [0.20.5] - 2026-12-15
 
 ### Improved

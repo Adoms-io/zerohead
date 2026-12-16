@@ -1,11 +1,20 @@
 ---
 title: Changelog
-description: Shipped releases of zerohead through v0.20.5, including updates to the local server, web app, terminal UI, adapters, and safety controls.
+description: Shipped releases of zerohead through v0.21.0, including updates to the local server, web app, terminal UI, adapters, and safety controls.
 seo:
   title: Changelog · zerohead
 ---
 
 Every shipped release of zerohead is signed and published at zerohead.app. By default, zerohead checks once a day for a newer release and installs it between runs without cutting active work short. Read [Updates](/docs/using-zerohead/updates) to switch to notify-only or turn checks off, or follow the [Install guide](/docs/get-started/install) to install the latest release.
+
+## 0.21.0 — 2026-12-16
+
+### Added
+
+- **Per-task model and effort overrides:** Set an optional model or effort override on individual tasks from the web app, terminal UI, MCP tools, or agent CLI without changing the agent's default setup. Runs record whether they used the agent's default or a task override, and agents cannot override their own tasks.
+- **Sub-agent project attachments and default inheritance:** Attach projects and a default project to each agent. New work tasks inherit the assignee's default project automatically, and managers can only assign work inside their attached projects.
+- **Toggle-gated full sub-agent control:** Turn on **Full sub-agent control** in Settings (off by default, with per-agent overrides; always off for independent and low-trust agents) to let managers inspect and configure their own subordinates, manage subordinate budgets and connector grants, trigger or cancel runs, and inspect bounded run logs — while keeping strict downward scope, allowlisted adapter settings, and existing hire/delete approval gates intact.
+- **Owner photo/video task uploads and Company Media Library:** Upload photos and videos when creating a task, on a task page, or on a task comment — locally and over zerohead Connect — with staged uploads committed before agents wake and surfaced under **Task attachments** in run prompts. Browse, filter, preview, download, jump to source, and manage all company media from **More → Media** (`/media`).
 
 ## 0.20.5 — 2026-12-15
 
