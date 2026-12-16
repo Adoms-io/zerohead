@@ -79,7 +79,7 @@ yet verified live (`plan/06-build-log.md`).
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
-| `plan/48-site-nextjs-migration.md` | Milestones 1–5 complete on the migration branch. Next.js static export, Markdown/YAML content manifest, per-page CSP and a clean copy staged for Wrangler. Production cutover and rollback checks are milestone 6. |
+| `plan/48-site-nextjs-migration.md` | Milestones 1–5 complete on the migration branch. Next.js static export, Markdown/YAML content manifest, shared CSP and a clean copy staged for Wrangler. Production cutover and rollback checks are milestone 6. |
 | `plan/07-design-system-app-and-site.md` | The redesign: the agents' state, app structure and screens, the shared `design/` package, the website and its docs (implementation superseded by `plan/48`), and the order of work. `plan/07-mockups/` holds the approved pictures |
 | `plan/10-auto-update.md` | Approved 2026-12-07, built (milestones 1–7; 0.2.0, published 2026-12-07, is the first release with the updater, and the site's docs page "Updates" is live; no real release has updated a real computer yet): how an installed zerohead updates itself (finding a release, signed releases, swap and rollback through the service, holding runs so none is cut short, the owner's modes) and the owner's answers (§10) |
 | `plan/11-composio.md` | Approved 2026-12-07 (every recommendation of §9), milestones 1–7 built (API level 12; milestone 7, the terminal UI, on 2026-12-08): owner's own Composio project key sealed with `connector.key` (`instance/0010_composio.sql`), Connect Link and API-key sign-in with background polling, direct Composio tool execution behind zerohead's grants/approvals/call records (`company/0012_composio.sql`, pinned versions, monthly call count), web screens, retired Slack/Google MCP presets (GitHub too, 2026-12-09), and site docs page `9.composio.md`. Triggers (milestones 5–6, API level 12; company `0013_triggers.sql`, instance `0011_triggers.sql`, Connect `0005_hooks.sql`; their decisions in §8) are built; the terminal UI's screens (milestone 7, `crates/tui`: `composio.rs`, `composio_app.rs`, `composio_ui.rs`, `triggers.rs`; decisions in §8) are built |
@@ -207,9 +207,10 @@ website with its docs (`site/`).
   Both designs share header dimensions and ridge artwork. Classic uses `--ridge-filter` on the
   website and app Home. Lucide icons render as local SVG.
   `pnpm --dir site generate` writes and checks `site/out/_headers` and verifies the staged copy.
-  One fallback CSP covers Home and 404. Each other canonical page detaches it and supplies its own
-  script and style hashes. The policy allows the live Cloudflare analytics beacon. Wrangler preview
-  serves the exported headers. Build-time settings retain their existing names,
+  The exporter moves recognized Flight pushes to ordered, content-addressed scripts. One CSP covers
+  every page, including 404, and allows the live Cloudflare analytics beacon. Wrangler preview serves
+  the policy and `X-Zerohead-Build` from the export. Recheck the Flight format when upgrading Next.js.
+  Build-time settings retain their existing names,
   `NUXT_PUBLIC_SITE_URL` (default `https://zerohead.app`) and `NUXT_PUBLIC_REPO_URL`. The second selects
   the source words, GitHub and edit links, and clone command. Edit content in Git and preview with
   `pnpm --dir site dev`. See `site/README.md` for commands and `plan/48` for the migration.

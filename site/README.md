@@ -67,16 +67,17 @@ Both flags are on. After changing them, generate the site and run the link and b
 
 ## The Content-Security-Policy
 
-`scripts/csp.mjs` scans the exported HTML and hashes executable inline scripts and nonempty styles
-with SHA-256. It writes `site/out/_headers`. The `/*` fallback covers Home and unknown URLs using
-the combined hashes from Home and the 404 page. Each other canonical path detaches that policy
-and supplies its own complete policy. Wrangler serves the headers from the staged copy.
+The export moves each recognized Next.js Flight payload into a SHA-256-named JavaScript file
+under `/_next/static/flight/`. Its blocking script tag stays in the original position and executes
+in the original order. The verifier checks the Flight file bytes against their names and checks
+that the HTML references the complete set of assets.
 
-The verifier checks the generated headers against the HTML and fails on unsupported inline script
-types, event attributes, `javascript:` URLs, style attributes, and Cloudflare's limits of 100 rules
-and 2,000 characters per line. The migration builds use 49 rules. The longest line is `/changelog`
-at 1,907 characters, leaving 93 characters of headroom. The verifier reports the longest line on
-every build.
+One `/*` rule in `site/out/_headers` covers every static page and the 404 document. The script
+policy hashes the two shared Next.js bootstrap scripts. The longest line is 395 characters.
+Growth in page count or Flight payloads leaves the rule count and policy length unchanged.
+The build rejects unknown inline scripts, inline CSS, event attributes, and `javascript:` URLs.
+When upgrading Next.js, recheck the recognized output forms and run the browser suite. Cloudflare
+Workers allows 100 rules and 2,000 characters per line.
 
 The policy allows same-origin resources and the two path forms of Cloudflare's analytics beacon at
 `static.cloudflareinsights.com/beacon.min.js`. The live zone injects the beacon and sends reports
@@ -133,6 +134,7 @@ For a manual deploy, generate the export with the public repository URL. From `s
 `pnpm exec wrangler d1 migrations apply zerohead-site-stats --remote` before
 `pnpm exec wrangler deploy` using the owner's Cloudflare access.
 
-`site/scripts/live.sh` checks six cache-busted Home responses against the fallback policy in
-the restored artifact. It then checks the policy on the Install docs and on a nested 404, compares
+`site/scripts/live.sh` checks six cache-busted Home responses for the CSP and `X-Zerohead-Build`
+headers in the restored artifact. The build header comes from the exported Next.js build manifest
+directory. The script also checks both headers on the Install docs and a nested 404, compares
 the served installer files with the artifact, and probes downloads and stats.

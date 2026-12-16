@@ -109,18 +109,34 @@ Use shared `generateMetadata` helpers for titles (`seo.title` before existing fa
 
 ## 6. Strict CSP is the first technical gate
 
-Today `scripts/csp.mjs:33–110` unions hashes from every HTML file under one `/*` rule. Next emits per-page executable Flight chunks (`self.__next_f.push(...)`) as well as bootstrap scripts. A global union grows with the whole corpus. [Cloudflare's header rules](https://developers.cloudflare.com/workers/static-assets/headers/) allow 100 rules and 2,000 characters per line, indentation and header name included. Matching values can be joined. [Multiple CSPs restrict each other](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), so adding another policy cannot extend a restrictive first one.
+The per-page hash trial used 49 rules. The changelog reached 1,907 characters with 28 Flight
+pushes. One release the size of 0.16.0 would take it over Cloudflare's 2,000-character line
+limit. The [Workers rule limit](https://developers.cloudflare.com/workers/static-assets/headers/)
+is 100.
 
-**Recommended static algorithm**
+**Implemented static export**
 
-1. Run `scripts/csp.mjs out` after all HTML changes. Parse final HTML with `parse5`, including templates. Hash each executable inline script, import map and nonempty style separately using SHA-256/base64 over browser text in UTF-8, preserving whitespace and HTML newline normalization. Sort and deduplicate per document. Exclude external scripts and inert JSON/JSON-LD. Reject unknown executable forms, event attributes, `javascript:` URLs and every style attribute, even empty. Catch framework-generated hidden wrappers and image styles in the first trial. Remove the source of violations. Never strip arbitrary markup or suppress browser errors.
-2. Reuse the current directives exactly. Keep `default-src`, `connect-src`, `base-uri` and `form-action` at self, `object-src` and `frame-ancestors` at none. Scripts get self, the computed hashes and both existing `BEACON` paths (exact `https://static.cloudflareinsights.com/beacon.min.js` and its trailing-slash prefix). Styles get self and computed style hashes. No unsafe inline/eval, wildcard sources, `data:` or fixed nonce.
-3. Emit **one fallback `/*`** with the union of Home and 404 hashes. This covers arbitrary missing paths, static files and root. Avoid a separate `/` override because it sorts before `/*`. For each other canonical path emit an exact rule with `! Content-Security-Policy` followed by the complete policy for that file. These paths sort after `/*` under Cloudflare's byte ordering. Budget today is 1 + 48 = **49 rules** before any additional served aliases. Test the pinned Wrangler's actual detach behavior. Check extension and slash aliases for redirects or equivalent policy, including deep unknown URLs.
-4. Fail on overflow, unexpected HTML, missing routes, duplicate effective policies or wrong hashes. Print counts, longest line and offending path. Verify generated rules against a fresh HTML scan, then verify response headers through Wrangler. Keep the expected route map outside the deployable tree. Compare `scripts/live.sh`'s six cache-busted root responses to the **fallback block only** and also check a docs path and unknown URL against their blocks. Preserve installer, download and stats probes. If hashes cease to distinguish builds, check an exported build ID alongside the header.
-
-**If the trial fails.** First measure Home + 404, the longest doc and changelog. For overflow, trial externalizing only recognized classic Flight push blocks into same-origin content-addressed JS, replacing each at its original position with an ordered blocking script. Avoid rewriting payload contents, merging across tags or delaying execution. Re-scan and prove first paint, hydration, navigation, request cost and CSP again. If rule matching or growth is the blocker, trial this across all pages and a single bounded hash union. This couples the exporter to Next internals. Pin the tested version, fail on unknown output and repeat the trial on upgrades. Hold cutover if neither static option passes.
-
-A Worker-generated policy would require routing HTML through code and coordinating headers with the matching assets, outside the unchanged Worker contract. [Next's nonce and SRI guidance](https://nextjs.org/docs/app/guides/content-security-policy) requires dynamic rendering for per-request nonces. Integrity on external bundles alone leaves inline Flight uncovered. Neither is a shortcut for this export.
+1. Parse Next.js 16.5.2 HTML with `parse5` and use source offsets to replace each recognized
+   classic Flight push at its original position with a blocking script tag. Write the exact
+   payload bytes under `/_next/static/flight/<sha256>.js`. Identical payloads reuse a file and
+   each original tag still executes. The rewrite preserves surrounding HTML and the order of
+   the pushes. The pinned `externalBrowserRuntime` option would opt into experimental React
+   and still leave Flight inline.
+2. Hash the shared Turbopack bootstrap and the Flight initializer with SHA-256/base64. Allow
+   same-origin scripts, those two hashes, and the exact beacon URL and its trailing-slash
+   prefix. Preserve the other CSP directives and use same-origin stylesheets. Fail on
+   unrecognized inline executable code, inline CSS, event attributes, `javascript:` URLs,
+   and `srcdoc`, including inside templates. JSON and JSON-LD script data remain inline.
+3. Emit one `/*` rule for all static responses including nested 404s. Verify the expected HTML
+   files, the Flight tags and asset digests, the common bootstrap, and the generated headers.
+   The rule includes `X-Zerohead-Build` from the exported Next.js build manifest directory.
+   Verify this ID against `.next/BUILD_ID` when generating. `live.sh` verifies the CSP and
+   build ID on six consecutive cache-busted Home responses, the Install docs, and a nested
+   404. Preserve the installer, download, and stats probes.
+4. Recheck the recognized output when upgrading Next.js. Run the browser checks against
+   Wrangler, including first paint with delayed scripts, hydration, client navigation, and
+   CSP. Same-origin Flight files add requests on direct visits. Client transitions continue
+   to use Next's exported route payloads.
 
 ## 7. Build, checks and deployment
 
@@ -128,12 +144,12 @@ A Worker-generated policy would require routing HTML through code and coordinati
 
 | File | Change and acceptance test |
 |---|---|
-| `scripts/csp.mjs`, `scripts/csp.test.mjs` | Implement §6 and a read-only `--verify out`. Test multi-push pages, duplicate bodies, whitespace, script-like code samples, JSON-LD, disallowed attributes, Home/404 fallback, detach, tampering and both limits |
+| `scripts/csp.mjs`, `scripts/csp.test.mjs` | Implement §6 and a read-only `--verify out`. Test more than 60 distinct pushes and 100 routes, tag order, duplicate bodies, JSON-LD, disallowed attributes, build identity, asset integrity, and header tampering |
 | `scripts/links.mjs` | Default to `out`, keep optional directory. Parse actual attributes including all srcset candidates, resolve URLs relative to the served path, decode fragments, check redirect destinations and cycles, require the sitemap and compare its set to the manifest. Preserve the 4,000+ link sweep, enforce all baseline public targets and IDs, report counts separately from framework assets. Reject external resource loads |
-| `scripts/check.mjs` | Keep local Wrangler lifecycle and screenshot argument. Replace the single policy assumption (70–72) and Nuxt config regex (98) with route-specific expectations and a local build report of selected flags and repo. Cross-check rendered output. Replace SQLite dump exceptions with UTF-8 scans of all exported files, including escaped payload strings. Check build commands only appear in Contributing |
+| `scripts/check.mjs` | Keep local Wrangler lifecycle and screenshot argument. Verify the shared policy and build ID and use the local build report of selected flags and repo. Cross-check rendered output. Replace SQLite dump exceptions with UTF-8 scans of all exported files, including escaped payload strings. Check build commands only appear in Contributing |
 | `scripts/assets.mjs` | Keep Playwright, linked fonts, token-derived favicon and social image. Leave the committed artwork unchanged. Regenerate in a disposable checkout only to verify parity |
 | `scripts/download.test.mjs` | Keep the existing fake R2/D1 tests unchanged, including HEAD, ranges, signatures, update classification, exclusions and fault responses |
-| `scripts/live.sh` | Read staged `_headers` by exact block using shell tools (§6). Retain retries, `x-zerohead-check`, both script byte comparisons or 404, latest 200/404 and stats 200 |
+| `scripts/live.sh` | Read the policy and build ID from staged `_headers` (§6). Retain retries, `x-zerohead-check`, both script byte comparisons or 404, latest 200/404 and stats 200 |
 | `.github/workflows/site.yml:51–65` | Keep Node 24, pnpm 12, frozen lock, typecheck, generate, links and shell parse. Replace the one-line grep with the static policy verifier on `out`. Preserve triggers |
 | `.github/workflows/deploy-site.yml:99–155` | Keep `SITE_REPO_URL` → `NUXT_PUBLIC_REPO_URL`. Validate the public artifact with links and policy verifier before upload, include hidden files. Preserve main/tag gate, pinned actions, concurrency, Wrangler-only install, D1 migrations before deployment and live checks |
 | `.github/workflows/tests.yml:69–70` | Keep the manual `site test` entry. Node tests and Playwright run locally before review per `AGENTS.md` |
@@ -184,21 +200,26 @@ diff -qr site/out site/.output/public
 ### Final-path results
 
 Both source modes passed browser and static parity checks for 49 canonical pages, the 404 document,
-four redirects, search and feeds. Each link pass checked 4,106 targets across 50 documents, including
-2,980 internal links and 860 fragment references. Each export used 49 CSP rules. `/changelog` had the
-longest `_headers` line at 1,907 characters, with 93 to spare. All 25 design checks and 27 site tests
+four redirects, search and feeds. The link checks include
+2,980 internal links and 860 fragment references across 50 documents. The current export uses
+one CSP rule and a longest `_headers` line of 395 characters. All 25 design checks and 27 site tests
 passed. The public export and its Wrangler staging copy matched byte for byte, including dotfiles.
 All six installer configurations passed their HTTP file checks. The matrix rejected the invalid
 switch pair and verified a custom canonical URL. The local D1/R2 smoke passed with 45 downloads
 before the unmarked GET and 46 after. The range returned `206` and `2345`, and `live.sh` matched
-the staged policies and installers.
+the staged policy, build ID, and installers.
+
+A disposable changelog with 20 extra entries the size of 0.16.0 emitted 104 Flight scripts.
+The longest header line stayed at 395 characters. Chromium painted the page while Flight
+requests were held, then hydrated the appearance controls and navigated to Home and back
+without browser or CSP errors.
 
 The visual comparison covered 60 screenshot pairs per mode. Outside the search dialog, the most
 changed frame differed in 0.082% of pixels. Search differences reflect the new title-first ranking,
 which puts Budgets and approvals first for “budget”. The most changed search frame differed in 21.866%
 of pixels. Both regenerated artwork files matched the committed bytes.
 
-Local Chromium measurements from the public builds used a fresh context for each route.
+Local Chromium measurements from the original public builds used a fresh context for each route.
 
 | Page | Nuxt requests | Next.js requests | Nuxt JS transfer bytes | Next.js JS transfer bytes |
 |---|---:|---:|---:|---:|
@@ -206,6 +227,16 @@ Local Chromium measurements from the public builds used a fresh context for each
 | Composio docs | 62 | 16 | 239,685 | 154,414 |
 | Changelog | 45 | 16 | 239,207 | 154,145 |
 | 404 | 25 | 13 | 189,486 | 144,770 |
+
+The public export with external Flight scripts measured the following cold visits in local
+Chromium. JavaScript transfer now includes the payload that previously arrived in the HTML.
+
+| Page | Total requests | Added requests | JS transfer bytes | Added JS transfer bytes |
+|---|---:|---:|---:|---:|
+| Home | 37 | 18 | 179,656 | 18,465 |
+| Composio docs | 42 | 26 | 179,469 | 25,055 |
+| Changelog | 44 | 28 | 183,364 | 29,219 |
+| 404 | 19 | 6 | 149,200 | 4,430 |
 
 ### Local Cloudflare smoke
 
@@ -241,7 +272,7 @@ curl -fsS "$base/api/stats"
 scripts/live.sh "$base"
 ```
 
-- [x] Match §2’s four Locations, slash canonicalization, root/docs/stats CSP and 404 body and status. Latest gets 300 s, archive HEAD immutable one-year caching, range 206 gives `bytes 2-5/10` and `2345`, POST 405 and missing object 404.
+- [x] Match §2’s four Locations, slash canonicalization, root/docs/stats CSP and build ID and 404 body and status. Latest gets 300 s, archive HEAD immutable one-year caching, range 206 gives `bytes 2-5/10` and `2345`, POST 405 and missing object 404.
 - [x] `0001_download_stats.sql` and `0002_seed_history.sql` yield 45 downloads (21 installs, 24 updates) in a fresh database. HEAD and the marked range leave counts unchanged. After the single unmarked **local** GET and async write expect 46, including 22 installs. Confirm the populated page and Home count in a fresh browser context to avoid the five-minute cache. A 200 with zero totals and `no-store` indicates the Worker's fallback.
 - [ ] After authorized deployment, run `scripts/live.sh https://zerohead.app` **from the matching restored artifact**. Verify the same redirects, canonical pages, feeds, real analytics path and a deep 404. Check that the beacon reports to `/cdn-cgi/rum` without a policy violation. Keep live download probes marked `x-zerohead-check: 1`. Never repeat the unmarked fixture GET on production.
 
@@ -251,6 +282,6 @@ scripts/live.sh "$base"
 |---|---|
 | Content engine and authoring syntax | Small unified pipeline, unchanged Markdown/YAML and both MDC blocks. Revisit Fumadocs or MDX if the authoring model grows |
 | Visual editor | Retire local Nuxt Studio. Use Git, local preview and public Edit this page links. Scope a replacement separately if visual editing is required |
-| Policy and host | Prove per-page hashes plus the fallback in §6. Keep the Worker and Wrangler config intact via staging. A direct `./out` assets path needs a separate one-line config decision |
+| Policy and host | Use the shared policy and external Flight scripts in §6. Keep the Worker and Wrangler config intact via staging. A direct `./out` assets path needs a separate one-line config decision |
 | Next or an Astro comparison | Proceed with the Next trial. Compare [Astro islands](https://docs.astro.build/en/concepts/islands/) only if minimizing browser JS takes priority or the static CSP trial fails |
 | Component sharing | Port the existing showcase first. Extract shared views and consider `/demo` after parity |

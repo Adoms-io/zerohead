@@ -20,8 +20,9 @@ if (shots) await mkdir(shots, { recursive: true })
 
 const pagesOfBuild = report.paths
 assert.equal(pagesOfBuild.length, 49)
-const { policies, longest } = await run(output, true, exportedRoutes(pagesOfBuild))
-assert.equal(policies.size, report.csp.rules)
+const { policy, buildId, rules, longest } = await run(output, true, exportedRoutes(pagesOfBuild))
+assert.equal(buildId, report.buildId)
+assert.equal(rules, report.csp.rules)
 assert.equal(longest, report.csp.longest)
 const scanned = await audit(output, report)
 const served = await localSite(output, { seed: true })
@@ -35,7 +36,6 @@ const missing = '/no-such-page/deep'
 const installer = flags.ready ? 'on' : 'off'
 const everywhere = flags.macos_windows
 const caseName = repoUrl ? 'public' : 'private'
-const policyFor = path => (policies.get(path) ?? policies.get('/*')).value
 
 // Set while the policy probe breaks the policy on purpose (its console error is expected).
 const expectViolation = { on: false }
@@ -55,10 +55,10 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
   })
   page.on('response', r => {
     if (r.status() >= 400 && new URL(r.url()).pathname !== missing) fail(`[${label}] ${r.status()} for ${r.url()}`)
-    // Every page the site answers, the 404 page included, carries the policy.
-    if (new URL(r.url()).origin === origin && (r.headers()['content-type'] ?? '').startsWith('text/html')
-      && r.headers()['content-security-policy'] !== policyFor(new URL(r.url()).pathname)) {
-      fail(`[${label}] ${r.status()} for ${r.url()} has the wrong Content-Security-Policy: ${r.headers()['content-security-policy']}`)
+    // Every page the site answers, the 404 page included, carries both headers.
+    if (new URL(r.url()).origin === origin && (r.headers()['content-type'] ?? '').startsWith('text/html')) {
+      if (r.headers()['content-security-policy'] !== policy) fail(`[${label}] wrong Content-Security-Policy on ${r.url()}`)
+      if (r.headers()['x-zerohead-build'] !== buildId) fail(`[${label}] wrong build ID on ${r.url()}`)
     }
   })
   // Any violation fails (the probe below sets __cspExpect while it breaks the policy on purpose).
@@ -481,7 +481,8 @@ async function checkHttp() {
   for (const [path, status] of [['/?probe=1', 200], [INSTALL + '?probe=1', 200], ['/stats', 200], [missing, 404]]) {
     const response = await fetch(url + path)
     assert.equal(response.status, status, path)
-    assert.equal(response.headers.get('content-security-policy'), policyFor(path.split('?')[0]), path)
+    assert.equal(response.headers.get('content-security-policy'), policy, path)
+    assert.equal(response.headers.get('x-zerohead-build'), buildId, path)
     if (status === 404) assert.equal(await response.text(), await readFile(join(output, '404.html'), 'utf8'))
     else await response.body?.cancel()
   }
@@ -537,7 +538,7 @@ async function checkCanonicalPages() {
       for (const path of [...pagesOfBuild, '/404']) {
         const response = await page.goto(url + path, { waitUntil: 'load' })
         assert.equal(response.status(), 200, path)
-        assert.equal(response.headers()['content-security-policy'], policyFor(path), path)
+        assert.equal(response.headers()['content-security-policy'], policy, path)
         assert.equal(await page.getByRole('heading', { level: 1 }).count(), 1, path)
         await page.waitForFunction(() => Boolean(window.next))
       }

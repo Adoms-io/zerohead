@@ -3,7 +3,7 @@ import { cp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { content } from '../lib/content/load.ts'
-import { exportedRoutes, run } from './csp.mjs'
+import { exportedRoutes, externalizeFlight, run } from './csp.mjs'
 import { audit } from './audit.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -30,7 +30,8 @@ async function verifyStage() {
 if (option === '--verify') {
   const selected = JSON.parse(await readFile(report, 'utf8'))
   await audit(out, selected)
-  await run(out, true, exportedRoutes(selected.paths))
+  const { buildId } = await run(out, true, exportedRoutes(selected.paths))
+  if (buildId !== selected.buildId) throw new Error('Exported build ID differs from the build report')
   await verifyStage()
   console.log(`Verified ${selected.paths.length} canonical pages, CSP and staged bytes.`)
 } else {
@@ -81,9 +82,14 @@ async function build() {
     if (!(await readFile(join(out, file))).length) throw new Error(`Empty endpoint: /${file}`)
   }
 
+  const routes = exportedRoutes(manifest.paths)
+  await externalizeFlight(out, routes)
   await audit(out, manifest)
-  const { policies, longest, longestPath } = await run(out)
-  await run(out, true)
+  const { buildId, rules, longest } = await run(out, false, routes)
+  if (buildId !== (await readFile(join(root, '.next/BUILD_ID'), 'utf8')).trim()) {
+    throw new Error('Exported build ID differs from the Next.js build')
+  }
+  await run(out, true, routes)
   await cp(out, staged, { recursive: true })
   await verifyStage()
   await writeFile(report, JSON.stringify({
@@ -91,7 +97,8 @@ async function build() {
     repoUrl: manifest.repoUrl,
     siteUrl: manifest.siteUrl,
     installer: manifest.installer,
-    csp: { rules: policies.size, longest, longestPath },
+    buildId,
+    csp: { rules, longest },
   }, null, 2) + '\n')
-  console.log(`Verified and staged ${manifest.paths.length} pages and 404, ${policies.size} CSP rules, longest line ${longest}/2000 (${longestPath}).`)
+  console.log(`Verified and staged ${manifest.paths.length} pages and 404, ${rules} CSP rule, longest line ${longest}/2000.`)
 }
