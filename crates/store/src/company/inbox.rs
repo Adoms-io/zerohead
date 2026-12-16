@@ -2227,13 +2227,7 @@ impl CompanyDb {
         };
 
         // Check manager is present and not archived/deleted.
-        let manager = tx
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [manager_id.as_str()],
-                super::agent_from_row,
-            )
-            .optional()?;
+        let manager = super::read_agent_with_projects(&tx, &manager_id)?;
         let Some(manager) = manager.filter(|m| m.archived_at.is_none() && m.deleted_at.is_none())
         else {
             return Err(StoreError::Conflict(format!(
@@ -2355,12 +2349,16 @@ impl CompanyDb {
                     TaskPriority::Medium
                 },
                 project_id: None,
+                inherit_default_project: true,
                 assignee_agent_id: Some(manager.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: params.task_id.clone(),
                 created_by: Actor::Agent(agent.id.clone()),
                 blocked_by: Vec::new(),
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
             None,
             now,
@@ -2485,6 +2483,8 @@ mod tests {
                 name: "Ada".into(),
                 title: "Engineer".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -2492,6 +2492,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2541,6 +2546,8 @@ mod tests {
                 name: "Ada".into(),
                 title: "Engineer".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -2548,6 +2555,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2625,6 +2637,8 @@ mod tests {
                 name: "Marketing Lead".into(),
                 title: "Marketing".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -2632,6 +2646,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let team = db
@@ -2645,12 +2664,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
 
@@ -2799,6 +2822,8 @@ mod tests {
                 name: "Ada".into(),
                 title: "Eng".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -2806,6 +2831,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let raw_opt = format!("Assign to {} ({})", agent.name, agent.id);
@@ -2850,6 +2879,8 @@ mod tests {
                 name: "Ada".into(),
                 title: "Eng".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -2857,6 +2888,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2954,9 +2989,15 @@ mod tests {
                     use_all_connectors: None,
                     team_id: None,
                     team_name: None,
+                    project_ids: Vec::new(),
+                    default_project_id: None,
                     instructions: "Test things.".into(),
                     reason: "Need release coverage.".into(),
                     agent_id: None,
+                    fallback_mode: None,
+                    fallback_chain: Vec::new(),
+                    workspace_mode: None,
+                    paused: Some(false),
                 }),
                 delete: None,
                 created_at: 103,
@@ -3021,6 +3062,7 @@ mod tests {
                 effective_effort: None,
                 fallback_reason: None,
                 fallback_index: None,
+                model_source: None,
                 worktree_branch: None,
                 created_at: 100,
                 updated_at: 106,
@@ -3061,6 +3103,9 @@ mod tests {
                 promoted_from_task_id: None,
                 workspace_mode: None,
                 worktree: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
                 created_at: 100,
                 updated_at: 108,
             };
@@ -3144,6 +3189,8 @@ mod tests {
                 name: "Ada".into(),
                 title: "Lead".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -3151,6 +3198,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let agent_actor = Actor::Agent(agent.id.clone());
@@ -3164,12 +3216,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let _child = db
@@ -3180,12 +3236,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: Some(parent.id.clone()),
                 created_by: agent_actor.clone(),
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&parent.id, &agent_actor, "Waiting on child task?")
@@ -3218,12 +3278,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(
@@ -3283,12 +3347,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -3335,12 +3403,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(
@@ -3400,12 +3472,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(agent.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&parent_later.id, &agent_actor, "Ready to split this up?")
@@ -3434,12 +3510,16 @@ mod tests {
             kind: TaskKind::Work,
             priority: TaskPriority::Medium,
             project_id: None,
+            inherit_default_project: false,
             assignee_agent_id: Some(agent.id.clone()),
             assignee_team_id: None,
             parent_task_id: Some(parent_later.id.clone()),
             created_by: agent_actor,
             blocked_by: vec![],
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         })
         .unwrap();
         assert!(
@@ -3463,6 +3543,8 @@ mod tests {
                 name: "Boss".into(),
                 title: "Lead".into(),
                 reports_to: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -3470,6 +3552,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let emp = db
@@ -3477,6 +3564,8 @@ mod tests {
                 name: "Emp".into(),
                 title: "Engineer".into(),
                 reports_to: Some(boss.id.clone()),
+                project_ids: Vec::new(),
+                default_project_id: None,
                 adapter: AdapterKind::Process,
                 adapter_config: serde_json::json!({"command": "true"}),
                 trust: AgentTrust::Trusted,
@@ -3484,6 +3573,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let emp_actor = Actor::Agent(emp.id.clone());
@@ -3498,12 +3591,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(emp.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let wakeup = db
@@ -3579,12 +3676,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(emp.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let dep = db
@@ -3595,12 +3696,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(emp.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![blocker.id.clone()],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&dep.id, &emp_actor, "Waiting on upstream task.")
@@ -3633,12 +3738,16 @@ mod tests {
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(emp.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let outcome = db

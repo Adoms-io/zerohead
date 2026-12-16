@@ -58,7 +58,17 @@ impl Engine {
     /// OpenRouter key, or `None` when it may. When the key cannot be read the answer is an
     /// error and no run starts. Like the harness check, it may stop a run, never start one.
     pub fn openrouter_block(&self, agent: &Agent) -> Result<Option<String>> {
-        if !needs_install_key(agent.adapter, &agent.adapter_config) {
+        self.openrouter_block_for_config(agent.adapter, &agent.adapter_config)
+    }
+
+    /// Same check as [`Self::openrouter_block`], evaluated against an explicit adapter config
+    /// (such as one overlaid with a per-task model override).
+    pub fn openrouter_block_for_config(
+        &self,
+        adapter: AdapterKind,
+        config: &Value,
+    ) -> Result<Option<String>> {
+        if !needs_install_key(adapter, config) {
             return Ok(None);
         }
         match (self.inner.config.openrouter_key)() {

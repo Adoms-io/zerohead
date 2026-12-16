@@ -6,8 +6,8 @@
 
 use serde_json::{Map, Value};
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, HIRE_AGENT_KIND,
-    HireRequest, RunId, TeamId,
+    AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, FallbackMode,
+    FallbackTarget, HIRE_AGENT_KIND, HireRequest, ProjectId, RunId, TeamId, WorkspaceMode,
 };
 use zerohead_runner::harness;
 
@@ -62,6 +62,17 @@ pub struct HireAsk {
     pub can_edit_own_instructions: Option<bool>,
     pub use_all_connectors: Option<bool>,
     pub team_id: Option<TeamId>,
+    /// The projects to attach to the new agent (API level 50), the default first.
+    pub project_ids: Vec<ProjectId>,
+    /// The project the new agent's work tasks without an explicit project belong to.
+    pub default_project_id: Option<ProjectId>,
+    /// The fallback chain and mode (`plan/49`, API level 51).
+    pub fallback_mode: Option<FallbackMode>,
+    pub fallback_chain: Vec<FallbackTarget>,
+    /// The run workspace mode (`plan/49`, API level 51).
+    pub workspace_mode: Option<WorkspaceMode>,
+    /// `true` starts the hire paused even under hire-without-approval (`plan/49`).
+    pub paused: Option<bool>,
     pub instructions: String,
     pub reason: String,
 }
@@ -161,6 +172,17 @@ fn hire_details(hire: &HireRequest) -> String {
         .or(hire.team_id.as_ref().map(TeamId::as_str))
     {
         lines.push(format!("Team: {}", clean_one_line(team)));
+    }
+    if !hire.project_ids.is_empty() {
+        let ids: Vec<String> = hire
+            .project_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        lines.push(format!("Projects: {}", clean_one_line(&ids.join(", "))));
+        if let Some(default) = &hire.default_project_id {
+            lines.push(format!("Default project: {}", default));
+        }
     }
     if let Some(seconds) = hire.heartbeat_interval_s {
         lines.push(format!("Wakes: {}", format_interval(seconds)));
@@ -311,22 +333,49 @@ impl Engine {
             }
         }
         let sent_value = Value::Object(sent_config);
-        crate::agent_config::check_strings(&sent_value).map_err(EngineError::Invalid)?;
+        crate::agent_config::check_delegated(&sent_value).map_err(EngineError::Invalid)?;
         let prepared = crate::agent_config::prepare(ask.adapter, None, &sent_value)
             .map_err(EngineError::Invalid)?;
         let model = prepared
             .get("model")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let db = self.inner.store.company(company_id)?;
+        let uses_full_control_fields = ask.fallback_mode.is_some()
+            || !ask.fallback_chain.is_empty()
+            || ask.workspace_mode.is_some()
+            || ask.paused.is_some();
+        if uses_full_control_fields && !db.effective_full_subagent_control(&ask.agent_id)? {
+            return Err(EngineError::Conflict(
+                "Full sub-agent control is turned off for you.".into(),
+            ));
+        }
+        let fallback_chain = if ask.fallback_chain.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_fallback_chain(Some((ask.adapter, &prepared)), &ask.fallback_chain)?
+        };
         let adapter_config = prepared
             .as_object()
             .is_some_and(|map| !map.is_empty())
             .then_some(prepared);
-        let db = self.inner.store.company(company_id)?;
         let team_name = match &ask.team_id {
             Some(team_id) => db.get_team(team_id).ok().map(|t| t.name),
             None => None,
         };
+        // The projects are normalized the same way the owner's `agents.create` does it (API
+        // level 50): a default outside the list, or a default with none, is refused; exactly
+        // one project becomes the default.
+        let (project_ids, default_project_id) = zerohead_store::normalize_agent_projects(
+            Some(ask.project_ids.clone()),
+            ask.default_project_id.map(Some),
+            &[],
+            None,
+        )
+        .map_err(|error| match error {
+            zerohead_store::StoreError::Invalid(message) => EngineError::Invalid(message),
+            other => EngineError::Store(other),
+        })?;
         let hire = HireRequest {
             name: name.clone(),
             title,
@@ -342,6 +391,12 @@ impl Engine {
             instructions,
             reason,
             agent_id: None,
+            project_ids,
+            default_project_id,
+            fallback_chain,
+            fallback_mode: ask.fallback_mode,
+            workspace_mode: ask.workspace_mode,
+            paused: ask.paused,
         };
         let intro = intro_task_description(&hire.title);
         if let Some((agent, task)) =
@@ -421,9 +476,15 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: vec![],
+            default_project_id: None,
             instructions: "Test everything.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
+            fallback_chain: vec![],
+            fallback_mode: None,
+            workspace_mode: None,
+            paused: None,
         };
         let details = hire_details(&hire);
         assert!(details.contains("Tool: Codex, model gpt-5"), "{details}");
@@ -445,9 +506,15 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: vec![],
+            default_project_id: None,
             instructions: "Test.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
+            fallback_chain: vec![],
+            fallback_mode: None,
+            workspace_mode: None,
+            paused: None,
         };
         let details = hire_details(&hire);
         let tool = details.lines().find(|l| l.starts_with("Tool: ")).unwrap();

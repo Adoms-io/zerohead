@@ -619,6 +619,8 @@ mod tests {
             name: name.into(),
             title: "Engineer".into(),
             reports_to: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
             adapter: AdapterKind::Process,
             adapter_config: serde_json::json!({"command": "true"}),
             trust: AgentTrust::Trusted,
@@ -626,6 +628,10 @@ mod tests {
             instructions: String::new(),
             independent,
             paused: false,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap()
         .id
@@ -639,6 +645,7 @@ mod tests {
                 status: TaskStatus::Todo,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 parent_task_id: None,
                 blocked_by: Vec::new(),
                 assignee_agent_id: Some(agent_id.clone()),
@@ -646,6 +653,9 @@ mod tests {
                 kind: TaskKind::Work,
                 created_by: Actor::User,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let _ = db

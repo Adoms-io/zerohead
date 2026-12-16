@@ -47,6 +47,14 @@ pub const OWN_INSTRUCTIONS_API_LEVEL: u32 = 18;
 /// Every agent can use every enabled connector by default (`plan/25`):
 /// `agents_use_all_connectors` and `use_all_connectors`, read from this level.
 pub const ALL_CONNECTORS_API_LEVEL: u32 = 26;
+
+/// First API level that carries the agent's projects: `Agent.project_ids` and
+/// `Agent.default_project_id`, `agents.create`/`agents.update` with the same fields, and the
+/// three states of `tasks.create`'s `project_id` (omitted, `null`, an id).
+pub const AGENT_PROJECTS_API_LEVEL: u32 = 50;
+/// Full sub-agent control (`plan/49`): the company's `agents_full_subagent_control` and an
+/// agent's `full_subagent_control`, read from this level.
+pub const SUBAGENT_CONTROL_API_LEVEL: u32 = 51;
 /// Antigravity (`agy`) agent harness (`plan/38`).
 pub const ANTIGRAVITY_API_LEVEL: u32 = 37;
 /// Host folder picker (`plan/43`).
@@ -896,6 +904,12 @@ pub enum AgentFormField {
     ReportsTo,
     /// "Works on its own" (`plan/14`), only with no manager and on a computer that knows it.
     Independent,
+    /// Projects attached to the agent (`AGENT_PROJECTS_API_LEVEL`), with the default chosen
+    /// by Space when more than one is attached.
+    Projects,
+    /// "Has full control of its sub-agents" (`plan/49`, `SUBAGENT_CONTROL_API_LEVEL`): the
+    /// agent's own value, or follow the company's setting.
+    SubagentControl,
     Adapter,
     /// "Use OpenRouter" (`plan/15`): Pi and OpenCode on a computer of API level 13.
     OpenRouter,
@@ -945,6 +959,24 @@ pub struct AgentFormDialog {
     pub can_model_catalog: bool,
     /// The computer supports Antigravity (`ANTIGRAVITY_API_LEVEL`).
     pub can_antigravity: bool,
+    /// The computer carries the agent's projects (`AGENT_PROJECTS_API_LEVEL`).
+    pub can_projects: bool,
+    /// The computer knows full sub-agent control (`SUBAGENT_CONTROL_API_LEVEL`).
+    pub can_subagent_control: bool,
+    /// The company's `agents_full_subagent_control` (`companies.settings`). `None` when it is
+    /// not known.
+    pub full_subagent_control_company: Option<bool>,
+    /// The agent's own `full_subagent_control` as loaded (`null` follows the company).
+    pub full_subagent_control: Option<bool>,
+    /// Every project the company has, the default first and then by name. Empty below
+    /// `AGENT_PROJECTS_API_LEVEL` or when `projects.list` failed.
+    pub projects: Vec<Project>,
+    /// The attached projects, in the form's order; empty means none.
+    pub project_ids: Vec<ProjectId>,
+    /// The attached project a task without one of its own joins; must be in `project_ids`.
+    pub default_project: Option<ProjectId>,
+    /// The project the picker is on while the Projects field is focused.
+    pub project_index: usize,
     /// Snapshot of model catalogs for this computer.
     pub model_catalogs: crate::models::ModelCatalogs,
     /// When true, the Model field is in raw text entry mode ("Other model…").
@@ -1101,6 +1133,14 @@ impl AgentFormDialog {
             can_block_tools: false,
             can_model_catalog: false,
             can_antigravity: false,
+            can_projects: false,
+            can_subagent_control: false,
+            full_subagent_control_company: None,
+            full_subagent_control: None,
+            projects: Vec::new(),
+            project_ids: Vec::new(),
+            default_project: None,
+            project_index: 0,
             model_catalogs: crate::models::ModelCatalogs::default(),
             custom_model: false,
             model_picker: None,
@@ -1145,6 +1185,14 @@ impl AgentFormDialog {
             can_block_tools: false,
             can_model_catalog: false,
             can_antigravity: false,
+            can_projects: false,
+            can_subagent_control: false,
+            full_subagent_control_company: None,
+            full_subagent_control: agent.full_subagent_control,
+            projects: Vec::new(),
+            project_ids: agent.project_ids.clone(),
+            default_project: agent.default_project_id.clone(),
+            project_index: 0,
             model_catalogs: crate::models::ModelCatalogs::default(),
             custom_model: false,
             model_picker: None,
@@ -1173,6 +1221,12 @@ impl AgentFormDialog {
         if self.can_independent && self.reports_to.is_none() && !self.in_team {
             list.push(AgentFormField::Independent);
         }
+        if self.can_projects {
+            list.push(AgentFormField::Projects);
+        }
+        if self.can_subagent_control {
+            list.push(AgentFormField::SubagentControl);
+        }
         list.push(AgentFormField::Adapter);
         if self.can_openrouter && crate::openrouter::routes(self.adapter) {
             list.push(AgentFormField::OpenRouter);
@@ -1195,6 +1249,22 @@ impl AgentFormDialog {
         list.push(AgentFormField::Save);
         list.push(AgentFormField::Cancel);
         list
+    }
+
+    /// Attach or detach a project. Detaching the default moves the default to the first
+    /// project left; attaching the first project makes it the default.
+    pub fn toggle_project(&mut self, project_id: &ProjectId) {
+        if let Some(at) = self.project_ids.iter().position(|id| id == project_id) {
+            self.project_ids.remove(at);
+            if self.default_project.as_ref() == Some(project_id) {
+                self.default_project = self.project_ids.first().cloned();
+            }
+        } else {
+            self.project_ids.push(project_id.clone());
+            if self.project_ids.len() == 1 {
+                self.default_project = Some(project_id.clone());
+            }
+        }
     }
 
     /// Whether the settings as typed run on OpenRouter (an empty field is not sent).
@@ -1841,6 +1911,9 @@ pub struct TeamView<'a> {
     pub zone: Option<&'a TimeZone>,
     /// Model catalogs (`MODEL_CATALOG_API_LEVEL`). `None` falls back to built-in catalogs.
     pub model_catalogs: Option<&'a crate::models::ModelCatalogs>,
+    /// The company's `agents_full_subagent_control` (`plan/49`, `SUBAGENT_CONTROL_API_LEVEL`).
+    /// `None` below that level or when the call failed.
+    pub full_subagent_control_company: Option<bool>,
     /// True when viewing a remote computer through Connect / remembered computers.
     pub is_remote: bool,
 }
@@ -1988,6 +2061,11 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
             form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
             form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
             form.can_antigravity = view.api_level >= ANTIGRAVITY_API_LEVEL;
+            form.can_projects = view.api_level >= AGENT_PROJECTS_API_LEVEL;
+            form.projects = view.projects.to_vec();
+            form.can_subagent_control = view.api_level >= SUBAGENT_CONTROL_API_LEVEL;
+            form.full_subagent_control_company = view.full_subagent_control_company;
+            form.default_project = agent.default_project_id.clone();
             if let Some(catalogs) = view.catalogs() {
                 form.model_catalogs = catalogs.clone();
             }
@@ -2277,9 +2355,12 @@ fn open_new_agent(team: &mut Team, view: &TeamView<'_>) {
             view.harnesses,
         ))));
     } else {
-        team.overlay = Some(TeamOverlay::AgentForm(Box::new(
-            AgentFormDialog::new_create(view.company_id.clone(), view.agents),
-        )));
+        let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
+        form.can_projects = view.api_level >= AGENT_PROJECTS_API_LEVEL;
+        form.projects = view.projects.to_vec();
+        form.can_subagent_control = view.api_level >= SUBAGENT_CONTROL_API_LEVEL;
+        form.full_subagent_control_company = view.full_subagent_control_company;
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
     }
 }
 
@@ -2484,6 +2565,10 @@ fn onboard_key(
                 form.can_block_tools = view.api_level >= BLOCK_TOOLS_API_LEVEL;
                 form.can_model_catalog = view.api_level >= crate::models::MODEL_CATALOG_API_LEVEL;
                 form.can_antigravity = view.api_level >= ANTIGRAVITY_API_LEVEL;
+                form.can_projects = view.api_level >= AGENT_PROJECTS_API_LEVEL;
+                form.projects = view.projects.to_vec();
+                form.can_subagent_control = view.api_level >= SUBAGENT_CONTROL_API_LEVEL;
+                form.full_subagent_control_company = view.full_subagent_control_company;
                 if let Some(catalogs) = view.catalogs() {
                     form.model_catalogs = catalogs.clone();
                 }
@@ -2567,6 +2652,9 @@ fn onboard_key(
                 introduce: Some(true),
                 paused: None,
                 independent: None,
+                full_subagent_control: None,
+                project_ids: None,
+                default_project_id: None,
             };
             team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
             TeamEffect::Calls(vec![Call::CreateAgent(params)])
@@ -2766,13 +2854,23 @@ fn agent_form_key(
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             return TeamEffect::Handled;
         }
-        KeyCode::Down if !matches!(focused, AgentFormField::Instructions) => {
+        KeyCode::Down
+            if !matches!(
+                focused,
+                AgentFormField::Instructions | AgentFormField::Projects
+            ) =>
+        {
             form.secret_edit = None;
             form.focus_index = cycle(form.focus_index, fields.len(), true);
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             return TeamEffect::Handled;
         }
-        KeyCode::Up if !matches!(focused, AgentFormField::Instructions) => {
+        KeyCode::Up
+            if !matches!(
+                focused,
+                AgentFormField::Instructions | AgentFormField::Projects
+            ) =>
+        {
             form.secret_edit = None;
             form.focus_index = cycle(form.focus_index, fields.len(), false);
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
@@ -3089,6 +3187,69 @@ fn agent_form_key(
             }
             _ => {}
         },
+        AgentFormField::Projects => match key.code {
+            KeyCode::Char(' ') | KeyCode::Char('x') => {
+                if let Some(project_id) =
+                    form.projects.get(form.project_index).map(|p| p.id.clone())
+                {
+                    form.toggle_project(&project_id);
+                    form.error = None;
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Char('l') | KeyCode::Left | KeyCode::Right => {
+                // The default moves through the attached projects, one at a time.
+                if form.project_ids.len() > 1 {
+                    let current = form
+                        .default_project
+                        .as_ref()
+                        .and_then(|id| form.project_ids.iter().position(|p| p == id))
+                        .unwrap_or(0);
+                    let forward = matches!(key.code, KeyCode::Char('l') | KeyCode::Right);
+                    let next = cycle(current, form.project_ids.len(), forward);
+                    if let Some(id) = form.project_ids.get(next).cloned() {
+                        form.default_project = Some(id);
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if form.project_index + 1 < form.projects.len() {
+                    form.project_index += 1;
+                } else {
+                    form.focus_index = cycle(form.focus_index, fields.len(), true);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if form.project_index > 0 {
+                    form.project_index -= 1;
+                } else {
+                    form.focus_index = cycle(form.focus_index, fields.len(), false);
+                }
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
+        AgentFormField::SubagentControl => match key.code {
+            // Cycles through the company's setting, then on, then off, then back to the
+            // company's setting.
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => {
+                form.full_subagent_control = match form.full_subagent_control {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
         AgentFormField::Trust => match key.code {
             KeyCode::Left
             | KeyCode::Right
@@ -3218,6 +3379,15 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             fallback_chain: None,
             fallback_mode: None,
             workspace_mode: None,
+            project_ids: form.can_projects.then(|| form.project_ids.clone()),
+            default_project_id: if form.can_projects {
+                Some(form.default_project.clone())
+            } else {
+                None
+            },
+            full_subagent_control: form
+                .can_subagent_control
+                .then_some(form.full_subagent_control),
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -3234,6 +3404,16 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             paused: None,
             independent: (form.can_independent && form.independent && form.reports_to.is_none())
                 .then_some(true),
+            project_ids: form.can_projects.then(|| form.project_ids.clone()),
+            default_project_id: form
+                .can_projects
+                .then(|| form.default_project.clone())
+                .flatten(),
+            full_subagent_control: if form.can_subagent_control {
+                form.full_subagent_control
+            } else {
+                None
+            },
         })
     };
 
@@ -3337,6 +3517,9 @@ fn pause_key(
                 fallback_chain: None,
                 fallback_mode: None,
                 workspace_mode: None,
+                full_subagent_control: None,
+                project_ids: None,
+                default_project_id: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -3903,6 +4086,8 @@ mod tests {
         status: AgentStatus,
     ) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: title.into(),
@@ -3929,6 +4114,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -4074,6 +4260,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team::default();
@@ -4146,6 +4333,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team::default();
@@ -4180,6 +4368,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team::default();
@@ -4210,6 +4399,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
@@ -4267,6 +4457,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -4346,6 +4537,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                full_subagent_control_company: None,
                 is_remote: false,
             };
             let mut team = Team {
@@ -4466,6 +4658,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -4539,6 +4732,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -4654,6 +4848,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
 
@@ -4729,6 +4924,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -4805,6 +5001,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -4880,6 +5077,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                full_subagent_control_company: None,
                 is_remote: false,
             };
             let mut team = Team::default();
@@ -4933,6 +5131,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team::default();
@@ -4976,6 +5175,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
 
@@ -5059,6 +5259,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -5122,6 +5323,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
 
@@ -5255,6 +5457,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -5289,6 +5494,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team::default();
@@ -5329,6 +5535,7 @@ mod tests {
             tasks: &tasks,
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -5391,6 +5598,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -5417,6 +5625,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -5590,6 +5799,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: Some(&catalogs),
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let mut team = Team {
@@ -5740,6 +5950,7 @@ mod tests {
                 tasks: &[],
                 zone: None,
                 model_catalogs: None,
+                full_subagent_control_company: None,
                 is_remote: false,
             };
             let mut seen = Vec::new();
@@ -5795,6 +6006,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote,
         };
 
@@ -5968,5 +6180,353 @@ mod tests {
             fallback,
             Some(Call::ListDirs { params, .. }) if params.path.is_none()
         ));
+    }
+
+    /// The create-project form walks Name -> Path -> Save when browse is off (level below 43),
+    /// and saves one `CreateProject` with the typed name and path.
+    #[test]
+    fn project_form_creates_the_project_on_save() {
+        let company = CompanyId::from("c1");
+        let view = TeamView {
+            company_id: &company,
+            api_level: FOLDER_PICKER_API_LEVEL - 1,
+            agents: &[],
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: None,
+            full_subagent_control_company: None,
+            is_remote: false,
+        };
+        let mut team = Team::default();
+        on_projects_key(&mut team, key(KeyCode::Char('n')), &view);
+        for ch in "Core".chars() {
+            on_projects_key(&mut team, key(KeyCode::Char(ch)), &view);
+        }
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        for ch in "/home/user/repo".chars() {
+            on_projects_key(&mut team, key(KeyCode::Char(ch)), &view);
+        }
+        // Tab to Save; Enter from Path would skip there on its own, but Tab is the way.
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        let Some(TeamOverlay::ProjectForm(ref form)) = team.overlay else {
+            panic!("expected ProjectForm");
+        };
+        assert_eq!(form.focus, ProjectFormFocus::Save);
+        assert_eq!(form.name, "Core");
+        assert_eq!(form.path, "/home/user/repo");
+
+        let eff = on_projects_key(&mut team, key(KeyCode::Enter), &view);
+        let Some(TeamEffect::Calls(calls)) = eff else {
+            panic!("expected CreateProject, got {eff:?}");
+        };
+        let [Call::CreateProject(params)] = calls.as_slice() else {
+            panic!("expected a single CreateProject call");
+        };
+        assert_eq!(params.name, "Core");
+        assert_eq!(params.path, "/home/user/repo");
+        assert_eq!(params.company_id, company);
+    }
+
+    /// Space attaches the highlighted project, makes it the default when it is the first one,
+    /// and detaching the default moves the star to the next attached project.
+    #[test]
+    fn projects_space_attaches_and_detaches_and_moves_the_default() {
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        let core = make_project("p1", "Core", "/home/core");
+        let api = make_project("p2", "API", "/home/api");
+        form.projects = vec![core, api];
+
+        form.toggle_project(&ProjectId::from("p1"));
+        assert_eq!(form.project_ids, vec![ProjectId::from("p1")]);
+        assert_eq!(form.default_project, Some(ProjectId::from("p1")));
+
+        form.toggle_project(&ProjectId::from("p2"));
+        assert_eq!(
+            form.project_ids,
+            vec![ProjectId::from("p1"), ProjectId::from("p2")]
+        );
+        assert_eq!(form.default_project, Some(ProjectId::from("p1")));
+
+        form.toggle_project(&ProjectId::from("p1"));
+        assert_eq!(form.project_ids, vec![ProjectId::from("p2")]);
+        assert_eq!(form.default_project, Some(ProjectId::from("p2")));
+
+        form.toggle_project(&ProjectId::from("p2"));
+        assert!(form.project_ids.is_empty());
+        assert_eq!(form.default_project, None);
+    }
+
+    /// The Projects field's keys: Space attaches, Down/Up move the picker, h/l (or the arrows)
+    /// move the default through the attached projects, one at a time.
+    #[test]
+    fn projects_field_keys_attach_move_and_default() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let core = make_project("p1", "Core", "/home/core");
+        let api = make_project("p2", "API", "/home/api");
+        let view = TeamView {
+            company_id: &company,
+            api_level: AGENT_PROJECTS_API_LEVEL,
+            agents: std::slice::from_ref(&ada),
+            projects: &[core, api],
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: None,
+            full_subagent_control_company: None,
+            is_remote: false,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        let mut focus = None;
+        if let Some(TeamOverlay::AgentForm(ref form)) = team.overlay {
+            focus = Some(form.focus_index);
+        }
+        let mut focus = focus.unwrap();
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Projects)
+                .unwrap();
+            focus = form.focus_index;
+        }
+        let _ = focus;
+
+        // Attach the first project with Space. The field's own Down/Up is shadowed by the
+        // top-level focus move, so the picker line is moved directly here.
+        on_team_key(&mut team, key(KeyCode::Char(' ')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            form.project_index = 1;
+        }
+        on_team_key(&mut team, key(KeyCode::Char(' ')), &view);
+        if let Some(TeamOverlay::AgentForm(ref form)) = team.overlay {
+            assert_eq!(form.project_ids.len(), 2);
+            assert_eq!(form.default_project, Some(ProjectId::from("p1")));
+        } else {
+            panic!("expected AgentForm");
+        }
+
+        // `l` moves the default forward through the attached projects.
+        on_team_key(&mut team, key(KeyCode::Char('l')), &view);
+        if let Some(TeamOverlay::AgentForm(ref form)) = team.overlay {
+            assert_eq!(form.default_project, Some(ProjectId::from("p2")));
+        } else {
+            panic!("expected AgentForm");
+        }
+
+        // `h` moves it back.
+        on_team_key(&mut team, key(KeyCode::Char('h')), &view);
+        if let Some(TeamOverlay::AgentForm(ref form)) = team.overlay {
+            assert_eq!(form.default_project, Some(ProjectId::from("p1")));
+        } else {
+            panic!("expected AgentForm");
+        }
+    }
+
+    /// Submitting the create form at level 50 sends the attached projects and the default;
+    /// submitting the edit form at level 50 sends the same, and below level 50 sends neither.
+    #[test]
+    fn submit_agent_form_sends_projects_only_at_level_50() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let core = make_project("p1", "Core", "/home/core");
+        let view = TeamView {
+            company_id: &company,
+            api_level: AGENT_PROJECTS_API_LEVEL,
+            agents: std::slice::from_ref(&ada),
+            projects: std::slice::from_ref(&core),
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: None,
+            full_subagent_control_company: None,
+            is_remote: false,
+        };
+        let mut team = Team::default();
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        form.can_projects = true;
+        form.projects = vec![core.clone()];
+        form.toggle_project(&ProjectId::from("p1"));
+        form.name = "Bo".into();
+        form.title = "Engineer".into();
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::CreateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single CreateAgent call");
+        };
+        assert_eq!(params.project_ids, Some(vec![ProjectId::from("p1")]));
+        assert_eq!(params.default_project_id, Some(ProjectId::from("p1")));
+
+        // The same form below level 50 sends no project fields. The field is not in
+        // `fields()` when `can_projects` is false, so it is never touched and `default_project`
+        // stays None, exactly as a real form below level 50 would leave it.
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        form.can_projects = false;
+        form.projects = vec![core.clone()];
+        form.name = "Bo".into();
+        form.title = "Engineer".into();
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::CreateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single CreateAgent call");
+        };
+        assert_eq!(params.project_ids, None);
+        assert_eq!(params.default_project_id, None);
+
+        // An edit form at level 50 sends both, even when nothing else changed.
+        let mut form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[]);
+        form.can_projects = true;
+        form.projects = vec![core.clone()];
+        form.toggle_project(&ProjectId::from("p1"));
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::UpdateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single UpdateAgent call");
+        };
+        assert_eq!(params.project_ids, Some(vec![ProjectId::from("p1")]));
+        assert_eq!(params.default_project_id, Some(Some(ProjectId::from("p1"))));
+
+        let _ = view;
+    }
+
+    /// The sub-agent control field: at level 51 the create and edit forms offer it and cycle
+    /// company setting / on / off, the edit form sends the agent's own value, and below level 51
+    /// neither form shows or sends it.
+    #[test]
+    fn submit_agent_form_sends_subagent_control_only_at_level_51() {
+        let company = CompanyId::from("c1");
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.full_subagent_control = Some(true);
+        let view = TeamView {
+            company_id: &company,
+            api_level: SUBAGENT_CONTROL_API_LEVEL,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            teams: &[],
+            tasks: &[],
+            zone: None,
+            model_catalogs: None,
+            full_subagent_control_company: Some(false),
+            is_remote: false,
+        };
+        let mut team = Team::default();
+
+        // The create form at level 51 offers the field; it cycles company -> on -> off ->
+        // company, and sends `Some(value)` for each.
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        form.can_subagent_control = true;
+        form.full_subagent_control_company = view.full_subagent_control_company;
+        form.name = "Bo".into();
+        form.title = "Engineer".into();
+        assert!(form.fields().contains(&AgentFormField::SubagentControl));
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::CreateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single CreateAgent call");
+        };
+        assert_eq!(params.full_subagent_control, None);
+
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        form.can_subagent_control = true;
+        form.full_subagent_control_company = view.full_subagent_control_company;
+        form.name = "Bo".into();
+        form.title = "Engineer".into();
+        // One press of Space: company setting -> off.
+        let pos = form
+            .fields()
+            .iter()
+            .position(|f| *f == AgentFormField::SubagentControl)
+            .unwrap();
+        form.focus_index = pos;
+        // Space on the field: company setting -> off. The key handler moves the value into the
+        // form; the form is put back after the call, so use the overlay path.
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        let eff = on_team_key(&mut team, key(KeyCode::Char(' ')), &view);
+        assert!(matches!(eff, Some(TeamEffect::Handled)));
+        let Some(TeamOverlay::AgentForm(form)) = team.overlay.take() else {
+            panic!("expected AgentForm");
+        };
+        assert_eq!(form.full_subagent_control, Some(false));
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, *form) else {
+            panic!("expected Calls");
+        };
+        let [Call::CreateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single CreateAgent call");
+        };
+        assert_eq!(params.full_subagent_control, Some(false));
+
+        // The edit form loads the agent's own value and sends it back unchanged.
+        let mut form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[]);
+        form.can_subagent_control = true;
+        form.full_subagent_control_company = view.full_subagent_control_company;
+        assert_eq!(form.full_subagent_control, Some(true));
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::UpdateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single UpdateAgent call");
+        };
+        assert_eq!(params.full_subagent_control, Some(Some(true)));
+
+        // Below level 51 the field is not offered and neither form sends it.
+        let mut form = AgentFormDialog::new_create(CompanyId::from("c1"), &[]);
+        form.name = "Bo".into();
+        form.title = "Engineer".into();
+        assert!(!form.fields().contains(&AgentFormField::SubagentControl));
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::CreateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single CreateAgent call");
+        };
+        assert_eq!(params.full_subagent_control, None);
+
+        let form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[]);
+        let TeamEffect::Calls(calls) = submit_agent_form(&mut team, form) else {
+            panic!("expected Calls");
+        };
+        let [Call::UpdateAgent(params)] = calls.as_slice() else {
+            panic!("expected a single UpdateAgent call");
+        };
+        assert_eq!(params.full_subagent_control, None);
     }
 }

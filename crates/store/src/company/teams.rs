@@ -11,7 +11,7 @@ use zerohead_core::{
 };
 
 use super::tasks::insert_activity;
-use super::{CompanyDb, agent_from_row, write_agent};
+use super::{CompanyDb, agent_from_row, read_agent_with_projects, write_agent};
 use crate::db::{get_id, get_opt_id};
 use crate::{Result, StoreError};
 
@@ -70,13 +70,7 @@ pub(super) fn read_agent(conn: &Connection, id: &AgentId) -> Result<Agent> {
 }
 
 pub(super) fn read_agent_opt(conn: &Connection, id: &AgentId) -> Result<Option<Agent>> {
-    Ok(conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [id.as_str()],
-            agent_from_row,
-        )
-        .optional()?)
+    read_agent_with_projects(conn, id)
 }
 
 /// Agents that are neither archived nor deleted.
@@ -84,8 +78,11 @@ fn live_agents(conn: &Connection) -> Result<Vec<Agent>> {
     let mut statement = conn.prepare(
         "SELECT * FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
     )?;
-    let agents = statement.query_map([], agent_from_row)?;
-    Ok(agents.collect::<rusqlite::Result<_>>()?)
+    let mut agents = statement
+        .query_map([], agent_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    super::hydrate_agents_projects(conn, &mut agents)?;
+    Ok(agents)
 }
 
 fn invalid(message: impl Into<String>) -> StoreError {
@@ -242,8 +239,13 @@ pub(super) fn settle(tx: &Transaction<'_>, now: i64, touched: &[AgentId]) -> Res
     let mut changed: Vec<AgentId> = Vec::new();
     let members: Vec<Agent> = {
         let mut statement = tx.prepare("SELECT * FROM agents WHERE team_id IS NOT NULL")?;
-        let rows = statement.query_map([], agent_from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
+        let mut members: Vec<Agent> = statement
+            .query_map([], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for member in &mut members {
+            super::hydrate_agent_projects(tx, member)?;
+        }
+        members
     };
     for member in &members {
         let team_id = member.team_id.as_ref().expect("selected with a team");
@@ -558,7 +560,50 @@ pub(super) fn reach(conn: &Connection, caller: &AgentId) -> Result<Reach> {
     })
 }
 
+pub(super) fn require_full_control(conn: &Connection, caller: &Agent) -> Result<()> {
+    let enabled = caller.archived_at.is_none()
+        && caller.deleted_at.is_none()
+        && !caller.independent
+        && caller.trust != zerohead_core::AgentTrust::Low
+        && caller
+            .full_subagent_control
+            .unwrap_or(super::company_settings(conn)?.agents_full_subagent_control);
+    if !enabled {
+        return Err(StoreError::Conflict(
+            "Full sub-agent control is turned off for you.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn full_control_reach(conn: &Connection, caller: &AgentId) -> Result<Reach> {
+    let scope = reach(conn, caller)?;
+    require_full_control(conn, &scope.caller)?;
+    Ok(scope)
+}
+
+pub(super) fn require_subordinate(scope: &Reach, target: &AgentId) -> Result<()> {
+    if !scope.has_agent(target) {
+        return Err(StoreError::Invalid(format!(
+            "agent {target} is not you or a live agent below you"
+        )));
+    }
+    Ok(())
+}
+
 impl CompanyDb {
+    /// Opens a reader for the agent-update callback, which runs under an IMMEDIATE write
+    /// transaction. SQLite prevents other writers from changing the committed policy while
+    /// the callback reads it. A separate connection avoids re-locking the writer's mutex.
+    pub fn delegated_control_reader(&self) -> Result<impl FnOnce(&AgentId) -> Result<()>> {
+        let writer = self.conn();
+        let path = writer
+            .path()
+            .ok_or_else(|| StoreError::Conflict("company database path unavailable".into()))?;
+        let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(move |caller: &AgentId| require_full_control(&reader, &read_agent(&reader, caller)?))
+    }
+
     pub fn list_teams(&self) -> Result<Vec<Team>> {
         load_teams(&self.conn())
     }
@@ -1385,6 +1430,45 @@ mod tests {
         let mut names: Vec<_> = agents.into_iter().map(|a| a.name).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn delegated_update_checks_control_inside_its_write_transaction() {
+        let (_dir, db) = company_db();
+        let mut manager = new_agent("Manager", None);
+        manager.full_subagent_control = Some(true);
+        let manager = db.create_agent(manager).unwrap();
+        let child = db
+            .create_agent(new_agent("Child", Some(&manager.id)))
+            .unwrap();
+
+        let check = db.delegated_control_reader().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agents SET full_subagent_control = 0 WHERE id = ?1",
+                [manager.id.as_str()],
+            )
+            .unwrap();
+        let error = db
+            .update_agent_by(
+                &manager.id,
+                &child.id,
+                &zerohead_core::RunId::new(),
+                None,
+                None,
+                |caller, child| {
+                    check(&caller.id)?;
+                    child.name = "Changed".into();
+                    Ok::<_, StoreError>(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Full sub-agent control is turned off")
+        );
+        assert_eq!(db.get_agent(&child.id).unwrap().name, "Child");
     }
 
     #[test]

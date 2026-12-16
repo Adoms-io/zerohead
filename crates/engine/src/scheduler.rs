@@ -435,7 +435,13 @@ impl Engine {
             // Pre-start target resolution (`plan/32` §2): walks [primary, fallback_1..N], skipping
             // targets whose usage window is full or on cooldown, while never routing around a
             // deliberately disconnected primary harness or missing primary OpenRouter key.
-            let target = match self.resolve_target(db, &agent, &wakeup.attempted_fallbacks, now) {
+            let target = match self.resolve_target(
+                db,
+                &agent,
+                task.as_ref(),
+                &wakeup.attempted_fallbacks,
+                now,
+            ) {
                 Ok(Resolution::Use(target)) => target,
                 Ok(Resolution::PrimaryBlocked) | Ok(Resolution::HoldUntil { .. }) => continue,
                 Ok(Resolution::Exhausted) => {
@@ -482,11 +488,12 @@ impl Engine {
             };
             let target_info = RunTargetInfo {
                 target_key: target.target_key.clone(),
-                effective_adapter: target.fallback_index.map(|_| target.adapter),
-                effective_model: target.fallback_index.and_then(|_| target.model.clone()),
-                effective_effort: target.fallback_index.and_then(|_| target.effort.clone()),
+                effective_adapter: Some(target.adapter),
+                effective_model: target.model.clone(),
+                effective_effort: target.effort.clone(),
                 fallback_reason: target.fallback_reason,
                 fallback_index: target.fallback_index,
+                model_source: Some(target.model_source),
             };
             // Checks the task out. `None` means another run still holds it: try again later.
             let Some(run) = db.claim_wakeup_with_target(&wakeup, Some(&target_info))? else {
@@ -506,6 +513,7 @@ impl Engine {
                         "effective_effort": target.effort,
                         "fallback_reason": target.fallback_reason,
                         "fallback_index": target.fallback_index,
+                        "model_source": target.model_source,
                     }),
                 );
             }
@@ -626,6 +634,11 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
+                let sandboxed = project
+                    .as_ref()
+                    .is_some_and(|project| project.sandbox_mode != SandboxMode::Local);
+                let task_attachments =
+                    load_task_attachments(self, company_id, db, &task.id, sandboxed)?;
                 Some(TaskBrief {
                     comments,
                     blockers: if is_chat {
@@ -640,6 +653,7 @@ impl Engine {
                         team_task_brief(db, &task, &agent.id)?
                     },
                     chat_turns,
+                    task_attachments,
                     task,
                 })
             }
@@ -676,6 +690,17 @@ impl Engine {
         } else {
             true
         };
+        let attached_projects = if brief
+            .as_ref()
+            .is_some_and(|b| b.task.kind == zerohead_core::TaskKind::Chat)
+        {
+            Vec::new()
+        } else {
+            attached_project_briefs(db, agent)
+        };
+        let full_subagent_control = db
+            .effective_full_subagent_control(&agent.id)
+            .unwrap_or(false);
         Ok((
             prompt::build_with_managing(
                 agent,
@@ -685,6 +710,8 @@ impl Engine {
                 connectors,
                 &teams,
                 has_reports,
+                &attached_projects,
+                full_subagent_control,
             ),
             cwd,
             worktree_target,
@@ -1330,7 +1357,17 @@ impl Engine {
                     && let Ok(agent) = db.get_agent(&context.agent_id)
                     && let Ok(attempted) = db.wakeup_attempted_for_run(&context.run_id)
                     && matches!(
-                        self.resolve_target(db, &agent, &attempted, clock),
+                        self.resolve_target(
+                            db,
+                            &agent,
+                            context
+                                .task_id
+                                .as_ref()
+                                .and_then(|id| db.get_task(id).ok())
+                                .as_ref(),
+                            &attempted,
+                            clock,
+                        ),
                         Ok(Resolution::Use(_))
                     )
                 {
@@ -1387,7 +1424,14 @@ impl Engine {
             "run.finished",
             "run",
             run.id.as_str(),
-            json!({"agent_id": run.agent_id, "status": run.status, "error": run.error}),
+            json!({
+                "agent_id": run.agent_id,
+                "status": run.status,
+                "error": run.error,
+                "effective_model": run.effective_model,
+                "effective_effort": run.effective_effort,
+                "model_source": run.model_source,
+            }),
         )?;
         self.publish(company_id, Event::RunFinished { run: run.clone() });
         if requeued_for_fallback {
@@ -1596,6 +1640,30 @@ fn asked_about_team_task(
     Ok(db.agent_above_team(team)?.as_ref() == Some(agent))
 }
 
+/// The projects attached to `agent` (API level 50), its default first. A project that cannot
+/// be read is left out: the prompt shows what can be shown, never fails the run.
+fn attached_project_briefs(
+    db: &zerohead_store::CompanyDb,
+    agent: &zerohead_core::Agent,
+) -> Vec<prompt::AttachedProjectBrief> {
+    agent
+        .project_ids
+        .iter()
+        .map(|id| db.get_project(id))
+        .filter_map(std::result::Result::ok)
+        .map(|project| {
+            let id = project.id.clone();
+            prompt::AttachedProjectBrief {
+                name: project.name,
+                id,
+                is_default: agent.default_project_id.as_ref() == Some(&project.id),
+                workspace_mode: project.workspace_mode,
+                sandbox_mode: project.sandbox_mode,
+            }
+        })
+        .collect()
+}
+
 /// The teams below `agent` (`plan/23`), with where each sits and its members, for its prompt.
 fn team_briefs(
     db: &zerohead_store::CompanyDb,
@@ -1627,6 +1695,50 @@ fn team_briefs(
             team: team.clone(),
         })
         .collect())
+}
+
+/// Attachments already on the task. Local runs include the on-disk path; a Docker or SSH
+/// sandbox does not, because that run cannot read the host data directory.
+fn load_task_attachments(
+    engine: &Engine,
+    company_id: &CompanyId,
+    db: &CompanyDb,
+    task_id: &zerohead_core::TaskId,
+    sandboxed: bool,
+) -> Result<Vec<prompt::PromptAttachment>> {
+    let stored = db.list_attachments(task_id, None)?;
+    let attachments_dir = engine.inner.store.company_attachments_dir(company_id);
+    let mut names: HashMap<AgentId, Option<String>> = HashMap::new();
+    let mut out = Vec::with_capacity(stored.len());
+    for row in stored {
+        let attached_by_owner = row.attachment.agent_id.is_none();
+        let agent_name = match &row.attachment.agent_id {
+            None => None,
+            Some(agent_id) => names
+                .entry(agent_id.clone())
+                .or_insert_with(|| db.get_agent(agent_id).ok().map(|agent| agent.name))
+                .clone(),
+        };
+        let local_path = if sandboxed {
+            None
+        } else {
+            row.file_name
+                .as_ref()
+                .map(|name| attachments_dir.join(name).display().to_string())
+        };
+        out.push(prompt::PromptAttachment {
+            kind: row.attachment.kind,
+            title: row.attachment.title,
+            caption: row.attachment.caption,
+            mime_type: row.attachment.mime_type,
+            bytes: row.attachment.bytes,
+            url: row.attachment.url,
+            local_path,
+            attached_by_owner,
+            agent_name,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1663,6 +1775,9 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: vec![],
+            default_project_id: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };
@@ -1714,6 +1829,12 @@ mod tests {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         // The pass listed the agents before "Late" was created and woken.
         let early = db.create_agent(new_agent("Early")).unwrap();
@@ -1762,6 +1883,12 @@ mod tests {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: vec![],
+                default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         engine
@@ -1845,6 +1972,12 @@ mod tests {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         let routed = db
             .create_agent(new_agent(
@@ -1907,6 +2040,157 @@ mod tests {
         }
     }
 
+    fn task_with_overrides(assignee: Option<AgentId>) -> zerohead_store::NewTask {
+        zerohead_store::NewTask {
+            title: "Write the report".into(),
+            description: String::new(),
+            status: zerohead_core::TaskStatus::Todo,
+            kind: zerohead_core::TaskKind::Work,
+            priority: zerohead_core::TaskPriority::Medium,
+            project_id: None,
+            inherit_default_project: false,
+            assignee_agent_id: assignee,
+            assignee_team_id: None,
+            parent_task_id: None,
+            created_by: Actor::User,
+            blocked_by: vec![],
+            workspace_mode: None,
+            model_override: Some("openrouter/vendor/model".into()),
+            effort_override: Some("high".into()),
+            model_override_set_by: None,
+        }
+    }
+
+    #[test]
+    fn scheduling_uses_agent_defaults_for_team_routing_and_self_authored_overrides() {
+        use zerohead_core::{TeamPlace, model::ModelSource};
+
+        let (_dir, engine, company_id, db, mut worker, mut lead) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        lead.adapter_config = json!({"model": "native-model", "effort": "low"});
+        worker.adapter_config = lead.adapter_config.clone();
+        let lead = db.save_agent(&lead).unwrap();
+        let worker = db.save_agent(&worker).unwrap();
+        for wakeup in db.pending_wakeups().unwrap() {
+            db.drop_wakeup(&wakeup.id).unwrap();
+        }
+
+        let team = db
+            .create_team(
+                "Design",
+                &TeamPlace {
+                    agent_id: Some(lead.id.clone()),
+                    team_id: None,
+                },
+            )
+            .unwrap();
+        let mut routed = task_with_overrides(None);
+        routed.assignee_team_id = Some(team.id);
+        let routed = db.create_task_with_side_effects(routed).unwrap();
+        let mut authored = task_with_overrides(Some(worker.id.clone()));
+        authored.model_override_set_by = Some(Actor::Agent(worker.id.clone()));
+        let authored = db.create_task_with_side_effects(authored).unwrap();
+
+        let listed = HashMap::from([(lead.id.clone(), lead), (worker.id.clone(), worker)]);
+        let (mut free, mut planned) = (2, Vec::new());
+        engine
+            .plan_wakeups(&company_id, &db, 0, &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(planned.len(), 2);
+        for task in [&routed, &authored] {
+            let run = planned
+                .iter()
+                .find(|p| p.context.task_id.as_ref() == Some(&task.id))
+                .unwrap();
+            let row = db.get_run(&run.context.run_id).unwrap();
+            assert_eq!(row.model_source, Some(ModelSource::AgentDefault));
+            assert_eq!(row.effective_model.as_deref(), Some("native-model"));
+            assert_eq!(row.effective_effort.as_deref(), Some("low"));
+        }
+    }
+
+    #[test]
+    fn a_task_with_a_stale_openrouter_override_can_be_closed_edited_and_cleared() {
+        use zerohead_core::TaskStatus;
+        use zerohead_store::TaskPatch;
+
+        let (_dir, engine, company_id, db, routed, _) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        let task = db
+            .create_task_with_side_effects(task_with_overrides(Some(routed.id)))
+            .unwrap();
+
+        let updated = engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &task.id,
+                TaskPatch {
+                    title: Some("Close the report".into()),
+                    status: Some(TaskStatus::Done),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.status, TaskStatus::Done);
+        assert_eq!(updated.title, "Close the report");
+        assert_eq!(updated.model_override, task.model_override);
+
+        let updated = engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &task.id,
+                TaskPatch {
+                    effort_override: Some(None),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.model_override, task.model_override);
+        assert_eq!(updated.effort_override, None);
+
+        assert!(matches!(
+            engine.update_task(&company_id, &Actor::User, &task.id, TaskPatch {
+                model_override: Some(Some("openrouter/vendor/other".into())),
+                ..TaskPatch::default()
+            }),
+            Err(EngineError::Conflict(words)) if words == crate::openrouter::MISSING_KEY
+        ));
+    }
+
+    #[test]
+    fn run_now_checks_the_tasks_effective_openrouter_model() {
+        let (_dir, engine, company_id, db, mut agent, _) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        agent.adapter_config = json!({"model": "native-model"});
+        db.save_agent(&agent).unwrap();
+        let input = task_with_overrides(Some(agent.id.clone()));
+        let task = db.create_task(input.clone()).unwrap();
+        assert!(matches!(
+            engine.run_now(&company_id, &agent.id, Some(&task.id)),
+            Err(EngineError::Conflict(words)) if words == crate::openrouter::MISSING_KEY
+        ));
+
+        agent.adapter_config = json!({"model": "openrouter/vendor/model"});
+        db.save_agent(&agent).unwrap();
+        let task = db
+            .create_task(zerohead_store::NewTask {
+                model_override: Some("native-model".into()),
+                ..input
+            })
+            .unwrap();
+        engine
+            .run_now(&company_id, &agent.id, Some(&task.id))
+            .unwrap();
+        assert!(
+            db.pending_wakeups()
+                .unwrap()
+                .iter()
+                .any(|w| w.task_id.as_ref() == Some(&task.id))
+        );
+    }
+
     #[test]
     fn a_key_that_cannot_be_read_starts_nothing() {
         let broken: crate::OpenRouterKeySource =
@@ -1945,6 +2229,7 @@ mod tests {
             config: routed.adapter_config.clone(),
             fallback_reason: None,
             fallback_index: None,
+            model_source: zerohead_core::model::ModelSource::AgentDefault,
         };
         let error = engine
             .start_adapter(
@@ -1962,5 +2247,181 @@ mod tests {
             .err()
             .expect("the launch fails");
         assert_eq!(error, crate::openrouter::MISSING_KEY);
+    }
+
+    #[test]
+    fn a_run_prompt_includes_owner_attachments_and_hides_paths_in_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
+        let engine = Engine::new(
+            store.clone(),
+            crate::EngineConfig {
+                require_connected_harness: false,
+                ..crate::EngineConfig::default()
+            },
+        );
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let new_agent = |name: &str| zerohead_store::NewAgent {
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            paused: false,
+            independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+        };
+        let local_agent = db.create_agent(new_agent("Ada")).unwrap();
+        let sandbox_agent = db.create_agent(new_agent("Bea")).unwrap();
+        let task_for =
+            |title: &str, agent: &Agent, project_id: Option<zerohead_core::ProjectId>| {
+                db.create_task(zerohead_store::NewTask {
+                    title: title.into(),
+                    description: String::new(),
+                    status: zerohead_core::TaskStatus::Todo,
+                    priority: zerohead_core::TaskPriority::Medium,
+                    kind: zerohead_core::TaskKind::Work,
+                    project_id,
+                    inherit_default_project: false,
+                    assignee_agent_id: Some(agent.id.clone()),
+                    assignee_team_id: None,
+                    parent_task_id: None,
+                    created_by: Actor::User,
+                    blocked_by: vec![],
+                    workspace_mode: None,
+                    model_override: None,
+                    effort_override: None,
+                    model_override_set_by: None,
+                })
+                .unwrap()
+            };
+        let local_task = task_for("Local report", &local_agent, None);
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: local_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Revenue chart".into(),
+            caption: Some("Q4".into()),
+            mime_type: Some("image/png".into()),
+            file_name: Some("chart.png".into()),
+            bytes: Some(2048),
+            sha256: Some("abc".into()),
+            url: None,
+        })
+        .unwrap();
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: local_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: Some(local_agent.id.clone()),
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Ada sketch".into(),
+            caption: None,
+            mime_type: Some("image/png".into()),
+            file_name: Some("sketch.png".into()),
+            bytes: Some(100),
+            sha256: Some("def".into()),
+            url: None,
+        })
+        .unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = db
+            .create_project_with_options(
+                "Sand",
+                project_dir.path().to_str().unwrap(),
+                WorkspaceMode::InPlace,
+                None,
+                SandboxMode::Docker,
+                None,
+            )
+            .unwrap();
+        let sandbox_task = task_for("Sandbox report", &sandbox_agent, Some(project.id.clone()));
+        db.insert_attachment(zerohead_store::NewCompanyAttachment {
+            id: zerohead_core::AttachmentId::new(),
+            task_id: sandbox_task.id.clone(),
+            run_id: None,
+            comment_id: None,
+            agent_id: None,
+            kind: zerohead_core::AttachmentKind::Image,
+            title: "Hidden chart".into(),
+            caption: None,
+            mime_type: Some("image/png".into()),
+            file_name: Some("hidden.png".into()),
+            bytes: Some(50),
+            sha256: Some("aaa".into()),
+            url: None,
+        })
+        .unwrap();
+        db.add_wakeup(
+            &local_agent.id,
+            Some(&local_task.id),
+            WakeReason::Assignment,
+        )
+        .unwrap();
+        db.add_wakeup(
+            &sandbox_agent.id,
+            Some(&sandbox_task.id),
+            WakeReason::Assignment,
+        )
+        .unwrap();
+        let listed = HashMap::from([
+            (local_agent.id.clone(), local_agent.clone()),
+            (sandbox_agent.id.clone(), sandbox_agent.clone()),
+        ]);
+        let (mut free, mut planned) = (4, Vec::new());
+        engine
+            .plan_wakeups(&company.id, &db, now_ms(), &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(planned.len(), 2, "both agents start");
+        let local_prompt = planned
+            .iter()
+            .find(|planned| planned.agent.id == local_agent.id)
+            .unwrap()
+            .prompt
+            .as_str();
+        assert!(
+            local_prompt.contains("## Task attachments"),
+            "{local_prompt}"
+        );
+        assert!(
+            local_prompt.contains("Image \"Revenue chart\" attached by Owner"),
+            "{local_prompt}"
+        );
+        assert!(local_prompt.contains("Caption: Q4"), "{local_prompt}");
+        assert!(
+            local_prompt.contains("chart.png"),
+            "a local run is given the file path:\n{local_prompt}"
+        );
+        assert!(
+            local_prompt.contains("Image \"Ada sketch\" attached by Ada"),
+            "{local_prompt}"
+        );
+        let sandbox_prompt = planned
+            .iter()
+            .find(|planned| planned.agent.id == sandbox_agent.id)
+            .unwrap()
+            .prompt
+            .as_str();
+        assert!(
+            sandbox_prompt.contains("Image \"Hidden chart\" attached by Owner"),
+            "{sandbox_prompt}"
+        );
+        assert!(
+            !sandbox_prompt.contains("Path:"),
+            "a sandboxed run is not given a host path:\n{sandbox_prompt}"
+        );
     }
 }

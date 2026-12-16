@@ -8,15 +8,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use zerohead_core::governance::ApprovalStatus;
 use zerohead_core::{
-    Agent, Approval, Project, Run, RunEvent, RunLogEntry, RunStatus, Task, TaskId, TaskPriority,
+    Agent, Approval, Project, Run, RunEvent, RunLogEntry, RunStatus, Task, TaskId, TaskKind,
+    TaskPriority,
 };
 
 use crate::actions::{task_priority_label, task_status_label};
 use crate::browse::{self, Browse, DetailsDraft, DetailsFocus, ExtraField, Overlay, RunNowConfirm};
 use crate::state::{AppState, ConnectionStatus, as_sentence, clock_time};
 use crate::tasks_model::{
-    self, NO_PROJECT, StateTone, TaskCounts, TaskFilter, TaskStateFacts, UNASSIGNED,
-    task_cost_words, task_state,
+    self, NO_PROJECT, StateTone, TASK_MODEL_OVERRIDE_API_LEVEL, TaskCounts, TaskFilter,
+    TaskStateFacts, UNASSIGNED, task_cost_words, task_state,
 };
 use crate::theme::Palette;
 use crate::what_happened::{
@@ -794,6 +795,28 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
         draft.focus == DetailsFocus::Blockers,
         blocker_line(draft, &blockers, palette),
     );
+    // The override fields are drawn only when the fields exist and the task is not a chat
+    // thread, so the tab order and what is drawn never disagree (plan/49).
+    if let Some((model, effort)) = browse::override_field_values(draft, &view) {
+        push_field(
+            &mut lines,
+            &mut focus_end,
+            "Model override",
+            &model,
+            draft.focus == DetailsFocus::Model,
+            width_cols,
+            palette,
+        );
+        push_field(
+            &mut lines,
+            &mut focus_end,
+            "Effort override",
+            &effort,
+            draft.focus == DetailsFocus::Effort,
+            width_cols,
+            palette,
+        );
+    }
 
     let body_visual = wrapped_line_count(&lines, inner_width);
     // Border (2) + hint (1) + buttons (1) + body visual lines, capped to the available area.
@@ -943,10 +966,46 @@ fn meta_line(app: &AppState, task: &Task, now_ms: i64, palette: &Palette) -> Lin
     if let Some(project) = project_of(&app.company_data.projects, task.project_id.as_ref()) {
         spans.push(Span::styled(format!("  {}", project.name), muted(palette)));
     }
+    if let Some(override_words) = override_note(app, task) {
+        spans.push(Span::styled(format!("  {override_words}"), muted(palette)));
+    }
     if let Some(cost) = cost_of(app, &task.id) {
         spans.push(Span::styled(format!("  {}", cost.long), muted(palette)));
     }
     Line::from(spans)
+}
+
+/// The task's model and effort override in plain words, on the task page's meta line only when
+/// the computer has the fields and the task is not a chat thread (`plan/49`).
+fn override_note(app: &AppState, task: &Task) -> Option<String> {
+    if app.api_level < TASK_MODEL_OVERRIDE_API_LEVEL || task.kind == TaskKind::Chat {
+        return None;
+    }
+    if task.model_override.is_none() && task.effort_override.is_none() {
+        return None;
+    }
+    let known = app.company_data.known_agents();
+    let agent = agent_of(&known, task.assignee_agent_id.as_ref());
+    let models = agent
+        .map(|agent| browse::override_models(Some(agent), &app.model_catalogs))
+        .unwrap_or_default();
+    let mut words = Vec::new();
+    if let Some(model) = task.model_override.as_deref() {
+        let label = match agent {
+            Some(agent) => crate::models::model_display_label(agent.adapter, &models, model),
+            None => model.to_owned(),
+        };
+        if label.trim().is_empty() || label == model {
+            words.push(model.to_owned());
+        } else {
+            words.push(format!("{label} ({model})"));
+        }
+    }
+    if let Some(effort) = task.effort_override.as_deref() {
+        let label = crate::models::effort_str_label(effort).unwrap_or(effort);
+        words.push(format!("effort {label}"));
+    }
+    Some(format!("Runs on {}", words.join(", ")))
 }
 
 fn cost_of(app: &AppState, task_id: &TaskId) -> Option<tasks_model::TaskCostWords> {

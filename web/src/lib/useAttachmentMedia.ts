@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type React from "react";
+import { MAX_ATTACHMENT_CHUNK_BYTES, MAX_VIDEO_ATTACHMENT_BYTES } from "./attachmentUpload";
 import { useApi } from "../api/provider";
 import type { Attachment, CompanyId, StandaloneChatId } from "../api/types";
 
@@ -7,7 +8,6 @@ export type AttachmentScope =
   | { companyId: CompanyId }
   | { chatId: StandaloneChatId };
 
-const CHUNK_BYTES = 512 * 1024;
 /** Cap automatic/relay video downloads over Connect to protect mobile memory & bandwidth. */
 export const MAX_REMOTE_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 40;
@@ -51,6 +51,8 @@ function releaseEntry(entry: CacheEntry | null): void {
   if (entry.refs === 0 && entry.evicted) {
     URL.revokeObjectURL(entry.url);
     retiredEntries.delete(entry);
+  } else if (entry.refs === 0) {
+    trimBlobCache();
   }
 }
 
@@ -77,11 +79,16 @@ function putCachedBlobUrl(key: string, url: string, bytes: number): CacheEntry {
   blobCache.set(key, entry);
   blobCacheBytes += bytes;
 
+  trimBlobCache(key);
+  return entry;
+}
+
+function trimBlobCache(protectedKey?: string): void {
   // Evict oldest unreferenced entries first; never revoke an actively referenced entry.
   while (blobCache.size > MAX_CACHE_ENTRIES || blobCacheBytes > MAX_CACHE_BYTES) {
     let victimKey: string | undefined;
     for (const [candidateKey, candidate] of blobCache.entries()) {
-      if (candidateKey === key) continue;
+      if (candidateKey === protectedKey) continue;
       if (candidate.refs === 0) {
         victimKey = candidateKey;
         break;
@@ -95,7 +102,6 @@ function putCachedBlobUrl(key: string, url: string, bytes: number): CacheEntry {
     }
     blobCache.delete(victimKey);
   }
-  return entry;
 }
 
 /** Revokes every cached `blob:` URL (called on computer switch, sign-out, and test teardown). */
@@ -258,7 +264,7 @@ export interface AttachmentMediaState {
 export function useAttachmentMedia(
   attachment: Attachment,
   scope: AttachmentScope,
-  options: { enabled?: boolean; autoLoad?: boolean } = {},
+  options: { enabled?: boolean; autoLoad?: boolean; explicitVideoRequest?: boolean } = {},
 ): AttachmentMediaState {
   const { enabled = true, autoLoad = true } = options;
   const { client, hosted, isRemote, token } = useApi();
@@ -269,10 +275,12 @@ export function useAttachmentMedia(
   const scopeChatId = "chatId" in scope ? scope.chatId : null;
   const key = cacheKeyFromPrimitives(scopeCompanyId, scopeChatId, attachment.id);
   const totalBytesNum = Number(attachment.bytes ?? 0);
+  // The library only fetches a remote video after an explicit preview or download.
+  const videoLimit = options.explicitVideoRequest ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_REMOTE_VIDEO_BYTES;
   const tooLargeForRelay =
     isRemoteDelivery &&
     attachment.kind === "video" &&
-    totalBytesNum > MAX_REMOTE_VIDEO_BYTES;
+    totalBytesNum > videoLimit;
 
   const heldEntryRef = useRef<CacheEntry | null>(null);
   const swapHeldEntry = useCallback((next: CacheEntry | null) => {
@@ -284,7 +292,7 @@ export function useAttachmentMedia(
 
   const [url, setUrl] = useState<string | null>(() => {
     if (attachment.kind === "link") return null;
-    if (isRemoteDelivery) return getCachedEntry(key)?.url ?? null;
+    if (isRemoteDelivery && enabled) return getCachedEntry(key)?.url ?? null;
     return null;
   });
   const [loading, setLoading] = useState(false);
@@ -319,7 +327,7 @@ export function useAttachmentMedia(
     if (attachment.kind === "link") {
       swapHeldEntry(null);
       setUrl(null);
-    } else if (isRemoteDelivery) {
+    } else if (isRemoteDelivery && enabled) {
       const cached = getCachedEntry(key);
       swapHeldEntry(cached);
       setUrl(cached?.url ?? null);
@@ -327,7 +335,7 @@ export function useAttachmentMedia(
       swapHeldEntry(null);
       setUrl(null);
     }
-  }, [attachment.kind, isRemoteDelivery, key, swapHeldEntry]);
+  }, [attachment.kind, enabled, isRemoteDelivery, key, swapHeldEntry]);
 
   const cancel = useCallback(() => {
     abortRef.current?.abort();
@@ -394,7 +402,7 @@ export function useAttachmentMedia(
               : { chat_id: scopeChatId! }),
             attachment_id: attachment.id,
             offset,
-            limit: CHUNK_BYTES,
+            limit: MAX_ATTACHMENT_CHUNK_BYTES,
           });
           if (controller.signal.aborted || !mountedRef.current) return;
           mimeType = res.mime_type || mimeType;
@@ -402,9 +410,9 @@ export function useAttachmentMedia(
           const chunkLen = Number(res.bytes_read);
           if (
             attachment.kind === "video" &&
-            (total > MAX_REMOTE_VIDEO_BYTES || offset + chunkLen > MAX_REMOTE_VIDEO_BYTES)
+            (total > videoLimit || offset + chunkLen > videoLimit)
           ) {
-            throw new Error("Video exceeds the 25 MB remote preview limit");
+            throw new Error(`Video exceeds the ${videoLimit / 1024 / 1024} MB remote preview limit`);
           }
           if (res.data_base64) {
             chunks.push(decodeBase64ToBytes(res.data_base64));
@@ -442,10 +450,18 @@ export function useAttachmentMedia(
       token,
       tooLargeForRelay,
       totalBytesNum,
+      videoLimit,
     ],
   );
 
   useEffect(() => {
+    if (!enabled && isRemoteDelivery) {
+      cancel();
+      swapHeldEntry(null);
+      setUrl(null);
+      setError(null);
+      return;
+    }
     if (!enabled || !autoLoad || attachment.kind === "link" || tooLargeForRelay) {
       return;
     }
@@ -454,6 +470,7 @@ export function useAttachmentMedia(
       if (cached) {
         swapHeldEntry(cached);
         setUrl(cached.url);
+        setError(null);
         return;
       }
     }
@@ -461,6 +478,7 @@ export function useAttachmentMedia(
   }, [
     enabled,
     autoLoad,
+    cancel,
     attachment.kind,
     tooLargeForRelay,
     isRemoteDelivery,

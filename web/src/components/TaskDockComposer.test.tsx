@@ -3,12 +3,21 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
-import type { Agent, Task, TasksCreateParams, Team } from "../api/types";
+import type { Agent, Project, Task, TasksCreateParams, Team } from "../api/types";
 import { ADA } from "../test/harness";
 import { TaskDockComposer, type TaskDockComposerProps } from "./TaskDockComposer";
 
 const BO: Agent = { ...ADA, id: "agent-2", name: "Bo", title: "Designer" };
 const PAUSED_ADA: Agent = { ...ADA, status: "paused" };
+const PROJECT: Project = { id: "project-1", name: "Website", path: "/repo/website", environment: "local", created_at: 1, updated_at: 1 };
+const ADA_WITH_DEFAULT: Agent = { ...ADA, project_ids: [PROJECT.id], default_project_id: PROJECT.id };
+const ADA_TWO: Agent = {
+  ...ADA,
+  project_ids: [PROJECT.id, "project-2"],
+  default_project_id: PROJECT.id,
+};
+const PROJECT_2: Project = { id: "project-2", name: "Docs", path: "/repo/docs", environment: "local", created_at: 1, updated_at: 1 };
+
 const PARENT_TEAM: Team = {
   id: "team-1",
   name: "Product",
@@ -80,6 +89,8 @@ function Harness(
         {...(props.agents ? { agents: props.agents } : {})}
         {...(props.teams ? { teams: props.teams } : {})}
         {...(props.preferredAssignee !== undefined ? { preferredAssignee: props.preferredAssignee } : {})}
+        {...(props.canAttachProjects !== undefined ? { canAttachProjects: props.canAttachProjects } : {})}
+        {...(props.projects !== undefined ? { projects: props.projects } : {})}
         {...(props.createdTask !== undefined ? { createdTask: props.createdTask } : {})}
       />
     </MemoryRouter>
@@ -188,11 +199,11 @@ describe("TaskDockComposer", () => {
     render(<Harness agents={[ADA]} onCreateTask={onCreateTask} onOpenDetails={onOpenDetails} />);
 
     await user.click(screen.getByRole("button", { name: "Add details" }));
-    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "", assigneeId: ADA.id });
+    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "", assigneeId: ADA.id, projectId: undefined });
 
     await user.type(screen.getByLabelText("New task"), "  Write changelog  ");
     await user.click(screen.getByRole("button", { name: "Add details" }));
-    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Write changelog", assigneeId: ADA.id });
+    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Write changelog", assigneeId: ADA.id, projectId: undefined });
     expect(onCreateTask).not.toHaveBeenCalled();
   });
 
@@ -244,13 +255,89 @@ describe("TaskDockComposer", () => {
     await user.selectOptions(selector, "team:team-2");
     await user.type(screen.getByLabelText("New task"), "Design review");
     await user.click(screen.getByRole("button", { name: "Add details" }));
-    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Design review", assigneeId: "team:team-2" });
+    expect(onOpenDetails).toHaveBeenLastCalledWith({
+      title: "Design review",
+      assigneeId: "team:team-2",
+      projectId: undefined,
+    });
 
     await user.click(screen.getByRole("button", { name: "Send task" }));
     await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
     expect(onCreateTask.mock.calls[0]![0]).toMatchObject({ assignee_team_id: "team-2" });
     expect(onCreateTask.mock.calls[0]![0]).not.toHaveProperty("assignee_agent_id");
     expect(await screen.findByRole("status")).toHaveTextContent("Task #21 given to Product › Design.");
+  });
+
+  it("attaches the assignee's default project when the assignee has one (API level 50)", async () => {
+    const user = userEvent.setup();
+    const onCreateTask = vi.fn(async (params: TasksCreateParams) =>
+      makeTask({ number: 30, title: params.title, project_id: params.project_id ?? null }),
+    );
+
+    render(
+      <Harness
+        agents={[ADA_WITH_DEFAULT]}
+        projects={[PROJECT]}
+        canAttachProjects
+        onCreateTask={onCreateTask}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("New task"), "Ship release{Enter}");
+    await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
+    expect(onCreateTask.mock.calls[0]![0]).toMatchObject({
+      assignee_agent_id: ADA.id,
+      project_id: PROJECT.id,
+    });
+    expect(screen.getByLabelText("Project")).toHaveValue(PROJECT.id);
+  });
+
+  it("sends an explicit null project when No project is chosen even though the assignee has a default", async () => {
+    const user = userEvent.setup();
+    const onOpenDetails = vi.fn();
+    const onCreateTask = vi.fn(async (params: TasksCreateParams) =>
+      makeTask({ number: 31, title: params.title, project_id: params.project_id ?? null }),
+    );
+
+    render(
+      <Harness
+        agents={[ADA_TWO]}
+        projects={[PROJECT, PROJECT_2]}
+        canAttachProjects
+        onCreateTask={onCreateTask}
+        onOpenDetails={onOpenDetails}
+      />,
+    );
+
+    const details = screen.getByRole("button", { name: "Add details" });
+    await user.click(details);
+    expect(onOpenDetails).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: undefined }));
+    await user.selectOptions(screen.getByLabelText("Project"), "");
+    await user.click(details);
+    expect(onOpenDetails).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: null }));
+    await user.type(screen.getByLabelText("New task"), "Ship release{Enter}");
+    await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
+    expect(onCreateTask.mock.calls[0]![0]).toHaveProperty("project_id", null);
+  });
+
+  it("shows no Project selector and sends no project below API level 50", async () => {
+    const user = userEvent.setup();
+    const onCreateTask = vi.fn(async (params: TasksCreateParams) =>
+      makeTask({ number: 32, title: params.title, project_id: params.project_id ?? null }),
+    );
+
+    render(
+      <Harness
+        agents={[ADA_WITH_DEFAULT]}
+        projects={[PROJECT]}
+        onCreateTask={onCreateTask}
+      />,
+    );
+
+    expect(screen.queryByLabelText("Project")).toBeNull();
+    await user.type(screen.getByLabelText("New task"), "Ship release{Enter}");
+    await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
+    expect(onCreateTask.mock.calls[0]![0]).not.toHaveProperty("project_id");
   });
 
   it("replaces an error notice when createdTask arrives externally", async () => {

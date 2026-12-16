@@ -8,7 +8,7 @@ import type {
   TaskComment,
 } from "../api/types";
 import { asSentence } from "./agentsState";
-import { formatFallbackRunSentence } from "./fallback";
+import { formatFallbackRunSentence, formatTaskOverrideRunSentence } from "./fallback";
 import { formatMoneyE7 } from "./money";
 
 /**
@@ -1328,7 +1328,9 @@ export function runStory(
   options: { answerIsLead?: boolean; asking?: boolean } = {},
 ): Passage[] {
   const { run: r } = input;
-  const fallbackSentence = formatFallbackRunSentence(r, input.primaryAdapter ?? input.adapter);
+  const primary = input.primaryAdapter ?? input.adapter;
+  const fallbackSentence = formatFallbackRunSentence(r, primary);
+  const overrideSentence = formatTaskOverrideRunSentence(r, primary);
   const story: Passage[] = [
     {
       key: `${r.id}:start`,
@@ -1344,6 +1346,17 @@ export function runStory(
             at: r.started_at ?? r.created_at,
             tone: "soft" as const,
             parts: [t(fallbackSentence)],
+            did: [],
+          },
+        ]
+      : []),
+    ...(overrideSentence
+      ? [
+          {
+            key: `${r.id}:override`,
+            at: r.started_at ?? r.created_at,
+            tone: "soft" as const,
+            parts: [t(overrideSentence)],
             did: [],
           },
         ]

@@ -118,6 +118,12 @@ fn rig() -> Rig {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: vec![],
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     Rig {

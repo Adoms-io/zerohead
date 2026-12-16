@@ -47,6 +47,9 @@ const RunsPage = lazy(() =>
 const RunDetailPage = lazy(() =>
   import("./pages/RunDetailPage").then((m) => ({ default: m.RunDetailPage })),
 );
+const MediaPage = lazy(() =>
+  import("./pages/MediaPage").then((m) => ({ default: m.MediaPage })),
+);
 const ProjectsPage = lazy(() =>
   import("./pages/ProjectsPage").then((m) => ({ default: m.ProjectsPage })),
 );
@@ -490,6 +493,14 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <RunDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "media",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <MediaPage />
           </Suspense>
         ),
       },

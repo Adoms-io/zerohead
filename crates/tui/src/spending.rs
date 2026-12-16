@@ -1165,6 +1165,8 @@ mod tests {
 
     fn agent(id: &str, name: &str) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: "Engineer".into(),
@@ -1191,6 +1193,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1,
             updated_at: 1,
         }

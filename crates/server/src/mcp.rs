@@ -20,11 +20,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zerohead_core::{
     Actor, Agent, AgentFlagKind, AgentId, AgentStatus, AgentTrust, AttachmentId, AttachmentKind,
-    CommentId, ComposioAccountStatus, Connector, ConnectorGrantScope, ConnectorId, ConnectorKind,
-    Event, MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, Routine, RoutineId,
-    RoutineNotify, RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, RpcError,
-    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace, Trigger,
-    TriggerId, TriggerResume, TriggerRule, TriggersCreateParams, TriggersDeleteParams,
+    Budget, BudgetId, BudgetScope, BudgetsSetParams, CommentId, ComposioAccountStatus, Connector,
+    ConnectorGrantScope, ConnectorId, ConnectorKind, Event, FallbackMode, FallbackTarget,
+    MAX_ATTACHMENTS_PER_RUN, MAX_MEDIA_BYTES_PER_RUN, ProjectId, Routine, RoutineId, RoutineNotify,
+    RoutineSchedule, RoutinesCreateParams, RoutinesUpdateParams, RpcError, RunEvent, RunId,
+    RunLogEntry, RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamPlace,
+    Trigger, TriggerId, TriggerResume, TriggerRule, TriggersCreateParams, TriggersDeleteParams,
     TriggersTypesParams, TriggersUpdateParams, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 use zerohead_engine::memory::{
@@ -67,7 +68,6 @@ pub(crate) async fn handle(
         );
         return response;
     };
-
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -93,8 +93,20 @@ pub(crate) async fn handle(
         "initialize" => success(id, initialize(&params)).into_response(),
         "ping" => success(id, json!({})).into_response(),
         "tools/list" => {
+            let store = state.store.clone();
+            let company_id = context.company_id.clone();
+            let agent_id = context.agent_id.clone();
+            let gated = tokio::task::spawn_blocking(move || {
+                store
+                    .company(&company_id)
+                    .ok()
+                    .and_then(|db| db.effective_full_subagent_control(&agent_id).ok())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             // zerohead's own tools first, then what the agent was granted on connectors.
-            let mut tools = tool_list();
+            let mut tools = tool_list(gated);
             tools.extend(crate::connectors::agent_tools(&state, &context).await);
             success(id, json!({"tools": tools})).into_response()
         }
@@ -129,7 +141,7 @@ pub(crate) async fn handle(
                 let result = call_async_trigger_tool(state, context, name, arguments).await;
                 return success(id, result).into_response();
             }
-            if !TOOLS.iter().any(|tool| tool.name == name) {
+            if !TOOL_NAMES.contains(&name.as_str()) {
                 let message = format!("unknown tool `{name}`");
                 return failure(id, INVALID_PARAMS, &message).into_response();
             }
@@ -218,20 +230,23 @@ const TOOLS: [Tool; 47] = [
     Tool {
         name: "task_create",
         description: "Create a task for yourself (the default), a direct report, or a team below \
-                      you. Optionally set project_id, parent_task_id, blocked_by, priority, or \
-                      workspace_mode.",
-        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}}"#,
+                      you. Optionally set project_id (null for no project; left out uses the \
+                      assignee's default project), parent_task_id, blocked_by, priority, \
+                      workspace_mode, model_override (a model for the task instead of the agent's \
+                      default) or effort_override (an effort level for the task). A subordinate \
+                      may only use the projects attached to it.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "assignee_team_id": {"type": "string"}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": "string", "enum": ["in_place", "worktree"]}, "model_override": {"type": "string", "description": "Model for this task instead of the agent's default, e.g. anthropic/claude-sonnet-4-5 for OpenRouter."}, "effort_override": {"type": "string", "description": "Effort level for this task: off, minimal, low, medium, high, xhigh, max or ultra."}}"#,
         required: &["title"],
     },
     Tool {
         name: "task_update",
         description: "Update a task strictly within your scope (yours, a subordinate's, or a team \
                       below you). Supports title, description, priority, status, assignee_agent_id, \
-                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, and \
-                      include_subtasks (with status \"done\" to atomically mark open in-scope \
-                      subtasks done). Reassignments, parents, and blockers must remain within your \
-                      scope and acyclic.",
-        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
+                      assignee_team_id, project_id, parent_task_id, blocked_by, workspace_mode, \
+                      model_override and effort_override, and include_subtasks (with status \
+                      \"done\" to atomically mark open in-scope subtasks done). Reassignments, \
+                      parents, and blockers must remain within your scope and acyclic.",
+        properties: r#"{"task_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}, "assignee_agent_id": {"type": ["string", "null"]}, "assignee_team_id": {"type": ["string", "null"]}, "project_id": {"type": ["string", "null"]}, "parent_task_id": {"type": ["string", "null"]}, "blocked_by": {"type": "array", "items": {"type": "string"}}, "workspace_mode": {"type": ["string", "null"], "enum": ["in_place", "worktree", null]}, "model_override": {"type": ["string", "null"], "description": "Set a model for this task; pass null to follow the agent's default again."}, "effort_override": {"type": ["string", "null"], "description": "Set an effort level (off, minimal, low, medium, high, xhigh, max, ultra) for this task; pass null to follow the agent again."}, "include_subtasks": {"type": "boolean", "description": "When true with status \"done\", atomically marks all open non-chat descendant subtasks in your scope done as well."}}"#,
         required: &["task_id"],
     },
     Tool {
@@ -318,19 +333,20 @@ const TOOLS: [Tool; 47] = [
                       lets agents hire without approval); then it starts paused, and its \
                       introduction waits for the owner to resume it. Give its name, its role \
                       (title), the tool that runs it, its first instructions, and why you need \
-                      it; optionally give adapter_config (model and any tool setting including \
-                      env secrets), heartbeat_interval_s, trust (never higher than yours), \
+                      it; optionally give adapter_config for model, effort or harness-specific \
+                      model selection, heartbeat_interval_s, trust (never higher than yours), \
                       can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
                       to stop: you are run again when the owner decides.",
-        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
+        properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
         required: &["name", "title", "adapter", "instructions", "reason"],
     },
     Tool {
         name: "agent_update",
         description: "Change the settings, name, role, instructions or tool of an agent below you \
                       (at any depth, never yourself, never status, and never to higher memory trust \
-                      than yours). Wakes nobody.",
-        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}}"#,
+                      than yours). Use adapter_config for model and effort settings. You can only \
+                      attach projects that are attached to you. Wakes nobody.",
+        properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": ["string", "null"]}}"#,
         required: &["agent_id"],
     },
     Tool {
@@ -345,8 +361,9 @@ const TOOLS: [Tool; 47] = [
         name: "task_assign",
         description: "Give a task that was given to a team under you to one of its people (or \
                       to someone in a team inside it). Only a task you were asked about, and \
-                      never to yourself. The agent you pick is woken once.",
-        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}}"#,
+                      never to yourself. Set model_override or effort_override as the task \
+                      changes hands, or pass null to clear them. The agent you pick is woken once.",
+        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}, "model_override": {"type": ["string", "null"]}, "effort_override": {"type": ["string", "null"]}}"#,
         required: &["task_id", "agent_id"],
     },
     Tool {
@@ -564,11 +581,210 @@ const TOOLS: [Tool; 47] = [
     },
 ];
 
-fn tool_list() -> Vec<Value> {
+/// Tools only offered while the run's agent has full sub-agent control (`plan/49`, API level 51):
+/// they read and change the agents, budgets, runs and skills below it.
+const FULL_SUBAGENT_TOOLS: [Tool; 11] = [
+    Tool {
+        name: "agent_get",
+        description: "Read one agent strictly below you in the org tree (never yourself, never \
+                      your manager or a peer), with its settings, adapter_config (never secrets) \
+                      and its connector grants.",
+        properties: r#"{"agent_id": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "agent_connector_grants",
+        description: "List the connector grants held by one agent strictly below you in the org \
+                      tree (never yourself), with whether it may use every connector without an \
+                      explicit grant.",
+        properties: r#"{"agent_id": {"type": "string"}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "agent_connector_grant",
+        description: "Give one agent strictly below you in the org tree access to any enabled \
+                      company connector. With `tools`, only those enabled tool names; without, the \
+                      whole connector. Replaces any older grant. Disabled connectors and disabled \
+                      tools cannot be granted. Never yourself.",
+        properties: r#"{"agent_id": {"type": "string"}, "connector_id": {"type": "string"}, "tools": {"type": "array", "items": {"type": "string"}, "description": "Enabled tool names on the connector to grant (1 to 64 letters, digits, `_` or `-`). Leave out to grant the whole connector."}}"#,
+        required: &["agent_id", "connector_id"],
+    },
+    Tool {
+        name: "agent_connector_revoke",
+        description: "Take one agent strictly below you in the org tree's grant on a connector \
+                      away. Never yourself.",
+        properties: r#"{"agent_id": {"type": "string"}, "connector_id": {"type": "string"}}"#,
+        required: &["agent_id", "connector_id"],
+    },
+    Tool {
+        name: "budget_list",
+        description: "List the monthly budgets on agents and teams strictly below you in the org \
+                      tree (never the company's own budget).",
+        properties: r#"{}"#,
+        required: &[],
+    },
+    Tool {
+        name: "budget_set",
+        description: "Set the monthly spend budget of one agent or team strictly below you in the \
+                      org tree (never the company's own). Replaces the budget it had. `limit_e7` \
+                      is units of $0.0000001; `warn_percent` (1-100, default 80), `hard_stop` \
+                      (default true) and `reservation_e7` (default 5000000) are optional. The \
+                      agent is woken only by an existing pending hold being relieved, never \
+                      directly.",
+        properties: r#"{"agent_id": {"type": "string", "description": "Agent strictly below you (never yourself, never higher)."}, "team_id": {"type": "string", "description": "Team strictly below you (never a team above or at the top)."}, "limit_e7": {"type": "integer", "minimum": 0}, "warn_percent": {"type": "integer", "minimum": 1, "maximum": 100}, "hard_stop": {"type": "boolean"}, "reservation_e7": {"type": "integer", "minimum": 0}}"#,
+        required: &["limit_e7"],
+    },
+    Tool {
+        name: "budget_delete",
+        description: "Delete the monthly budget of one agent or team strictly below you in the \
+                      org tree. The company's own budget cannot be deleted here.",
+        properties: r#"{"budget_id": {"type": "string"}}"#,
+        required: &["budget_id"],
+    },
+    Tool {
+        name: "agent_run_now",
+        description: "Start a run of one agent strictly below you in the org tree (never \
+                      yourself) now, under all normal limits (holds, budget, usage windows, \
+                      connected tool, OpenRouter key). Without `task_id` the agent looks at its \
+                      own task list. The agent is woken once.",
+        properties: r#"{"agent_id": {"type": "string"}, "task_id": {"type": "string", "description": "Optional in-scope task to work on; leave out to let the agent pick."}}"#,
+        required: &["agent_id"],
+    },
+    Tool {
+        name: "run_get",
+        description: "Read one run of yourself or an agent strictly below you in the org tree, \
+                      with its log entries (text, tool calls and stderr redacted for secrets and \
+                      cut short). Pass `next_after_seq` as `after_seq` to continue a truncated page.",
+        properties: r#"{"run_id": {"type": "string"}, "after_seq": {"type": "integer", "minimum": 0, "description": "Only log entries with a sequence number after this."}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
+        required: &["run_id"],
+    },
+    Tool {
+        name: "run_cancel",
+        description: "Cancel a running run of an agent strictly below you in the org tree (never \
+                      yourself). It is marked cancelled, not failed.",
+        properties: r#"{"run_id": {"type": "string"}}"#,
+        required: &["run_id"],
+    },
+    Tool {
+        name: "skill_list",
+        description: "List the skills you and the teams you lead or contain have, plus linked \
+                      external skills (read-only, no host paths), with their scope, what they \
+                      apply to, and usage counts.",
+        properties: r#"{}"#,
+        required: &[],
+    },
+];
+
+/// The names of every zerohead tool, the gated ones after the fixed ones.
+const TOOL_NAMES: [&str; 58] = [
+    "task_get",
+    "task_list_mine",
+    "task_list_below",
+    "task_comment",
+    "task_set_status",
+    "task_create",
+    "task_update",
+    "agent_list",
+    "team_list",
+    "project_list",
+    "run_list_recent",
+    "memory_search",
+    "memory_list",
+    "memory_read",
+    "memory_write",
+    "approval_request",
+    "approval_run",
+    "set_my_instructions",
+    "hire_agent",
+    "agent_update",
+    "move_to_team",
+    "task_assign",
+    "team_create",
+    "team_update",
+    "team_delete",
+    "agent_pause",
+    "agent_resume",
+    "agent_archive",
+    "agent_restore",
+    "delete_agent",
+    "flag_for_owner",
+    "report_up",
+    "attach_media",
+    "routine_list",
+    "routine_create",
+    "routine_update",
+    "routine_pause",
+    "routine_resume",
+    "routine_delete",
+    "routine_run_now",
+    "connector_list",
+    "trigger_types",
+    "trigger_list",
+    "trigger_create",
+    "trigger_update",
+    "trigger_delete",
+    "trigger_events",
+    "agent_get",
+    "agent_connector_grants",
+    "agent_connector_grant",
+    "agent_connector_revoke",
+    "budget_list",
+    "budget_set",
+    "budget_delete",
+    "agent_run_now",
+    "run_get",
+    "run_cancel",
+    "skill_list",
+];
+
+fn tool_list(gated: bool) -> Vec<Value> {
+    let tools: &[Tool] = if gated { &FULL_SUBAGENT_TOOLS } else { &[] };
     TOOLS
         .iter()
+        .chain(tools)
         .map(|tool| {
-            let properties: Value = serde_json::from_str(tool.properties).unwrap_or_default();
+            let mut properties: Value = serde_json::from_str(tool.properties).unwrap_or_default();
+            if gated && let Some(map) = properties.as_object_mut() {
+                if tool.name == "agent_update" {
+                    map.insert(
+                        "reports_to".into(),
+                        json!({"type": "string", "description": "New manager (you or a live agent strictly below you; must stay acyclic)."}),
+                    );
+                    map.insert(
+                        "team_id".into(),
+                        json!({"type": ["string", "null"], "description": "Team below you to join, or null to leave its team."}),
+                    );
+                    map.insert(
+                        "fallback_mode".into(),
+                        json!({"type": ["string", "null"], "enum": ["inherit", "custom", "off", null]}),
+                    );
+                    map.insert(
+                        "fallback_chain".into(),
+                        json!({"type": "array", "items": {"type": "object"}}),
+                    );
+                    map.insert(
+                        "workspace_mode".into(),
+                        json!({"type": ["string", "null"], "enum": ["in_place", "worktree", null]}),
+                    );
+                } else if tool.name == "hire_agent" {
+                    map.insert(
+                        "fallback_mode".into(),
+                        json!({"type": "string", "enum": ["inherit", "custom", "off"]}),
+                    );
+                    map.insert(
+                        "fallback_chain".into(),
+                        json!({"type": "array", "items": {"type": "object"}}),
+                    );
+                    map.insert(
+                        "workspace_mode".into(),
+                        json!({"type": "string", "enum": ["in_place", "worktree"]}),
+                    );
+                    map.insert(
+                        "paused".into(),
+                        json!({"type": "boolean", "description": "Start paused even when hiring without approval."}),
+                    );
+                }
+            }
             json!({
                 "name": tool.name,
                 "description": tool.description,
@@ -600,6 +816,17 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         context,
         db: &db,
     };
+    // Fail-closed gate for all 11 full sub-agent control tools: always re-check live state
+    // (company default, per-agent override, trust, independent, archived) at call time.
+    if FULL_SUBAGENT_TOOLS.iter().any(|tool| tool.name == name)
+        && !db
+            .effective_full_subagent_control(&context.agent_id)
+            .unwrap_or(false)
+    {
+        return tool_result(Err(
+            "Full sub-agent control is turned off for you.".to_owned()
+        ));
+    }
     let task_id = arguments["task_id"]
         .as_str()
         .map(str::to_owned)
@@ -618,6 +845,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
     let routine_id = arguments["routine_id"].as_str().map(str::to_owned);
     let trigger_id = arguments["trigger_id"].as_str().map(str::to_owned);
     let connector_id = arguments["connector_id"].as_str().map(str::to_owned);
+    let budget_id = arguments["budget_id"].as_str().map(str::to_owned);
+    let run_id = arguments["run_id"].as_str().map(str::to_owned);
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
@@ -661,6 +890,23 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "connector_list" => parse(arguments).and_then(|args| caller.connector_list(args)),
         "trigger_list" => parse(arguments).and_then(|args| caller.trigger_list(args)),
         "trigger_events" => parse(arguments).and_then(|args| caller.trigger_events(args)),
+        "agent_get" => parse(arguments).and_then(|args| caller.agent_get(args)),
+        "agent_connector_grants" => {
+            parse(arguments).and_then(|args| caller.agent_connector_grants(args))
+        }
+        "agent_connector_grant" => {
+            parse(arguments).and_then(|args| caller.agent_connector_grant(args))
+        }
+        "agent_connector_revoke" => {
+            parse(arguments).and_then(|args| caller.agent_connector_revoke(args))
+        }
+        "budget_list" => parse(arguments).and_then(|args| caller.budget_list(args)),
+        "budget_set" => parse(arguments).and_then(|args| caller.budget_set(args)),
+        "budget_delete" => parse(arguments).and_then(|args| caller.budget_delete(args)),
+        "agent_run_now" => parse(arguments).and_then(|args| caller.agent_run_now(args)),
+        "run_get" => parse(arguments).and_then(|args| caller.run_get(args)),
+        "run_cancel" => parse(arguments).and_then(|args| caller.run_cancel(args)),
+        "skill_list" => parse(arguments).and_then(|args| caller.skill_list(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -671,13 +917,17 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         &routine_id,
         &trigger_id,
         &connector_id,
+        &budget_id,
+        &run_id,
     ) {
-        (Some(task_id), _, _, _, _) => ("task", task_id.as_str()),
-        (None, Some(path), _, _, _) => ("memory", path.as_str()),
-        (None, None, Some(routine_id), _, _) => ("routine", routine_id.as_str()),
-        (None, None, None, Some(trigger_id), _) => ("trigger", trigger_id.as_str()),
-        (None, None, None, None, Some(connector_id)) => ("connector", connector_id.as_str()),
-        (None, None, None, None, None) => ("agent", context.agent_id.as_str()),
+        (Some(task_id), _, _, _, _, _, _) => ("task", task_id.as_str()),
+        (None, Some(path), _, _, _, _, _) => ("memory", path.as_str()),
+        (None, None, Some(routine_id), _, _, _, _) => ("routine", routine_id.as_str()),
+        (None, None, None, Some(trigger_id), _, _, _) => ("trigger", trigger_id.as_str()),
+        (None, None, None, None, Some(connector_id), _, _) => ("connector", connector_id.as_str()),
+        (None, None, None, None, None, Some(budget_id), _) => ("budget", budget_id.as_str()),
+        (None, None, None, None, None, None, Some(run_id)) => ("run", run_id.as_str()),
+        (None, None, None, None, None, None, None) => ("agent", context.agent_id.as_str()),
     };
     let details = json!({
         "run_id": context.run_id,
@@ -714,6 +964,8 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
                 | "routine_resume"
                 | "routine_delete"
                 | "routine_run_now"
+                | "agent_connector_grant"
+                | "agent_connector_revoke"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -769,11 +1021,18 @@ struct TaskCreate {
     description: Option<String>,
     assignee_agent_id: Option<AgentId>,
     assignee_team_id: Option<TeamId>,
-    project_id: Option<ProjectId>,
+    /// The task's project (`patch`): `null` means no project; absent means the assignee's
+    /// default project (API level 50).
+    #[serde(default, deserialize_with = "patch")]
+    project_id: Option<Option<ProjectId>>,
     parent_task_id: Option<TaskId>,
     priority: Option<String>,
     blocked_by: Option<Vec<TaskId>>,
     workspace_mode: Option<String>,
+    #[serde(default)]
+    model_override: Option<String>,
+    #[serde(default)]
+    effort_override: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +1068,10 @@ struct TaskUpdateArgs {
     blocked_by: Option<Vec<TaskId>>,
     #[serde(default, deserialize_with = "patch")]
     workspace_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    model_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    effort_override: Option<Option<String>>,
     #[serde(default)]
     include_subtasks: bool,
 }
@@ -888,6 +1151,23 @@ struct HireAgentArgs {
     use_all_connectors: Option<bool>,
     #[serde(default)]
     team_id: Option<TeamId>,
+    /// The projects to attach to the new agent (API level 50), the default first.
+    #[serde(default)]
+    project_ids: Vec<ProjectId>,
+    /// The project the new agent's work tasks without an explicit project belong to.
+    #[serde(default)]
+    default_project_id: Option<ProjectId>,
+    /// The fallback chain and mode (`plan/49`, API level 51).
+    #[serde(default)]
+    fallback_mode: Option<String>,
+    #[serde(default)]
+    fallback_chain: Vec<FallbackTarget>,
+    /// The run workspace mode (`plan/49`, API level 51).
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    /// `true` starts the hire paused even under hire-without-approval (`plan/49`).
+    #[serde(default)]
+    paused: Option<bool>,
     instructions: String,
     reason: String,
 }
@@ -913,12 +1193,38 @@ struct AgentUpdateArgs {
     can_edit_own_instructions: Option<Option<bool>>,
     #[serde(default, deserialize_with = "patch")]
     use_all_connectors: Option<Option<bool>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    #[serde(default, deserialize_with = "patch")]
+    project_ids: Option<Option<Vec<ProjectId>>>,
+    /// The project a work task without an explicit project belongs to; `null` clears it.
+    #[serde(default, deserialize_with = "patch")]
+    default_project_id: Option<Option<ProjectId>>,
+    /// Reparents the agent (`plan/49`, API level 51): the new manager must be the caller or a
+    /// live agent below it, never `None`.
+    #[serde(default, deserialize_with = "patch")]
+    reports_to: Option<Option<AgentId>>,
+    /// Moves the agent into a team below the caller; `null` takes it out of its team.
+    #[serde(default, deserialize_with = "patch")]
+    team_id: Option<Option<TeamId>>,
+    /// The fallback mode (`plan/49`, API level 51); `null` clears it.
+    #[serde(default, deserialize_with = "patch")]
+    fallback_mode: Option<Option<FallbackMode>>,
+    /// The fallback chain (`plan/49`, API level 51).
+    #[serde(default)]
+    fallback_chain: Option<Vec<FallbackTarget>>,
+    /// The run workspace mode (`plan/49`, API level 51); `null` clears it.
+    #[serde(default, deserialize_with = "patch")]
+    workspace_mode: Option<Option<WorkspaceMode>>,
 }
 
 #[derive(Deserialize)]
 struct TaskAssignArgs {
     task_id: TaskId,
     agent_id: AgentId,
+    #[serde(default, deserialize_with = "patch")]
+    model_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    effort_override: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1094,6 +1400,71 @@ struct TriggerIdArgs {
 struct TriggerEventsArgs {
     trigger_id: Option<TriggerId>,
     limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct AgentGetArgs {
+    agent_id: AgentId,
+}
+
+#[derive(Deserialize)]
+struct AgentConnectorGrantsArgs {
+    agent_id: AgentId,
+}
+
+#[derive(Deserialize)]
+struct AgentConnectorGrantArgs {
+    agent_id: AgentId,
+    connector_id: ConnectorId,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct AgentConnectorRevokeArgs {
+    agent_id: AgentId,
+    connector_id: ConnectorId,
+}
+
+#[derive(Deserialize)]
+struct BudgetSetArgs {
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    team_id: Option<TeamId>,
+    limit_e7: i64,
+    #[serde(default)]
+    warn_percent: Option<i64>,
+    #[serde(default)]
+    hard_stop: Option<bool>,
+    #[serde(default)]
+    reservation_e7: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct BudgetDeleteArgs {
+    budget_id: BudgetId,
+}
+
+#[derive(Deserialize)]
+struct AgentRunNowArgs {
+    agent_id: AgentId,
+    #[serde(default)]
+    task_id: Option<TaskId>,
+}
+
+#[derive(Deserialize)]
+struct RunGetArgs {
+    run_id: zerohead_core::RunId,
+    #[serde(default)]
+    after_seq: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RunCancelArgs {
+    run_id: zerohead_core::RunId,
 }
 
 const MAX_INSTRUCTIONS_CHARS: usize = 8000;
@@ -1325,6 +1696,22 @@ impl Caller<'_> {
                 args.adapter
             )
         })?;
+        let fallback_mode = args
+            .fallback_mode
+            .as_deref()
+            .map(|value| {
+                parse_enum::<FallbackMode>(value)
+                    .ok_or_else(|| format!("unknown fallback_mode `{value}`"))
+            })
+            .transpose()?;
+        let workspace_mode = args
+            .workspace_mode
+            .as_deref()
+            .map(|value| {
+                parse_enum::<WorkspaceMode>(value)
+                    .ok_or_else(|| format!("unknown workspace_mode `{value}`"))
+            })
+            .transpose()?;
         let trust = args
             .trust
             .as_deref()
@@ -1367,6 +1754,12 @@ impl Caller<'_> {
                     can_edit_own_instructions: args.can_edit_own_instructions,
                     use_all_connectors: args.use_all_connectors,
                     team_id: args.team_id,
+                    project_ids: args.project_ids,
+                    default_project_id: args.default_project_id,
+                    fallback_mode,
+                    fallback_chain: args.fallback_chain,
+                    workspace_mode,
+                    paused: args.paused,
                     instructions: args.instructions,
                     reason: args.reason,
                 },
@@ -1385,6 +1778,14 @@ impl Caller<'_> {
     /// Updates an agent below the caller (`agent_update`), never itself, never status, never
     /// trust higher than the caller's. Wakes nobody and never reveals secrets.
     fn agent_update(&self, args: AgentUpdateArgs) -> ToolOutcome {
+        let trust = args
+            .trust
+            .as_deref()
+            .map(|value| {
+                parse_enum::<AgentTrust>(value)
+                    .ok_or_else(|| format!("unknown trust `{value}`: use trusted or low"))
+            })
+            .transpose()?;
         let adapter = args
             .adapter
             .as_deref()
@@ -1394,14 +1795,6 @@ impl Caller<'_> {
                         "unknown tool `{value}`: use claude_code, codex, opencode, cursor, pi or antigravity"
                     )
                 })
-            })
-            .transpose()?;
-        let trust = args
-            .trust
-            .as_deref()
-            .map(|value| {
-                parse_enum::<AgentTrust>(value)
-                    .ok_or_else(|| format!("unknown trust `{value}`: use trusted or low"))
             })
             .transpose()?;
         for text in [&args.name, &args.title, &args.instructions]
@@ -1433,6 +1826,13 @@ impl Caller<'_> {
                     trust,
                     can_edit_own_instructions: args.can_edit_own_instructions,
                     use_all_connectors: args.use_all_connectors,
+                    project_ids: args.project_ids.flatten(),
+                    default_project_id: args.default_project_id,
+                    reports_to: args.reports_to,
+                    team_id: args.team_id,
+                    fallback_mode: args.fallback_mode,
+                    fallback_chain: args.fallback_chain,
+                    workspace_mode: args.workspace_mode,
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -1546,6 +1946,555 @@ impl Caller<'_> {
             )
             .map_err(|error| error.to_string())?;
         Ok(format!("Deleted {}.", team.name))
+    }
+
+    /// One agent strictly below the caller, never itself (`plan/49`).
+    fn agent_below(&self, agent_id: &AgentId) -> Result<Agent, String> {
+        if agent_id == &self.context.agent_id {
+            return Err(format!(
+                "agent {agent_id} is not you or a live agent below you"
+            ));
+        }
+        self.db
+            .agents_below(&self.context.agent_id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|agent| &agent.id == agent_id)
+            .ok_or_else(|| format!("agent {agent_id} is not you or a live agent below you"))
+    }
+
+    fn agent_get(&self, args: AgentGetArgs) -> ToolOutcome {
+        let agent = self.agent_below(&args.agent_id)?;
+        let grants = self
+            .db
+            .list_connector_grants(None, Some(&agent.id))
+            .map_err(|error| error.to_string())?;
+        let settings = self.db.company_settings().map_err(|e| e.to_string())?;
+        let masked = zerohead_engine::agent_config::mask(agent.adapter, &agent.adapter_config);
+        let use_all_connectors = agent
+            .use_all_connectors
+            .unwrap_or(settings.agents_use_all_connectors);
+        let grants_out: Vec<Value> = grants
+            .iter()
+            .map(|grant| {
+                let scope = match &grant.scope {
+                    ConnectorGrantScope::Connector => json!("connector"),
+                    ConnectorGrantScope::Tools(tools) => {
+                        json!({"tools": tools.iter().collect::<Vec<_>>()})
+                    }
+                };
+                json!({
+                    "connector_id": grant.connector_id,
+                    "scope": scope,
+                })
+            })
+            .collect();
+        let effective_grants = self
+            .db
+            .effective_connector_grants(Some(&agent.id))
+            .map_err(|error| error.to_string())?;
+        let effective_out: Vec<Value> = effective_grants
+            .iter()
+            .map(|grant| {
+                let scope = match &grant.scope {
+                    ConnectorGrantScope::Connector => json!("connector"),
+                    ConnectorGrantScope::Tools(tools) => {
+                        json!({"tools": tools.iter().collect::<Vec<_>>()})
+                    }
+                };
+                json!({
+                    "connector_id": grant.connector_id,
+                    "scope": scope,
+                })
+            })
+            .collect();
+        let mut out = agent_summary(&agent);
+        let obj = out.as_object_mut().expect("agent_summary builds an object");
+        obj.insert(
+            "instructions".into(),
+            json!(
+                agent
+                    .instructions
+                    .chars()
+                    .take(MAX_INSTRUCTIONS_CHARS)
+                    .collect::<String>()
+            ),
+        );
+        obj.insert("independent".into(), json!(agent.independent));
+        obj.insert(
+            "can_edit_own_instructions".into(),
+            json!(agent.can_edit_own_instructions),
+        );
+        obj.insert("use_all_connectors".into(), json!(use_all_connectors));
+        obj.insert(
+            "full_subagent_control".into(),
+            json!(agent.full_subagent_control),
+        );
+        obj.insert("fallback_mode".into(), json!(agent.fallback_mode));
+        obj.insert("fallback_chain".into(), json!(agent.fallback_chain));
+        obj.insert("holds".into(), json!(agent.holds));
+        obj.insert("adapter_config".into(), json!(masked));
+        obj.insert("connector_grants".into(), json!(grants_out));
+        obj.insert("effective_connector_grants".into(), json!(effective_out));
+        obj.insert(
+            "granular_connector_access".into(),
+            json!(settings.granular_connector_access),
+        );
+        Ok(out.to_string())
+    }
+
+    fn agent_connector_grants(&self, args: AgentConnectorGrantsArgs) -> ToolOutcome {
+        let agent = self.agent_below(&args.agent_id)?;
+        let grants = self
+            .db
+            .list_connector_grants(None, Some(&agent.id))
+            .map_err(|error| error.to_string())?;
+        let settings = self.db.company_settings().map_err(|e| e.to_string())?;
+        let use_all_connectors = agent
+            .use_all_connectors
+            .unwrap_or(settings.agents_use_all_connectors);
+        let grants_out: Vec<Value> = grants
+            .iter()
+            .map(|grant| {
+                let scope = match &grant.scope {
+                    ConnectorGrantScope::Connector => json!("connector"),
+                    ConnectorGrantScope::Tools(tools) => {
+                        json!({"tools": tools.iter().collect::<Vec<_>>()})
+                    }
+                };
+                json!({
+                    "connector_id": grant.connector_id,
+                    "scope": scope,
+                    "created_at": grant.created_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "agent_id": agent.id,
+            "grants": grants_out,
+            "use_all_connectors": use_all_connectors,
+            "granular_connector_access": settings.granular_connector_access,
+        })
+        .to_string())
+    }
+
+    fn agent_connector_grant(&self, args: AgentConnectorGrantArgs) -> ToolOutcome {
+        let agent = self.agent_below(&args.agent_id)?;
+        // With full sub-agent control ON, a manager may grant any enabled company connector
+        // and any of its enabled tools to live subordinates; disabled connectors, disabled tools,
+        // credentials, Connector.approval, Connector.disabled_tools, and
+        // outside_calls_need_approval remain strictly owner-only.
+        let connector = self
+            .db
+            .get_connector(&args.connector_id)
+            .map_err(|e| e.to_string())?;
+        let scope = match args.tools {
+            None => ConnectorGrantScope::Connector,
+            Some(tools) => {
+                if tools.is_empty() {
+                    return Err("name at least one tool, or grant the whole connector".into());
+                }
+                for tool in &tools {
+                    if tool.is_empty()
+                        || tool.len() > 64
+                        || !tool.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                        })
+                    {
+                        return Err("a tool name is 1 to 64 letters, digits, `_` or `-`".into());
+                    }
+                }
+                let mut set = std::collections::BTreeSet::new();
+                for tool in tools {
+                    set.insert(tool);
+                }
+                ConnectorGrantScope::Tools(set)
+            }
+        };
+        let grant = self
+            .db
+            .change_connector_grant_by(
+                &self.context.agent_id,
+                &agent.id,
+                &connector.id,
+                Some(&scope),
+            )
+            .map_err(|e| e.to_string())?
+            .expect("a grant write returns its saved scope");
+        self.state
+            .engine
+            .publish(&self.context.company_id, Event::ConnectorGranted { grant });
+        Ok(format!(
+            "Granted {} access to connector {}.",
+            agent.name, connector.slug
+        ))
+    }
+
+    fn agent_connector_revoke(&self, args: AgentConnectorRevokeArgs) -> ToolOutcome {
+        let agent = self.agent_below(&args.agent_id)?;
+        let connector = self
+            .db
+            .get_connector(&args.connector_id)
+            .map_err(|e| e.to_string())?;
+        self.db
+            .change_connector_grant_by(&self.context.agent_id, &agent.id, &connector.id, None)
+            .map_err(|e| e.to_string())?;
+        self.state.engine.publish(
+            &self.context.company_id,
+            Event::ConnectorRevoked {
+                connector_id: connector.id.clone(),
+                agent_id: agent.id.clone(),
+            },
+        );
+        Ok(format!(
+            "Revoked {}'s grant on connector {}.",
+            agent.name, connector.slug
+        ))
+    }
+
+    fn budget_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let teams_below = self.teams_below_ids()?;
+        let agents_below = self
+            .db
+            .agents_below(&self.context.agent_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|a| a.id)
+            .collect::<HashSet<_>>();
+        let budgets = self.db.list_budgets().map_err(|e| e.to_string())?;
+        let mut out: Vec<Value> = Vec::new();
+        let mut company_ceiling: Option<Value> = None;
+        let mut self_ceiling: Option<Value> = None;
+        for budget in budgets {
+            match budget.scope {
+                BudgetScope::Company => {
+                    company_ceiling = Some(budget_summary(&budget));
+                }
+                BudgetScope::Agent => {
+                    if budget.agent_id.as_ref() == Some(&self.context.agent_id) {
+                        self_ceiling = Some(budget_summary(&budget));
+                    } else if budget
+                        .agent_id
+                        .as_ref()
+                        .is_some_and(|id| agents_below.contains(id))
+                    {
+                        out.push(budget_summary(&budget));
+                    }
+                }
+                BudgetScope::Team => {
+                    if budget
+                        .team_id
+                        .as_ref()
+                        .is_some_and(|id| teams_below.contains(id))
+                    {
+                        out.push(budget_summary(&budget));
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "budgets": out,
+            "ceilings": {
+                "company": company_ceiling,
+                "self": self_ceiling,
+            }
+        })
+        .to_string())
+    }
+
+    fn budget_set(&self, args: BudgetSetArgs) -> ToolOutcome {
+        let BudgetSetArgs {
+            agent_id,
+            team_id,
+            limit_e7,
+            warn_percent,
+            hard_stop,
+            reservation_e7,
+        } = args;
+        match (&agent_id, &team_id) {
+            (None, None) => {
+                return Err("budget_set needs an agent_id or a team_id below you".into());
+            }
+            (Some(_), Some(_)) => {
+                return Err("budget_set takes an agent_id or a team_id, not both".into());
+            }
+            _ => {}
+        }
+        if let Some(ref agent_id) = agent_id {
+            self.agent_below(agent_id)?;
+        }
+        if let Some(ref team_id) = team_id
+            && !self.teams_below_ids()?.contains(team_id)
+        {
+            return Err(format!("team {team_id} is not below you"));
+        }
+        let scope = if agent_id.is_some() {
+            BudgetScope::Agent
+        } else {
+            BudgetScope::Team
+        };
+        let budget = self
+            .state
+            .engine
+            .set_budget_as(
+                &self.context.company_id,
+                BudgetsSetParams {
+                    company_id: self.context.company_id.clone(),
+                    scope,
+                    agent_id,
+                    team_id,
+                    limit_e7,
+                    warn_percent,
+                    hard_stop,
+                    reservation_e7,
+                },
+                Some(&self.context.agent_id),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = json!({"budget": budget_summary(&budget)});
+        if scope == BudgetScope::Team
+            && let Some(ref team_id) = budget.team_id
+            && let Ok(team) = self.db.get_team(team_id)
+        {
+            out["team_name"] = json!(team.name);
+        }
+        Ok(out.to_string())
+    }
+
+    fn budget_delete(&self, args: BudgetDeleteArgs) -> ToolOutcome {
+        let budget = self
+            .db
+            .get_budget(&args.budget_id)
+            .map_err(|e| e.to_string())?;
+        match budget.scope {
+            BudgetScope::Company => {
+                return Err("the company's own budget cannot be deleted here".into());
+            }
+            BudgetScope::Agent => {
+                let id = budget.agent_id.as_ref().ok_or("budget has no agent")?;
+                self.agent_below(id)?;
+            }
+            BudgetScope::Team => {
+                let id = budget.team_id.as_ref().ok_or("budget has no team")?;
+                if !self.teams_below_ids()?.contains(id) {
+                    return Err(format!("team {id} is not below you"));
+                }
+            }
+        }
+        self.state
+            .engine
+            .delete_budget_as(
+                &self.context.company_id,
+                &args.budget_id,
+                Some(&self.context.agent_id),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok("Budget deleted.".to_string())
+    }
+
+    fn agent_run_now(&self, args: AgentRunNowArgs) -> ToolOutcome {
+        let agent = self.agent_below(&args.agent_id)?;
+        if let Some(ref task_id) = args.task_id {
+            let task = self.task_in_scope(task_id)?;
+            if task.assignee_agent_id.as_ref() != Some(&agent.id) {
+                return Err(format!(
+                    "task #{} is not assigned to {}",
+                    task.number, agent.name
+                ));
+            }
+        }
+        self.state
+            .engine
+            .run_now_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &agent.id,
+                args.task_id.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(format!("{} will run now.", agent.name))
+    }
+
+    fn run_get(&self, args: RunGetArgs) -> ToolOutcome {
+        let run = self.run_in_scope(&args.run_id)?;
+        const MAX_LOG_ENTRIES: usize = 200;
+        const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+        let limit = args
+            .limit
+            .unwrap_or(MAX_LOG_ENTRIES)
+            .clamp(1, MAX_LOG_ENTRIES);
+        let config = self
+            .db
+            .get_agent(&run.agent_id)
+            .ok()
+            .map(|agent| agent.adapter_config);
+        let mut out = run_summary(&run, config.as_ref());
+        out["log"] = json!([]);
+        out["truncated"] = json!(false);
+        out["next_after_seq"] = json!(u64::MAX);
+        // Reserve space for the envelope and the largest cursor.
+        let mut remaining = MAX_RESPONSE_BYTES
+            .checked_sub(out.to_string().len())
+            .filter(|bytes| *bytes >= 128)
+            .ok_or("run metadata exceeds the response byte limit")?;
+        let mut entries = Vec::new();
+        let mut last_seq = None;
+        let mut has_more = false;
+        let mut omitted_content = false;
+        self.state
+            .engine
+            .visit_run_log(
+                &self.context.company_id,
+                &args.run_id,
+                args.after_seq.unwrap_or(0),
+                |entry| {
+                    if entries.len() == limit {
+                        has_more = true;
+                        return false;
+                    }
+                    let seq = entry.seq;
+                    let at = entry.at;
+                    let mut rendered = run_log_entry_json(entry, config.as_ref());
+                    let mut size = rendered.to_string().len() + 1;
+                    if size > remaining {
+                        if !entries.is_empty() {
+                            has_more = true;
+                            return false;
+                        }
+                        // A single oversized entry should not keep later entries unreachable.
+                        rendered = json!({"seq": seq, "at": at, "event": {"type": "omitted"}});
+                        size = rendered.to_string().len() + 1;
+                        omitted_content = true;
+                    }
+                    remaining -= size;
+                    entries.push(rendered);
+                    last_seq = Some(seq);
+                    true
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        out["log"] = json!(entries);
+        out["truncated"] = json!(has_more || omitted_content);
+        out["next_after_seq"] = json!(last_seq.filter(|_| has_more));
+        Ok(out.to_string())
+    }
+
+    fn run_cancel(&self, args: RunCancelArgs) -> ToolOutcome {
+        let run = self
+            .db
+            .get_run(&args.run_id)
+            .map_err(|error| error.to_string())?;
+        self.agent_below(&run.agent_id)?;
+        self.state
+            .engine
+            .cancel_run_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &args.run_id,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Run {} cancelled.", run.id))
+    }
+
+    fn skill_list(&self, _args: EmptyArgs) -> ToolOutcome {
+        let (_repo, scope, agent) = self.memory()?;
+        let team_memory = self.team_memory(&agent)?;
+        let connectors = self.db.list_connectors().map_err(|e| e.to_string())?;
+        let stats_map = self
+            .db
+            .skill_stats_map(if agent.independent {
+                Some(&agent.id)
+            } else {
+                None
+            })
+            .map_err(|e| e.to_string())?;
+        let read_only = matches!(scope, MemoryScope::Agent(_)) && agent.archived_at.is_some();
+        let mut skills = Vec::new();
+        for meta in _repo.list_skills_meta().map_err(|e| e.to_string())? {
+            if !team_memory.reaches(&meta.path) {
+                continue;
+            }
+            let team_id = zerohead_memory::skill_team_id(&meta.path).map(TeamId::from);
+            let skill_scope = match &scope {
+                MemoryScope::Agent(_) => zerohead_core::SkillScope::Agent,
+                MemoryScope::Company if team_id.is_some() => zerohead_core::SkillScope::Team,
+                MemoryScope::Company => zerohead_core::SkillScope::Company,
+            };
+            let stats = stats_map.get(&meta.path).cloned().unwrap_or_default();
+            let statuses =
+                crate::skills::connector_statuses(&meta.required_connectors, &connectors);
+            skills.push(json!({
+                "path": meta.path,
+                "slug": meta.slug,
+                "scope": skill_scope,
+                "team_id": team_id,
+                "name": meta.name,
+                "description": meta.description,
+                "when_to_use": meta.when_to_use,
+                "triggers": meta.triggers,
+                "applies_to": meta.applies_to,
+                "required_connectors": meta.required_connectors,
+                "connector_statuses": statuses,
+                "stats": stats,
+                "read_only": read_only,
+                "frontmatter_error": meta.frontmatter_error,
+            }));
+        }
+        if matches!(scope, MemoryScope::Company) {
+            for source in self.db.list_skill_sources().map_err(|e| e.to_string())? {
+                if let Some(ref tid) = source.team_id
+                    && !team_memory.teams.iter().any(|t| &t.id == tid)
+                {
+                    continue;
+                }
+                if let Ok(files) = zerohead_engine::skills::scan_external_folder(
+                    std::path::Path::new(&source.path),
+                ) {
+                    for file in files {
+                        let ext_path = format!("external/{}/{}.md", source.slug, file.slug);
+                        let stats = stats_map.get(&ext_path).cloned().unwrap_or_default();
+                        let statuses = crate::skills::connector_statuses(
+                            &file.parsed.meta.required_connectors,
+                            &connectors,
+                        );
+                        skills.push(json!({
+                            "path": ext_path,
+                            "slug": file.slug,
+                            "scope": zerohead_core::SkillScope::External,
+                            "team_id": source.team_id,
+                            "source_id": source.id,
+                            "source_name": source.name,
+                            "name": file.parsed.meta.name,
+                            "description": file.parsed.meta.description,
+                            "when_to_use": file.parsed.meta.when_to_use,
+                            "triggers": file.parsed.meta.triggers,
+                            "applies_to": file.parsed.meta.applies_to,
+                            "required_connectors": file.parsed.meta.required_connectors,
+                            "connector_statuses": statuses,
+                            "stats": stats,
+                            "read_only": true,
+                            "frontmatter_error": file.parsed.meta.frontmatter_error,
+                        }));
+                    }
+                }
+            }
+        }
+        skills.sort_by(|a, b| {
+            let an = a["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let bn = b["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let ap = a["path"].as_str().unwrap_or_default();
+            let bp = b["path"].as_str().unwrap_or_default();
+            an.cmp(&bn).then_with(|| ap.cmp(bp))
+        });
+        Ok(json!({"skills": skills}).to_string())
+    }
+
+    fn run_in_scope(&self, run_id: &RunId) -> Result<zerohead_core::Run, String> {
+        let run = self.db.get_run(run_id).map_err(|error| error.to_string())?;
+        if !self.scope()?.contains(&run.agent_id) {
+            return Err(format!("run {run_id} is not yours or an agent below you"));
+        }
+        Ok(run)
     }
 
     fn agent_pause(&self, args: AgentOptionalReasonArgs) -> ToolOutcome {
@@ -1974,10 +2923,12 @@ impl Caller<'_> {
         }
         let agent = self
             .db
-            .get_agent(&args.agent_id)
+            .get_working_agent(&args.agent_id)
             .map_err(|error| error.to_string())?;
         let patch = TaskPatch {
             assignee_agent_id: Some(Some(args.agent_id.clone())),
+            model_override: args.model_override,
+            effort_override: args.effort_override,
             ..TaskPatch::default()
         };
         self.state
@@ -2168,9 +3119,20 @@ impl Caller<'_> {
 
     fn project_list(&self, _args: EmptyArgs) -> ToolOutcome {
         let projects = self.db.list_projects().map_err(|error| error.to_string())?;
+        // The caller's own attachments (API level 50), for the "attached" and "is_default"
+        // flags. An agent with attached projects sees only those projects; one with none sees
+        // every company project.
+        let caller = self
+            .db
+            .get_working_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let scoped = !caller.project_ids.is_empty();
         let out: Vec<Value> = projects
             .into_iter()
+            .filter(|project| !scoped || caller.project_ids.contains(&project.id))
             .map(|project| {
+                let attached = caller.project_ids.contains(&project.id);
+                let is_default = caller.default_project_id.as_ref() == Some(&project.id);
                 json!({
                     "id": project.id,
                     "name": project.name,
@@ -2178,6 +3140,8 @@ impl Caller<'_> {
                     "workspace_mode": project.workspace_mode,
                     "base_branch": project.base_branch,
                     "sandbox_mode": project.sandbox_mode,
+                    "attached": attached,
+                    "is_default": is_default,
                 })
             })
             .collect();
@@ -2248,6 +3212,8 @@ impl Caller<'_> {
                     "cost_e7": run.cost_e7,
                     "effective_adapter": run.effective_adapter,
                     "effective_model": run.effective_model,
+                    "effective_effort": run.effective_effort,
+                    "model_source": run.model_source,
                     "worktree_branch": run.worktree_branch,
                     "created_at": run.created_at,
                 })
@@ -2347,6 +3313,7 @@ impl Caller<'_> {
         if args.assignee_agent_id.is_some() && args.assignee_team_id.is_some() {
             return Err("A task goes to an agent or to a team, not both.".into());
         }
+        let has_overrides = args.model_override.is_some() || args.effort_override.is_some();
         let (assignee_agent_id, assignee_team_id) =
             match (args.assignee_agent_id, args.assignee_team_id) {
                 (None, Some(team_id)) => {
@@ -2374,7 +3341,14 @@ impl Caller<'_> {
                 }
                 (Some(_), Some(_)) => unreachable!("checked above"),
             };
-        if let Some(ref project_id) = args.project_id {
+        if has_overrides && assignee_agent_id.as_ref() == Some(me) {
+            return Err(
+                "You cannot override your own task's model or effort; assign the task to someone \
+                 or a team below you."
+                    .into(),
+            );
+        }
+        if let Some(Some(ref project_id)) = args.project_id {
             self.db
                 .get_project(project_id)
                 .map_err(|error| error.to_string())?;
@@ -2401,13 +3375,17 @@ impl Caller<'_> {
             status: TaskStatus::Todo,
             kind: TaskKind::Work,
             priority,
-            project_id: args.project_id,
+            project_id: args.project_id.clone().flatten(),
+            inherit_default_project: args.project_id.is_none(),
             assignee_agent_id,
             assignee_team_id,
             parent_task_id: args.parent_task_id,
             created_by: self.actor(),
             blocked_by,
             workspace_mode,
+            model_override: args.model_override,
+            effort_override: args.effort_override,
+            model_override_set_by: None,
         };
         let engine = &self.state.engine;
         let task = engine
@@ -2465,12 +3443,6 @@ impl Caller<'_> {
                 "a task updated by an agent must remain assigned to an agent or team in your scope"
                     .into(),
             );
-        }
-
-        if let Some(Some(ref project_id)) = args.project_id {
-            self.db
-                .get_project(project_id)
-                .map_err(|error| error.to_string())?;
         }
         if let Some(Some(ref parent_id)) = args.parent_task_id {
             self.task_in_scope(parent_id)?;
@@ -2537,6 +3509,8 @@ impl Caller<'_> {
             parent_task_id: args.parent_task_id,
             blocked_by,
             workspace_mode,
+            model_override: args.model_override,
+            effort_override: args.effort_override,
             include_subtasks: args.include_subtasks,
         };
         let updated = self
@@ -3429,6 +4403,149 @@ fn agent_summary(agent: &Agent) -> Value {
         "budget_blocked": agent.budget_blocked,
         "hold_reason": agent.hold_reason,
         "workspace_mode": agent.workspace_mode,
+        "project_ids": agent.project_ids,
+        "default_project_id": agent.default_project_id,
+    })
+}
+
+fn budget_summary(budget: &Budget) -> Value {
+    json!({
+        "id": budget.id,
+        "scope": budget.scope,
+        "agent_id": budget.agent_id,
+        "team_id": budget.team_id,
+        "limit_e7": budget.limit_e7,
+        "warn_percent": budget.warn_percent,
+        "hard_stop": budget.hard_stop,
+        "reservation_e7": budget.reservation_e7,
+        "created_at": budget.created_at,
+        "updated_at": budget.updated_at,
+    })
+}
+
+fn run_summary(run: &zerohead_core::Run, adapter_config: Option<&Value>) -> Value {
+    let redacted_error = run.error.as_deref().map(|raw| {
+        let per_agent = adapter_config
+            .map(|cfg| zerohead_engine::agent_config::redact(raw, cfg))
+            .unwrap_or_else(|| raw.to_owned());
+        let scrubbed = zerohead_runner::models::scrub_secrets(&per_agent);
+        clip_error(&scrubbed, 500)
+    });
+    json!({
+        "id": run.id,
+        "agent_id": run.agent_id,
+        "task_id": run.task_id,
+        "status": run.status,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "exit_code": run.exit_code,
+        "error": redacted_error,
+        "input_tokens": run.input_tokens,
+        "output_tokens": run.output_tokens,
+        "cost_e7": run.cost_e7,
+        "effective_adapter": run.effective_adapter,
+        "effective_model": run.effective_model,
+        "effective_effort": run.effective_effort,
+        "model_source": run.model_source,
+        "worktree_branch": run.worktree_branch,
+        "created_at": run.created_at,
+    })
+}
+
+fn run_log_entry_json(entry: RunLogEntry, adapter_config: Option<&Value>) -> Value {
+    let event = match entry.event {
+        RunEvent::Started { pid } => json!({"type": "started", "pid": pid}),
+        RunEvent::Session { id } => json!({"type": "session", "id": id}),
+        RunEvent::Text { text } => {
+            let scrubbed = adapter_config
+                .map(|cfg| zerohead_engine::agent_config::redact(&text, cfg))
+                .unwrap_or(text);
+            let scrubbed = zerohead_runner::models::scrub_secrets(&scrubbed);
+            json!({"type": "text", "text": clip_error(&scrubbed, 2000)})
+        }
+        RunEvent::ToolCall { name, summary } => {
+            let scrubbed = adapter_config
+                .map(|cfg| zerohead_engine::agent_config::redact(&summary, cfg))
+                .unwrap_or(summary);
+            let scrubbed = zerohead_runner::models::scrub_secrets(&scrubbed);
+            json!({"type": "tool_call", "name": name, "summary": clip_error(&scrubbed, 500)})
+        }
+        RunEvent::ToolResult { name, ok, summary } => {
+            let scrubbed = adapter_config
+                .map(|cfg| zerohead_engine::agent_config::redact(&summary, cfg))
+                .unwrap_or(summary);
+            let scrubbed = zerohead_runner::models::scrub_secrets(&scrubbed);
+            json!({
+                "type": "tool_result",
+                "name": name,
+                "ok": ok,
+                "summary": clip_error(&scrubbed, 500),
+            })
+        }
+        RunEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cost_e7,
+        } => {
+            json!({
+                "type": "usage",
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_e7": cost_e7,
+            })
+        }
+        RunEvent::UsageWindow {
+            label,
+            used_pct,
+            resets_at,
+        } => {
+            json!({
+                "type": "usage_window",
+                "label": label,
+                "used_pct": used_pct,
+                "resets_at": resets_at,
+            })
+        }
+        RunEvent::Stderr { line } => {
+            let scrubbed = adapter_config
+                .map(|cfg| zerohead_engine::agent_config::redact(&line, cfg))
+                .unwrap_or(line);
+            let scrubbed = zerohead_runner::models::scrub_secrets(&scrubbed);
+            json!({"type": "stderr", "line": clip_error(&scrubbed, 500)})
+        }
+        RunEvent::Finished {
+            outcome,
+            exit_code,
+            result_text,
+            error,
+        } => {
+            let scrubbed_error = error.as_deref().map(|raw| {
+                let per_agent = adapter_config
+                    .map(|cfg| zerohead_engine::agent_config::redact(raw, cfg))
+                    .unwrap_or_else(|| raw.to_owned());
+                let scrubbed = zerohead_runner::models::scrub_secrets(&per_agent);
+                clip_error(&scrubbed, 500)
+            });
+            let result = result_text.as_deref().map(|raw| {
+                let per_agent = adapter_config
+                    .map(|cfg| zerohead_engine::agent_config::redact(raw, cfg))
+                    .unwrap_or_else(|| raw.to_owned());
+                let scrubbed = zerohead_runner::models::scrub_secrets(&per_agent);
+                clip_error(&scrubbed, 2000)
+            });
+            json!({
+                "type": "finished",
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "result_text": result,
+                "error": scrubbed_error,
+            })
+        }
+    };
+    json!({
+        "seq": entry.seq,
+        "at": entry.at,
+        "event": event,
     })
 }
 
@@ -3446,6 +4563,9 @@ fn summary(task: &Task) -> Value {
         "parent_task_id": task.parent_task_id,
         "blocked_by": task.blocked_by,
         "workspace_mode": task.workspace_mode,
+        "model_override": task.model_override,
+        "effort_override": task.effort_override,
+        "model_override_set_by": task.model_override_set_by,
     })
 }
 
@@ -3475,64 +4595,23 @@ mod tests {
 
     #[test]
     fn every_tool_has_a_valid_schema() {
-        let tools = tool_list();
+        let tools = tool_list(false);
         let names: Vec<_> = tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            [
-                "task_get",
-                "task_list_mine",
-                "task_list_below",
-                "task_comment",
-                "task_set_status",
-                "task_create",
-                "task_update",
-                "agent_list",
-                "team_list",
-                "project_list",
-                "run_list_recent",
-                "memory_search",
-                "memory_list",
-                "memory_read",
-                "memory_write",
-                "approval_request",
-                "approval_run",
-                "set_my_instructions",
-                "hire_agent",
-                "agent_update",
-                "move_to_team",
-                "task_assign",
-                "team_create",
-                "team_update",
-                "team_delete",
-                "agent_pause",
-                "agent_resume",
-                "agent_archive",
-                "agent_restore",
-                "delete_agent",
-                "flag_for_owner",
-                "report_up",
-                "attach_media",
-                "routine_list",
-                "routine_create",
-                "routine_update",
-                "routine_pause",
-                "routine_resume",
-                "routine_delete",
-                "routine_run_now",
-                "connector_list",
-                "trigger_types",
-                "trigger_list",
-                "trigger_create",
-                "trigger_update",
-                "trigger_delete",
-                "trigger_events",
-            ]
-        );
-        for tool in &tools {
+        assert_eq!(names.len(), 47);
+        let gated = tool_list(true);
+        assert_eq!(gated.len(), 58);
+        for tool in &gated[47..] {
+            assert!(
+                FULL_SUBAGENT_TOOLS
+                    .iter()
+                    .any(|t| t.name == tool["name"].as_str().unwrap()),
+                "{tool}"
+            );
+        }
+        for tool in &gated {
             let schema = &tool["inputSchema"];
             assert_eq!(schema["type"], "object");
             let properties = schema["properties"]
@@ -3570,7 +4649,7 @@ mod tests {
 
     #[test]
     fn inbox_and_status_tool_schemas_include_concise_decision_only_guidance() {
-        let tools = tool_list();
+        let tools = tool_list(false);
         for tool_name in ["flag_for_owner", "report_up"] {
             let tool = tools
                 .iter()

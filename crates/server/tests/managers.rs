@@ -711,6 +711,22 @@ async fn a_manager_updates_an_agent_two_layers_below_and_refuses_others_itself_a
     let c = o.c.clone();
     let secret = ["made", "up", "mgr", "secret", "8877"].join("-");
 
+    o.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": o.dee["id"],
+                "adapter_config": {
+                    "permission_mode": "acceptEdits",
+                    "disallowed_tools": "WebFetch",
+                    "env": {"MGR_SECRET": secret},
+                }
+            }),
+        )
+        .await;
+    drain(&mut o.client).await;
+
     // Cora -> Tim -> Dee (two layers below Cora).
     let updated = o
         .call(
@@ -720,11 +736,7 @@ async fn a_manager_updates_an_agent_two_layers_below_and_refuses_others_itself_a
                 "name": "Dee Updated",
                 "title": "Staff Builder",
                 "instructions": "Build carefully.",
-                "adapter_config": {
-                    "model": "opus",
-                    "disallowed_tools": "WebFetch",
-                    "env": {"MGR_SECRET": secret},
-                },
+                "adapter_config": {"model": "opus", "effort": "high"},
                 "heartbeat_interval_s": 900,
                 "trust": "low",
                 "can_edit_own_instructions": true,
@@ -744,6 +756,8 @@ async fn a_manager_updates_an_agent_two_layers_below_and_refuses_others_itself_a
         format!("agent:{}", o.cora["id"].as_str().unwrap())
     );
     assert_eq!(dee["adapter_config"]["model"], "opus");
+    assert_eq!(dee["adapter_config"]["effort"], "high");
+    assert_eq!(dee["adapter_config"]["permission_mode"], "acceptEdits");
     assert_eq!(dee["adapter_config"]["disallowed_tools"], "WebFetch");
     assert_eq!(
         dee["adapter_config"]["env"]["MGR_SECRET"],
@@ -883,15 +897,22 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
     assert_eq!(dee["name"], "Dee Two");
     assert_eq!(dee["title"], "Lead Builder");
 
-    // Switching adapter to a connected tool works; bad adapter_config is refused.
-    assert!(
-        o.call(
-            "agent_update",
-            json!({"agent_id": o.dee["id"], "adapter_config": {"permission_mode": "bogus"}})
-        )
-        .await
-        .is_err()
-    );
+    for (key, value) in [
+        ("env", json!({"EXAMPLE": "owner-only"})),
+        ("permission_mode", json!("bypassPermissions")),
+        ("sandbox", json!("danger-full-access")),
+        ("allowed_tools", json!("Read")),
+    ] {
+        let err = o
+            .call(
+                "agent_update",
+                json!({"agent_id": o.dee["id"], "adapter_config": {key: value}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains(key) && err.contains("only the owner"), "{err}");
+    }
+    // Switching to a connected adapter works when no owner policy is attached.
     o.client
         .ok(
             "harness.connect",
@@ -908,7 +929,8 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
     assert_eq!(dee["adapter"], "codex");
     assert_eq!(dee["adapter_config"]["model"], "gpt-5");
 
-    // A subordinate already on `process` cannot have its `adapter_config` edited without switching adapter.
+    // A subordinate already on `process` cannot have its `adapter_config` edited without switching
+    // adapter (plan/49: an agent a manager updates runs on a tool, never a program).
     o.client
         .ok(
             "agents.update",
@@ -922,9 +944,17 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
         )
         .await
         .unwrap_err();
+    assert!(proc_err.contains("must not set `command`"), "{proc_err}");
+    let adapter_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter": "process"}),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        proc_err.contains("not a connected agent tool"),
-        "{proc_err}"
+        adapter_err.contains("runs on a tool, not a program"),
+        "{adapter_err}"
     );
 
     // Deleted agent cannot be updated.

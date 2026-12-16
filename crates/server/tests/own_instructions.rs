@@ -141,7 +141,12 @@ async fn the_company_setting_is_off_by_default_and_turning_it_on_lets_any_run_wr
             "agents_hire_without_approval": false,
             "agents_use_all_connectors": true,
             "outside_calls_need_approval": true,
-            "agents_delete_without_approval": false
+            "agents_delete_without_approval": false,
+            "company_skills_need_approval": false,
+            "default_workspace_mode": "worktree",
+            "granular_connector_access": false,
+            "low_trust_requires_sandbox": false,
+            "agents_full_subagent_control": false
         })
     );
 

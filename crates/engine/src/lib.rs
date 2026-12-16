@@ -309,7 +309,23 @@ impl Engine {
     pub fn cancel_run(&self, company_id: &CompanyId, run_id: &RunId) -> Result<()> {
         // Looked up first, so an unknown run is "not found" rather than "not running".
         let run = self.inner.store.company(company_id)?.get_run(run_id)?;
-        match lock(&self.inner.active).get(run_id) {
+        self.cancel_active_run(&run)
+    }
+
+    pub fn cancel_run_by(
+        &self,
+        company_id: &CompanyId,
+        caller: &AgentId,
+        run_id: &RunId,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .company(company_id)?
+            .cancel_run_by(caller, run_id, |run| self.cancel_active_run(run))
+    }
+
+    fn cancel_active_run(&self, run: &zerohead_core::Run) -> Result<()> {
+        match lock(&self.inner.active).get(&run.id) {
             Some(active) => {
                 active.cancel.cancel();
                 Ok(())
@@ -334,6 +350,22 @@ impl Engine {
         Ok(run_log::read(
             &self.run_log_path(company_id, &run.id),
             after_seq,
+        )?)
+    }
+
+    /// Streams entries from one run's log until the visitor stops.
+    pub fn visit_run_log(
+        &self,
+        company_id: &CompanyId,
+        run_id: &RunId,
+        after_seq: u64,
+        visitor: impl FnMut(RunLogEntry) -> bool,
+    ) -> Result<()> {
+        let run = self.inner.store.company(company_id)?.get_run(run_id)?;
+        Ok(run_log::visit(
+            &self.run_log_path(company_id, &run.id),
+            after_seq,
+            visitor,
         )?)
     }
 

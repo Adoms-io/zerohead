@@ -406,6 +406,12 @@ async fn settings_are_checked_against_their_adapter() {
             instructions: String::new(),
             paused: false,
             independent: false,
+            project_ids: Vec::new(),
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap()
     };
@@ -746,6 +752,13 @@ async fn a_claude_code_agent_saved_with_retired_settings_still_runs_and_saves() 
             instructions: String::new(),
             paused: false,
             independent: false,
+
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
         })
         .unwrap()
     };

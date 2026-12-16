@@ -16,6 +16,7 @@ import {
   useTaskTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasAgentProjects } from "../api/serverInfo";
 import {
   isApiError,
   type AdapterKind,
@@ -33,7 +34,7 @@ import { ApproveSheet, taskLabel } from "../components/ApproveSheet";
 import { ReleaseNotesView } from "../components/ReleaseNotesView";
 import { Sheet } from "../components/Sheet";
 import { BudgetForm } from "../components/spending/BudgetForm";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
 import { Button, InlineAlert } from "../components/ui";
 import {
@@ -73,7 +74,7 @@ type Dialog =
   | { type: "budget"; scope: "agent"; agent: Agent }
   | { type: "budget"; scope: "team"; team: Team; budget: Budget }
   | { type: "acknowledge"; fault: SpendFault }
-  | { type: "task"; title: string; assigneeId: string }
+  | { type: "task"; title: string; assigneeId: string; projectId: string | null | undefined }
   | null;
 
 /**
@@ -88,6 +89,7 @@ export function HomePage() {
   const assistantThreads = useAssistantThreads(companyId, { include_archived: true });
   const taskTeams = useTaskTeams(companyId);
   const projectsQuery = useProjects(companyId);
+  const canAttachProjects = hasAgentProjects(connection.server);
   const monthRange = useThisMonth();
   const costsQuery = useCostsSummary(companyId, monthRange, "agent");
   const createTask = useCreateTask();
@@ -599,10 +601,14 @@ export function HomePage() {
         onDraftChange={setDraft}
         agents={state.agents}
         teams={taskTeams}
+        canAttachProjects={canAttachProjects}
+        projects={projectsQuery.data ?? []}
         createdTask={createdTask}
         isPending={createTask.isPending}
         onCreateTask={(params) => createTask.mutateAsync(params)}
-        onOpenDetails={({ title, assigneeId }) => setDialog({ type: "task", title, assigneeId })}
+        onOpenDetails={({ title, assigneeId, projectId }) =>
+          setDialog({ type: "task", title, assigneeId, projectId })
+        }
       />
 
       {dialog?.type === "approve" ? (
@@ -663,31 +669,26 @@ export function HomePage() {
       ) : null}
 
       {dialog?.type === "task" ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) close();
-          }}
+        <TaskCreateSheet
           title="New task"
-        >
-          <TaskCreateForm
-            companyId={companyId}
-            agents={state.agents}
-            teams={taskTeams}
-            projects={projectsQuery.data ?? []}
-            tasks={tasksQuery.data ?? []}
-            defaultTitle={dialog.title}
-            defaultAssigneeId={dialog.assigneeId}
-            submitting={createTask.isPending}
-            onSubmit={async (params) => {
-              const task = await createTask.mutateAsync(params);
-              setDraft("");
-              close();
-              setCreatedTask(task);
-            }}
-            onCancel={close}
-          />
-        </Sheet>
+          companyId={companyId}
+          agents={state.agents}
+          teams={taskTeams}
+          projects={projectsQuery.data ?? []}
+          tasks={tasksQuery.data ?? []}
+          defaultTitle={dialog.title}
+          defaultAssigneeId={dialog.assigneeId}
+          defaultProjectId={dialog.projectId}
+          canAttachProjects={canAttachProjects}
+          submitting={createTask.isPending}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={(task) => {
+            setDraft("");
+            close();
+            setCreatedTask(task);
+          }}
+          onCancel={close}
+        />
       ) : null}
     </div>
   );

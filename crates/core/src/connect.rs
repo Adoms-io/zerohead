@@ -123,7 +123,23 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// 48: transactional subtask cascade on `tasks.update` (`include_subtasks`: when `true` alongside
 /// `status: "done"`, atomically marks the task and all open non-chat descendants `done`, rejecting
 /// external open blockers and emitting `task.updated` for every transitioned task).
-pub const API_LEVEL: u32 = 48;
+/// 49: per-task model and effort overrides (`Task.model_override`, `Task.effort_override`,
+/// `Task.model_override_set_by`, `TasksCreateParams`/`TasksUpdateParams` override fields, the
+/// `ModelSource` enum and `Run.model_source`), and `Run.effective_adapter` /
+/// `Run.effective_model` / `Run.effective_effort` populated for every run, not only fallbacks.
+/// 50: agent project attachments (`Agent.project_ids`, `Agent.default_project_id`,
+/// `HireRequest.project_ids`, `HireRequest.default_project_id`, the project attachment fields on
+/// `AgentsCreateParams` and `AgentsUpdateParams`, and `TasksCreateParams.project_id` distinguishing
+/// an omitted value from an explicit `null` so a work task may opt out of inheriting its
+/// assignee's `default_project_id`).
+/// 51: full sub-agent control (`CompanySettings.agents_full_subagent_control`,
+/// `Agent.full_subagent_control`, the same fields on `AgentsCreateParams`,
+/// `AgentsUpdateParams` and `CompanySettingsUpdateParams`, and the new `HireRequest` fields
+/// `fallback_mode`, `fallback_chain`, `workspace_mode` and `paused`).
+/// 52: owner photo and video uploads on a task (`attachments.upload_start`,
+/// `attachments.upload_chunk`, `attachments.upload_finish`, `attachments.upload_abort`) and the
+/// company media library (`attachments.list_company`, `MediaLibraryItem`, `MediaSourceKind`).
+pub const API_LEVEL: u32 = 52;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

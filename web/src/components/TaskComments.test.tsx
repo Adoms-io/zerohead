@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
+import { COMPANY, renderInShell, renderWithApi as render } from "../test/harness";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Agent, TaskComment } from "../api/types";
@@ -59,8 +60,28 @@ describe("TaskComments", () => {
     await user.type(input, "Please add a unit test too.");
     await user.click(screen.getByRole("button", { name: "Comment" }));
 
-    expect(onAddComment).toHaveBeenCalledWith("Please add a unit test too.");
+    expect(onAddComment).toHaveBeenCalledWith("Please add a unit test too.", undefined);
     expect(input).toHaveValue("");
+  });
+
+  it("supplies staged attachment IDs to the comment callback", async () => {
+    const user = userEvent.setup();
+    const onAddComment = vi.fn().mockResolvedValue(undefined);
+    await renderInShell({
+      entry: "/comments",
+      serverApiLevel: 52,
+      routes: [{ path: "comments", element: <TaskComments companyId={COMPANY.id}
+        comments={[]} agentsById={new Map()} onAddComment={onAddComment} /> }],
+      handlers: {
+        "attachments.upload_start": () => ({ upload_id: "queued", chunk_size: 512 }),
+        "attachments.upload_chunk": () => ({ received_bytes: 3 }),
+      },
+    });
+    await user.upload(screen.getByLabelText("Attach to comment"), new File(["abc"], "ref.png", { type: "image/png" }));
+    await user.type(screen.getByLabelText("Add a comment"), "Review this");
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+    expect(await screen.findByRole("button", { name: "Comment" })).toBeEnabled();
+    expect(onAddComment).toHaveBeenCalledWith("Review this", ["queued"]);
   });
 
   it("keeps comment text on failed submission and uses readOnly instead of disabled while submitting (I3 & M9)", async () => {

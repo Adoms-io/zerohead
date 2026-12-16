@@ -142,6 +142,8 @@ pub(crate) struct AppState {
     pub updates: Arc<update::Updates>,
     /// Ephemeral HMAC key for local `/api/attachments/*` session cookies (`plan/44`).
     pub media_cookie_key: [u8; 32],
+    /// In-progress owner photo and video uploads.
+    pub uploads: Arc<attachments::AttachmentUploadManager>,
 }
 
 pub(crate) struct PairingFailures {
@@ -189,6 +191,7 @@ pub struct Server {
     sweeping: JoinHandle<()>,
     syncing_composio: JoinHandle<()>,
     refreshing_models: JoinHandle<()>,
+    expiring_uploads: JoinHandle<()>,
     chat_bridge: JoinHandle<()>,
     mcp_bridges: Arc<tokio::sync::Mutex<HashMap<IpAddr, mcp_bridge::McpBridge>>>,
 }
@@ -412,7 +415,22 @@ impl Server {
             harnesses,
             updates: updates.clone(),
             media_cookie_key: attachments::new_media_cookie_key(),
+            uploads: Arc::new(attachments::AttachmentUploadManager::new()),
         };
+        let upload_store = state.store.clone();
+        match tokio::task::spawn_blocking(move || {
+            attachments::sweep_orphaned_uploads(&upload_store)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not sweep abandoned uploads"),
+            Err(error) => tracing::warn!(%error, "upload startup sweep failed"),
+        }
+        let expiring_uploads = tokio::spawn(attachments::expire_uploads(
+            state.uploads.clone(),
+            state.shutdown.clone(),
+        ));
         let _ = app_state_slot.set(state.clone());
         let updating = tokio::spawn(update::supervise(updates, on_trial));
         let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
@@ -441,6 +459,7 @@ impl Server {
             sweeping,
             syncing_composio,
             refreshing_models,
+            expiring_uploads,
             chat_bridge,
             mcp_bridges,
         })
@@ -579,6 +598,7 @@ impl Server {
         let _ = self.sweeping.await;
         let _ = self.syncing_composio.await;
         let _ = self.refreshing_models.await;
+        let _ = self.expiring_uploads.await;
         let _ = self.chat_bridge.await;
         let bridges: Vec<_> = self
             .mcp_bridges

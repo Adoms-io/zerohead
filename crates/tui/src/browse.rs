@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
 use zerohead_core::governance::{ApprovalStatus, ApprovalsListParams};
+use zerohead_core::harness::{EffortLevel, ModelOption};
 use zerohead_core::rpc::{
     AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, MemoryApproveParams,
     MemoryChangeDiffParams, MemoryChangesParams, MemoryDeleteParams, MemoryReadParams,
@@ -18,10 +19,11 @@ use zerohead_core::{
     RunLogEntry, RunStatus, Task, TaskComment, TaskId, TaskPriority, TaskStatus, Team, TeamId,
 };
 
+use crate::models::ModelCatalogs;
 use crate::tasks_model::{
-    ExtraFilters, NO_PROJECT, TaskCounts, TaskFilter, TasksSentence, UNASSIGNED,
-    apply_extra_filters, finished_today_count, is_open_task, latest_runs_by_task, sort_tasks,
-    tasks_sentence, waiting_task_ids,
+    ExtraFilters, NO_PROJECT, TASK_MODEL_OVERRIDE_API_LEVEL, TaskCounts, TaskFilter, TasksSentence,
+    UNASSIGNED, apply_extra_filters, finished_today_count, is_open_task, latest_runs_by_task,
+    sort_tasks, tasks_sentence, waiting_task_ids,
 };
 
 const STATUSES: [TaskStatus; 7] = [
@@ -63,6 +65,8 @@ pub enum DetailsFocus {
     Project,
     Parent,
     Blockers,
+    Model,
+    Effort,
     Save,
     Cancel,
 }
@@ -73,7 +77,42 @@ impl crate::keys::WritesOnPress for DetailsFocus {
     }
 }
 
-const DETAILS_ORDER: [DetailsFocus; 10] = [
+/// Per-task overrides are only offered when the fields are drawn and the task is not a chat
+/// thread, which always runs on its agent's model and effort (plan/49).
+fn overrides_shown(draft: &DetailsDraft, view: &View<'_>) -> bool {
+    view.api_level >= TASK_MODEL_OVERRIDE_API_LEVEL
+        && view
+            .tasks
+            .iter()
+            .any(|task| task.id == draft.task_id && task.kind != zerohead_core::TaskKind::Chat)
+}
+
+const DETAILS_ORDER: [DetailsFocus; 12] = [
+    DetailsFocus::Title,
+    DetailsFocus::Description,
+    DetailsFocus::Status,
+    DetailsFocus::Priority,
+    DetailsFocus::Assignee,
+    DetailsFocus::Project,
+    DetailsFocus::Parent,
+    DetailsFocus::Blockers,
+    DetailsFocus::Model,
+    DetailsFocus::Effort,
+    DetailsFocus::Save,
+    DetailsFocus::Cancel,
+];
+
+/// The focus sequence for one open editor. The override fields are left out below
+/// [`TASK_MODEL_OVERRIDE_API_LEVEL`] and for a chat task, so every count stays honest.
+fn details_order(draft: &DetailsDraft, view: &View<'_>) -> &'static [DetailsFocus] {
+    if overrides_shown(draft, view) {
+        &DETAILS_ORDER
+    } else {
+        &DETAILS_ORDER_WITHOUT_OVERRIDES
+    }
+}
+
+const DETAILS_ORDER_WITHOUT_OVERRIDES: [DetailsFocus; 10] = [
     DetailsFocus::Title,
     DetailsFocus::Description,
     DetailsFocus::Status,
@@ -100,6 +139,9 @@ pub struct DetailsDraft {
     pub parent_id: Option<TaskId>,
     pub blocked_by: Vec<TaskId>,
     pub blocker_at: usize,
+    /// `None` follows the agent (plan/49); only edited when the override fields are drawn.
+    pub model_override: Option<String>,
+    pub effort_override: Option<String>,
     pub focus: DetailsFocus,
     pub submitting: bool,
     pub held: bool,
@@ -169,6 +211,8 @@ pub struct View<'a> {
     pub run_logs: &'a HashMap<RunId, Vec<RunLogEntry>>,
     /// The teams a task can be given to: empty below `TEAM_TASKS_API_LEVEL` (plan/22).
     pub teams: &'a [Team],
+    /// The computer's model catalogs, for the override fields (`plan/49`).
+    pub model_catalogs: &'a ModelCatalogs,
 }
 
 #[derive(Debug)]
@@ -883,6 +927,7 @@ fn send_comment(browse: &mut Browse, view: &View<'_>, task: &Task) -> Effect {
     browse.comment_held = true;
     Effect::Calls(vec![Call::Comment {
         params: TasksCommentParams {
+            staged_upload_ids: None,
             company_id: view.company_id.clone(),
             task_id: task.id.clone(),
             body,
@@ -974,7 +1019,7 @@ fn details_key(
             Effect::Handled
         }
         KeyCode::Enter | KeyCode::Tab | KeyCode::Down => {
-            let next = nudge(draft.focus, true);
+            let next = nudge(&draft, view, draft.focus, true);
             // Enter never lands on Save: Tab goes there, so a held Enter cannot save.
             draft.focus = if key.code == KeyCode::Enter {
                 crate::keys::enter_next(draft.focus, next)
@@ -985,7 +1030,7 @@ fn details_key(
             Effect::Handled
         }
         KeyCode::Up | KeyCode::BackTab => {
-            draft.focus = nudge(draft.focus, false);
+            draft.focus = nudge(&draft, view, draft.focus, false);
             browse.overlay = Some(Overlay::Details(draft));
             Effect::Handled
         }
@@ -1120,6 +1165,8 @@ fn draft_from(task: &Task, _view: &View<'_>) -> DetailsDraft {
         parent_id: task.parent_task_id.clone(),
         blocked_by: task.blocked_by.clone(),
         blocker_at: 0,
+        model_override: task.model_override.clone(),
+        effort_override: task.effort_override.clone(),
         focus: DetailsFocus::Title,
         submitting: false,
         held: false,
@@ -1145,6 +1192,152 @@ fn cycle_choice<T: Clone + PartialEq>(
         (pos + choices.len() - 1) % choices.len()
     };
     choices[next].0.clone()
+}
+
+/// The model ids the agent's catalog offers, OpenRouter slugs included for Pi and OpenCode,
+/// in the same order the agent's own model menu uses (`standalone_chat::model_choices`).
+pub fn override_models(agent: Option<&Agent>, catalogs: &ModelCatalogs) -> Vec<ModelOption> {
+    let Some(agent) = agent.filter(|agent| {
+        !matches!(
+            agent.adapter,
+            zerohead_core::AdapterKind::Http | zerohead_core::AdapterKind::Process
+        )
+    }) else {
+        return Vec::new();
+    };
+    let mut models: Vec<ModelOption> = catalogs.harness_catalog(agent.adapter).models;
+    if matches!(
+        agent.adapter,
+        zerohead_core::AdapterKind::Pi | zerohead_core::AdapterKind::Opencode
+    ) {
+        for model in catalogs.openrouter_models() {
+            if !models.iter().any(|m| m.id == model.id) {
+                models.push(model);
+            }
+        }
+    }
+    models
+}
+
+/// The effort levels one override value supports: the chosen model's list, the union across
+/// the catalog, or every level when no catalog knowledge exists at all.
+fn override_effort_levels(
+    _agent: Option<&Agent>,
+    models: &[ModelOption],
+    model_override: Option<&str>,
+) -> Vec<EffortLevel> {
+    let chosen = model_override
+        .and_then(|id| crate::models::resolve_model(models, id))
+        .map(|(entry, _)| entry.effort_levels.clone())
+        .unwrap_or_default();
+    if !chosen.is_empty() {
+        return chosen;
+    }
+    let union = crate::models::union_effort_levels(models);
+    if !union.is_empty() {
+        return union;
+    }
+    // No catalog knowledge at all: offer every level, the engine accepts them all.
+    EffortLevel::ALL.to_vec()
+}
+
+/// The model choices `(Option<id>, label)`: follow the agent, then each catalog model. A saved
+/// value no list holds stays as its own choice, so cycling never loses it.
+fn override_model_choices(
+    agent: Option<&Agent>,
+    models: &[ModelOption],
+    saved: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+    let name = agent
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| "the agent".into());
+    let mut out: Vec<(Option<String>, String)> = vec![(None, format!("Follow {name}"))];
+    for model in models {
+        let label = if model.label.trim().is_empty() || model.label == model.id {
+            model.id.clone()
+        } else {
+            format!("{} ({})", model.label, model.id)
+        };
+        out.push((Some(model.id.clone()), label));
+    }
+    if let Some(saved) = saved.filter(|saved| !saved.trim().is_empty())
+        && !models.iter().any(|m| m.id == saved)
+    {
+        out.push((Some(saved.to_owned()), saved.to_owned()));
+    }
+    out
+}
+
+/// The effort choices `(Option<level>, label)`: follow the agent, then each supported level.
+/// The wire string is the level's [`EffortLevel::as_str`], the same string the engine stores.
+fn override_effort_choices(
+    agent: Option<&Agent>,
+    models: &[ModelOption],
+    model_override: Option<&str>,
+    saved: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+    let name = agent
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| "the agent".into());
+    let mut out: Vec<(Option<String>, String)> = vec![(None, format!("Follow {name}"))];
+    for level in override_effort_levels(agent, models, model_override) {
+        out.push((
+            Some(level.as_str().to_owned()),
+            crate::models::effort_label(level).to_owned(),
+        ));
+    }
+    if let Some(saved) = saved.filter(|saved| !saved.trim().is_empty())
+        && !out.iter().any(|(id, _)| id.as_deref() == Some(saved))
+    {
+        out.push((Some(saved.to_owned()), saved.to_owned()));
+    }
+    out
+}
+
+/// What the details editor shows for the model and effort override fields, or `None` when the
+/// fields are not drawn (an older computer, a chat thread, or a task gone from the list).
+pub fn override_field_values<'a>(
+    draft: &DetailsDraft,
+    view: &View<'a>,
+) -> Option<(String, String)> {
+    if !overrides_shown(draft, view) {
+        return None;
+    }
+    let task = view.tasks.iter().find(|task| task.id == draft.task_id)?;
+    let agent = task
+        .assignee_agent_id
+        .as_ref()
+        .and_then(|id| view.agents.iter().find(|agent| &agent.id == id));
+    let name = agent
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| "the agent".into());
+    let models = override_models(agent, view.model_catalogs);
+    let model = match draft.model_override.as_deref() {
+        None => format!("Follow {name}"),
+        Some("") => format!("Follow {name}"),
+        Some(id) => {
+            let resolved = crate::models::resolve_model(&models, id);
+            let label = match agent {
+                Some(agent) => crate::models::model_display_label(agent.adapter, &models, id),
+                None => resolved
+                    .map(|(entry, _)| entry.label.clone())
+                    .unwrap_or_else(|| id.to_owned()),
+            };
+            if label.trim().is_empty() || label == id {
+                id.to_owned()
+            } else {
+                format!("{label} ({id})")
+            }
+        }
+    };
+    let effort = match draft.effort_override.as_deref() {
+        None | Some("") => format!("Follow {name}"),
+        Some(saved) => match crate::models::effort_str_label(saved) {
+            Some(label) => label.to_owned(),
+            None => saved.to_owned(),
+        },
+    };
+    Some((model, effort))
 }
 
 pub fn assignee_label(id: Option<&AgentId>, agents: &[Agent]) -> String {
@@ -1197,6 +1390,8 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
         parent_task_id: None,
         blocked_by: None,
         workspace_mode: None,
+        model_override: None,
+        effort_override: None,
         include_subtasks: false,
     };
     let title = draft.title.trim().to_owned();
@@ -1233,6 +1428,12 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
     if !same_ids(&draft.blocked_by, &task.blocked_by) {
         params.blocked_by = Some(draft.blocked_by.clone());
     }
+    if overrides_shown(draft, view) && draft.model_override != task.model_override {
+        params.model_override = Some(draft.model_override.clone());
+    }
+    if overrides_shown(draft, view) && draft.effort_override != task.effort_override {
+        params.effort_override = Some(draft.effort_override.clone());
+    }
     params
 }
 
@@ -1246,6 +1447,8 @@ fn update_changes(params: &TasksUpdateParams) -> bool {
         || params.assignee_team_id.is_some()
         || params.parent_task_id.is_some()
         || params.blocked_by.is_some()
+        || params.model_override.is_some()
+        || params.effort_override.is_some()
 }
 
 fn same_ids(left: &[TaskId], right: &[TaskId]) -> bool {
@@ -1283,11 +1486,55 @@ fn adjust(draft: &mut DetailsDraft, view: &View<'_>, forward: bool) {
             let choices = parent_choices(view.tasks, &draft.task_id);
             draft.parent_id = cycle_choice(&choices, draft.parent_id.as_ref(), forward);
         }
-        DetailsFocus::Blockers
-        | DetailsFocus::Title
+        DetailsFocus::Blockers => {}
+        DetailsFocus::Model | DetailsFocus::Effort => adjust_overrides(draft, view, forward),
+        DetailsFocus::Title
         | DetailsFocus::Description
         | DetailsFocus::Save
         | DetailsFocus::Cancel => {}
+    }
+}
+
+/// Cycles the model or the effort override. Changing the model moves the effort focus off a
+/// level the new model does not support, back to following the agent.
+fn adjust_overrides(draft: &mut DetailsDraft, view: &View<'_>, forward: bool) {
+    let Some(task) = view.tasks.iter().find(|task| task.id == draft.task_id) else {
+        return;
+    };
+    let agent = task
+        .assignee_agent_id
+        .as_ref()
+        .and_then(|id| view.agents.iter().find(|agent| &agent.id == id));
+    let models = override_models(agent, view.model_catalogs);
+    // The choices are seeded from the *saved* value, so a value the owner has cycled away from
+    // stays on the list and can be cycled back to.
+    let saved_model = task.model_override.as_deref();
+    let saved_effort = task.effort_override.as_deref();
+    match draft.focus {
+        DetailsFocus::Model => {
+            let choices = override_model_choices(agent, &models, saved_model);
+            draft.model_override = cycle_choice(&choices, draft.model_override.as_ref(), forward);
+            let supported = override_effort_levels(agent, &models, draft.model_override.as_deref());
+            let saved_effort = draft
+                .effort_override
+                .as_deref()
+                .and_then(zerohead_core::harness::EffortLevel::from_name);
+            if draft.effort_override.is_some()
+                && !saved_effort.is_some_and(|level| supported.contains(&level))
+            {
+                draft.effort_override = None;
+            }
+        }
+        DetailsFocus::Effort => {
+            let choices = override_effort_choices(
+                agent,
+                &models,
+                draft.model_override.as_deref(),
+                saved_effort,
+            );
+            draft.effort_override = cycle_choice(&choices, draft.effort_override.as_ref(), forward);
+        }
+        _ => {}
     }
 }
 
@@ -1305,18 +1552,21 @@ fn toggle_blocker(draft: &mut DetailsDraft, view: &View<'_>) {
     }
 }
 
-fn nudge(focus: DetailsFocus, forward: bool) -> DetailsFocus {
-    let pos = DETAILS_ORDER
-        .iter()
-        .position(|item| *item == focus)
-        .unwrap_or(0);
-    let len = DETAILS_ORDER.len();
+fn nudge(
+    draft: &DetailsDraft,
+    view: &View<'_>,
+    focus: DetailsFocus,
+    forward: bool,
+) -> DetailsFocus {
+    let order = details_order(draft, view);
+    let pos = order.iter().position(|item| *item == focus).unwrap_or(0);
+    let len = order.len();
     let next = if forward {
         (pos + 1) % len
     } else {
         (pos + len - 1) % len
     };
-    DETAILS_ORDER[next]
+    order[next]
 }
 
 fn cycle_array<T: Copy + PartialEq>(items: &[T], current: T, forward: bool) -> T {
@@ -1530,6 +1780,132 @@ mod tests {
         }
     }
 
+    fn model_entry(
+        id: &str,
+        label: &str,
+        effort_levels: &[EffortLevel],
+        is_default: bool,
+    ) -> ModelOption {
+        ModelOption {
+            id: id.into(),
+            label: label.into(),
+            resolved_id: None,
+            description: None,
+            context_window: None,
+            effort_levels: effort_levels.to_vec(),
+            default_effort: None,
+            effort_model_ids: std::collections::BTreeMap::new(),
+            is_default,
+            secondary: false,
+            subscription_note: None,
+            source: zerohead_core::harness::ModelSource::Fallback,
+        }
+    }
+
+    /// A catalog with two Claude Code models and two OpenRouter models, so a Claude Code
+    /// agent and a Pi agent can both be tested with one world.
+    fn test_catalogs() -> ModelCatalogs {
+        let mut catalogs = ModelCatalogs::default();
+        let models = vec![
+            model_entry(
+                "opus",
+                "Claude Opus",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                true,
+            ),
+            model_entry(
+                "haiku",
+                "Claude Haiku",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                false,
+            ),
+        ];
+        catalogs.harnesses.insert(
+            AdapterKind::ClaudeCode,
+            zerohead_core::harness::HarnessModels {
+                harness: AdapterKind::ClaudeCode,
+                source: zerohead_core::harness::ModelSource::Discovered,
+                account_note: None,
+                fetched_at: None,
+                models: models.clone(),
+                problem: None,
+            },
+        );
+        catalogs.harnesses.insert(
+            AdapterKind::Pi,
+            zerohead_core::harness::HarnessModels {
+                harness: AdapterKind::Pi,
+                source: zerohead_core::harness::ModelSource::Discovered,
+                account_note: None,
+                fetched_at: None,
+                models,
+                problem: None,
+            },
+        );
+        catalogs.openrouter = Some(zerohead_core::harness::OpenRouterModelsResult {
+            source: zerohead_core::harness::ModelSource::Discovered,
+            fetched_at: None,
+            models: vec![
+                model_entry(
+                    "openai/gpt-5",
+                    "OpenAI: GPT-5",
+                    &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                    false,
+                ),
+                model_entry(
+                    "anthropic/claude-sonnet-4-5",
+                    "Anthropic: Claude Sonnet 4.5",
+                    &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                    true,
+                ),
+            ],
+            problem: None,
+        });
+        catalogs
+    }
+
+    /// The `(id, label)` pairs the model choices offer, as the details editor shows them.
+    fn model_choices(browse: &Browse, view: &View<'_>) -> Vec<String> {
+        let draft = details(browse);
+        let task = view
+            .tasks
+            .iter()
+            .find(|task| task.id == draft.task_id)
+            .unwrap();
+        let agent = task
+            .assignee_agent_id
+            .as_ref()
+            .and_then(|id| view.agents.iter().find(|agent| &agent.id == id));
+        let models = override_models(agent, view.model_catalogs);
+        override_model_choices(agent, &models, task.model_override.as_deref())
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect()
+    }
+
+    fn effort_choices(browse: &Browse, view: &View<'_>) -> Vec<String> {
+        let draft = details(browse);
+        let task = view
+            .tasks
+            .iter()
+            .find(|task| task.id == draft.task_id)
+            .unwrap();
+        let agent = task
+            .assignee_agent_id
+            .as_ref()
+            .and_then(|id| view.agents.iter().find(|agent| &agent.id == id));
+        let models = override_models(agent, view.model_catalogs);
+        override_effort_choices(
+            agent,
+            &models,
+            draft.model_override.as_deref(),
+            task.effort_override.as_deref(),
+        )
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect()
+    }
+
     fn task(id: &str, number: i64, title: &str, updated_at: i64) -> Task {
         Task {
             id: TaskId::from(id),
@@ -1552,6 +1928,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: updated_at,
             updated_at,
         }
@@ -1559,6 +1938,8 @@ mod tests {
 
     fn agent(id: &str, name: &str) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: "Engineer".into(),
@@ -1585,6 +1966,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -1610,6 +1992,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,
@@ -1625,6 +2008,7 @@ mod tests {
         unseen: Vec<Run>,
         agents: Vec<Agent>,
         logs: HashMap<RunId, Vec<RunLogEntry>>,
+        catalogs: ModelCatalogs,
     }
 
     impl World {
@@ -1642,6 +2026,7 @@ mod tests {
                 projects_known: true,
                 run_logs: &self.logs,
                 teams: &[],
+                model_catalogs: &self.catalogs,
             }
         }
     }
@@ -1654,6 +2039,7 @@ mod tests {
             runs,
             agents,
             logs: HashMap::new(),
+            catalogs: test_catalogs(),
         }
     }
 
@@ -2474,5 +2860,254 @@ mod tests {
         press(&mut browse, KeyCode::Tab, &view);
         press(&mut browse, KeyCode::Tab, &view);
         assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+    }
+
+    #[test]
+    fn overrides_carry_two_more_fields_in_the_details_editor_at_level_49() {
+        let login = task("t1", 1, "Login redirect", 20);
+        let w = world(vec![login], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Model);
+        press(&mut browse, KeyCode::Right, &view); // a model pick, so the save is worth testing
+        tab(&mut browse, 1, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Effort);
+        tab(&mut browse, 1, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+    }
+
+    #[test]
+    fn overrides_hide_on_an_older_computer_so_the_editor_keeps_ten_fields() {
+        let login = task("t1", 1, "Login redirect", 20);
+        let w = world(vec![login], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+    }
+
+    #[test]
+    fn model_override_cycles_follow_opus_haiku_and_sends_on_save() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        let w = world(vec![login], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Model);
+        assert_eq!(
+            model_choices(&browse, &view),
+            ["Follow Ada", "Claude Opus (opus)", "Claude Haiku (haiku)"]
+        );
+        press(&mut browse, KeyCode::Right, &view); // opus
+        assert_eq!(details(&browse).model_override.as_deref(), Some("opus"));
+        press(&mut browse, KeyCode::Right, &view); // haiku
+        assert_eq!(details(&browse).model_override.as_deref(), Some("haiku"));
+        press(&mut browse, KeyCode::Right, &view); // back to Follow
+        assert_eq!(details(&browse).model_override, None);
+        press(&mut browse, KeyCode::Right, &view); // opus again, so there is something to save
+        assert_eq!(details(&browse).model_override.as_deref(), Some("opus"));
+        tab(&mut browse, 2, &view); // Effort, Save
+        let sent = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            Call::UpdateTask(params) => {
+                assert_eq!(params.model_override, Some(Some("opus".into())));
+                assert_eq!(params.effort_override, None);
+            }
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effort_override_cycles_levels_and_a_pinned_model_narrows_them() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        let w = world(vec![login.clone()], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Model
+        press(&mut browse, KeyCode::Right, &view); // opus
+        assert_eq!(details(&browse).model_override.as_deref(), Some("opus"));
+        tab(&mut browse, 1, &view); // Effort
+        assert_eq!(details(&browse).focus, DetailsFocus::Effort);
+        assert_eq!(
+            effort_choices(&browse, &view),
+            ["Follow Ada", "Low", "Medium", "High"]
+        );
+        press(&mut browse, KeyCode::Right, &view);
+        assert_eq!(details(&browse).effort_override.as_deref(), Some("low"));
+        press(&mut browse, KeyCode::Right, &view);
+        assert_eq!(details(&browse).effort_override.as_deref(), Some("medium"));
+        tab(&mut browse, 1, &view); // Save
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        let sent = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            Call::UpdateTask(params) => {
+                assert_eq!(params.model_override, Some(Some("opus".into())));
+                assert_eq!(params.effort_override, Some(Some("medium".into())));
+            }
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switching_model_resets_an_effort_the_new_model_does_not_offer() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        let mut catalogs = ModelCatalogs::default();
+        let models = vec![
+            model_entry("opus", "Claude Opus", &[EffortLevel::Low], true),
+            model_entry(
+                "haiku",
+                "Claude Haiku",
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                false,
+            ),
+        ];
+        catalogs.harnesses.insert(
+            AdapterKind::ClaudeCode,
+            zerohead_core::harness::HarnessModels {
+                harness: AdapterKind::ClaudeCode,
+                source: zerohead_core::harness::ModelSource::Discovered,
+                account_note: None,
+                fetched_at: None,
+                models,
+                problem: None,
+            },
+        );
+        let w = World {
+            company: CompanyId::from("c1"),
+            unseen: vec![],
+            tasks: vec![login],
+            runs: vec![],
+            agents: vec![agent("ada", "Ada")],
+            logs: HashMap::new(),
+            catalogs,
+        };
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Model
+        press(&mut browse, KeyCode::Right, &view); // opus: offers only low
+        press(&mut browse, KeyCode::Right, &view); // haiku: offers low, medium, high
+        assert_eq!(details(&browse).model_override.as_deref(), Some("haiku"));
+        tab(&mut browse, 1, &view); // Effort
+        press(&mut browse, KeyCode::Right, &view); // low
+        press(&mut browse, KeyCode::Right, &view); // medium
+        assert_eq!(details(&browse).effort_override.as_deref(), Some("medium"));
+        tab(&mut browse, 1, &view); // Save
+        press(&mut browse, KeyCode::BackTab, &view); // Effort
+        press(&mut browse, KeyCode::BackTab, &view); // Model
+        assert_eq!(details(&browse).focus, DetailsFocus::Model);
+        press(&mut browse, KeyCode::Right, &view); // haiku still offered: keep medium
+        assert_eq!(details(&browse).effort_override.as_deref(), Some("medium"));
+        press(&mut browse, KeyCode::Right, &view); // opus: offers only low, reset
+        assert_eq!(details(&browse).model_override.as_deref(), Some("opus"));
+        assert_eq!(details(&browse).effort_override, None);
+    }
+
+    #[test]
+    fn clearing_an_override_sends_an_explicit_null() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        login.model_override = Some("opus".into());
+        login.effort_override = Some("high".into());
+        let w = world(vec![login], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Model
+        assert_eq!(details(&browse).focus, DetailsFocus::Model);
+        assert_eq!(details(&browse).model_override.as_deref(), Some("opus"));
+        assert_eq!(details(&browse).effort_override.as_deref(), Some("high"));
+        // Choices are [None, opus, haiku]: stepping Left from opus returns to None.
+        press(&mut browse, KeyCode::Left, &view);
+        assert_eq!(details(&browse).model_override, None);
+        tab(&mut browse, 1, &view); // Effort
+        assert_eq!(details(&browse).focus, DetailsFocus::Effort);
+        press(&mut browse, KeyCode::Right, &view); // wraps high -> None
+        assert_eq!(details(&browse).effort_override, None);
+        tab(&mut browse, 1, &view); // Save
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        let sent = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            Call::UpdateTask(params) => {
+                assert_eq!(params.model_override, Some(None));
+                assert_eq!(params.effort_override, Some(None));
+            }
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chat_task_never_offers_overrides_even_at_level_49() {
+        let mut chat = task("t1", 1, "Chat", 20);
+        chat.kind = TaskKind::Chat;
+        chat.assignee_agent_id = Some(AgentId::from("ada"));
+        let w = world(vec![chat], vec![], vec![agent("ada", "Ada")]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Save: no Model or Effort fields for a chat task
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+    }
+
+    #[test]
+    fn an_agent_on_a_program_adapter_has_no_override_choices() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        let mut ada = agent("ada", "Ada");
+        ada.adapter = AdapterKind::Process;
+        let w = world(vec![login], vec![], vec![ada]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Model
+        assert_eq!(model_choices(&browse, &view), ["Follow Ada"]);
+        press(&mut browse, KeyCode::Right, &view);
+        assert_eq!(details(&browse).model_override, None);
+    }
+
+    #[test]
+    fn a_pi_agent_offers_openrouter_models_too() {
+        let mut login = task("t1", 1, "Login redirect", 20);
+        login.assignee_agent_id = Some(AgentId::from("ada"));
+        let mut ada = agent("ada", "Ada");
+        ada.adapter = AdapterKind::Pi;
+        let w = world(vec![login], vec![], vec![ada]);
+        let view = w.view(TASK_MODEL_OVERRIDE_API_LEVEL);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 8, &view); // Model
+        let choices = model_choices(&browse, &view);
+        assert_eq!(choices[0], "Follow Ada");
+        assert!(choices.iter().any(|label| label.ends_with("(opus)")));
+        assert!(
+            choices
+                .iter()
+                .any(|label| label.ends_with("(openai/gpt-5)"))
+        );
+        assert!(
+            choices
+                .iter()
+                .any(|label| label.ends_with("(anthropic/claude-sonnet-4-5)"))
+        );
     }
 }

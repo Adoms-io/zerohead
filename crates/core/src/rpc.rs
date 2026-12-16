@@ -136,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 178] = [
+pub const METHODS: [&str; 183] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -314,6 +314,11 @@ pub const METHODS: [&str; 178] = [
     "attachments.list",
     "attachments.read",
     "attachments.delete",
+    "attachments.upload_start",
+    "attachments.upload_chunk",
+    "attachments.upload_finish",
+    "attachments.upload_abort",
+    "attachments.list_company",
     "standalone_chat.attachments",
 ];
 
@@ -577,6 +582,18 @@ pub struct AgentsCreateParams {
     /// task and wakeup are made and wait until the owner resumes it. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// The projects to attach to the agent (API level 50). The default project, when set, must
+    /// be in this list; with exactly one project it becomes the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to (API level 50). It must be
+    /// in `project_ids` when that is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_id: Option<ProjectId>,
+    /// `true` or `false` for this agent; `null` or left out follows the company's setting
+    /// (`plan/49`, API level 51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_subagent_control: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -660,6 +677,27 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to (API level 50); `null`
+    /// clears it. When set it must be in the attached set.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<ProjectId>")]
+    pub default_project_id: Option<Option<ProjectId>>,
+    /// `true` or `false` for this agent; `null` follows the company's setting (`plan/49`,
+    /// API level 51).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "boolean | null")]
+    pub full_subagent_control: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -693,6 +731,9 @@ pub struct CompanySettingsUpdateParams {
     pub low_trust_requires_sandbox: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granular_connector_access: Option<bool>,
+    /// Full sub-agent control for managing agents by default (`plan/49`, API level 51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_full_subagent_control: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -769,8 +810,15 @@ pub struct TasksCreateParams {
     /// Defaults to `medium`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<TaskPriority>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<ProjectId>,
+    /// The project this task belongs to (API level 50): omitted, a work task inherits its
+    /// assignee's `default_project_id`; an explicit `null` makes it projectless; an id sets it.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<ProjectId>")]
+    pub project_id: Option<Option<ProjectId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_agent_id: Option<AgentId>,
     /// Gives the task to a team instead of an agent (API level 21).
@@ -783,6 +831,15 @@ pub struct TasksCreateParams {
     /// Optional per-task workspace mode override (`plan/34`, API level 34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Per-task model override (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    /// Per-task effort override (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub staged_upload_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -841,6 +898,22 @@ pub struct TasksUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<WorkspaceMode>")]
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// Per-task model override, or `null` to follow the agent (`plan/49`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<String>")]
+    pub model_override: Option<Option<String>>,
+    /// Per-task effort override, or `null` to follow the agent (`plan/49`).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional = nullable, as = "Option<String>")]
+    pub effort_override: Option<Option<String>>,
     /// When `true` alongside `status: "done"`, atomically marks all open non-chat descendant
     /// subtasks `done` in the same transaction (API level 48). Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -857,6 +930,9 @@ pub struct TaskResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TasksCommentParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub staged_upload_ids: Option<Vec<String>>,
     pub company_id: CompanyId,
     pub task_id: TaskId,
     pub body: String,
@@ -1787,6 +1863,21 @@ pub struct Methods {
     pub attachments_read: MethodDef<AttachmentsReadParams, AttachmentsReadResult>,
     #[ts(rename = "attachments.delete")]
     pub attachments_delete: MethodDef<AttachmentsDeleteParams, AttachmentsDeleteResult>,
+    #[ts(rename = "attachments.upload_start")]
+    pub attachments_upload_start:
+        MethodDef<AttachmentsUploadStartParams, AttachmentsUploadStartResult>,
+    #[ts(rename = "attachments.upload_chunk")]
+    pub attachments_upload_chunk:
+        MethodDef<AttachmentsUploadChunkParams, AttachmentsUploadChunkResult>,
+    #[ts(rename = "attachments.upload_finish")]
+    pub attachments_upload_finish:
+        MethodDef<AttachmentsUploadFinishParams, AttachmentsUploadFinishResult>,
+    #[ts(rename = "attachments.upload_abort")]
+    pub attachments_upload_abort:
+        MethodDef<AttachmentsUploadAbortParams, AttachmentsUploadAbortResult>,
+    #[ts(rename = "attachments.list_company")]
+    pub attachments_list_company:
+        MethodDef<AttachmentsListCompanyParams, AttachmentsListCompanyResult>,
     #[ts(rename = "standalone_chat.attachments")]
     pub standalone_chat_attachments:
         MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,

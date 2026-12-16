@@ -6,7 +6,8 @@
 use serde_json::Value;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId,
-    DELETE_AGENT_KIND, Event, RunId, Team, TeamId, TeamPlace, now_ms,
+    DELETE_AGENT_KIND, Event, FallbackMode, FallbackTarget, ProjectId, RunId, TaskId, Team, TeamId,
+    TeamPlace, WorkspaceMode, now_ms,
 };
 
 use crate::approvals::{ApprovalAsk, checked_request};
@@ -51,6 +52,23 @@ pub struct AgentUpdate {
     pub trust: Option<AgentTrust>,
     pub can_edit_own_instructions: Option<Option<bool>>,
     pub use_all_connectors: Option<Option<bool>>,
+    /// Replaces the whole set of attached projects (API level 50); an empty list detaches all.
+    pub project_ids: Option<Vec<ProjectId>>,
+    /// The project a work task without an explicit project belongs to; `None` clears it. When
+    /// set it must be in the attached set.
+    pub default_project_id: Option<Option<ProjectId>>,
+    /// Reparents the target (`plan/49`, API level 51): `Some(None)` means the agent leaves its
+    /// manager's subtree — refused today — and `Some(Some(id))` moves it under a new manager.
+    pub reports_to: Option<Option<AgentId>>,
+    /// Moves the target into a team (`plan/49`): `Some(Some(id))` joins a team below the caller,
+    /// `Some(None)` takes it out of its team.
+    pub team_id: Option<Option<TeamId>>,
+    /// The fallback mode (`plan/49`); `Some(None)` clears it.
+    pub fallback_mode: Option<Option<FallbackMode>>,
+    /// The fallback chain (`plan/49`).
+    pub fallback_chain: Option<Vec<FallbackTarget>>,
+    /// The run workspace mode (`plan/49`); `Some(None)` clears it back to the company default.
+    pub workspace_mode: Option<Option<WorkspaceMode>>,
 }
 /// What a manager's `delete_agent` call did.
 #[allow(clippy::large_enum_variant)]
@@ -103,7 +121,7 @@ impl Engine {
             })
             .transpose()?;
         if let Some(config) = &ask.adapter_config {
-            crate::agent_config::check_strings(config).map_err(EngineError::Invalid)?;
+            crate::agent_config::check_delegated(config).map_err(EngineError::Invalid)?;
         }
         if let Some(Some(seconds)) = ask.heartbeat_interval_s
             && seconds <= 0
@@ -111,6 +129,19 @@ impl Engine {
             return Err(EngineError::Invalid(
                 "heartbeat_interval_s must be more than 0".into(),
             ));
+        }
+        if let Some(adapter) = ask.adapter
+            && matches!(adapter, AdapterKind::Http | AdapterKind::Process)
+        {
+            return Err(EngineError::Conflict(format!(
+                "You cannot move {} onto {} or process: an agent you manage runs on a tool, not a \
+                 program.",
+                ask.target,
+                match adapter {
+                    AdapterKind::Http => "http",
+                    _ => "process",
+                }
+            )));
         }
         if let Some(adapter) = ask.adapter
             && let Some(block) = self.hire_tool_block(adapter)?
@@ -125,9 +156,29 @@ impl Engine {
         } else {
             None
         };
+        // The plan/49 fields (reparent, team, fallback, workspace) unlock only with full
+        // sub-agent control on for the caller; every other field works without it.
         let db = self.inner.store.company(company_id)?;
-        let updated =
-            db.update_agent_by(&ask.caller, &ask.target, &ask.run_id, |caller, agent| {
+        let reparenting = ask.reports_to.is_some()
+            || ask.team_id.is_some()
+            || ask.fallback_mode.is_some()
+            || ask.fallback_chain.is_some()
+            || ask.workspace_mode.is_some();
+        let control_reader = reparenting
+            .then(|| db.delegated_control_reader())
+            .transpose()?;
+        let reports_to_ref = ask.reports_to.as_ref().map(|opt| opt.as_ref());
+        let team_id_ref = ask.team_id.as_ref().map(|opt| opt.as_ref());
+        let (updated, others) = db.update_agent_by(
+            &ask.caller,
+            &ask.target,
+            &ask.run_id,
+            reports_to_ref,
+            team_id_ref,
+            |caller, agent| {
+                if let Some(check) = control_reader {
+                    check(&caller.id)?;
+                }
                 if let Some((http_block, process_block)) = &non_harness_block {
                     match agent.adapter {
                         AdapterKind::Http => {
@@ -158,7 +209,7 @@ impl Engine {
                 if let Some(title) = &title {
                     agent.title = title.clone();
                 }
-                if let Some(config) = crate::agent_config::for_update(
+                if let Some(config) = crate::agent_config::for_delegated_update(
                     agent.adapter,
                     &agent.adapter_config,
                     ask.adapter,
@@ -187,13 +238,131 @@ impl Engine {
                 if let Some(all) = ask.use_all_connectors {
                     agent.use_all_connectors = all;
                 }
+                if ask.project_ids.is_some() || ask.default_project_id.is_some() {
+                    let (project_ids, default_project_id) =
+                        zerohead_store::normalize_agent_projects(
+                            ask.project_ids.clone(),
+                            ask.default_project_id.clone(),
+                            &agent.project_ids,
+                            agent.default_project_id.as_ref(),
+                        )
+                        .map_err(|error| match error {
+                            zerohead_store::StoreError::Invalid(message) => {
+                                EngineError::Invalid(message)
+                            }
+                            other => EngineError::Store(other),
+                        })?;
+                    // A manager may only attach projects attached to it (API level 50); one
+                    // with no attachments may attach any. Check both explicitly named projects
+                    // (`project_ids` and `default_project_id`) and any newly added attachment.
+                    if !caller.project_ids.is_empty() {
+                        let named_outside = ask
+                            .project_ids
+                            .iter()
+                            .flatten()
+                            .chain(ask.default_project_id.as_ref().and_then(|d| d.as_ref()))
+                            .any(|id| !caller.project_ids.contains(id));
+                        let added_outside = project_ids.iter().any(|id| {
+                            !agent.project_ids.contains(id) && !caller.project_ids.contains(id)
+                        });
+                        if named_outside || added_outside {
+                            return Err(EngineError::Conflict(
+                                "You can only attach projects that are attached to you.".into(),
+                            ));
+                        }
+                    }
+                    agent.project_ids = project_ids;
+                    agent.default_project_id = default_project_id;
+                }
+                if let Some(mode) = ask.fallback_mode {
+                    agent.fallback_mode = mode;
+                }
+                if let Some(chain) = ask.fallback_chain.clone() {
+                    let primary = (agent.adapter, &agent.adapter_config);
+                    agent.fallback_chain = self.validate_fallback_chain(Some(primary), &chain)?;
+                }
+                if let Some(mode) = ask.workspace_mode {
+                    agent.workspace_mode = mode;
+                }
                 Ok(())
-            })?;
-        Ok(self.announce_agent_updated(
-            company_id,
-            updated,
-            zerohead_store::TeamsChanged::default(),
-        ))
+            },
+        )?;
+        Ok(self.announce_agent_updated(company_id, updated, others))
+    }
+
+    /// Requests a subordinate run with the usual run admission checks. Authorization and
+    /// task assignment are checked again in the same transaction that queues the wakeup.
+    pub fn run_now_by(
+        &self,
+        company_id: &CompanyId,
+        caller: &AgentId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) -> Result<()> {
+        // Held for the whole request: an update cannot start its hold between this check and the
+        // wakeup below.
+        let _not_held = self.run_gate()?;
+        let db = self.inner.store.company(company_id)?;
+        // An archived agent is a conflict, a deleted one is not found.
+        let agent = db.get_working_agent(agent_id)?;
+        if agent.status == AgentStatus::Paused {
+            return Err(EngineError::Conflict(format!(
+                "{} is paused; resume the agent before running it",
+                agent.name
+            )));
+        }
+        if let Some(words) = self.harness_block(agent.adapter)? {
+            return Err(EngineError::Conflict(words));
+        }
+        let task = match task_id {
+            Some(task_id) => {
+                let t = db.get_task(task_id)?;
+                if t.assignee_agent_id.as_ref() != Some(agent_id) {
+                    return Err(EngineError::Invalid(format!(
+                        "the task is not assigned to {}",
+                        agent.name
+                    )));
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        let (config, _) = crate::fallback::overlay_task_overrides(&agent, task.as_ref());
+        if let Some(words) = self.openrouter_block_for_config(agent.adapter, &config)? {
+            return Err(EngineError::Conflict(words));
+        }
+        let now = now_ms();
+        if self.sandbox_required_for_task(&db, &agent, task.as_ref()) {
+            let _ = self.apply_holds(company_id, &db, &agent, now);
+            return Err(EngineError::Conflict(format!(
+                "{} is a low-trust agent and this company requires a Docker or SSH sandbox. Assign the task to a sandboxed project or turn off the low-trust sandbox rule in Settings.",
+                agent.name
+            )));
+        }
+        // Never answers success for a run that cannot start.
+        if self.fault_in(company_id, &db)?.is_some() {
+            return Err(Self::spend_fault_error());
+        }
+        match self.budget_blocks_agent(&db, agent_id, now) {
+            Ok(true) => {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now).or_else(|_| {
+                    self.fail_closed_budget(company_id, &db, agent_id)
+                        .map(|()| agent.clone())
+                }) {
+                    tracing::error!(%error, "could not mark the agent budget-blocked");
+                }
+                return Err(EngineError::BudgetExceeded("monthly budget reached".into()));
+            }
+            Ok(false) => {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now) {
+                    tracing::error!(%error, "could not refresh holds; the run will not start");
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        db.request_run_by(caller, agent_id, task_id)?;
+        Ok(())
     }
 
     /// Announces an updated agent (with secrets masked) and any team/manager/hold changes.

@@ -114,9 +114,152 @@ pub(crate) enum AgentAction {
         #[command(subcommand)]
         action: InstructionsAction,
     },
+    /// Change an agent below you: its name, role, instructions, tool, or attached projects
+    /// (`agent_update`).
+    Update {
+        agent_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// Write the instructions from this file, or `-` for stdin.
+        #[arg(long = "instructions", conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        #[arg(long = "instructions-file", conflicts_with = "instructions")]
+        instructions_file: Option<PathBuf>,
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Attach these projects to the agent (repeatable); replaces the whole set.
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        /// Detach every project from the agent.
+        #[arg(long = "clear-projects", conflicts_with = "projects")]
+        clear_projects: bool,
+        /// The project a work task without an explicit project belongs to.
+        #[arg(long = "default-project", conflicts_with = "clear_default_project")]
+        default_project: Option<String>,
+        /// Clear the agent's default project.
+        #[arg(long = "clear-default-project")]
+        clear_default_project: bool,
+        /// Heartbeat interval in seconds (0 clears it).
+        #[arg(long = "heartbeat")]
+        heartbeat_interval_s: Option<i64>,
+        /// Memory trust: `trusted` or `low`.
+        #[arg(long)]
+        trust: Option<String>,
+        /// Whether it may change its own instructions.
+        #[arg(long = "own-instructions")]
+        can_edit_own_instructions: Option<bool>,
+        /// Whether it may use every connector.
+        #[arg(long = "use-all-connectors")]
+        use_all_connectors: Option<bool>,
+        /// Who it reports to (you or a live agent strictly below you).
+        #[arg(long = "reports-to")]
+        reports_to: Option<String>,
+        /// The team it belongs to (a team strictly below you).
+        #[arg(long = "team")]
+        team: Option<String>,
+        /// Its fallback model mode.
+        #[arg(long = "fallback-mode")]
+        fallback_mode: Option<String>,
+        /// Its ordered fallback models (repeatable); replaces the whole chain.
+        #[arg(long = "fallback")]
+        fallback: Vec<String>,
+        /// Clear its fallback chain.
+        #[arg(long = "clear-fallback", conflicts_with = "fallback")]
+        clear_fallback: bool,
+        /// Its default workspace mode.
+        #[arg(long = "workspace-mode")]
+        workspace_mode: Option<String>,
+        /// Clear its default workspace mode.
+        #[arg(long = "clear-workspace-mode", conflicts_with = "workspace_mode")]
+        clear_workspace_mode: bool,
+    },
+    /// Read one agent strictly below you with its settings, adapter_config and grants (`agent_get`).
+    Agent { agent_id: String },
+    /// List and change one agent's connector grants (`agent_connector_grants`,
+    /// `agent_connector_grant`, `agent_connector_revoke`).
+    AgentGrants {
+        #[command(subcommand)]
+        action: AgentGrantsAction,
+    },
+    /// List, set and delete the monthly budgets on agents and teams below you.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetAction,
+    },
+    /// Read and cancel one run of yours or of an agent below you.
+    Run {
+        #[command(subcommand)]
+        action: RunAction,
+    },
+    /// List the skills you and the teams you lead or contain have (`skill_list`).
+    Skills,
     /// Bridge stdio MCP JSON-RPC to zerohead's `/mcp` endpoint using `ZEROHEAD_AGENT_SESSION`.
     #[command(hide = true)]
     McpStdio,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentGrantsAction {
+    /// List the connector grants one agent strictly below you holds (`agent_connector_grants`).
+    List { agent_id: String },
+    /// Give one agent strictly below you access to a connector you can access
+    /// (`agent_connector_grant`). Without `--tool` the whole connector.
+    Grant {
+        agent_id: String,
+        connector_id: String,
+        /// A tool name on the connector to grant (repeatable); replaces the whole set.
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+    },
+    /// Take one agent strictly below you's grant on a connector away (`agent_connector_revoke`).
+    Revoke {
+        agent_id: String,
+        connector_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BudgetAction {
+    /// List the monthly budgets on agents and teams below you (`budget_list`).
+    List,
+    /// Set the monthly spend budget of one agent or team below you (`budget_set`).
+    Set {
+        /// The agent strictly below you to budget.
+        #[arg(long = "agent", conflicts_with = "team")]
+        agent: Option<String>,
+        /// The team strictly below you to budget.
+        #[arg(long = "team", conflicts_with = "agent")]
+        team: Option<String>,
+        /// The monthly limit in units of $0.0000001.
+        #[arg(long = "limit")]
+        limit_e7: i64,
+        /// The percentage (1-100, default 80) that warns before the limit.
+        #[arg(long = "warn")]
+        warn_percent: Option<i64>,
+        /// Stop the agent hard at the limit (default true).
+        #[arg(long = "hard-stop")]
+        hard_stop: Option<bool>,
+        /// The reservation held before a run, in units of $0.0000001 (default 5000000).
+        #[arg(long = "reservation")]
+        reservation_e7: Option<i64>,
+    },
+    /// Delete the monthly budget of one agent or team below you (`budget_delete`).
+    Delete { budget_id: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RunAction {
+    /// Read one run of yours or of an agent below you with its log (`run_get`).
+    Show {
+        run_id: String,
+        /// Only log entries with a sequence number after this.
+        #[arg(long = "after-seq")]
+        after_seq: Option<u64>,
+    },
+    /// Cancel a running run of yours or of an agent below you (`run_cancel`).
+    Cancel { run_id: String },
 }
 
 #[derive(Subcommand)]
@@ -134,7 +277,16 @@ pub(crate) enum TaskAction {
         include_subtasks: bool,
     },
     /// Give a task that was given to a team under you to one of its people (`task_assign`).
-    Assign { task_id: String, agent_id: String },
+    Assign {
+        task_id: String,
+        agent_id: String,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override")]
+        model_override: Option<String>,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override")]
+        effort_override: Option<String>,
+    },
     /// Create a task (`task_create`).
     Create {
         #[arg(long)]
@@ -148,8 +300,11 @@ pub(crate) enum TaskAction {
         #[arg(long, conflicts_with = "assignee")]
         team: Option<String>,
         /// Project ID this task belongs to.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_project")]
         project: Option<String>,
+        /// Leave the task with no project, even when the assignee has a default project.
+        #[arg(long = "no-project", conflicts_with = "project")]
+        no_project: bool,
         /// The task this one belongs under.
         #[arg(long)]
         parent: Option<String>,
@@ -161,6 +316,12 @@ pub(crate) enum TaskAction {
         /// Workspace mode override (`in_place` or `worktree`).
         #[arg(long = "workspace-mode")]
         workspace_mode: Option<String>,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override")]
+        model_override: Option<String>,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override")]
+        effort_override: Option<String>,
     },
     /// List tasks assigned to subordinate agents or teams below you (`task_list_below`).
     Below {
@@ -216,6 +377,18 @@ pub(crate) enum TaskAction {
         workspace_mode: Option<String>,
         #[arg(long = "clear-workspace-mode")]
         clear_workspace_mode: bool,
+        /// Model for this task instead of the agent's default.
+        #[arg(long = "model-override", conflicts_with = "clear_model_override")]
+        model_override: Option<String>,
+        /// Follow the agent's default model again.
+        #[arg(long = "clear-model-override")]
+        clear_model_override: bool,
+        /// Effort level for this task (off, minimal, low, medium, high, xhigh, max, ultra).
+        #[arg(long = "effort-override", conflicts_with = "clear_effort_override")]
+        effort_override: Option<String>,
+        /// Follow the agent's default effort again.
+        #[arg(long = "clear-effort-override")]
+        clear_effort_override: bool,
         /// When set with `--status done`, atomically marks all open in-scope subtasks done too.
         #[arg(long = "include-subtasks")]
         include_subtasks: bool,
@@ -498,20 +671,35 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 }
                 ("task_set_status".into(), arguments)
             }
-            TaskAction::Assign { task_id, agent_id } => (
-                "task_assign".into(),
-                json!({"task_id": task_id, "agent_id": agent_id}),
-            ),
+            TaskAction::Assign {
+                task_id,
+                agent_id,
+                model_override,
+                effort_override,
+            } => {
+                let mut arguments =
+                    object([("task_id", Some(task_id)), ("agent_id", Some(agent_id))]);
+                if let Some(model) = model_override {
+                    arguments["model_override"] = json!(model);
+                }
+                if let Some(effort) = effort_override {
+                    arguments["effort_override"] = json!(effort);
+                }
+                ("task_assign".into(), arguments)
+            }
             TaskAction::Create {
                 title,
                 description,
                 assignee,
                 team,
                 project,
+                no_project,
                 parent,
                 priority,
                 blocked_by,
                 workspace_mode,
+                model_override,
+                effort_override,
             } => {
                 let mut arguments = object([
                     ("title", Some(title)),
@@ -522,7 +710,12 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                     ("parent_task_id", parent),
                     ("priority", priority),
                     ("workspace_mode", workspace_mode),
+                    ("model_override", model_override),
+                    ("effort_override", effort_override),
                 ]);
+                if no_project {
+                    arguments["project_id"] = Value::Null;
+                }
                 if !blocked_by.is_empty() {
                     arguments["blocked_by"] = json!(blocked_by);
                 }
@@ -564,6 +757,10 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 clear_blocked_by,
                 workspace_mode,
                 clear_workspace_mode,
+                model_override,
+                clear_model_override,
+                effort_override,
+                clear_effort_override,
                 include_subtasks,
             } => {
                 let mut arguments = object([
@@ -577,6 +774,8 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                     ("project_id", project),
                     ("parent_task_id", parent),
                     ("workspace_mode", workspace_mode),
+                    ("model_override", model_override),
+                    ("effort_override", effort_override),
                 ]);
                 if clear_project {
                     arguments["project_id"] = Value::Null;
@@ -591,6 +790,12 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 }
                 if clear_workspace_mode {
                     arguments["workspace_mode"] = Value::Null;
+                }
+                if clear_model_override {
+                    arguments["model_override"] = Value::Null;
+                }
+                if clear_effort_override {
+                    arguments["effort_override"] = Value::Null;
                 }
                 if include_subtasks {
                     arguments["include_subtasks"] = json!(true);
@@ -846,6 +1051,149 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             "set_my_instructions".into(),
             object([("instructions", Some(read_input(&file)?)), ("title", title)]),
         ),
+        AgentAction::Update {
+            agent_id,
+            name,
+            title,
+            instructions,
+            instructions_file,
+            adapter,
+            projects,
+            clear_projects,
+            default_project,
+            clear_default_project,
+            heartbeat_interval_s,
+            trust,
+            can_edit_own_instructions,
+            use_all_connectors,
+            reports_to,
+            team,
+            fallback_mode,
+            fallback,
+            clear_fallback,
+            workspace_mode,
+            clear_workspace_mode,
+        } => {
+            let instructions_value = match (&instructions, &instructions_file) {
+                (Some(text), _) => Some(Value::String(text.clone())),
+                (None, Some(file)) => Some(Value::String(read_input(file)?)),
+                (None, None) => None,
+            };
+            let mut arguments = object([
+                ("agent_id", Some(agent_id)),
+                ("name", name),
+                ("title", title),
+                ("adapter", adapter),
+                ("trust", trust),
+                ("reports_to", reports_to),
+                ("team_id", team),
+                ("fallback_mode", fallback_mode),
+                ("workspace_mode", workspace_mode),
+            ]);
+            if let Some(instructions) = instructions_value {
+                arguments["instructions"] = instructions;
+            }
+            if !projects.is_empty() {
+                arguments["project_ids"] = json!(projects);
+            }
+            if clear_projects {
+                arguments["project_ids"] = json!([]);
+            }
+            if let Some(default) = default_project {
+                arguments["default_project_id"] = Value::String(default);
+            }
+            if clear_default_project {
+                arguments["default_project_id"] = Value::Null;
+            }
+            if let Some(seconds) = heartbeat_interval_s {
+                arguments["heartbeat_interval_s"] = json!(seconds);
+            }
+            if let Some(own) = can_edit_own_instructions {
+                arguments["can_edit_own_instructions"] = json!(own);
+            }
+            if let Some(all) = use_all_connectors {
+                arguments["use_all_connectors"] = json!(all);
+            }
+            if !fallback.is_empty() {
+                arguments["fallback_chain"] = json!(fallback);
+            }
+            if clear_fallback {
+                arguments["fallback_chain"] = json!([]);
+            }
+            if clear_workspace_mode {
+                arguments["workspace_mode"] = Value::Null;
+            }
+            ("agent_update".into(), arguments)
+        }
+        AgentAction::Agent { agent_id } => ("agent_get".into(), json!({"agent_id": agent_id})),
+        AgentAction::AgentGrants { action } => match action {
+            AgentGrantsAction::List { agent_id } => (
+                "agent_connector_grants".into(),
+                json!({"agent_id": agent_id}),
+            ),
+            AgentGrantsAction::Grant {
+                agent_id,
+                connector_id,
+                tools,
+            } => {
+                let mut arguments = object([
+                    ("agent_id", Some(agent_id)),
+                    ("connector_id", Some(connector_id)),
+                ]);
+                if !tools.is_empty() {
+                    arguments["tools"] = json!(tools);
+                }
+                ("agent_connector_grant".into(), arguments)
+            }
+            AgentGrantsAction::Revoke {
+                agent_id,
+                connector_id,
+            } => (
+                "agent_connector_revoke".into(),
+                object([
+                    ("agent_id", Some(agent_id)),
+                    ("connector_id", Some(connector_id)),
+                ]),
+            ),
+        },
+        AgentAction::Budget { action } => match action {
+            BudgetAction::List => ("budget_list".into(), json!({})),
+            BudgetAction::Set {
+                agent,
+                team,
+                limit_e7,
+                warn_percent,
+                hard_stop,
+                reservation_e7,
+            } => {
+                let mut arguments = object([("agent_id", agent), ("team_id", team)]);
+                arguments["limit_e7"] = json!(limit_e7);
+                if let Some(warn) = warn_percent {
+                    arguments["warn_percent"] = json!(warn);
+                }
+                if let Some(hard) = hard_stop {
+                    arguments["hard_stop"] = json!(hard);
+                }
+                if let Some(reservation) = reservation_e7 {
+                    arguments["reservation_e7"] = json!(reservation);
+                }
+                ("budget_set".into(), arguments)
+            }
+            BudgetAction::Delete { budget_id } => {
+                ("budget_delete".into(), json!({"budget_id": budget_id}))
+            }
+        },
+        AgentAction::Run { action } => match action {
+            RunAction::Show { run_id, after_seq } => {
+                let mut arguments = json!({"run_id": run_id});
+                if let Some(after) = after_seq {
+                    arguments["after_seq"] = json!(after);
+                }
+                ("run_get".into(), arguments)
+            }
+            RunAction::Cancel { run_id } => ("run_cancel".into(), json!({"run_id": run_id})),
+        },
+        AgentAction::Skills => ("skill_list".into(), json!({})),
         AgentAction::McpStdio => unreachable!("handled in run()"),
     };
     session.call(&tool, arguments)
@@ -1188,6 +1536,78 @@ fn is_this_computer(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_overrides_cli_flags_are_accepted_and_conflicts_refused() {
+        use crate::Cli;
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let task = command
+            .find_subcommand_mut("agent")
+            .expect("agent subcommand")
+            .find_subcommand_mut("task")
+            .expect("task subcommand")
+            .clone();
+
+        // The flags parse.
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "create",
+                    "--title",
+                    "Ship",
+                    "--model-override",
+                    "anthropic/claude-sonnet-4-5",
+                    "--effort-override",
+                    "high",
+                ])
+                .is_ok()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--clear-model-override",
+                    "--effort-override",
+                    "low",
+                ])
+                .is_ok()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from(["task", "assign", "t1", "a1", "--model-override", "m"])
+                .is_ok()
+        );
+
+        // Conflicting pairs are refused.
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--model-override",
+                    "m",
+                    "--clear-model-override",
+                ])
+                .is_err()
+        );
+        assert!(
+            task.clone()
+                .try_get_matches_from([
+                    "task",
+                    "update",
+                    "t1",
+                    "--effort-override",
+                    "low",
+                    "--clear-effort-override",
+                ])
+                .is_err()
+        );
+    }
 
     #[test]
     fn only_the_given_fields_are_sent() {

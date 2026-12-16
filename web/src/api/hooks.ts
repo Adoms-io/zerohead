@@ -806,6 +806,10 @@ export function useAddTaskComment() {
     mutationFn: async (params: TasksCommentParams) =>
       (await client.rpc("tasks.comment", params)).comment,
     onSuccess: (comment, params) => {
+      if (params.staged_upload_ids?.length) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.taskAttachments(params.company_id, params.task_id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibrary(params.company_id) });
+      }
       const key = queryKeys.taskComments(params.company_id, params.task_id);
       const existing = queryClient.getQueryData<TaskComment[]>(key);
       if (existing) {
@@ -3318,6 +3322,9 @@ export function useDeleteAttachment() {
   return useMutation<AttachmentsDeleteResult, unknown, AttachmentsDeleteParams>({
     mutationFn: async (params) => await client.rpc("attachments.delete", params),
     onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: params.company_id ? queryKeys.mediaLibrary(params.company_id) : ["media-library"],
+      });
       if (params.company_id) {
         void queryClient.invalidateQueries({
           predicate: (q) => q.queryKey[0] === "task-attachments" && q.queryKey[1] === params.company_id,

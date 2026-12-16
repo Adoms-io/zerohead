@@ -625,6 +625,8 @@ pub(crate) fn handle_inbound_callback(
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
                 include_subtasks: false,
             };
             match state
@@ -1424,12 +1426,16 @@ fn handle_quick_task(
                 kind: TaskKind::Work,
                 priority: TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: true,
                 assignee_agent_id: target_agent.map(|a| a.id),
                 assignee_team_id: target_team.map(|t| t.id),
                 parent_task_id: None,
                 created_by: Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             },
         )
         .map_err(|e| e.to_string())?;

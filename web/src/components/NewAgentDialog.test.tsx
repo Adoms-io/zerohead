@@ -1,7 +1,7 @@
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
-import type { Agent, HarnessInfo, Run, Task } from "../api/types";
+import type { Agent, HarnessInfo, Project, Run, Task } from "../api/types";
 import { AgentDetailPage } from "../pages/AgentDetailPage";
 import { AgentsPage } from "../pages/AgentsPage";
 import { HomePage } from "../pages/HomePage";
@@ -229,6 +229,84 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.click(within(dialog).getByRole("button", { name: "Open Cy" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
+  });
+
+  it("offers the company's projects on the last step and sends the ones ticked", async () => {
+    const user = userEvent.setup();
+    const sent: Record<string, unknown>[] = [];
+    const website: Project = { id: "project-1", name: "Website", path: "/repo/website", environment: "local", created_at: 1, updated_at: 1 };
+    const docs: Project = { id: "project-2", name: "Docs", path: "/repo/docs", environment: "local", created_at: 1, updated_at: 1 };
+
+    await renderInShell({
+      entry: "/agents/new-agent",
+      routes: [
+        ...ROUTES,
+        {
+          path: "agents/new-agent",
+          element: (
+            <NewAgentDialog
+              open
+              onOpenChange={() => {}}
+              companyId="comp-1"
+              harnesses={TWO_CONNECTED}
+              agents={[ADA, BO]}
+              projects={[website, docs]}
+              submitting={false}
+              onCreate={async (params) => {
+                sent.push(params);
+                return { ...ADA, id: "agent-3", name: "Cy", title: "Writes tests" };
+              }}
+            />
+          ),
+        },
+      ],
+      serverApiLevel: 50,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.get": () => ({ agent: { ...ADA, id: "agent-3", name: "Cy", title: "Writes tests" } }),
+        "harness.list": () => ({ harnesses: TWO_CONNECTED }),
+        "projects.list": () => ({ projects: [website, docs] }),
+      },
+    });
+
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Name"), "Cy");
+    await user.type(within(dialog).getByLabelText("What it does"), "Writes tests");
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
+    await user.click(within(dialog).getByRole("button", { name: "Next" }));
+
+    // Step 3: a labelled fieldset with a checkbox per company project.
+    expect(within(dialog).getByRole("group", { name: "Projects" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: "Website" })).not.toBeChecked();
+    expect(within(dialog).getByRole("checkbox", { name: "Docs" })).not.toBeChecked();
+
+    await user.click(within(dialog).getByLabelText("Website"));
+    // One ticked project is the default, and says so.
+    expect(within(dialog).getByText(/It is the default project/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByLabelText("Docs"));
+    // With more than one ticked a Default radio shows beside each, none yet the default.
+    expect(
+      within(dialog).getByRole("radio", { name: "Make Website the default project" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      within(dialog).getByRole("radio", { name: "Make Docs the default project" }),
+    ).toHaveAttribute("aria-checked", "false");
+
+    await user.click(within(dialog).getByRole("radio", { name: "Make Docs the default project" }));
+    expect(
+      within(dialog).getByRole("radio", { name: "Make Docs the default project" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(dialog).getByRole("radio", { name: "Make Website the default project" }),
+    ).toHaveAttribute("aria-checked", "false");
+
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({
+      name: "Cy",
+      project_ids: ["project-1", "project-2"],
+      default_project_id: "project-2",
+    });
   });
 
   it("always has the tool step, and skips the last one when there is nobody to report to", async () => {

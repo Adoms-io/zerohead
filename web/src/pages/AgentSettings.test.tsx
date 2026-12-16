@@ -1,7 +1,7 @@
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
-import type { Agent, HarnessInfo } from "../api/types";
+import type { Agent, HarnessInfo, Project } from "../api/types";
 import { KIND_SPECS, settingProblem } from "../lib/agentSettings";
 import { ADA, NEVER_ANSWERED, RpcFailure, renderInShell } from "../test/harness";
 import { withoutAdapter } from "../test/noAdapter";
@@ -41,6 +41,8 @@ const CODER: Agent = {
 const BO: Agent = { ...ADA, id: "agent-2", name: "Bo", title: "Designer", reports_to: ADA.id };
 const CY: Agent = { ...ADA, id: "agent-3", name: "Cy", title: "Writer", reports_to: BO.id };
 const SOLO: Agent = { ...ADA, id: "agent-4", name: "Sol", title: "Assistant", independent: true };
+const WEBSITE: Project = { id: "project-1", name: "Website", path: "/repo/website", environment: "local", created_at: 1, updated_at: 1 };
+const DOCS: Project = { id: "project-2", name: "Docs", path: "/repo/docs", environment: "local", created_at: 1, updated_at: 1 };
 
 const IDS = { company_id: "comp-1", agent_id: ADA.id };
 
@@ -90,6 +92,8 @@ const line = (label: string) =>
 const findLine = (label: string) =>
   screen.findByRole("button", { name: new RegExp(`^${label.replace(/[()]/g, "\\$&")}\\b`) });
 const save = () => screen.getByRole("button", { name: "Save" });
+/** The tick menu's button, named by its line and what is ticked. */
+const ticks = (label: string) => screen.getByRole("button", { name: new RegExp(`^${label}: `) });
 
 describe("the agent's page at rest", () => {
   it("shows its settings with every secret as set, never a value", async () => {
@@ -339,6 +343,68 @@ describe("each kind of line", () => {
     expect(screen.queryByRole("button", { name: /^Works on its own\b/ })).toBeNull();
   });
 
+  it("Projects ticks the attached projects, picks the default, and sends both at level 50", async () => {
+    const WITH_PROJECTS: Agent = {
+      ...ADA,
+      project_ids: [WEBSITE.id],
+      default_project_id: WEBSITE.id,
+    };
+    const { user, sent } = await page({
+      agent: WITH_PROJECTS,
+      level: 50,
+      extra: {
+        "projects.list": () => ({ projects: [WEBSITE, DOCS] }),
+      },
+    });
+
+    // At rest the line says what is attached.
+    expect(await findLine("Projects")).toHaveTextContent("Website");
+
+    // Opening it shows a tick per company project, the attached one ticked.
+    await user.click(await findLine("Projects"));
+    const button = (await screen.findAllByRole("button")).find(
+      (b) => b.textContent?.startsWith("Website"),
+    )!;
+    await user.click(button);
+    const menu = await screen.findByRole("menu");
+    const ticked = within(menu).getAllByRole("menuitemcheckbox");
+    expect(ticked.map((item) => item.querySelector(".tick-name")?.textContent)).toEqual([
+      "Website",
+      "Docs",
+    ]);
+    expect(ticked[0]).toBeChecked();
+    expect(ticked[1]).not.toBeChecked();
+    // One ticked project: the default menu shows it, chosen.
+    const defaultPick = screen.getByLabelText("Default project");
+    expect(defaultPick).toHaveValue(WEBSITE.id);
+
+    // Ticking Docs adds it; with two ticked the default menu offers both. The menu stays open
+    // for the next tick, so it is closed before the default is picked and saved.
+    await user.click(ticked[1]!);
+    expect(ticked[1]).toBeChecked();
+    await user.keyboard("{Escape}");
+    await user.selectOptions(defaultPick, DOCS.id);
+    await user.click(save());
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      ...IDS,
+      project_ids: [WEBSITE.id, DOCS.id],
+      default_project_id: DOCS.id,
+    });
+  });
+
+  it("Projects is absent below level 50 and with no projects", async () => {
+    await page({ agent: ADA, level: 16 });
+    await findLine("Reports to");
+    expect(screen.queryByRole("button", { name: /^Projects:/ })).toBeNull();
+    cleanup();
+
+    await page({ agent: ADA, level: 50, extra: { "projects.list": () => ({ projects: [] }) } });
+    await findLine("Reports to");
+    // projects.list answered with nothing, so there is nothing to tick and no line.
+    expect(screen.queryByRole("button", { name: /^Projects:/ })).toBeNull();
+  });
+
   it("Wakes takes seconds, nothing for only when woken, and refuses anything else", async () => {
     const { user, sent } = await page({});
     await user.click(await findLine("Wakes"));
@@ -481,8 +547,6 @@ describe("pickers for the tool's settings", () => {
     adapter,
     adapter_config,
   });
-  /** The tick menu's button, named by its line and what is ticked. */
-  const ticks = (label: string) => screen.getByRole("button", { name: new RegExp(`^${label}: `) });
   const TOOLS = "Tools allowed without asking";
 
   describe("Model", () => {

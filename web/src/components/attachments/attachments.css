@@ -342,3 +342,13 @@
   font-size: 13px;
   text-align: center;
 }
+
+.attachment-video-footer,
+.attachment-lightbox-header {
+  flex-wrap: wrap;
+}
+
+.attachment-meta > .btn {
+  align-self: flex-start;
+  margin-top: 4px;
+}

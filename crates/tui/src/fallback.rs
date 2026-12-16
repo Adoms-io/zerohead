@@ -5,7 +5,7 @@ use zerohead_core::harness::{HarnessInfo, HarnessState};
 use zerohead_core::rpc::AgentsUpdateParams;
 use zerohead_core::{
     AdapterKind, Agent, AgentId, CompanyId, FallbackMode, FallbackReason, FallbackTarget,
-    MAX_FALLBACK_CHAIN, Run,
+    MAX_FALLBACK_CHAIN, ModelSource, Run,
 };
 
 use crate::browse::Call;
@@ -117,6 +117,14 @@ pub fn format_fallback_run_sentence(
 ) -> Option<String> {
     let eff_adapter = run.effective_adapter?;
     let reason = run.fallback_reason?;
+    // A run whose model source is known is a fallback only when the source says so (plan/49);
+    // with no source (an older computer) the reason still decides.
+    if run
+        .model_source
+        .is_some_and(|source| !matches!(source, ModelSource::Fallback))
+    {
+        return None;
+    }
     let target = FallbackTarget {
         adapter: eff_adapter,
         model: run.effective_model.clone(),
@@ -136,6 +144,29 @@ pub fn format_fallback_run_sentence(
             format!("Ran on {eff} instead of {primary} because {primary} was rate-limited.")
         }
     })
+}
+
+/// Plain-language sentence for a run that ran a task's model or effort override
+/// (`plan/49`, API level 49). Returns `None` for runs that did not come from a task override.
+pub fn format_task_override_run_sentence(
+    run: &Run,
+    primary_adapter: Option<AdapterKind>,
+) -> Option<String> {
+    if !matches!(run.model_source, Some(ModelSource::TaskOverride)) {
+        return None;
+    }
+    let eff_adapter = run.effective_adapter.or(primary_adapter)?;
+    let target = FallbackTarget {
+        adapter: eff_adapter,
+        model: run.effective_model.clone(),
+        provider: None,
+        effort: run.effective_effort.clone(),
+    };
+    let eff = format_fallback_target(&target);
+    let primary = primary_adapter.map_or("its primary tool", adapter_name);
+    Some(format!(
+        "Ran on {eff} from the task's override instead of {primary}."
+    ))
 }
 
 pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
@@ -300,6 +331,9 @@ pub fn fallback_key(d: &mut FallbackDialog, key: KeyEvent, company_id: &CompanyI
                 fallback_chain: Some(d.chain.clone()),
                 workspace_mode: None,
                 fallback_mode: Some(Some(d.mode)),
+                full_subagent_control: None,
+                project_ids: None,
+                default_project_id: None,
             })))
         }
         _ => FallbackKey::Stay,
@@ -331,6 +365,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,
@@ -379,6 +414,8 @@ mod tests {
     #[test]
     fn summarizes_agent_fallback_modes() {
         let mut agent = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),
@@ -402,6 +439,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            full_subagent_control: None,
             fallback_chain: vec![],
             fallback_mode: None,
             workspace_mode: None,
@@ -438,6 +476,8 @@ mod tests {
         use crossterm::event::KeyModifiers;
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let agent = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),
@@ -461,6 +501,7 @@ mod tests {
             team_id: None,
             archived_at: None,
             deleted_at: None,
+            full_subagent_control: None,
             fallback_chain: vec![],
             fallback_mode: None,
             workspace_mode: None,

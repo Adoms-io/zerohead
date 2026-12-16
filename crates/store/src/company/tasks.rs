@@ -8,12 +8,13 @@ use rusqlite::{
 };
 use serde_json::json;
 use zerohead_core::{
-    ActivityId, Actor, AgentId, CommentId, ProjectId, Run, RunId, Task, TaskComment, TaskId,
-    TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId, WorkspaceMode,
-    enum_str, now_ms, parse_enum,
+    ActivityId, Actor, AgentId, Attachment, CommentId, ProjectId, Run, RunId, Task, TaskComment,
+    TaskId, TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId,
+    WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 
-use super::{CompanyDb, get_actor};
+use super::attachments::insert_owner_uploads;
+use super::{CompanyDb, OwnerUpload, get_actor};
 use crate::db::{bad_value, get_enum, get_id, get_opt_id};
 use crate::{Result, StoreError};
 
@@ -30,6 +31,10 @@ pub struct NewTask {
     pub kind: TaskKind,
     pub priority: TaskPriority,
     pub project_id: Option<ProjectId>,
+    /// Whether an omitted `project_id` may inherit the assignee's `default_project_id` (API
+    /// level 50): `true` for a task created without a project, `false` when an explicit `null`
+    /// asked for a projectless task or the inheritance is not wanted.
+    pub inherit_default_project: bool,
     pub assignee_agent_id: Option<AgentId>,
     /// A team instead of an agent (`plan/22` milestone 3); never both.
     pub assignee_team_id: Option<TeamId>,
@@ -37,6 +42,13 @@ pub struct NewTask {
     pub created_by: Actor,
     pub blocked_by: Vec<TaskId>,
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Per-task model override (`plan/49`). The engine validates it against the assignee.
+    pub model_override: Option<String>,
+    /// Per-task effort override (`plan/49`). The engine validates it against the assignee.
+    pub effort_override: Option<String>,
+    /// Who set the overrides; `None` when the task carries none. Filled in by the engine at
+    /// creation when either override is set.
+    pub model_override_set_by: Option<Actor>,
 }
 
 /// Changes to a task. `None` leaves a field alone; for the fields that can be cleared,
@@ -56,6 +68,10 @@ pub struct TaskPatch {
     /// Replaces the whole list of blockers.
     pub blocked_by: Option<Vec<TaskId>>,
     pub workspace_mode: Option<Option<WorkspaceMode>>,
+    /// Per-task model override; `Some(None)` follows the agent (`plan/49`).
+    pub model_override: Option<Option<String>>,
+    /// Per-task effort override; `Some(None)` follows the agent (`plan/49`).
+    pub effort_override: Option<Option<String>>,
     /// When `true` alongside `status == Some(TaskStatus::Done)`, atomically marks all open
     /// non-chat descendant subtasks `done` in the same transaction.
     pub include_subtasks: bool,
@@ -88,23 +104,42 @@ pub struct TaskFilter {
     pub include_chat: bool,
 }
 
+type CommentBundle = (
+    TaskComment,
+    Option<super::ReportReplyPropagation>,
+    Vec<Attachment>,
+);
+
 impl CompanyDb {
     /// Creates a task and records its activity and assignment wakeup atomically.
     pub fn create_task_with_side_effects(&self, new: NewTask) -> Result<Task> {
-        self.create_task_bundle(new, None)
+        Ok(self.create_task_bundle(new, None, &[])?.0)
     }
 
     pub fn create_task_with_tool_activity(&self, new: NewTask, run_id: &RunId) -> Result<Task> {
-        self.create_task_bundle(new, Some(run_id))
+        Ok(self.create_task_bundle(new, Some(run_id), &[])?.0)
     }
 
-    fn create_task_bundle(&self, new: NewTask, tool_run: Option<&RunId>) -> Result<Task> {
+    pub fn create_task_with_uploads(
+        &self,
+        new: NewTask,
+        uploads: &[OwnerUpload],
+    ) -> Result<(Task, Vec<Attachment>)> {
+        self.create_task_bundle(new, None, uploads)
+    }
+
+    fn create_task_bundle(
+        &self,
+        new: NewTask,
+        tool_run: Option<&RunId>,
+        uploads: &[OwnerUpload],
+    ) -> Result<(Task, Vec<Attachment>)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = insert_task_bundle(&tx, &new, tool_run, now_ms())?;
-        let task = get_task(&tx, &id)?;
+        let (task, attachments) =
+            insert_task_bundle_with_uploads(&tx, &new, tool_run, now_ms(), uploads)?;
         tx.commit()?;
-        Ok(task)
+        Ok((task, attachments))
     }
 
     /// Creates the task with the company's next number.
@@ -122,12 +157,22 @@ impl CompanyDb {
             Some(team) => super::teams::agent_to_ask(&tx, team)?,
             None => None,
         };
+        let set_by = if new.model_override.is_some() || new.effort_override.is_some() {
+            Some(
+                new.model_override_set_by
+                    .clone()
+                    .unwrap_or_else(|| new.created_by.clone()),
+            )
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO tasks (id, number, title, description, status, kind, priority,
                  project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-                 assignee_team_id, asked_agent_id, last_message_at, workspace_mode)
+                 assignee_team_id, asked_agent_id, last_message_at, workspace_mode,
+                 model_override, effort_override, model_override_set_by)
              VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14)",
+                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17)",
             params![
                 id.as_str(),
                 new.title,
@@ -143,6 +188,9 @@ impl CompanyDb {
                 new.assignee_team_id.as_ref().map(TeamId::as_str),
                 asked.as_ref().map(AgentId::as_str),
                 new.workspace_mode.as_ref().map(enum_str),
+                new.model_override,
+                new.effort_override,
+                set_by.as_ref().map(Actor::to_string),
             ],
         )?;
         set_blockers(&tx, &id, &new.blocked_by, now)?;
@@ -282,6 +330,12 @@ impl CompanyDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before_root = get_task(&tx, id)?;
 
+        if let Some(("task_update" | "task_assign", _)) = tool_run
+            && let Some(caller) = actor.agent_id()
+        {
+            check_tool_task_patch(&tx, caller, &before_root, &patch)?;
+        }
+
         if patch.include_subtasks && before_root.kind == TaskKind::Chat {
             return Err(StoreError::Invalid(
                 "chat threads cannot cascade subtasks".into(),
@@ -315,7 +369,7 @@ impl CompanyDb {
             || patch_has_non_status_fields(&patch);
 
         let (before_root, after_root) = if root_needs_update {
-            update_task_inner_at(&tx, id, patch, now)?
+            update_task_inner_at(&tx, id, patch, now, actor)?
         } else {
             (before_root.clone(), before_root)
         };
@@ -375,6 +429,24 @@ impl CompanyDb {
                     json!({
                         "from": before_root.assignee_team_id,
                         "to": after_root.assignee_team_id,
+                    }),
+                );
+            }
+            if before_root.model_override != after_root.model_override {
+                changes.insert(
+                    "model_override".into(),
+                    json!({
+                        "from": before_root.model_override,
+                        "to": after_root.model_override,
+                    }),
+                );
+            }
+            if before_root.effort_override != after_root.effort_override {
+                changes.insert(
+                    "effort_override".into(),
+                    json!({
+                        "from": before_root.effort_override,
+                        "to": after_root.effort_override,
                     }),
                 );
             }
@@ -586,7 +658,7 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
     ) -> Result<TaskComment> {
-        Ok(self.add_comment_bundle(task_id, actor, body, None)?.0)
+        Ok(self.add_comment_bundle(task_id, actor, body, None, &[])?.0)
     }
 
     /// Like [`Self::add_comment_with_side_effects`], also returning any propagated reply to an
@@ -598,7 +670,8 @@ impl CompanyDb {
         body: &str,
         tool_run: Option<&RunId>,
     ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
-        self.add_comment_bundle(task_id, actor, body, tool_run)
+        let (comment, reply, _) = self.add_comment_bundle(task_id, actor, body, tool_run, &[])?;
+        Ok((comment, reply))
     }
 
     pub fn add_comment_with_tool_activity(
@@ -609,8 +682,18 @@ impl CompanyDb {
         run_id: &RunId,
     ) -> Result<TaskComment> {
         Ok(self
-            .add_comment_bundle(task_id, actor, body, Some(run_id))?
+            .add_comment_bundle(task_id, actor, body, Some(run_id), &[])?
             .0)
+    }
+
+    pub fn add_comment_with_uploads(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        uploads: &[OwnerUpload],
+    ) -> Result<CommentBundle> {
+        self.add_comment_bundle(task_id, actor, body, None, uploads)
     }
 
     fn add_comment_bundle(
@@ -619,7 +702,8 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
         tool_run: Option<&RunId>,
-    ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
+        uploads: &[OwnerUpload],
+    ) -> Result<CommentBundle> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = get_task(&tx, task_id)?;
@@ -634,6 +718,7 @@ impl CompanyDb {
             "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![comment.id.as_str(), task_id.as_str(), actor.to_string(), body, comment.created_at],
         )?;
+        let attachments = insert_owner_uploads(&tx, uploads, task_id, Some(&comment.id))?;
         if task.kind == TaskKind::Chat {
             tx.execute(
                 "UPDATE tasks SET last_message_at = ?2, updated_at = ?2 WHERE id = ?1",
@@ -684,7 +769,7 @@ impl CompanyDb {
             comment.created_at,
         )?;
         tx.commit()?;
-        Ok((comment, propagated))
+        Ok((comment, propagated, attachments))
     }
     /// Checks the task out for a run. One atomic update that only succeeds while nobody else has
     /// it, so `false` means another run holds the task.
@@ -735,6 +820,25 @@ impl CompanyDb {
     }
 }
 
+/// Resolves an omitted project inside the task creation transaction.
+pub(super) fn inherited_task_project(
+    conn: &Connection,
+    kind: TaskKind,
+    assignee: Option<&AgentId>,
+) -> Result<Option<ProjectId>> {
+    let Some(agent_id) = assignee.filter(|_| kind != TaskKind::Chat) else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            "SELECT project_id FROM agent_projects
+             WHERE agent_id = ?1 AND is_default = 1",
+            [agent_id.as_str()],
+            |row| Ok(ProjectId::from(row.get::<_, String>(0)?)),
+        )
+        .optional()?)
+}
+
 /// Inserts a task with its blockers, its activity and its assignee's `assignment` wakeup, inside
 /// the caller's transaction. Triggers use it too (`triggers.rs`), so a task a trigger makes wakes
 /// its agent exactly as any other task does.
@@ -744,6 +848,20 @@ pub(super) fn insert_task_bundle(
     tool_run: Option<&RunId>,
     now: i64,
 ) -> Result<TaskId> {
+    Ok(
+        insert_task_bundle_with_uploads(tx, new, tool_run, now, &[])?
+            .0
+            .id,
+    )
+}
+
+fn insert_task_bundle_with_uploads(
+    tx: &Transaction<'_>,
+    new: &NewTask,
+    tool_run: Option<&RunId>,
+    now: i64,
+    uploads: &[OwnerUpload],
+) -> Result<(Task, Vec<Attachment>)> {
     let id = TaskId::new();
     if new.assignee_agent_id.is_some() && new.assignee_team_id.is_some() {
         return Err(StoreError::Invalid(
@@ -754,12 +872,35 @@ pub(super) fn insert_task_bundle(
         Some(team) => super::teams::agent_to_ask(tx, team)?,
         None => None,
     };
+    let effective_project_id = match &new.project_id {
+        Some(id) => Some(id.clone()),
+        None if new.inherit_default_project => {
+            inherited_task_project(tx, new.kind, new.assignee_agent_id.as_ref())?
+        }
+        None => None,
+    };
+    if tool_run.is_some()
+        && let Some(caller) = new.created_by.agent_id()
+        && let Some(project) = &effective_project_id
+    {
+        check_tool_project(tx, caller, new.assignee_agent_id.as_ref(), project)?;
+    }
+    let set_by = if new.model_override.is_some() || new.effort_override.is_some() {
+        Some(
+            new.model_override_set_by
+                .clone()
+                .unwrap_or_else(|| new.created_by.clone()),
+        )
+    } else {
+        None
+    };
     tx.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
              project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
-             assignee_team_id, asked_agent_id, last_message_at, workspace_mode)
+             assignee_team_id, asked_agent_id, last_message_at, workspace_mode,
+             model_override, effort_override, model_override_set_by)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14)",
+             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17)",
         params![
             id.as_str(),
             new.title,
@@ -767,7 +908,7 @@ pub(super) fn insert_task_bundle(
             enum_str(&new.status),
             enum_str(&new.kind),
             enum_str(&new.priority),
-            new.project_id.as_ref().map(ProjectId::as_str),
+            effective_project_id.as_ref().map(ProjectId::as_str),
             new.assignee_agent_id.as_ref().map(AgentId::as_str),
             new.parent_task_id.as_ref().map(TaskId::as_str),
             new.created_by.to_string(),
@@ -775,6 +916,9 @@ pub(super) fn insert_task_bundle(
             new.assignee_team_id.as_ref().map(TeamId::as_str),
             asked.as_ref().map(AgentId::as_str),
             new.workspace_mode.as_ref().map(enum_str),
+            new.model_override,
+            new.effort_override,
+            set_by.as_ref().map(Actor::to_string),
         ],
     )?;
     set_blockers(tx, &id, &new.blocked_by, now)?;
@@ -785,7 +929,8 @@ pub(super) fn insert_task_bundle(
         "task",
         id.as_str(),
         json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id,
-               "assignee_team_id": new.assignee_team_id}),
+               "assignee_team_id": new.assignee_team_id, "model_override": new.model_override,
+               "effort_override": new.effort_override}),
         now,
     )?;
     if let Some(run_id) = tool_run
@@ -801,6 +946,7 @@ pub(super) fn insert_task_bundle(
             now,
         )?;
     }
+    let attachments = insert_owner_uploads(tx, uploads, &id, None)?;
     if let Some(agent) = &new.assignee_agent_id
         && new.created_by.agent_id() != Some(agent)
     {
@@ -816,7 +962,7 @@ pub(super) fn insert_task_bundle(
     let created = get_task(tx, &id)?;
     super::assistants::validate_chat_invariant(tx, &created)?;
     super::inbox::sync_task_inbox(tx, None, &created, &new.created_by, now)?;
-    Ok(id)
+    Ok((created, attachments))
 }
 
 pub(super) fn update_task_inner(
@@ -824,7 +970,89 @@ pub(super) fn update_task_inner(
     id: &TaskId,
     patch: TaskPatch,
 ) -> Result<(Task, Task)> {
-    update_task_inner_at(tx, id, patch, now_ms())
+    update_task_inner_at(tx, id, patch, now_ms(), &Actor::System)
+}
+
+fn check_tool_project(
+    conn: &Connection,
+    caller: &AgentId,
+    assignee: Option<&AgentId>,
+    project: &ProjectId,
+) -> Result<()> {
+    for id in std::iter::once(caller).chain(assignee.filter(|id| *id != caller)) {
+        let agent = super::teams::read_agent(conn, id)?;
+        if !agent.project_ids.is_empty() && !agent.project_ids.contains(project) {
+            return Err(StoreError::Invalid(format!(
+                "{} is restricted to its attached projects; attach project {project} to {} first.",
+                agent.name, agent.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_tool_task_patch(
+    conn: &Connection,
+    caller: &AgentId,
+    task: &Task,
+    patch: &TaskPatch,
+) -> Result<()> {
+    let next_agent = if matches!(patch.assignee_team_id, Some(Some(_))) {
+        None
+    } else {
+        patch
+            .assignee_agent_id
+            .as_ref()
+            .unwrap_or(&task.assignee_agent_id)
+            .as_ref()
+    };
+    let next_team = if matches!(patch.assignee_agent_id, Some(Some(_))) {
+        None
+    } else {
+        patch
+            .assignee_team_id
+            .as_ref()
+            .unwrap_or(&task.assignee_team_id)
+            .as_ref()
+    };
+    let reassigned_agent = next_agent != task.assignee_agent_id.as_ref();
+    let reassigned = reassigned_agent || next_team != task.assignee_team_id.as_ref();
+    let model = patch
+        .model_override
+        .as_ref()
+        .unwrap_or(&task.model_override);
+    let effort = patch
+        .effort_override
+        .as_ref()
+        .unwrap_or(&task.effort_override);
+    let carries_override = model.is_some() || effort.is_some();
+    if (patch.model_override.is_some() || patch.effort_override.is_some())
+        && (task.assignee_agent_id.as_ref() == Some(caller) || next_agent == Some(caller))
+        && !(reassigned_agent && !carries_override)
+    {
+        return Err(StoreError::Invalid(
+            "You cannot change model or effort overrides on your own task; ask your manager or the owner.".into(),
+        ));
+    }
+    if let Some(agent) = next_agent
+        && reassigned_agent
+        && carries_override
+        && task
+            .model_override_set_by
+            .as_ref()
+            .and_then(Actor::agent_id)
+            == Some(agent)
+    {
+        return Err(StoreError::Invalid(
+            "Clear the task's model and effort overrides before assigning it to the agent who set them.".into(),
+        ));
+    }
+    if (patch.project_id.is_some() || reassigned)
+        && let Some(project) = patch.project_id.as_ref().unwrap_or(&task.project_id)
+    {
+        check_tool_project(conn, caller, next_agent, project)?;
+    }
+    Ok(())
 }
 
 fn update_task_inner_at(
@@ -832,6 +1060,7 @@ fn update_task_inner_at(
     id: &TaskId,
     patch: TaskPatch,
     now: i64,
+    actor: &Actor,
 ) -> Result<(Task, Task)> {
     if patch.include_subtasks && patch.status != Some(TaskStatus::Done) {
         return Err(StoreError::Invalid(
@@ -897,11 +1126,29 @@ fn update_task_inner_at(
         }
         after.workspace_mode = workspace_mode;
     }
+    let mut override_changed = false;
+    if let Some(model) = patch.model_override {
+        after.model_override = model;
+        override_changed = true;
+    }
+    if let Some(effort) = patch.effort_override {
+        after.effort_override = effort;
+        override_changed = true;
+    }
+    if override_changed {
+        after.model_override_set_by =
+            if after.model_override.is_some() || after.effort_override.is_some() {
+                Some(actor.clone())
+            } else {
+                None
+            };
+    }
     super::assistants::validate_chat_invariant(tx, &after)?;
     tx.execute(
         "UPDATE tasks SET title = ?2, description = ?3, status = ?4, priority = ?5,
              project_id = ?6, assignee_agent_id = ?7, parent_task_id = ?8,
              assignee_team_id = ?10, asked_agent_id = ?11, workspace_mode = ?12,
+             model_override = ?13, effort_override = ?14, model_override_set_by = ?15,
              status_version = status_version + (status <> ?4), updated_at = ?9 WHERE id = ?1",
         params![
             id.as_str(),
@@ -916,6 +1163,9 @@ fn update_task_inner_at(
             after.assignee_team_id.as_ref().map(TeamId::as_str),
             after.asked_agent_id.as_ref().map(AgentId::as_str),
             after.workspace_mode.as_ref().map(enum_str),
+            after.model_override,
+            after.effort_override,
+            after.model_override_set_by.as_ref().map(Actor::to_string),
         ],
     )?;
     if let Some(blocked_by) = &patch.blocked_by {
@@ -1217,6 +1467,8 @@ fn patch_has_non_status_fields(patch: &TaskPatch) -> bool {
         || patch.parent_task_id.is_some()
         || patch.blocked_by.is_some()
         || patch.workspace_mode.is_some()
+        || patch.model_override.is_some()
+        || patch.effort_override.is_some()
 }
 
 /// Recursively collects all open, non-chat descendants of `root_id` via `parent_task_id`.
@@ -1415,6 +1667,15 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>("workspace_mode")?
             .map(|s| parse_enum::<WorkspaceMode>(&s).ok_or_else(|| bad_value("workspace_mode", &s)))
             .transpose()?,
+        model_override: row.get("model_override")?,
+        effort_override: row.get("effort_override")?,
+        model_override_set_by: row
+            .get::<_, Option<String>>("model_override_set_by")?
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| bad_value("model_override_set_by", &s))
+            })
+            .transpose()?,
         worktree: None,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -1446,12 +1707,16 @@ pub(crate) mod tests {
             kind: TaskKind::Work,
             priority: TaskPriority::Medium,
             project_id: None,
+            inherit_default_project: false,
             assignee_agent_id: assignee.cloned(),
             assignee_team_id: None,
             parent_task_id: None,
             created_by: Actor::User,
             blocked_by: Vec::new(),
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
         }
     }
 
@@ -2418,5 +2683,50 @@ pub(crate) mod tests {
             )),
             "no wakeups may remain for tasks inside the closed subtree: {pending:?}"
         );
+    }
+
+    #[test]
+    fn task_model_and_effort_override_round_trip_and_clear() {
+        let (_dir, db) = company_db();
+        let alice = db.create_agent(new_agent("Alice", None)).unwrap();
+        let mut input = new_task("Use strong model", Some(&alice.id));
+        input.model_override = Some("claude-opus-4-6".into());
+        input.effort_override = Some("high".into());
+        input.model_override_set_by = Some(Actor::User);
+        let created = db.create_task_with_side_effects(input).unwrap();
+        assert_eq!(created.model_override.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(created.effort_override.as_deref(), Some("high"));
+        assert_eq!(created.model_override_set_by, Some(Actor::User));
+
+        // Clear model_override only -> effort_override remains, so set_by stays stamped.
+        let manager_actor = Actor::Agent(alice.id.clone());
+        let (_, after_model_clear) = db
+            .update_task_with_side_effects(
+                &created.id,
+                TaskPatch {
+                    model_override: Some(None),
+                    ..Default::default()
+                },
+                &manager_actor,
+            )
+            .unwrap();
+        assert_eq!(after_model_clear.model_override, None);
+        assert_eq!(after_model_clear.effort_override.as_deref(), Some("high"));
+        assert_eq!(after_model_clear.model_override_set_by, Some(manager_actor));
+
+        // Clear effort_override -> both None, so model_override_set_by clears to None.
+        let (_, cleared) = db
+            .update_task_with_side_effects(
+                &created.id,
+                TaskPatch {
+                    effort_override: Some(None),
+                    ..Default::default()
+                },
+                &Actor::User,
+            )
+            .unwrap();
+        assert_eq!(cleared.model_override, None);
+        assert_eq!(cleared.effort_override, None);
+        assert_eq!(cleared.model_override_set_by, None);
     }
 }

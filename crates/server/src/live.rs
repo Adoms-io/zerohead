@@ -1788,6 +1788,13 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
+                project_ids: Vec::new(),
+                default_project_id: None,
             })
             .unwrap();
         let agent_actor = zerohead_core::Actor::Agent(ada.id.clone());
@@ -1801,12 +1808,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1834,12 +1845,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&t_action.id, &agent_actor, "Start local Redis to continue.")
@@ -1864,12 +1879,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1896,12 +1915,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let t_dep = db
@@ -1912,12 +1935,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![t_dep_blocker.id.clone()],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(&t_dep.id, &agent_actor, "Waiting on upstream.")
@@ -1941,12 +1968,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         let wakeup = db
@@ -1986,12 +2017,16 @@ mod tests {
                 kind: zerohead_core::TaskKind::Work,
                 priority: zerohead_core::TaskPriority::Medium,
                 project_id: None,
+                inherit_default_project: false,
                 assignee_agent_id: Some(ada.id.clone()),
                 assignee_team_id: None,
                 parent_task_id: None,
                 created_by: zerohead_core::Actor::User,
                 blocked_by: vec![],
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
             })
             .unwrap();
         db.add_comment(

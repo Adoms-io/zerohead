@@ -10,6 +10,7 @@ import {
   useHarnesses,
   useOpenRouterModels,
   useOpenRouterStatus,
+  useProjects,
   useRefreshOpenRouterModels,
   useTeams,
   useUpdateTeam,
@@ -17,6 +18,7 @@ import {
 import { useApi } from "../api/provider";
 import {
   hasAgentOnboarding,
+  hasAgentProjects,
   hasHarnesses,
   hasIndependentAgents,
   hasModelCatalog,
@@ -66,6 +68,9 @@ export function AgentsPage() {
   const flowTabRef = useRef<HTMLButtonElement | null>(null);
   const createAgent = useCreateAgent();
   const tools = useHarnesses();
+  const projectsQuery = useProjects(
+    hasAgentProjects(connection.server) ? companyId : null,
+  );
   const openRouter = useOpenRouterStatus();
   const openRouterModels = useOpenRouterModels();
   const refreshOpenRouterModels = useRefreshOpenRouterModels();
@@ -350,6 +355,7 @@ export function AgentsPage() {
         canWait={hasPausedCreate(connection.server)}
         everyTool={!hasHarnesses(connection.server)}
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+        projects={projectsQuery.data}
         openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
         openRouterCatalog={openRouterModels.data}
         onRefreshOpenRouterModels={

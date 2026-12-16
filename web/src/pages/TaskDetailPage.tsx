@@ -24,18 +24,19 @@ import {
   useTasks,
   useUpdateTask,
   useTaskTeams,
+  useHarnessModels,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Agent, Approval, Run, TaskId } from "../api/types";
 import { ApproveSheet } from "../components/ApproveSheet";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import { MediaUploads, useMediaUploads } from "../components/attachments/MediaUploads";
 import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
-import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
 import { MarkDoneSplitButton } from "../components/task/MarkDoneSplitButton";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
@@ -64,7 +65,7 @@ import { taskLinks } from "../lib/taskLinks";
 import { buildTaskRelations } from "../lib/taskRelations";
 import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasIndependentAgents, hasSeenMark, hasTaskCascadeDone } from "../api/serverInfo";
+import { hasAgentProjects, hasIndependentAgents, hasSeenMark, hasTaskCascadeDone, hasTaskModelOverride } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
 import {
   needsFromYou,
@@ -117,6 +118,7 @@ function RoundMark({ state }: { state: RoundState }) {
 export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
+  const canAttachProjects = hasAgentProjects(connection.server);
 
   const taskQuery = useTask(activeCompanyId, taskId ?? null);
   const allTasksQuery = useTasks(activeCompanyId);
@@ -125,6 +127,8 @@ export function TaskDetailPage() {
   const knownAgents = useKnownAgents(activeCompanyId).data;
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
+  const taskMedia = useMediaUploads(activeCompanyId, taskId);
+  const commentMedia = useMediaUploads(activeCompanyId, taskId);
   const attachmentsQuery = useTaskAttachments(activeCompanyId, taskId ?? null);
   const taskAttachments = useMemo(
     () => attachmentsQuery.data ?? [],
@@ -229,6 +233,17 @@ export function TaskDetailPage() {
   const taskTeams = useTaskTeams(activeCompanyId);
   // A task given to a team that waits for the owner to pick an agent (Home's "Pick an agent in Design").
   const agentsState = useAgentsState(activeCompanyId);
+  // Per-task model and effort overrides (plan/49): the assignee's model catalog for the menu.
+  const assigneeAgent = agentsById.get(task?.assignee_agent_id ?? "") ?? null;
+  const canOverrideModel =
+    hasTaskModelOverride(connection.server) && task != null && task.kind !== "chat";
+  const overrideCatalog = useHarnessModels(
+    assigneeAgent?.adapter,
+    canOverrideModel && assigneeAgent !== null,
+  );
+  const overrideModels =
+    overrideCatalog.data?.find((c) => assigneeAgent && c.harness === assigneeAgent.adapter)?.models ??
+    overrideCatalog.data?.[0]?.models;
   const { teamTasks } = agentsState;
   const teamsById = useMemo(
     () => new Map((taskTeams ?? agentsState.teams).map((t) => [t.id, t])),
@@ -495,7 +510,10 @@ export function TaskDetailPage() {
     sending.current = true;
     setDockPending(true);
     try {
-      await addComment.mutateAsync({ company_id: targetCompanyId, task_id: targetTaskId, body });
+      await commentMedia.submitStaged((ids) => addComment.mutateAsync({
+        company_id: targetCompanyId, task_id: targetTaskId, body,
+        ...(ids && { staged_upload_ids: ids }),
+      }));
       if (isCurrent()) {
         setDraft("");
         if (!wasOnNewest) {
@@ -677,7 +695,8 @@ export function TaskDetailPage() {
       ) : dockHint ? (
         <p className="dock-note">{dockHint}</p>
       ) : null}
-      <form className="write" onSubmit={(e) => void send(e)}>
+      <MediaUploads queue={commentMedia} label="Attach to comment" disabled={dockPending} />
+      <form className="write" {...commentMedia.dropTarget(dockPending)} onSubmit={(e) => void send(e)}>
         <label className="sr-only" htmlFor="task-write">
           {label}
         </label>
@@ -709,7 +728,7 @@ export function TaskDetailPage() {
   );
 
   return (
-    <div className="home task-page">
+    <div className="home task-page" {...taskMedia.dropTarget(false, true)}>
       <div className="home-body">
         <div className="task-grid">
           <header className="task-head" ref={headRef}>
@@ -727,6 +746,12 @@ export function TaskDetailPage() {
                 <span className="who-words">{pageState.text}</span>
               </span>
               <span>{facts}</span>
+              {canOverrideModel && (task.model_override || task.effort_override) ? (
+                <span data-testid="task-override-fact">
+                  Override:{" "}
+                  {[task.model_override, task.effort_override].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
               {going || !isClosed ? (
                 <div className="task-head-actions meta-end">
                   {going ? (
@@ -926,7 +951,7 @@ export function TaskDetailPage() {
                 (a) =>
                   !a.comment_id &&
                   ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
-                    (!a.run_id && onNewest)),
+                    (!taskMedia.enabled && !a.run_id && onNewest)),
               )) ? (
               <section className="answer" aria-label="Answer">
                 {showRequest ? (
@@ -953,7 +978,7 @@ export function TaskDetailPage() {
                       (a) =>
                         !a.comment_id &&
                         ((a.run_id && shown.runs.some((r) => r.input.run.id === a.run_id)) ||
-                          (!a.run_id && onNewest)),
+                          (!taskMedia.enabled && !a.run_id && onNewest)),
                     )}
                     scope={{ companyId: activeCompanyId }}
                   />
@@ -965,6 +990,17 @@ export function TaskDetailPage() {
                 ))}
               </section>
             ) : null}
+
+            {taskMedia.enabled && (
+              <section aria-label="Task attachments">
+                <MediaUploads queue={taskMedia} label="Attach media" immediate />
+                <AttachmentGallery
+                  attachments={taskAttachments.filter((a) => !a.comment_id && !a.run_id)}
+                  scope={{ companyId }}
+                  allowDelete
+                />
+              </section>
+            )}
 
             {shown && shown.story.length > 0 ? (
               // Keyed by the round: a fold opened on one round is not open on the next.
@@ -1101,6 +1137,8 @@ export function TaskDetailPage() {
                 runningNow={runAgentNow.isPending}
                 onPatch={patch}
                 onRunAssignee={handleRunAssignee}
+                modelCatalog={overrideModels}
+                canOverrideModel={canOverrideModel}
               />
 
               <TaskSubtasksCard
@@ -1169,26 +1207,22 @@ export function TaskDetailPage() {
         />
       ) : null}
 
-      <Sheet
-        open={subtaskOpen}
-        onOpenChange={setSubtaskOpen}
-        title={`New subtask of #${task.number}`}
-      >
-        <TaskCreateForm
+      {subtaskOpen ? (
+        <TaskCreateSheet
+          title={`New subtask of #${task.number}`}
           companyId={companyId}
           agents={agents}
           teams={taskTeams}
           projects={projects}
           tasks={allTasks}
           defaultParentTaskId={task.id}
+          canAttachProjects={canAttachProjects}
           submitting={createTask.isPending}
-          onSubmit={async (params) => {
-            await createTask.mutateAsync(params);
-            setSubtaskOpen(false);
-          }}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={() => setSubtaskOpen(false)}
           onCancel={() => setSubtaskOpen(false)}
         />
-      </Sheet>
+      ) : null}
     </div>
   );
 }

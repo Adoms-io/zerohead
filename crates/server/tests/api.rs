@@ -613,7 +613,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 178);
+    assert_eq!(METHODS.len(), 183);
     server.stop().await;
 }
 
@@ -1689,6 +1689,12 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
                 instructions: String::new(),
                 paused: false,
                 independent: false,
+                project_ids: Vec::new(),
+                default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let new_task = |title: &str| NewTask {
@@ -1704,6 +1710,11 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
             created_by: Actor::User,
             blocked_by: Vec::new(),
             workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
+
+            inherit_default_project: false,
         };
         let task = db.create_task(new_task("Was running")).unwrap();
         let waiting = db.create_task(new_task("Was waiting")).unwrap();

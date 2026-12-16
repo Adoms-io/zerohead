@@ -5,7 +5,7 @@ seo:
   title: Use cases for local AI agent companies · zerohead
 ---
 
-zerohead runs as a single local server on your computer (Linux `x86_64`, Apple Silicon macOS, or Windows 10/11 `x64`) and drives the agent CLIs you already use. Each guide below walks through a concrete setup using shipped `v0.20.5` features, along with its real boundaries and limits.
+zerohead runs as a single local server on your computer (Linux `x86_64`, Apple Silicon macOS, or Windows 10/11 `x64`) and drives the agent CLIs you already use. Each guide below walks through a concrete setup using shipped `v0.21.0` features, along with its real boundaries and limits.
 
 ## Guides
 

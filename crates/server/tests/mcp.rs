@@ -100,6 +100,13 @@ impl Org {
             .unwrap()
     }
 
+    fn member_mut(&mut self, name: &str) -> &mut Member {
+        self.agents
+            .iter_mut()
+            .find(|member| member.name == name)
+            .unwrap()
+    }
+
     fn url(&self) -> String {
         self.server.url("/mcp")
     }
@@ -116,10 +123,13 @@ impl Org {
         .await;
         assert_eq!(
             status, 200,
-            "a refused tool call is still an answered request: {body}"
+            "a refused tool call is still an answered request"
         );
         let result = &body["result"];
-        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the tool call produced no text: {body}"))
+            .to_owned();
         if result["isError"] == true {
             Err(text)
         } else {
@@ -2298,6 +2308,1802 @@ async fn mcp_cascade_done_enforces_org_tree_scope_and_blockers_atomically() {
             .clone();
         assert_eq!(t["status"], "done");
     }
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_task_model_and_effort_overrides_enforce_subordinate_scope_and_block_self_override() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+
+    // 1. Self-override blocked on task_create (both omitted assignee and explicit self assignee).
+    let self_default_err = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Self override default", "model_override": "claude-opus-4-6"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_default_err.contains("cannot override"),
+        "{self_default_err}"
+    );
+
+    let self_explicit_err = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Self override explicit",
+                "assignee_agent_id": boss_id,
+                "effort_override": "high"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_explicit_err.contains("cannot override"),
+        "{self_explicit_err}"
+    );
+
+    // 2. Boss creates a subordinate task for Worker with model_override + effort_override.
+    let created: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Delegated with override",
+                "assignee_agent_id": worker_id,
+                "model_override": "claude-opus-4-6",
+                "effort_override": "high"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created["model_override"], "claude-opus-4-6");
+    assert_eq!(created["effort_override"], "high");
+    assert_eq!(created["model_override_set_by"], format!("agent:{boss_id}"));
+    let task_id = created["id"].as_str().unwrap().to_owned();
+
+    // 3. Worker CANNOT change or clear overrides on its own task...
+    let worker_clear_err = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": task_id, "model_override": null}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        worker_clear_err.contains("cannot change model or effort"),
+        "{worker_clear_err}"
+    );
+
+    // ...but Worker CAN still update status/description without passing override fields.
+    let worker_status: Value = serde_json::from_str(
+        &org.tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": task_id, "status": "in_progress"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(worker_status["status"], "in_progress");
+    assert_eq!(worker_status["model_override"], "claude-opus-4-6");
+
+    // 4. Boss CANNOT simultaneously reassign Worker's task to Boss AND change its override.
+    let self_reassign_err = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({
+                "task_id": task_id,
+                "assignee_agent_id": boss_id,
+                "effort_override": "low"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        self_reassign_err.contains("cannot change model or effort"),
+        "{self_reassign_err}"
+    );
+
+    // 5. Boss CAN update and clear overrides on Worker's subordinate task.
+    let updated: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "model_override": null, "effort_override": "low"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(updated["model_override"].is_null());
+    assert_eq!(updated["effort_override"], "low");
+
+    let fetched = org
+        .client
+        .ok("tasks.get", json!({"company_id": c, "task_id": task_id}))
+        .await["task"]
+        .clone();
+    assert!(fetched.get("model_override").is_none());
+    assert_eq!(fetched["effort_override"], "low");
+
+    let retained = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "assignee_agent_id": boss_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retained.contains("Clear the task's model and effort overrides"),
+        "{retained}"
+    );
+    let reassigned: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "assignee_agent_id": boss_id, "effort_override": null}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reassigned["assignee_agent_id"], boss_id);
+    assert!(reassigned["effort_override"].is_null());
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn agent_projects_attach_detach_and_restrict_tasks_by_attachment() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let worker_id = org.member("Worker").id.as_str().unwrap().to_owned();
+
+    let alpha = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Alpha", "path": "/tmp/alpha"}),
+        )
+        .await["project"]
+        .clone();
+    let beta = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Beta", "path": "/tmp/beta"}),
+        )
+        .await["project"]
+        .clone();
+    let alpha_id = alpha["id"].as_str().unwrap().to_owned();
+    let beta_id = beta["id"].as_str().unwrap().to_owned();
+
+    // 1. The owner attaches Alpha to Worker as its default.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id],
+                "default_project_id": alpha_id,
+            }),
+        )
+        .await;
+    let worker = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": worker_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(worker["project_ids"], json!([alpha_id]));
+    assert_eq!(worker["default_project_id"], alpha_id);
+
+    // 2. Worker's task_create with no project inherits its default project; null does not.
+    let inherited = org
+        .tool("Worker", "task_create", json!({"title": "Inherit"}))
+        .await
+        .unwrap();
+    let inherited: Value = serde_json::from_str(&inherited).unwrap();
+    assert_eq!(inherited["project_id"], alpha_id);
+    let none = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "None", "project_id": null}),
+        )
+        .await
+        .unwrap();
+    let none: Value = serde_json::from_str(&none).unwrap();
+    assert!(none["project_id"].is_null());
+
+    // 3. Worker may not use Beta before it is attached, nor move a task to it.
+    let blocked = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "Beta too early", "project_id": beta_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked.contains("Worker is restricted to its attached projects")
+            && blocked.contains(&beta_id)
+            && blocked.contains("attach project"),
+        "{blocked}"
+    );
+    let none_task = none["id"].as_str().unwrap().to_owned();
+    let blocked_update = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": none_task, "project_id": beta_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked_update.contains("Worker is restricted to its attached projects"),
+        "{blocked_update}"
+    );
+
+    // 3b. The owner attaches Beta too; Worker may now use it.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id, beta_id],
+                "default_project_id": alpha_id,
+            }),
+        )
+        .await;
+    let now_allowed = org
+        .tool(
+            "Worker",
+            "task_create",
+            json!({"title": "Beta allowed", "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let now_allowed: Value = serde_json::from_str(&now_allowed).unwrap();
+    assert_eq!(now_allowed["project_id"], beta_id);
+    let moved = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({"task_id": none_task, "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let moved: Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(moved["project_id"], beta_id);
+
+    // 4. Boss (no manager) is never restricted, though it has no attachments.
+    let boss_task = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Boss free", "project_id": beta_id}),
+        )
+        .await
+        .unwrap();
+    let boss_task: Value = serde_json::from_str(&boss_task).unwrap();
+    assert_eq!(boss_task["project_id"], beta_id);
+
+    // 5. project_list shows Worker's attachments to Worker; only its own projects to a
+    //    subordinate with attachments; every project to Boss and Peer.
+    let worker_view: Value =
+        serde_json::from_str(&org.tool("Worker", "project_list", json!({})).await.unwrap())
+            .unwrap();
+    let worker_projects = worker_view["projects"].as_array().unwrap();
+    assert_eq!(worker_projects.len(), 2);
+    let alpha_view = worker_projects
+        .iter()
+        .find(|p| p["id"] == alpha_id)
+        .unwrap();
+    assert_eq!(alpha_view["attached"], true);
+    assert_eq!(alpha_view["is_default"], true);
+    let boss_view: Value =
+        serde_json::from_str(&org.tool("Boss", "project_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(boss_view["projects"].as_array().unwrap().len(), 2);
+    let peer_view: Value =
+        serde_json::from_str(&org.tool("Peer", "project_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(peer_view["projects"].as_array().unwrap().len(), 2);
+
+    // 6. agent_update on a subordinate: a manager may only attach projects attached to it.
+    let gamma = org
+        .client
+        .ok(
+            "projects.create",
+            json!({"company_id": c, "name": "Gamma", "path": "/tmp/gamma"}),
+        )
+        .await["project"]
+        .clone();
+    let gamma_id = gamma["id"].as_str().unwrap().to_owned();
+    let junior_id = org.member("Junior").id.as_str().unwrap().to_owned();
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": junior_id, "project_ids": [beta_id, gamma_id]}),
+        )
+        .await;
+    let refused = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "project_ids": [beta_id, gamma_id]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("You can only attach projects that are attached to you."),
+        "{refused}"
+    );
+    let allowed = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "project_ids": [beta_id]}),
+        )
+        .await
+        .unwrap();
+    assert!(allowed.contains("Updated Junior"), "{allowed}");
+    let junior = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": junior_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(junior["project_ids"], json!([beta_id]));
+
+    // 7. Boss may attach anything to Worker (no restriction above the owner). An explicit
+    //    null default clears the default even with one project left.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker_id,
+                "project_ids": [alpha_id],
+                "default_project_id": null,
+            }),
+        )
+        .await;
+    let worker = org
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": c, "agent_id": worker_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(worker["project_ids"], json!([alpha_id]));
+    assert!(worker["default_project_id"].is_null());
+
+    // 8. Scoped manager cannot escalate via default_project_id alone (without project_ids).
+    let default_escalation = org
+        .tool(
+            "Worker",
+            "agent_update",
+            json!({"agent_id": junior_id, "default_project_id": gamma_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        default_escalation.contains("You can only attach projects that are attached to you."),
+        "{default_escalation}"
+    );
+
+    // 9. Unrestricted manager (Boss) still cannot assign an out-of-scope project to a restricted
+    //    subordinate (Worker has only [alpha]) via task_create or task_update, while the owner
+    //    can override and Worker can still update status on that owner-overridden task.
+    let boss_to_worker_beta = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({
+                "title": "Out of scope for Worker",
+                "assignee_agent_id": worker_id,
+                "project_id": beta_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        boss_to_worker_beta.contains("Worker is restricted to its attached projects")
+            && boss_to_worker_beta.contains(&beta_id),
+        "{boss_to_worker_beta}"
+    );
+    let boss_beta_task_id = boss_task["id"].as_str().unwrap().to_owned();
+    let boss_reassign_beta = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({
+                "task_id": boss_beta_task_id,
+                "assignee_agent_id": worker_id,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        boss_reassign_beta.contains("Worker is restricted to its attached projects"),
+        "{boss_reassign_beta}"
+    );
+    let owner_override = org
+        .client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": c,
+                "title": "Owner override on Beta",
+                "assignee_agent_id": worker_id,
+                "project_id": beta_id,
+            }),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(owner_override["project_id"], beta_id);
+    // Worker can still update non-project fields (e.g. status) on an owner-overridden task.
+    let worker_status = org
+        .tool(
+            "Worker",
+            "task_update",
+            json!({
+                "task_id": owner_override["id"].as_str().unwrap(),
+                "status": "in_review",
+            }),
+        )
+        .await
+        .unwrap();
+    let worker_status: Value = serde_json::from_str(&worker_status).unwrap();
+    assert_eq!(worker_status["status"], "in_review");
+
+    // 10. Root agent (Boss) with attached projects is also scoped in project_list.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": org.member("Boss").id.as_str().unwrap(),
+                "project_ids": [alpha_id],
+            }),
+        )
+        .await;
+    let scoped_boss_view: Value =
+        serde_json::from_str(&org.tool("Boss", "project_list", json!({})).await.unwrap()).unwrap();
+    let scoped_boss_ids: Vec<&str> = scoped_boss_view["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(scoped_boss_ids, vec![alpha_id.as_str()]);
+
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": worker_id, "project_ids": [beta_id]}),
+        )
+        .await;
+    let inherited = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Inherited Beta", "assignee_agent_id": worker_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        inherited.contains("Boss is restricted to its attached projects"),
+        "{inherited}"
+    );
+    let retained = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": boss_beta_task_id, "assignee_agent_id": worker_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retained.contains("Boss is restricted to its attached projects"),
+        "{retained}"
+    );
+
+    // 11. hire_agent with a single project auto-defaults default_project_id, and rejects unknown
+    //     project IDs cleanly.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_hire_without_approval": true}),
+        )
+        .await;
+    let bad_hire = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "Ghost",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "project_ids": ["nonexistent-project-id"],
+                "instructions": "Run tests.",
+                "reason": "Testing missing project.",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_hire.contains("does not exist") || bad_hire.contains("not attached"),
+        "{bad_hire}"
+    );
+    let hired_msg = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "Scout",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "project_ids": [alpha_id],
+                "instructions": "Work on Alpha.",
+                "reason": "Need help on Alpha.",
+            }),
+        )
+        .await
+        .unwrap();
+    let scout_id = hired_msg
+        .lines()
+        .find_map(|line| line.strip_prefix("Agent ID: "))
+        .expect("hire_agent returns Agent ID")
+        .trim()
+        .to_owned();
+    let scout = org
+        .client
+        .ok("agents.get", json!({"company_id": c, "agent_id": scout_id}))
+        .await["agent"]
+        .clone();
+    assert_eq!(scout["project_ids"], json!([alpha_id]));
+    assert_eq!(scout["default_project_id"], alpha_id);
+
+    org.server.stop().await;
+}
+const NOT_YOURS_NOR_BELOW: &str = "is not you or a live agent below you";
+
+#[tokio::test]
+async fn full_subagent_control_is_off_by_default_and_gates_eleven_tools() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+
+    // Off by default: the company setting is false and every gated call is refused with the
+    // gate's own words, before any scope check.
+    let settings = org
+        .client
+        .ok("companies.settings", json!({"company_id": c}))
+        .await;
+    assert_eq!(
+        settings["settings"]["agents_full_subagent_control"],
+        json!(false)
+    );
+    for (tool, args) in [
+        ("agent_get", json!({"agent_id": "x"})),
+        ("agent_connector_grants", json!({"agent_id": "x"})),
+        (
+            "agent_connector_grant",
+            json!({"agent_id": "x", "connector_id": "y"}),
+        ),
+        (
+            "agent_connector_revoke",
+            json!({"agent_id": "x", "connector_id": "y"}),
+        ),
+        ("budget_list", json!({})),
+        ("budget_set", json!({"agent_id": "x", "limit_e7": 1})),
+        ("budget_delete", json!({"budget_id": "x"})),
+        ("agent_run_now", json!({"agent_id": "x"})),
+        ("run_get", json!({"run_id": "x"})),
+        ("run_cancel", json!({"run_id": "x"})),
+        ("skill_list", json!({})),
+    ] {
+        // While the gate is off the tool is hidden from tools/list and fails closed at call time.
+        assert_eq!(
+            org.tool("Boss", tool, args).await.unwrap_err(),
+            "Full sub-agent control is turned off for you.",
+            "{tool} was not refused while the gate is off"
+        );
+    }
+
+    // The eleven gated tools are the only ones a gated agent gains.
+    let gated_names = [
+        "agent_get",
+        "agent_connector_grants",
+        "agent_connector_grant",
+        "agent_connector_revoke",
+        "budget_list",
+        "budget_set",
+        "budget_delete",
+        "agent_run_now",
+        "run_get",
+        "run_cancel",
+        "skill_list",
+    ];
+    let boss_tool_names = async |org: &Org| {
+        let token = org.member("Boss").token.clone();
+        let (_, tools) = rpc(&org.url(), Some(&token), "tools/list", json!({})).await;
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Turning the company's setting on opens all eleven to Boss, with no per-agent setting.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    assert!(org.tool("Boss", "budget_list", json!({})).await.is_ok());
+    assert!(org.tool("Boss", "skill_list", json!({})).await.is_ok());
+    let mut on = boss_tool_names(&org).await;
+    assert_eq!(on.len(), 58, "the gate is on for Boss");
+    for gated in &gated_names {
+        assert!(on.contains(&gated.to_string()), "{gated} is missing");
+    }
+
+    // Turning the company's setting off again removes exactly the eleven.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": false}),
+        )
+        .await;
+    assert_eq!(
+        org.tool("Boss", "budget_list", json!({}))
+            .await
+            .unwrap_err(),
+        "Full sub-agent control is turned off for you.",
+        "a gated tool fails closed again when the gate is off"
+    );
+    let mut off = boss_tool_names(&org).await;
+    off.retain(|name| !gated_names.contains(&name.as_str()));
+    on.retain(|name| !gated_names.contains(&name.as_str()));
+    assert_eq!(on, off, "only the eleven gated tools differ");
+    on = off;
+    assert_eq!(on.len(), 47);
+
+    // The per-agent override beats the company setting both ways, and an agent's own false
+    // stays false when the company flips off: only null follows the company.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": org.member("Worker").id,
+                "full_subagent_control": false,
+            }),
+        )
+        .await;
+    assert_eq!(
+        org.tool("Worker", "budget_list", json!({}))
+            .await
+            .unwrap_err(),
+        "Full sub-agent control is turned off for you.",
+        "Worker's own false beats the company's true"
+    );
+    assert!(org.tool("Boss", "budget_list", json!({})).await.is_ok());
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": false}),
+        )
+        .await;
+    assert_eq!(
+        org.tool("Worker", "budget_list", json!({}))
+            .await
+            .unwrap_err(),
+        "Full sub-agent control is turned off for you.",
+        "Worker's own false stays false when the company turns off"
+    );
+    assert_eq!(
+        org.tool("Boss", "budget_list", json!({}))
+            .await
+            .unwrap_err(),
+        "Full sub-agent control is turned off for you."
+    );
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": org.member("Peer").id,
+                "full_subagent_control": true,
+            }),
+        )
+        .await;
+    assert!(org.tool("Peer", "budget_list", json!({})).await.is_ok());
+
+    // null follows the company's setting again.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": org.member("Worker").id,
+                "full_subagent_control": null,
+            }),
+        )
+        .await;
+    assert!(org.tool("Worker", "budget_list", json!({})).await.is_ok());
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn full_subagent_control_reaches_only_agents_below_the_caller() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    let worker = org.member("Worker").id.clone();
+    let junior = org.member("Junior").id.clone();
+    let boss = org.member("Boss").id.clone();
+    let peer = org.member("Peer").id.clone();
+
+    // agent_get reads one agent strictly below: Worker and Junior yes, Boss and Peer no.
+    let worker_view = org
+        .tool("Boss", "agent_get", json!({"agent_id": worker}))
+        .await
+        .unwrap();
+    let worker_view: Value = serde_json::from_str(&worker_view).unwrap();
+    assert_eq!(worker_view["id"], worker);
+    assert_eq!(worker_view["name"], json!("Worker"));
+    assert_eq!(worker_view["reports_to"], boss);
+    assert!(
+        worker_view["connector_grants"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(worker_view["granular_connector_access"], json!(false));
+    assert_eq!(worker_view["use_all_connectors"], json!(true));
+    assert_eq!(worker_view["full_subagent_control"], json!(null));
+    assert_eq!(worker_view["independent"], json!(false));
+    for (caller, target) in [
+        ("Boss", peer.clone()),
+        ("Worker", boss.clone()),
+        ("Worker", peer.clone()),
+        ("Junior", boss.clone()),
+    ] {
+        let error = org
+            .tool(caller, "agent_get", json!({"agent_id": target}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(NOT_YOURS_NOR_BELOW),
+            "{caller} -> {target}: {error}"
+        );
+    }
+    assert!(
+        org.tool("Boss", "agent_get", json!({"agent_id": org.company_id}))
+            .await
+            .is_err()
+    );
+
+    // The connector tools reach only below, and only a connector the caller may use.
+    let conn = org
+        .client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "docsctl",
+                "name": "Docs Ctrl",
+                "url": "https://docs-ctrl.example/mcp",
+                "auth": {"type": "none"},
+                "enabled": true,
+            }),
+        )
+        .await["connector"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let grant = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": worker, "connector_id": conn}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant, "Granted Worker access to connector docsctl.");
+    assert!(
+        org.tool("Boss", "agent_get", json!({"agent_id": worker}))
+            .await
+            .unwrap()
+            .contains(&conn)
+    );
+    let grants: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "agent_connector_grants",
+            json!({"agent_id": worker}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(grants["agent_id"], worker);
+    assert_eq!(grants["granular_connector_access"], json!(false));
+    assert_eq!(grants["use_all_connectors"], json!(true));
+    assert_eq!(grants["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(grants["grants"][0]["connector_id"], json!(conn));
+    assert_eq!(grants["grants"][0]["scope"], json!("connector"));
+
+    // Self, manager and peer are all refused by the grant tools. Worker names a connector it
+    // cannot use, so the scope refusal (not the connector's) is what comes back.
+    for caller in ["Worker", "Junior"] {
+        let error = org
+            .tool(
+                caller,
+                "agent_connector_grant",
+                json!({"agent_id": boss, "connector_id": conn}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(NOT_YOURS_NOR_BELOW), "{caller}: {error}");
+    }
+    let error = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": peer, "connector_id": conn}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains(NOT_YOURS_NOR_BELOW), "Boss -> Peer: {error}");
+    // A disabled connector is refused too.
+    org.client
+        .ok(
+            "connectors.update",
+            json!({"company_id": c, "connector_id": conn, "enabled": false}),
+        )
+        .await;
+    let error = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": worker, "connector_id": conn}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("is disabled"), "{error}");
+    org.client
+        .ok(
+            "connectors.update",
+            json!({"company_id": c, "connector_id": conn, "enabled": true}),
+        )
+        .await;
+
+    // Tool-name validation and replacement of an older grant.
+    let error = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": worker, "connector_id": conn, "tools": []}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("name at least one tool"), "{error}");
+    let error = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": worker, "connector_id": conn, "tools": ["ok", "bad name!"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("a tool name is 1 to 64"), "{error}");
+    let scoped = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": worker, "connector_id": conn, "tools": ["read", "write", "read"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped, "Granted Worker access to connector docsctl.");
+    let grants: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "agent_connector_grants",
+            json!({"agent_id": worker}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        grants["grants"].as_array().unwrap().len(),
+        1,
+        "replaced, not added"
+    );
+    assert_eq!(
+        grants["grants"][0]["scope"],
+        json!({"tools": ["read", "write"]})
+    );
+
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "granular_connector_access": true}),
+        )
+        .await;
+    let rejected = org
+        .tool(
+            "Boss",
+            "agent_connector_revoke",
+            json!({"agent_id": worker, "connector_id": conn}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.contains("would widen inherited access"),
+        "{rejected}"
+    );
+    let agent: Value = serde_json::from_str(
+        &org.tool("Boss", "agent_get", json!({"agent_id": worker}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent["effective_connector_grants"][0]["scope"],
+        json!({"tools": ["read", "write"]})
+    );
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": worker, "use_all_connectors": false}),
+        )
+        .await;
+
+    // Revoking takes the grant away; revoking twice says so.
+    let revoked = org
+        .tool(
+            "Boss",
+            "agent_connector_revoke",
+            json!({"agent_id": worker, "connector_id": conn}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked, "Revoked Worker's grant on connector docsctl.");
+    assert_eq!(
+        org.tool(
+            "Boss",
+            "agent_connector_revoke",
+            json!({"agent_id": worker, "connector_id": conn})
+        )
+        .await
+        .unwrap_err(),
+        "Worker holds no grant on connector docsctl"
+    );
+
+    // Both grant tools record their own activity, attributed to the agent that called.
+    let activity = org
+        .client
+        .ok("activity.list", json!({"company_id": c, "limit": 200}))
+        .await["activity"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let boss_actor = format!("agent:{}", boss.as_str().unwrap());
+    for (action, entity) in [
+        ("connector.granted", conn.as_str()),
+        ("connector.revoked", conn.as_str()),
+    ] {
+        let entry = activity
+            .iter()
+            .find(|a| a["action"] == action && a["entity_id"] == entity)
+            .unwrap_or_else(|| panic!("missing {action}"));
+        assert_eq!(
+            entry["actor"], boss_actor,
+            "{action} was not attributed to Boss"
+        );
+        assert_eq!(entry["details"]["agent_id"], worker);
+    }
+
+    // The budget tools follow the same boundary and never touch the company's own budget.
+    let set: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "budget_set",
+            json!({"agent_id": junior, "limit_e7": 500_000_000}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(set["budget"]["scope"], json!("agent"));
+    assert_eq!(set["budget"]["agent_id"], junior);
+    assert_eq!(set["budget"]["limit_e7"], json!(500_000_000));
+    let budget_id = set["budget"]["id"].clone();
+    let error = org
+        .tool(
+            "Boss",
+            "budget_set",
+            json!({"agent_id": boss, "limit_e7": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains(NOT_YOURS_NOR_BELOW), "Boss's own: {error}");
+    let error = org
+        .tool("Boss", "budget_set", json!({"limit_e7": 1}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("needs an agent_id or a team_id"), "{error}");
+    let error = org
+        .tool(
+            "Boss",
+            "budget_set",
+            json!({"agent_id": worker, "team_id": "t", "limit_e7": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("not both"), "{error}");
+    let error = org
+        .tool(
+            "Boss",
+            "budget_set",
+            json!({"agent_id": worker, "limit_e7": -1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("zero or more"), "{error}");
+    let listed: Value =
+        serde_json::from_str(&org.tool("Boss", "budget_list", json!({})).await.unwrap()).unwrap();
+    let listed = listed["budgets"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "only Junior's budget is below Boss");
+    assert_eq!(listed[0]["id"], budget_id);
+    let deleted = org
+        .tool("Boss", "budget_delete", json!({"budget_id": budget_id}))
+        .await
+        .unwrap();
+    assert!(deleted.contains("Budget deleted"), "{deleted}");
+    let error = org
+        .tool("Boss", "budget_delete", json!({"budget_id": budget_id}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("budget"), "{error}");
+    let listed: Value =
+        serde_json::from_str(&org.tool("Boss", "budget_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(listed["budgets"].as_array().unwrap().len(), 0);
+
+    // run_get and run_cancel reach your own run and one below; Peer's is refused.
+    let worker_run = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": worker}))
+        .await["runs"][0]
+        .clone();
+    let peer_run = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": peer}))
+        .await["runs"][0]
+        .clone();
+    let own_run = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": boss}))
+        .await["runs"][0]
+        .clone();
+    let read: Value = serde_json::from_str(
+        &org.tool("Boss", "run_get", json!({"run_id": worker_run["id"]}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(read["id"], worker_run["id"]);
+    assert_eq!(read["agent_id"], worker);
+    assert_eq!(read["status"], json!("running"));
+    assert!(
+        !read["log"].as_array().unwrap().is_empty(),
+        "the log is included"
+    );
+    let error = org
+        .tool("Boss", "run_get", json!({"run_id": peer_run["id"]}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("is not yours or an agent below you"),
+        "{error}"
+    );
+    let error = org
+        .tool("Worker", "run_get", json!({"run_id": peer_run["id"]}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("is not yours or an agent below you"),
+        "{error}"
+    );
+    assert!(
+        org.tool("Boss", "run_get", json!({"run_id": own_run["id"]}))
+            .await
+            .is_ok(),
+        "your own run is in scope"
+    );
+    let cancelled = org
+        .tool("Boss", "run_cancel", json!({"run_id": worker_run["id"]}))
+        .await
+        .unwrap();
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    let after = org
+        .client
+        .ok(
+            "runs.get",
+            json!({"company_id": c, "run_id": worker_run["id"]}),
+        )
+        .await["run"]
+        .clone();
+    assert_eq!(after["status"], json!("cancelled"));
+
+    // Worker's run above was cancelled, which ends its endpoint too. Give it a fresh run so it can
+    // still call tools below, then clear the first runs org() already reported so the next_run
+    // calls below only see the runs this test asks for.
+    org.client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": c, "agent_id": worker}),
+        )
+        .await;
+    let worker_run2 = next_run(&mut org.specs).await;
+    assert_eq!(worker_run2.agent_id, worker.as_str().unwrap());
+    org.member_mut("Worker").token = worker_run2.mcp.unwrap().token;
+    while !org.specs.try_recv().is_err() {}
+
+    // Junior's initial run is still going, so no wakeup of his can start a run while it holds a
+    // slot. End it first, the way the existing tests free a run before asking for another.
+    let junior_run = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": junior}))
+        .await["runs"][0]
+        .clone();
+    org.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": c, "run_id": junior_run["id"]}),
+        )
+        .await;
+
+    // agent_run_now starts a run of an agent below, never of the caller or a peer.
+    let started = org
+        .tool("Boss", "agent_run_now", json!({"agent_id": junior}))
+        .await
+        .unwrap();
+    assert_eq!(started, "Junior will run now.");
+    let spec = next_run(&mut org.specs).await;
+    assert_eq!(spec.agent_id, junior.as_str().unwrap());
+    for (caller, target) in [
+        ("Boss", boss.clone()),
+        ("Boss", peer.clone()),
+        ("Worker", boss.clone()),
+    ] {
+        let error = org
+            .tool(caller, "agent_run_now", json!({"agent_id": target}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(NOT_YOURS_NOR_BELOW),
+            "{caller} -> {target}: {error}"
+        );
+    }
+    // A task_id that is not the agent's own is refused.
+    let error = org
+        .tool(
+            "Boss",
+            "agent_run_now",
+            json!({"agent_id": junior, "task_id": org.member("Worker").task["id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("is not assigned to Junior"), "{error}");
+    // A task_id that is the agent's own works.
+    assert!(
+        org.tool(
+            "Boss",
+            "agent_run_now",
+            json!({"agent_id": junior, "task_id": org.member("Junior").task["id"]}),
+        )
+        .await
+        .is_ok()
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn run_get_paginates_by_entry_count_and_serialized_bytes() {
+    use std::io::Write;
+
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let worker = org.member("Worker").id.clone();
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    let runs = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": worker}))
+        .await;
+    let run_id = runs["runs"][0]["id"].as_str().unwrap();
+    let path = org
+        .server
+        .server
+        .store()
+        .company_dir(&c.as_str().into())
+        .join("runs")
+        .join(format!("{run_id}.ndjson"));
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    // Start beyond the events already recorded by the holding adapter.
+    let first_seq = 10_000;
+    let last_seq = first_seq + 499;
+    for seq in first_seq..=last_seq {
+        let text = if seq < first_seq + 39 {
+            "🦊".repeat(2000)
+        } else {
+            "ok".to_owned()
+        };
+        let entry = zerohead_core::RunLogEntry {
+            seq,
+            at: 1,
+            event: zerohead_core::RunEvent::Text { text },
+        };
+        serde_json::to_writer(&mut file, &entry).unwrap();
+        writeln!(file).unwrap();
+    }
+    drop(file);
+
+    let mut cursor = first_seq - 1;
+    let mut sizes = Vec::new();
+    loop {
+        let result = org
+            .tool(
+                "Boss",
+                "run_get",
+                json!({"run_id": run_id, "after_seq": cursor, "limit": 1000}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.len() <= 64 * 1024,
+            "response has {} bytes",
+            result.len()
+        );
+        let page: Value = serde_json::from_str(&result).unwrap();
+        let entries = page["log"].as_array().unwrap();
+        assert!(!entries.is_empty() && entries.len() <= 200);
+        sizes.push(entries.len());
+        for entry in entries {
+            cursor += 1;
+            assert_eq!(entry["seq"], cursor);
+        }
+        if let Some(next) = page["next_after_seq"].as_u64() {
+            assert_eq!(next, cursor);
+            assert_eq!(page["truncated"], true);
+        } else {
+            assert_eq!(page["truncated"], false);
+            break;
+        }
+    }
+    assert_eq!(cursor, last_seq);
+    assert!(sizes[0] < 39 && sizes.contains(&200), "{sizes:?}");
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn full_subagent_control_lists_skills_without_leaking_host_paths() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+
+    // A company skill whose required connector the company has: matched by name, not slug.
+    org.client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "docsctrl",
+                "name": "DocsCtrl",
+                "url": "https://docsctrl.example/mcp",
+                "auth": {"type": "none"},
+                "enabled": true,
+            }),
+        )
+        .await;
+    // A company skill with a required connector the company has.
+    org.client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id": c,
+                "path": "skills/release.md",
+                "frontmatter": {
+                    "name": "Release",
+                    "description": "How to cut a release",
+                    "required_connectors": ["docsctrl", "missing-app"],
+                },
+                "body": "# Release\n\nCut it from main.\n",
+                "message": "Add the release skill",
+            }),
+        )
+        .await;
+    // The host's own path of a skill source must never appear.
+    let secret_dir = std::env::temp_dir().join("zerohead-mcp-secret-skills");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(
+        secret_dir.join("outside.md"),
+        "---\nname: Outside\ndescription: From a linked folder\n---\n\n# Outside\n",
+    )
+    .unwrap();
+    org.client
+        .ok(
+            "skills.sources.add",
+            json!({"company_id": c, "name": "Linked", "path": secret_dir.to_str().unwrap()}),
+        )
+        .await;
+
+    let listed: Value =
+        serde_json::from_str(&org.tool("Boss", "skill_list", json!({})).await.unwrap()).unwrap();
+    let skills = listed["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 2, "the company skill and the linked one");
+    let release = skills
+        .iter()
+        .find(|s| s["slug"] == json!("release"))
+        .expect("the release skill");
+    assert_eq!(release["scope"], json!("company"));
+    assert_eq!(release["name"], json!("Release"));
+    let statuses = release["connector_statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(
+        statuses[0],
+        json!({"name": "docsctrl", "ready": true, "expired": false})
+    );
+    assert_eq!(
+        statuses[1],
+        json!({"name": "missing-app", "ready": false, "expired": false})
+    );
+    assert_eq!(release["stats"]["uses"], json!(0));
+    assert_eq!(release["read_only"], json!(false));
+    let outside = skills
+        .iter()
+        .find(|s| s["slug"] == json!("outside"))
+        .expect("the linked skill");
+    assert_eq!(outside["scope"], json!("external"));
+    assert_eq!(outside["read_only"], json!(true));
+    let text = org.tool("Boss", "skill_list", json!({})).await.unwrap();
+    assert!(
+        !text.contains(secret_dir.to_str().unwrap()),
+        "a host path leaked"
+    );
+
+    // The four initial runs still hold every slot. End one first so the fifth can start.
+    let boss = org.client.ok("agents.list", json!({"company_id": c})).await["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == json!("Boss"))
+        .expect("Boss")["id"]
+        .clone();
+    let boss_run = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": boss}))
+        .await["runs"][0]
+        .clone();
+    org.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": c, "run_id": boss_run["id"]}),
+        )
+        .await;
+
+    // An agent on its own lists its own skills, not the company's.
+    let solo = org
+        .client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": c,
+                "name": "Solo",
+                "title": "Helper",
+                "adapter": "claude_code",
+                "independent": true,
+            }),
+        )
+        .await["agent"]
+        .clone();
+    org.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": c, "title": "Solo's task", "assignee_agent_id": solo["id"]}),
+        )
+        .await;
+    let solo_spec = next_run(&mut org.specs).await;
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": solo["id"],
+                "full_subagent_control": true,
+            }),
+        )
+        .await;
+    let (status, body) = rpc(
+        &org.url(),
+        Some(&solo_spec.mcp.unwrap().token),
+        "tools/call",
+        json!({"name": "skill_list", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["isError"], json!(true), "{body}");
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text, "Full sub-agent control is turned off for you.",
+        "an independent agent never gets full sub-agent control"
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn full_subagent_control_enforces_hard_invariants_reparenting_and_command_bans() {
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let boss = org.member("Boss").id.clone();
+    let worker = org.member("Worker").id.clone();
+    let junior = org.member("Junior").id.clone();
+    let peer = org.member("Peer").id.clone();
+
+    // 1. Gated agent_update and hire_agent fields fail closed while OFF.
+    let err = org
+        .tool(
+            "Boss",
+            "agent_update",
+            json!({"agent_id": junior, "workspace_mode": "in_place"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("Full sub-agent control is turned off for you."),
+        "{err}"
+    );
+    let err = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "GatedHire",
+                "title": "Dev",
+                "adapter": "claude_code",
+                "workspace_mode": "in_place",
+                "instructions": "Work.",
+                "reason": "Need help.",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("Full sub-agent control is turned off for you."),
+        "{err}"
+    );
+
+    // Turn full sub-agent control ON.
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({
+                "company_id": c,
+                "agents_full_subagent_control": true,
+                "agents_hire_without_approval": true,
+                "granular_connector_access": true,
+            }),
+        )
+        .await;
+
+    // 2. Reparenting Junior -> Boss (caller), then back -> Worker works atomically without
+    //    deadlock; reports_to: null, cycles, and peers are refused.
+    org.tool(
+        "Boss",
+        "agent_update",
+        json!({"agent_id": junior, "reports_to": boss}),
+    )
+    .await
+    .unwrap();
+    let junior_after = org
+        .client
+        .ok("agents.get", json!({"company_id": c, "agent_id": junior}))
+        .await["agent"]
+        .clone();
+    assert_eq!(junior_after["reports_to"], boss);
+    org.tool(
+        "Boss",
+        "agent_update",
+        json!({"agent_id": junior, "reports_to": worker}),
+    )
+    .await
+    .unwrap();
+
+    // Refuses reports_to: null (moving out from under Boss), cycle (Worker under Junior), and peer.
+    assert!(
+        org.tool(
+            "Boss",
+            "agent_update",
+            json!({"agent_id": junior, "reports_to": null}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "agent_update",
+            json!({"agent_id": worker, "reports_to": junior}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        org.tool(
+            "Boss",
+            "agent_update",
+            json!({"agent_id": junior, "reports_to": peer}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Team assignment, fallback_mode, and workspace_mode persist through agent_update.
+    let team_id = org
+        .client
+        .ok(
+            "teams.create",
+            json!({"company_id": c, "name": "Core", "place": {"agent_id": boss}}),
+        )
+        .await["team"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    org.tool(
+        "Boss",
+        "agent_update",
+        json!({
+            "agent_id": junior,
+            "team_id": team_id,
+            "fallback_mode": "off",
+            "workspace_mode": "in_place",
+        }),
+    )
+    .await
+    .unwrap();
+    let junior_view: Value = serde_json::from_str(
+        &org.tool("Boss", "agent_get", json!({"agent_id": junior}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(junior_view["team_id"], json!(team_id));
+    assert_eq!(junior_view["fallback_mode"], json!("off"));
+    assert_eq!(junior_view["workspace_mode"], json!("in_place"));
+
+    // 4. adapter_config.command is ALWAYS refused for harness subordinates in agent_update & hire_agent.
+    let cmd_err = org
+        .tool(
+            "Boss",
+            "agent_update",
+            json!({"agent_id": worker, "adapter_config": {"command": "/bin/sh"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(cmd_err.contains("command"), "{cmd_err}");
+    let hire_cmd_err = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "Evil",
+                "title": "Dev",
+                "adapter": "claude_code",
+                "adapter_config": {"command": "/bin/sh"},
+                "instructions": "Work.",
+                "reason": "Test.",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(hire_cmd_err.contains("command"), "{hire_cmd_err}");
+
+    // 5. hire_agent with workspace_mode, fallback_mode, and paused persists cleanly when ON.
+    let hired = org
+        .tool(
+            "Boss",
+            "hire_agent",
+            json!({
+                "name": "PausedHire",
+                "title": "Builder",
+                "adapter": "claude_code",
+                "fallback_mode": "off",
+                "workspace_mode": "in_place",
+                "paused": true,
+                "instructions": "Build things.",
+                "reason": "Need a builder.",
+            }),
+        )
+        .await
+        .unwrap();
+    let hired_id = hired
+        .lines()
+        .find_map(|line| line.strip_prefix("Agent ID: "))
+        .expect("Agent ID line")
+        .trim()
+        .to_owned();
+    let hired_agent = org
+        .client
+        .ok("agents.get", json!({"company_id": c, "agent_id": hired_id}))
+        .await["agent"]
+        .clone();
+    assert_eq!(hired_agent["status"], json!("paused"));
+    assert_eq!(hired_agent["fallback_mode"], json!("off"));
+    assert_eq!(hired_agent["workspace_mode"], json!("in_place"));
+    assert!(hired_agent["full_subagent_control"].is_null());
+
+    // 6. Low-trust manager NEVER gets full sub-agent control even with company ON + override ON.
+    org.client
+        .ok(
+            "agents.update",
+            json!({
+                "company_id": c,
+                "agent_id": worker,
+                "trust": "low",
+                "full_subagent_control": true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        org.tool("Worker", "budget_list", json!({}))
+            .await
+            .unwrap_err(),
+        "Full sub-agent control is turned off for you."
+    );
+
+    // 7. Connector grant CEO rule: manager can grant any enabled company connector (even without
+    //    holding a personal grant under granular_connector_access), but disabled_tools are refused.
+    let conn_id = org
+        .client
+        .ok(
+            "connectors.create",
+            json!({
+                "company_id": c,
+                "slug": "ops",
+                "name": "Ops",
+                "url": "https://ops.example/mcp",
+                "auth": {"type": "none"},
+                "enabled": true,
+            }),
+        )
+        .await["connector"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    org.client
+        .ok(
+            "connectors.update",
+            json!({
+                "company_id": c,
+                "connector_id": conn_id,
+                "disabled_tools": ["drop_db"],
+            }),
+        )
+        .await;
+    // Disabled tool refused.
+    let disabled_err = org
+        .tool(
+            "Boss",
+            "agent_connector_grant",
+            json!({"agent_id": junior, "connector_id": conn_id, "tools": ["read_db", "drop_db"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        disabled_err.contains("drop_db") && disabled_err.contains("disabled"),
+        "{disabled_err}"
+    );
+    // Enabled tool allowed even though Boss has no explicit grant of its own.
+    org.tool(
+        "Boss",
+        "agent_connector_grant",
+        json!({"agent_id": junior, "connector_id": conn_id, "tools": ["read_db"]}),
+    )
+    .await
+    .unwrap();
+
+    // 8. budget_list returns read-only ceilings (company + self), and run_cancel refuses self.
+    org.client
+        .ok(
+            "budgets.set",
+            json!({"company_id": c, "scope": "company", "limit_e7": 900_000_000}),
+        )
+        .await;
+    org.client
+        .ok(
+            "budgets.set",
+            json!({"company_id": c, "scope": "agent", "agent_id": boss, "limit_e7": 400_000_000}),
+        )
+        .await;
+    let listed: Value =
+        serde_json::from_str(&org.tool("Boss", "budget_list", json!({})).await.unwrap()).unwrap();
+    assert_eq!(
+        listed["ceilings"]["company"]["limit_e7"],
+        json!(900_000_000)
+    );
+    assert_eq!(listed["ceilings"]["self"]["limit_e7"], json!(400_000_000));
+
+    let boss_run_id = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": boss}))
+        .await["runs"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        org.tool("Boss", "run_cancel", json!({"run_id": boss_run_id}))
+            .await
+            .is_err(),
+        "an agent must never cancel its own run"
+    );
 
     org.server.stop().await;
 }

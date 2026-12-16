@@ -15,6 +15,10 @@ use crate::state::{
 pub const UNASSIGNED: &str = "__unassigned__";
 pub const NO_PROJECT: &str = "__none__";
 
+/// First API level that carries per-task model and effort overrides: `Task.model_override`,
+/// `Task.effort_override`, and the same fields on `tasks.update` (`plan/49`).
+pub const TASK_MODEL_OVERRIDE_API_LEVEL: u32 = 49;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskFilter {
     #[default]
@@ -488,6 +492,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: updated_at,
             updated_at,
         }
@@ -533,6 +540,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,

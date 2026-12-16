@@ -1,6 +1,6 @@
 //! Archiving, restoring and deleting an agent (`plan/12`). Each is one transaction.
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::json;
 use zerohead_core::{
     Actor, Agent, AgentId, Approval, ConnectorId, RoutineId, Task, TaskComment, TaskId, Team,
@@ -11,7 +11,7 @@ use super::approvals::approval_from_row;
 use super::routines::pause_agent_routines;
 use super::tasks::{get_task, insert_activity};
 use super::teams::{Reach, move_teams_up_from, reach, settle};
-use super::{CompanyDb, agent_from_row};
+use super::{CompanyDb, agent_from_row, read_agent_with_projects};
 use crate::{Result, StoreError};
 
 /// What archiving changed, so each change can be announced.
@@ -45,13 +45,7 @@ pub struct Deleted {
 
 /// An agent as it stands, deleted ones included.
 fn read_agent(tx: &Transaction<'_>, id: &AgentId) -> Result<Agent> {
-    tx.query_row(
-        "SELECT * FROM agents WHERE id = ?1",
-        [id.as_str()],
-        agent_from_row,
-    )
-    .optional()?
-    .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
+    read_agent_with_projects(tx, id)?.ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
 }
 
 /// An agent that is not deleted: a deleted one is "not found" to everything that changes one.
@@ -87,8 +81,11 @@ impl CompanyDb {
             "SELECT * FROM agents WHERE archived_at IS NOT NULL AND deleted_at IS NULL
              ORDER BY archived_at, id",
         )?;
-        let agents = statement.query_map([], agent_from_row)?;
-        Ok(agents.collect::<rusqlite::Result<_>>()?)
+        let mut agents = statement
+            .query_map([], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        super::hydrate_agents_projects(&conn, &mut agents)?;
+        Ok(agents)
     }
 
     /// Deleted agents, oldest deletion first. Only their names and titles mean anything now.
@@ -96,8 +93,11 @@ impl CompanyDb {
         let conn = self.conn();
         let mut statement = conn
             .prepare("SELECT * FROM agents WHERE deleted_at IS NOT NULL ORDER BY deleted_at, id")?;
-        let agents = statement.query_map([], agent_from_row)?;
-        Ok(agents.collect::<rusqlite::Result<_>>()?)
+        let mut agents = statement
+            .query_map([], agent_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        super::hydrate_agents_projects(&conn, &mut agents)?;
+        Ok(agents)
     }
 
     /// Archived agents archived at `at` or earlier: the ones the sweep deletes.

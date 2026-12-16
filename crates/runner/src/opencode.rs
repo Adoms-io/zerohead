@@ -35,7 +35,7 @@ struct Config {
     command: Option<String>,
     /// Passed to `--model`, in `provider/model#variant` form.
     model: Option<String>,
-    /// Appended as `#<effort>` when `model` is set without `#`.
+    /// Sets the model variant, replacing any `#variant` in the model.
     effort: Option<String>,
     /// Passed to `--agent`.
     agent: Option<String>,
@@ -161,7 +161,10 @@ fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
     }
     if let Some(model) = &config.model {
         let model_arg = match config.effort.as_deref() {
-            Some(effort) if !model.contains('#') => {
+            Some(effort) => {
+                let model = model
+                    .split_once('#')
+                    .map_or(model.as_str(), |(base, _)| base);
                 let wire = match zerohead_core::EffortLevel::from_name(effort) {
                     Some(zerohead_core::EffortLevel::Off) => "none",
                     _ => effort,
@@ -341,33 +344,30 @@ mod tests {
     }
 
     #[test]
-    fn effort_appends_variant_when_model_has_no_hash() {
-        let run = spec();
-        let cfg = parse_config(&json!({
-            "model": "anthropic/claude-sonnet-5-5",
-            "effort": "high"
-        }))
-        .unwrap();
-        let args = arguments(&run, &cfg);
-        let pos = args.iter().position(|a| a == "--model").expect("--model");
-        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#high");
-
-        let with_hash = parse_config(&json!({
-            "model": "anthropic/claude-sonnet-5-5#low",
-            "effort": "high"
-        }))
-        .unwrap();
-        let args = arguments(&run, &with_hash);
-        let pos = args.iter().position(|a| a == "--model").expect("--model");
-        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#low");
-
-        let off = parse_config(&json!({
-            "model": "anthropic/claude-sonnet-5-5",
-            "effort": "off"
-        }))
-        .unwrap();
-        let args = arguments(&run, &off);
-        let pos = args.iter().position(|a| a == "--model").expect("--model");
-        assert_eq!(args[pos + 1], "anthropic/claude-sonnet-5-5#none");
+    fn explicit_effort_sets_the_cli_variant() {
+        for (model, effort, expected) in [
+            ("anthropic/model", Some("high"), "anthropic/model#high"),
+            ("anthropic/model#low", Some("high"), "anthropic/model#high"),
+            ("anthropic/model#low", None, "anthropic/model#low"),
+            (
+                "openrouter/vendor/model:free#low",
+                Some("off"),
+                "openrouter/vendor/model:free#none",
+            ),
+        ] {
+            assert_eq!(
+                line(&spec(), json!({"model": model, "effort": effort})),
+                [
+                    "run",
+                    "--standalone",
+                    "--format",
+                    "json",
+                    "--auto",
+                    "--model",
+                    expected,
+                    "Do the thing"
+                ]
+            );
+        }
     }
 }

@@ -200,6 +200,15 @@ impl Engine {
     }
 
     pub fn set_budget(&self, company_id: &CompanyId, params: BudgetsSetParams) -> Result<Budget> {
+        self.set_budget_as(company_id, params, None)
+    }
+
+    pub fn set_budget_as(
+        &self,
+        company_id: &CompanyId,
+        params: BudgetsSetParams,
+        caller: Option<&AgentId>,
+    ) -> Result<Budget> {
         if params.limit_e7 < 0 {
             return Err(EngineError::Invalid("limit_e7 must be zero or more".into()));
         }
@@ -248,7 +257,7 @@ impl Engine {
                 && budget.agent_id.as_ref() == agent_id
                 && budget.team_id.as_ref() == team_id
         });
-        let budget = db.upsert_budget(
+        let budget = db.upsert_budget_as(
             params.scope,
             agent_id,
             team_id,
@@ -256,6 +265,7 @@ impl Engine {
             warn_percent,
             hard_stop,
             reservation_e7,
+            caller,
         )?;
         // Every device follows (API level 23).
         self.publish(
@@ -301,8 +311,17 @@ impl Engine {
     }
 
     pub fn delete_budget(&self, company_id: &CompanyId, budget_id: &BudgetId) -> Result<()> {
+        self.delete_budget_as(company_id, budget_id, None)
+    }
+
+    pub fn delete_budget_as(
+        &self,
+        company_id: &CompanyId,
+        budget_id: &BudgetId,
+        caller: Option<&AgentId>,
+    ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
-        db.delete_budget(budget_id)?;
+        db.delete_budget_as(budget_id, caller)?;
         self.publish(
             company_id,
             Event::BudgetDeleted {
@@ -465,7 +484,7 @@ impl Engine {
         }
         let mut fallback_exhausted = false;
         if has_chain {
-            match self.resolve_target(db, agent, &[], now)? {
+            match self.resolve_target(db, agent, None, &[], now)? {
                 crate::fallback::Resolution::Use(_) => {
                     // Primary or an available fallback can cover; do not hold on usage window.
                     usage_limited_until = None;

@@ -1753,6 +1753,15 @@ pub fn run_page_steps(
             full: None,
         });
     }
+    if let Some(sentence) = crate::fallback::format_task_override_run_sentence(run, adapter) {
+        steps.push(Step {
+            key: format!("{}:override", run.id),
+            at: Some(run.started_at.unwrap_or(run.created_at)),
+            tone: StepTone::Plain,
+            parts: vec![text(sentence)],
+            full: None,
+        });
+    }
     let ending = if live {
         None
     } else {
@@ -2209,6 +2218,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: BASE,
             updated_at: BASE,
         }
@@ -2234,6 +2246,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,

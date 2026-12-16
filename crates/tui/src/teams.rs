@@ -357,6 +357,9 @@ pub fn move_key(d: &mut MoveDialog, key: KeyEvent, company_id: &CompanyId) -> Mo
                 fallback_chain: None,
                 fallback_mode: None,
                 workspace_mode: None,
+                full_subagent_control: None,
+                project_ids: None,
+                default_project_id: None,
             }))),
         };
     }
@@ -666,6 +669,7 @@ mod tests {
             tasks: &[],
             zone: None,
             model_catalogs: None,
+            full_subagent_control_company: None,
             is_remote: false,
         };
         let open = |id: &str| TeamState {

@@ -465,20 +465,112 @@ impl CompanyDb {
         connector_id: &ConnectorId,
         scope: &ConnectorGrantScope,
     ) -> Result<ConnectorGrant> {
-        let now = now_ms();
-        self.conn().execute(
-            "INSERT INTO connector_grants (agent_id, connector_id, scope, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (agent_id, connector_id) DO UPDATE SET scope = excluded.scope",
-            params![
-                agent_id.as_str(),
-                connector_id.as_str(),
-                serde_json::to_string(scope).map_err(json_error)?,
-                now,
-            ],
+        write_grant(&self.conn(), agent_id, connector_id, scope)
+    }
+
+    /// Changes a subordinate's grant and records the action under the same authorization.
+    pub fn change_connector_grant_by(
+        &self,
+        caller: &AgentId,
+        agent_id: &AgentId,
+        connector_id: &ConnectorId,
+        grant: Option<&ConnectorGrantScope>,
+    ) -> Result<Option<ConnectorGrant>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reach = super::teams::full_control_reach(&tx, caller)?;
+        let agent = reach
+            .agents
+            .iter()
+            .find(|agent| &agent.id == agent_id)
+            .ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "agent {agent_id} is not you or a live agent below you"
+                ))
+            })?;
+        let connector = tx
+            .query_row(
+                "SELECT * FROM connectors WHERE id = ?1",
+                [connector_id.as_str()],
+                stored_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("connector {connector_id}")))?
+            .connector;
+
+        let (action, result, details) = if let Some(scope) = grant {
+            if !connector.enabled {
+                return Err(StoreError::Invalid(format!(
+                    "connector {} is disabled",
+                    connector.slug
+                )));
+            }
+            if let ConnectorGrantScope::Tools(tools) = scope
+                && let Some(tool) = tools
+                    .iter()
+                    .find(|tool| connector.disabled_tools.contains(*tool))
+            {
+                return Err(StoreError::Invalid(format!(
+                    "tool `{tool}` is disabled on connector {}",
+                    connector.slug
+                )));
+            }
+            let saved = write_grant(&tx, agent_id, connector_id, scope)?;
+            let scope = match scope {
+                ConnectorGrantScope::Connector => serde_json::json!("connector"),
+                ConnectorGrantScope::Tools(tools) => serde_json::json!({"tools": tools}),
+            };
+            (
+                "connector.granted",
+                Some(saved),
+                serde_json::json!({"agent_id": agent_id, "slug": connector.slug, "scope": scope}),
+            )
+        } else {
+            let existing = tx
+                .query_row(
+                    "SELECT * FROM connector_grants WHERE agent_id = ?1 AND connector_id = ?2",
+                    params![agent_id.as_str(), connector_id.as_str()],
+                    grant_from_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "{} holds no grant on connector {}",
+                        agent.name, connector.slug
+                    ))
+                })?;
+            let settings = super::company_settings(&tx)?;
+            if matches!(existing.scope, ConnectorGrantScope::Tools(_))
+                && agent
+                    .use_all_connectors
+                    .unwrap_or(settings.agents_use_all_connectors)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "Revoking this grant would widen inherited access to connector {}. Ask the owner to turn off inherited access first.",
+                    connector.slug
+                )));
+            }
+            tx.execute(
+                "DELETE FROM connector_grants WHERE agent_id = ?1 AND connector_id = ?2",
+                params![agent_id.as_str(), connector_id.as_str()],
+            )?;
+            (
+                "connector.revoked",
+                None,
+                serde_json::json!({"agent_id": agent_id, "slug": connector.slug}),
+            )
+        };
+        super::tasks::insert_activity(
+            &tx,
+            &Actor::Agent(caller.clone()),
+            action,
+            "connector",
+            connector_id.as_str(),
+            details,
+            now_ms(),
         )?;
-        self.get_connector_grant(agent_id, connector_id)?
-            .ok_or_else(|| StoreError::NotFound("the grant".into()))
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn get_connector_grant(
@@ -812,6 +904,27 @@ fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
         sealed,
         composio_auth_config_id,
     })
+}
+
+fn write_grant(
+    conn: &rusqlite::Connection,
+    agent_id: &AgentId,
+    connector_id: &ConnectorId,
+    scope: &ConnectorGrantScope,
+) -> Result<ConnectorGrant> {
+    Ok(conn.query_row(
+        "INSERT INTO connector_grants (agent_id, connector_id, scope, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (agent_id, connector_id) DO UPDATE SET scope = excluded.scope
+         RETURNING *",
+        params![
+            agent_id.as_str(),
+            connector_id.as_str(),
+            serde_json::to_string(scope).map_err(json_error)?,
+            now_ms(),
+        ],
+        grant_from_row,
+    )?)
 }
 
 fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<ConnectorGrant> {
@@ -1429,6 +1542,7 @@ mod tests {
             None,
             None,
             Some(true),
+            None,
         )
         .unwrap();
 
@@ -1492,6 +1606,7 @@ mod tests {
             None,
             None,
             Some(false),
+            None,
         )
         .unwrap();
         let restored = db.effective_connector_grants(Some(&bob.id)).unwrap();

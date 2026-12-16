@@ -21,7 +21,12 @@ kind?: TaskKind,
 /**
  * Defaults to `medium`.
  */
-priority?: TaskPriority, project_id?: ProjectId, assignee_agent_id?: AgentId, 
+priority?: TaskPriority, 
+/**
+ * The project this task belongs to (API level 50): omitted, a work task inherits its
+ * assignee's `default_project_id`; an explicit `null` makes it projectless; an id sets it.
+ */
+project_id?: ProjectId | null, assignee_agent_id?: AgentId, 
 /**
  * Gives the task to a team instead of an agent (API level 21).
  */
@@ -29,4 +34,12 @@ assignee_team_id?: TeamId, parent_task_id?: TaskId, blocked_by?: Array<TaskId>,
 /**
  * Optional per-task workspace mode override (`plan/34`, API level 34).
  */
-workspace_mode?: WorkspaceMode, };
+workspace_mode?: WorkspaceMode, 
+/**
+ * Per-task model override (`plan/49`, API level 49).
+ */
+model_override?: string, 
+/**
+ * Per-task effort override (`plan/49`, API level 49).
+ */
+effort_override?: string, staged_upload_ids?: Array<string>, };

@@ -495,3 +495,53 @@ export const TASK_CASCADE_DONE_API_LEVEL = 48;
 export function hasTaskCascadeDone(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_CASCADE_DONE_API_LEVEL;
 }
+
+/**
+ * From this level a task can carry its own model and effort override (`Task.model_override`,
+ * `Task.effort_override`, `Task.model_override_set_by`, `TasksCreateParams`/`TasksUpdateParams`
+ * override fields, and `Run.model_source`), and `tasks.update` accepts `model_override` /
+ * `effort_override` (a `null` clears one). Below it the task page shows no override controls and
+ * runs never say "task override" (`plan/49`).
+ */
+export const TASK_MODEL_OVERRIDE_API_LEVEL = 49;
+
+/** Whether the computer supports per-task model and effort overrides. */
+export function hasTaskModelOverride(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TASK_MODEL_OVERRIDE_API_LEVEL;
+}
+
+/**
+ * From this level agents carry projects (`Agent.project_ids`, `Agent.default_project_id`,
+ * `agents.create`/`agents.update`/`hire_agent` accept them, `tasks.create` inherits an
+ * assignee's default project; `plan/50`). Below it the agent page shows no Projects line and
+ * the New agent steps no project picker.
+ */
+export const AGENT_PROJECTS_API_LEVEL = 50;
+
+/** Whether the computer supports attaching projects to agents. */
+export function hasAgentProjects(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= AGENT_PROJECTS_API_LEVEL;
+}
+
+/**
+ * From this level a company can turn on full sub-agent control by default
+ * (`CompanySettings.agents_full_subagent_control`, `companies.update_settings` accepts it),
+ * agents carry `Agent.full_subagent_control` (null = follow the company, some = this agent's
+ * own), `agents.create`/`agents.update` accept it, and a gated agent gets the tree-scoped MCP
+ * tools (`agent_list`, `team_list`, `task_list_below`, …) plus the extra `agent_update`
+ * properties; `plan/49`, API level 51. Below it the Settings card, the agent page's line and
+ * the hire facts say nothing about it.
+ */
+export const SUBAGENT_CONTROL_API_LEVEL = 51;
+
+/** Whether the computer supports full sub-agent control. */
+export function hasSubagentControl(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SUBAGENT_CONTROL_API_LEVEL;
+}
+
+/** Owner task uploads and the company Media library. */
+export const MEDIA_LIBRARY_API_LEVEL = 52;
+
+export function hasMediaLibrary(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= MEDIA_LIBRARY_API_LEVEL;
+}

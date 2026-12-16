@@ -154,6 +154,8 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .call(
             "agents.create",
             &AgentsCreateParams {
+                project_ids: None,
+                default_project_id: None,
                 company_id: company_id.clone(),
                 name: "Ada".into(),
                 title: "Engineer".into(),
@@ -169,6 +171,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 introduce: Some(false),
                 paused: None,
                 independent: None,
+                full_subagent_control: None,
             },
         )
         .await
@@ -178,6 +181,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .call(
             "tasks.create",
             &TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: company_id.clone(),
                 title: "Trigger a failure".into(),
                 description: None,
@@ -190,6 +194,8 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
             },
         )
         .await
@@ -281,6 +287,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .call(
             "tasks.create",
             &TasksCreateParams {
+                staged_upload_ids: None,
                 company_id: company_id.clone(),
                 title: "A note with nobody assigned".into(),
                 description: None,
@@ -293,6 +300,8 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 parent_task_id: None,
                 blocked_by: None,
                 workspace_mode: None,
+                model_override: None,
+                effort_override: None,
             },
         )
         .await
@@ -300,6 +309,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
     let body = "Written with nobody assigned, so nobody is woken.";
     let comment = client
         .comment_task(&TasksCommentParams {
+            staged_upload_ids: None,
             company_id: company_id.clone(),
             task_id: quiet.task.id.clone(),
             body: body.into(),
@@ -374,6 +384,8 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
         .call(
             "agents.create",
             &AgentsCreateParams {
+                project_ids: None,
+                default_project_id: None,
                 company_id: company_id.clone(),
                 name: "Ada".into(),
                 title: "Engineer".into(),
@@ -392,6 +404,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
                 introduce: Some(false),
                 paused: None,
                 independent: None,
+                full_subagent_control: None,
             },
         )
         .await
@@ -742,6 +755,8 @@ async fn tui_m5_creates_agent_with_introduce_and_manages_projects_against_real_s
     type_into(&mut app, "Core");
     assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
     type_into(&mut app, &project_path);
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    // At API level 43+ the Browse step sits between Path and Save (this server is level 50).
     assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
     let project_calls = match app.handle_key(key(KeyCode::Enter)) {
         KeyAction::Calls(c) => c,

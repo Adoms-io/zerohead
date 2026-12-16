@@ -584,6 +584,126 @@
   color: var(--text-muted);
 }
 
+/* The projects to attach on the last step (`plan/50`): a list of ticks, with a button to make one
+of them the default. The tick box mirrors `.tick-box` of the agent's lines (`team.css`). */
+.onboard-projects {
+  display: grid;
+  gap: 10px;
+}
+
+.onboard-projects-label {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.onboard-ticks {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.onboard-tick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast);
+}
+
+.onboard-tick:hover,
+.onboard-tick:has(:focus-visible) {
+  border-color: var(--field-line);
+}
+
+.onboard-tick[data-selected="true"] {
+  border-color: var(--text);
+  background: var(--current);
+}
+
+.onboard-tick:has(:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-tick-box {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid var(--field-line);
+  border-radius: var(--rounded-control);
+  color: transparent;
+  transition:
+    border-color var(--motion-fast),
+    background-color var(--motion-fast),
+    color var(--motion-fast);
+}
+
+.onboard-tick-box svg {
+  width: 13px;
+  height: 13px;
+}
+
+.onboard-tick[data-selected="true"] .onboard-tick-box {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--raised);
+}
+
+.onboard-tick-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.onboard-tick-default {
+  flex: none;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--field-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.onboard-tick-default:hover {
+  border-color: var(--text);
+  color: var(--text);
+}
+
+.onboard-tick-default:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-tick-default[aria-checked="true"] {
+  border-color: var(--text);
+  background: var(--current);
+  color: var(--text);
+}
+
+
 .onboard-error {
   margin: 16px 0 0;
   padding: 11px 14px;

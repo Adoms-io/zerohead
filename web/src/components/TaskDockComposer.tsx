@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router";
 import { CornerDownLeft, Loader2, SlidersHorizontal } from "lucide-react";
-import type { Agent, AgentId, CompanyId, Task, TasksCreateParams, Team } from "../api/types";
+import type { Agent, AgentId, CompanyId, Project, Task, TasksCreateParams, Team } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { TEAM_ASSIGNEE, teamPath } from "../lib/teams";
 import { AssigneeOptions } from "./task/TaskMetadataCard";
@@ -22,11 +22,16 @@ export interface TaskDockComposerProps {
   teams?: readonly Team[];
   /** Preferred initial assignee on Home/Tasks (e.g., `?agent=` filter on TasksPage), if valid. */
   preferredAssignee?: string;
+  /** The computer is at `AGENT_PROJECTS_API_LEVEL` (API level 50): the assignee's default project
+   * is pre-filled, and the assignee's change is followed while the owner has not chosen. */
+  canAttachProjects?: boolean;
+  /** The company's projects (API level 50): the picker on the assignee's attached projects. */
+  projects?: readonly Project[];
   /** External task created via the "Add details" sheet, to display the `.dock-note` confirmation. */
   createdTask?: Task | null;
   isPending: boolean;
   onCreateTask: (params: TasksCreateParams) => Promise<Task>;
-  onOpenDetails: (info: { title: string; assigneeId: string }) => void;
+  onOpenDetails: (info: { title: string; assigneeId: string; projectId: string | null | undefined }) => void;
 }
 
 type DockNotice =
@@ -72,6 +77,8 @@ export function TaskDockComposer({
   agents = [],
   teams = [],
   preferredAssignee,
+  canAttachProjects = false,
+  projects = [],
   createdTask,
   isPending,
   onCreateTask,
@@ -96,6 +103,7 @@ export function TaskDockComposer({
     contextGenRef.current += 1;
     submittingRef.current = false;
     setManualTarget(null);
+    setProjectChoice(undefined);
     setNotice(null);
     lastExternalIdRef.current = createdTask?.id ?? null;
   }, [companyId, fixedAgentId]);
@@ -135,7 +143,39 @@ export function TaskDockComposer({
     return defaultTarget;
   }, [fixedAssignee, manualTarget, agents, teams, defaultTarget]);
 
+  // The project the task goes to (API level 50): the assignee's attached projects as options,
+  // and the assignee's default project followed while the owner has not chosen one. With no
+  // assignee there is no default to inherit.
+  const projectOptions = useMemo(() => {
+    if (!canAttachProjects || selectedTarget === "" || selectedTarget.startsWith(TEAM_ASSIGNEE)) {
+      return [] as Project[];
+    }
+    return (
+      agents
+        .find((a) => a.id === selectedTarget)
+        ?.project_ids?.map((id) => projects.find((p) => p.id === id))
+        .filter((p): p is Project => p !== undefined) ?? []
+    );
+  }, [canAttachProjects, selectedTarget, agents, projects]);
+  const assigneeDefaultProjectId = useMemo(() => {
+    if (!canAttachProjects || selectedTarget === "" || selectedTarget.startsWith(TEAM_ASSIGNEE)) {
+      return null;
+    }
+    return agents.find((a) => a.id === selectedTarget)?.default_project_id ?? null;
+  }, [canAttachProjects, selectedTarget, agents]);
+
+  // The owner's choice of project, or `null` for none; `undefined` means they never chose, so
+  // the assignee's default project is followed.
+  const [projectChoice, setProjectChoice] = useState<string | null | undefined>(undefined);
+  const projectId =
+    canAttachProjects && projectChoice !== undefined ? projectChoice : assigneeDefaultProjectId;
+
   const showSelector = !fixedAssignee && agents.length > 0;
+  const showProjectSelector =
+    canAttachProjects &&
+    selectedTarget !== "" &&
+    !selectedTarget.startsWith(TEAM_ASSIGNEE) &&
+    projectOptions.length > 0;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -158,6 +198,10 @@ export function TaskDockComposer({
           : selectedTarget
             ? { assignee_agent_id: selectedTarget }
             : {}),
+        // An explicit null means no project, not "inherit the assignee's default".
+        ...(canAttachProjects && selectedTarget && !selectedTarget.startsWith(TEAM_ASSIGNEE)
+          ? { project_id: projectId ?? null }
+          : {}),
       };
       const task = await onCreateTask(params);
       if (!mountedRef.current || contextGenRef.current !== gen) return;
@@ -183,7 +227,7 @@ export function TaskDockComposer({
   return (
     <div className="home-dock">
       <div className="col">
-        {showSelector || notice ? (
+        {showSelector || showProjectSelector || notice ? (
           <div className="dock-bar">
             {showSelector ? (
               <select
@@ -194,10 +238,30 @@ export function TaskDockComposer({
                 onChange={(e) => {
                   if (notice) setNotice(null);
                   setManualTarget(e.target.value);
+                  setProjectChoice(undefined);
                 }}
               >
                 <option value="">Unassigned</option>
                 <AssigneeOptions agents={agents} teams={teams} />
+              </select>
+            ) : null}
+            {showProjectSelector ? (
+              <select
+                className="dock-target"
+                aria-label="Project"
+                value={projectId ?? ""}
+                disabled={isPending}
+                onChange={(e) => {
+                  if (notice) setNotice(null);
+                  setProjectChoice(e.target.value || null);
+                }}
+              >
+                <option value="">No project</option>
+                {projectOptions.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
               </select>
             ) : null}
             {notice?.kind === "error" ? (
@@ -242,7 +306,7 @@ export function TaskDockComposer({
             disabled={isPending}
             onClick={() => {
               if (submittingRef.current) return;
-              onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget });
+              onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget, projectId: projectChoice });
             }}
           >
             <SlidersHorizontal className="icon" aria-hidden="true" />

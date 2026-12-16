@@ -91,13 +91,7 @@ fn delete_refusal(
     asker: &AgentId,
     target: &AgentId,
 ) -> Result<Option<String>> {
-    let agent = tx
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [target.as_str()],
-            super::agent_from_row,
-        )
-        .optional()?;
+    let agent = super::read_agent_with_projects(tx, target)?;
     let Some(agent) = agent.filter(|a| a.deleted_at.is_none()) else {
         return Ok(Some("That agent was already deleted.".into()));
     };
@@ -123,13 +117,7 @@ fn delete_refusal(
 /// Why `agent` may not hire, in words, or `None` when it may. An agent that works on its own
 /// has no team (`plan/14`); an archived or deleted one does nothing.
 fn hirer_refusal(conn: &rusqlite::Connection, agent_id: &AgentId) -> Result<Option<String>> {
-    let agent = conn
-        .query_row(
-            "SELECT * FROM agents WHERE id = ?1",
-            [agent_id.as_str()],
-            super::agent_from_row,
-        )
-        .optional()?;
+    let agent = super::read_agent_with_projects(conn, agent_id)?;
     Ok(match agent {
         None => Some("The agent that asked no longer exists.".into()),
         Some(agent) if agent.deleted_at.is_some() => {
@@ -178,6 +166,12 @@ fn insert_hire(
         instructions: request.instructions.clone(),
         independent: false,
         paused,
+        project_ids: request.project_ids.clone(),
+        default_project_id: request.default_project_id.clone(),
+        fallback_chain: request.fallback_chain.clone(),
+        fallback_mode: request.fallback_mode,
+        workspace_mode: request.workspace_mode,
+        full_subagent_control: None,
     };
     let (mut agent, task) = super::insert_agent_with_introduction(
         tx,
@@ -216,6 +210,17 @@ fn hire_setting_error(
     hire: &HireRequest,
 ) -> Result<Option<String>> {
     let asker_agent = super::teams::read_agent(tx, asker)?;
+    if (hire.fallback_mode.is_some()
+        || !hire.fallback_chain.is_empty()
+        || hire.workspace_mode.is_some()
+        || hire.paused.is_some())
+        && let Err(error) = super::teams::require_full_control(tx, &asker_agent)
+    {
+        return match error {
+            StoreError::Conflict(reason) => Ok(Some(reason)),
+            other => Err(other),
+        };
+    }
     if hire.trust == Some(zerohead_core::AgentTrust::Trusted)
         && asker_agent.trust != zerohead_core::AgentTrust::Trusted
     {
@@ -231,6 +236,27 @@ fn hire_setting_error(
                 "{team_id} is not a team below you. {}",
                 reach.team_words()
             )));
+        }
+    }
+    // Every requested project must exist, and a scoped manager may only attach projects
+    // attached to it (API level 50); one with no attachments may attach any.
+    for project_id in &hire.project_ids {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [project_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(Some(format!("Project {project_id} does not exist.")));
+        }
+    }
+    if !asker_agent.project_ids.is_empty() {
+        for project_id in &hire.project_ids {
+            if !asker_agent.project_ids.contains(project_id) {
+                return Ok(Some(
+                    "You can only attach projects that are attached to you.".into(),
+                ));
+            }
         }
     }
     Ok(None)
@@ -286,7 +312,10 @@ impl CompanyDb {
         if let Some(invalid) = hire_setting_error(&tx, asker, hire)? {
             return Err(StoreError::Invalid(invalid));
         }
-        let made = insert_hire(&tx, asker, hire, intro_title, intro_description, false)?;
+        // `paused: true` on the request starts the hire paused even under hire-without-approval
+        // (`plan/49`, API level 51); without it the hire is made active.
+        let paused = hire.paused.unwrap_or(false);
+        let made = insert_hire(&tx, asker, hire, intro_title, intro_description, paused)?;
         super::tasks::insert_activity(
             &tx,
             &Actor::Agent(asker.clone()),
@@ -327,14 +356,7 @@ impl CompanyDb {
             return Err(StoreError::Invalid("You cannot delete yourself.".into()));
         }
         let reach = reach(&tx, asker)?;
-        let agent = tx
-            .query_row(
-                "SELECT * FROM agents WHERE id = ?1",
-                [target.as_str()],
-                super::agent_from_row,
-            )
-            .optional()?
-            .filter(|a| reach.covers(a));
+        let agent = super::read_agent_with_projects(&tx, target)?.filter(|a| reach.covers(a));
         let Some(agent) = agent else {
             return Err(StoreError::Invalid(format!(
                 "{} is not below you. {}",
@@ -437,14 +459,7 @@ impl CompanyDb {
                 ));
             }
             let reach = reach(&tx, &request.agent_id)?;
-            let agent = tx
-                .query_row(
-                    "SELECT * FROM agents WHERE id = ?1",
-                    [target.as_str()],
-                    super::agent_from_row,
-                )
-                .optional()?
-                .filter(|a| reach.covers(a));
+            let agent = super::read_agent_with_projects(&tx, target)?.filter(|a| reach.covers(a));
             let Some(agent) = agent else {
                 return Err(StoreError::Invalid(format!(
                     "{} is not below you. {}",
@@ -792,11 +807,7 @@ impl CompanyDb {
                     });
                 }
                 None => {
-                    let target = tx.query_row(
-                        "SELECT * FROM agents WHERE id = ?1",
-                        [request.agent_id.as_str()],
-                        super::agent_from_row,
-                    )?;
+                    let target = super::read_agent_with_projects(&tx, &request.agent_id)?.unwrap();
                     let why = format!(
                         "Deleted on {}'s request.",
                         name_or_id(&tx, &current.agent_id)
@@ -1007,9 +1018,15 @@ mod tests {
             use_all_connectors: None,
             team_id: None,
             team_name: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
             instructions: "Test everything.".into(),
             reason: "Need tests.".into(),
             agent_id: None,
+            fallback_mode: None,
+            fallback_chain: Vec::new(),
+            workspace_mode: None,
+            paused: None,
         }
     }
 
@@ -1024,6 +1041,78 @@ mod tests {
             actor: Actor::Agent(asker.clone()).to_string(),
         };
         db.request_hire(&req, &hire_request(secret)).unwrap()
+    }
+
+    #[test]
+    fn losing_full_control_blocks_gated_pending_and_automatic_hires() {
+        let (_dir, db) = company_db();
+        let mut ada = new_agent("Ada", None);
+        ada.full_subagent_control = Some(true);
+        let ada = db.create_agent(ada).unwrap();
+        db.add_wakeup(&ada.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        let request = ApprovalRequest {
+            kind: HIRE_AGENT_KIND.into(),
+            title: "Hire Bo".into(),
+            details: "Name: Bo".into(),
+            agent_id: ada.id.clone(),
+            run_id: run.id,
+            task_id: None,
+            actor: Actor::Agent(ada.id.clone()).to_string(),
+        };
+        let mut hire = hire_request("");
+        hire.adapter_config = Some(serde_json::json!({"model": "opus"}));
+        hire.paused = Some(true);
+        let pending = db.request_hire(&request, &hire).unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET full_subagent_control = 0 WHERE id = ?1",
+                [ada.id.as_str()],
+            )
+            .unwrap();
+        let result = db
+            .decide_approval(
+                &pending.id,
+                ApprovalDecision::Approved,
+                None,
+                "user",
+                Some(&HireDecision {
+                    harness_block: None,
+                    intro_title: "Intro",
+                    intro_description: "Welcome",
+                }),
+            )
+            .unwrap();
+        assert_eq!(result.approval.status, ApprovalStatus::Rejected);
+        assert!(
+            result
+                .approval
+                .reason
+                .unwrap()
+                .contains("Full sub-agent control is turned off")
+        );
+        assert!(result.hired.is_none());
+
+        db.update_company_settings(None, Some(true), None, None, None, None, None)
+            .unwrap();
+        let error = db
+            .hire_at_once(&ada.id, &hire, "Intro", "Welcome")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Full sub-agent control is turned off")
+        );
+        assert_eq!(db.list_agents().unwrap().len(), 1);
+
+        hire.paused = None;
+        assert!(
+            db.hire_at_once(&ada.id, &hire, "Intro", "Welcome")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

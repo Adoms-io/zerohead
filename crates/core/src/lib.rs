@@ -40,7 +40,14 @@ pub use event::{Event, EventFrame};
 pub use fallback::*;
 pub use fs::*;
 pub use governance::*;
-pub use harness::*;
+// The catalog's model source (`harness::ModelSource`) is re-exported above under the name
+// `CatalogModelSource`, so the run-level `model::ModelSource` does not clash with it (`plan/49`).
+pub use harness::{
+    EffortLevel, HarnessCheck, HarnessConnection, HarnessInfo, HarnessInstall, HarnessInstallRun,
+    HarnessModels, HarnessModelsParams, HarnessModelsResult, HarnessState, InstallState,
+    ModelOption, ModelSource as CatalogModelSource, OpenRouterModelsParams, OpenRouterModelsResult,
+    SignIn,
+};
 pub use ids::*;
 pub use inbox::*;
 pub use model::*;

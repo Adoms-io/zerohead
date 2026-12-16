@@ -2,7 +2,11 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentTrust } from "./AgentTrust";
+import type { FallbackMode } from "./FallbackMode";
+import type { FallbackTarget } from "./FallbackTarget";
+import type { ProjectId } from "./ProjectId";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
@@ -15,6 +19,35 @@ export type HireRequest = { name: string, title: string, adapter: AdapterKind, m
  * Adapter settings (`adapter_config`), with secrets masked as `{"set": true}` on clients.
  */
 adapter_config?: JsonValue, heartbeat_interval_s?: number, trust?: AgentTrust, can_edit_own_instructions?: boolean, use_all_connectors?: boolean, team_id?: TeamId, team_name?: string, 
+/**
+ * The projects to attach to the new agent (API level 50), the default first. Left out when
+ * empty.
+ */
+project_ids?: Array<ProjectId>, 
+/**
+ * The project the new agent's work tasks without an explicit project belong to (API level
+ * 50). Left out when none.
+ */
+default_project_id?: ProjectId, 
+/**
+ * Ordered fallback models for the new agent (`plan/32`, API level 51). Left out when empty.
+ */
+fallback_chain?: Array<FallbackTarget>, 
+/**
+ * Fallback mode for the new agent (`inherit`, `custom`, `off`; `plan/32`, API level 51).
+ * Left out when unset.
+ */
+fallback_mode?: FallbackMode, 
+/**
+ * Per-agent workspace mode override for the new agent (`plan/34`, API level 51). Left out
+ * when unset.
+ */
+workspace_mode?: WorkspaceMode, 
+/**
+ * `true` starts the new agent paused even when the company hires without approval
+ * (`plan/49`, API level 51). Left out when unset.
+ */
+paused?: boolean, 
 /**
  * The first draft of the new agent's instructions.
  */

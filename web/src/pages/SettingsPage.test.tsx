@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
 import {
-  ATTACHMENTS_API_LEVEL,
   STANDALONE_CHAT_API_LEVEL,
+  SUBAGENT_CONTROL_API_LEVEL,
 } from "../api/serverInfo";
 import { ZeroheadClient } from "../api/ws";
 import {
@@ -41,6 +41,7 @@ const FULL_HANDLERS: RpcHandlers = {
       agents_hire_without_approval: false,
       agents_use_all_connectors: true,
       granular_connector_access: false,
+      agents_full_subagent_control: false,
       outside_calls_need_approval: true,
       agents_delete_without_approval: false,
       company_skills_need_approval: false,
@@ -196,7 +197,7 @@ describe("SettingsPage sections (plan/45)", () => {
     const { router } = await renderInShell({
       entry: "/settings",
       routes: ROUTES,
-      serverApiLevel: ATTACHMENTS_API_LEVEL,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
       handlers: FULL_HANDLERS,
     });
 
@@ -214,13 +215,14 @@ describe("SettingsPage sections (plan/45)", () => {
     expect(screen.queryByTestId("hiring-card")).toBeNull();
     expect(screen.queryByTestId("remote-access")).toBeNull();
 
-    // Company section: all 8 company policy & bundle cards, with active company name in subtitle
+    // Company section: all 9 company policy & bundle cards, with active company name in subtitle
     await user.click(within(nav).getByRole("link", { name: /Company/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe(SETTINGS_PATHS.company));
     expect(screen.getByText(/Policies, defaults and bundles for Acme Labs/)).toBeInTheDocument();
     expect(await screen.findByTestId("own-instructions-card")).toBeInTheDocument();
     expect(screen.getByTestId("hiring-card")).toBeInTheDocument();
     expect(screen.getByTestId("company-skills-approval-card")).toBeInTheDocument();
+    expect(screen.getByTestId("subagent-control-card")).toBeInTheDocument();
     expect(screen.getByTestId("connectors-for-agents-card")).toBeInTheDocument();
     expect(screen.getByTestId("outside-tools-card")).toBeInTheDocument();
     expect(screen.getByTestId("workspace-settings-card")).toBeInTheDocument();
@@ -270,7 +272,7 @@ describe("SettingsPage sections (plan/45)", () => {
         const { router } = await renderInShell({
           entry,
           routes: ROUTES,
-          serverApiLevel: ATTACHMENTS_API_LEVEL,
+          serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
           handlers: FULL_HANDLERS,
         });
         await waitFor(() => expect(router.state.location.pathname).toBe(expectedPath));
@@ -288,7 +290,7 @@ describe("SettingsPage sections (plan/45)", () => {
     const { router } = await renderInShell({
       entry: "/settings/does-not-exist",
       routes: ROUTES,
-      serverApiLevel: ATTACHMENTS_API_LEVEL,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
       handlers: FULL_HANDLERS,
     });
     await waitFor(() => expect(router.state.location.pathname).toBe(SETTINGS_PATHS.general));

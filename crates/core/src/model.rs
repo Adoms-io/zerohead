@@ -112,6 +112,23 @@ pub enum WakeupStatus {
     Done,
 }
 
+/// Where a run's model and effort came from (`plan/49`, API level 49). The name `ModelSource`
+/// already belongs to the catalog source in `harness`; this is a different type, exported under
+/// its own name in TypeScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export, rename = "RunModelSource")]
+pub enum ModelSource {
+    /// The run ran the agent's own configured model.
+    #[serde(rename = "agent_default")]
+    AgentDefault,
+    /// The task carried a model or effort override (`plan/49`).
+    #[serde(rename = "task_override")]
+    TaskOverride,
+    /// The run ran a fallback target (`plan/32`).
+    #[serde(rename = "fallback")]
+    Fallback,
+}
+
 /// Who did something: the user, zerohead itself, or an agent. On the wire and in the database it
 /// is the string `user`, `system` or `agent:<agent id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -238,6 +255,11 @@ pub struct CompanySettings {
     /// enabled tools (`plan/41`, API level 41).
     #[serde(default)]
     pub granular_connector_access: bool,
+    /// When on, a managing agent has full control of the agents strictly below it in the org
+    /// tree: the run, budget, connector-grant, reparent, fallback, workspace and run tools
+    /// (`plan/49`, API level 51). An agent's own `full_subagent_control` wins. Off by default.
+    #[serde(default)]
+    pub agents_full_subagent_control: bool,
 }
 
 impl Default for CompanySettings {
@@ -253,6 +275,7 @@ impl Default for CompanySettings {
             default_workspace_mode: WorkspaceMode::Worktree,
             low_trust_requires_sandbox: false,
             granular_connector_access: false,
+            agents_full_subagent_control: false,
         }
     }
 }
@@ -359,6 +382,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub use_all_connectors: Option<bool>,
+    /// Whether this agent has full control of the agents strictly below it in the org tree:
+    /// `true` or `false` for this agent, left out to follow the company's setting
+    /// ([`CompanySettings::agents_full_subagent_control`], `plan/49`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub full_subagent_control: Option<bool>,
     /// The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
     /// above that team, worked out by the computer. Left out when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +416,16 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// The projects attached to this agent (API level 50), the default first and then by
+    /// `created_at`, `project_id`. Empty is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub project_ids: Vec<ProjectId>,
+    /// The project a work task without an explicit project belongs to (API level 50). Left out
+    /// when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_project_id: Option<ProjectId>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -434,6 +473,20 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_mode: Option<WorkspaceMode>,
+    /// Per-task model override: the model slug the run uses instead of the agent's configured
+    /// model (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_override: Option<String>,
+    /// Per-task effort override: the reasoning effort the run uses instead of the agent's
+    /// configured effort (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort_override: Option<String>,
+    /// Who set the model or effort override last, or `None` when the task carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_override_set_by: Option<Actor>,
     /// Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -494,18 +547,25 @@ pub struct Run {
     /// needs the owner until this is set. Omitted from the API while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<i64>,
-    /// The adapter that actually ran when a fallback was used (`plan/32`, API level 33).
+    /// The adapter that actually ran when a fallback was used (`plan/32`, API level 33). Populated
+    /// for every run: it is the agent's own adapter when no override or fallback changed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_adapter: Option<AdapterKind>,
-    /// The model slug that actually ran when a fallback was used (`plan/32`, API level 33).
+    /// The model slug that actually ran, whatever the source: the agent's configured model, the
+    /// task override, or the fallback target. Populated for every run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_model: Option<String>,
-    /// The reasoning/thinking effort that actually ran when a fallback was used (`plan/32`).
+    /// The reasoning/thinking effort that actually ran (`plan/32`). Populated for every run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effective_effort: Option<String>,
+    /// Where this run's model and effort came from: the agent's own configuration, a task
+    /// override, or a fallback target (`plan/49`, API level 49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_source: Option<ModelSource>,
     /// Why this run used a fallback instead of the agent's primary (`plan/32`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

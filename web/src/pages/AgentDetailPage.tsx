@@ -36,6 +36,7 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
+  hasAgentProjects,
   hasAllConnectors,
   hasAntigravity,
   hasArchive,
@@ -48,15 +49,16 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSeenMark,
+  hasSubagentControl,
+  hasWorktrees,
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
 import { FallbackChainEditor } from "../components/agent/FallbackChainEditor";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
-import { Sheet } from "../components/Sheet";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
 import { NewRoutineSheet } from "../components/routines/NewRoutineSheet";
 import { nextWords, scheduleWords } from "../lib/routines";
@@ -131,7 +133,9 @@ export function AgentDetailPage() {
   const knownQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId, agentId ? { assignee_agent_id: agentId } : undefined);
   const allTasksQuery = useTasks(activeCompanyId);
-  const projectsQuery = useProjects(activeCompanyId);
+  const projectsQuery = useProjects(
+    hasAgentProjects(connection.server) ? activeCompanyId : null,
+  );
   const runsQuery = useRuns(activeCompanyId, agentId ? { agent_id: agentId, limit: 20 } : undefined);
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const month = useThisMonth();
@@ -186,6 +190,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [taskProjectId, setTaskProjectId] = useState<string | null | undefined>(undefined);
   const [createdTask, setCreatedTask] = useState<Awaited<ReturnType<typeof createTask.mutateAsync>> | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
@@ -204,6 +209,7 @@ export function AgentDetailPage() {
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
   const canArchive = hasArchive(connection.server);
+  const canAttachProjects = hasAgentProjects(connection.server);
 
   const agent = agentQuery.data;
   const crumb = (
@@ -664,6 +670,7 @@ export function AgentDetailPage() {
               onReload={() => reloadAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id })}
               writtenBy={writtenByAgent}
               teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+              projects={canAttachProjects ? projects : undefined}
               canModelCatalog={hasModelCatalog(connection.server)}
               canAntigravity={hasAntigravity(connection.server)}
               modelCatalog={harnessModels.data?.find((c) => c.harness === agent.adapter)}
@@ -692,6 +699,12 @@ export function AgentDetailPage() {
                   ? { company: companySettings.data?.agents_use_all_connectors }
                   : undefined
               }
+              fullSubagentControl={
+                hasSubagentControl(connection.server)
+                  ? { company: companySettings.data?.agents_full_subagent_control }
+                  : undefined
+              }
+              canWorkspaceMode={hasWorktrees(connection.server)}
               noInstructions={
                 introducing
                   ? `${agent.name} is reading ${memoryWords} and writing its instructions.`
@@ -876,10 +889,15 @@ export function AgentDetailPage() {
           fixedAssignee={{ agentId: agent.id, name: agent.name }}
           agents={agents}
           teams={teamsQuery.enabled ? teamsQuery.data : undefined}
+          canAttachProjects={canAttachProjects}
+          projects={projects}
           createdTask={createdTask}
           isPending={createTask.isPending}
           onCreateTask={(params) => createTask.mutateAsync(params)}
-          onOpenDetails={({ title }) => setTaskTitle(title)}
+          onOpenDetails={({ title, projectId }) => {
+            setTaskProjectId(projectId);
+            setTaskTitle(title);
+          }}
         />
       )}
 
@@ -924,30 +942,29 @@ export function AgentDetailPage() {
       ) : null}
 
       {taskTitle !== null ? (
-        <Sheet
-          open
-          onOpenChange={(open) => {
-            if (!open) setTaskTitle(null);
-          }}
+        <TaskCreateSheet
           title={`New task for ${agent.name}`}
-        >
-          <TaskCreateForm
-            companyId={activeCompanyId}
-            agents={agents}
-            projects={projects}
-            tasks={allTasks}
-            defaultAssigneeId={agent.id}
-            defaultTitle={taskTitle}
-            submitting={createTask.isPending}
-            onSubmit={async (params) => {
-              const task = await createTask.mutateAsync(params);
-              setDraft("");
-              setTaskTitle(null);
-              setCreatedTask(task);
-            }}
-            onCancel={() => setTaskTitle(null)}
-          />
-        </Sheet>
+          companyId={activeCompanyId}
+          agents={agents}
+          projects={projects}
+          tasks={allTasks}
+          defaultAssigneeId={agent.id}
+          defaultTitle={taskTitle}
+          defaultProjectId={taskProjectId}
+          canAttachProjects={canAttachProjects}
+          submitting={createTask.isPending}
+          onSubmit={(params) => createTask.mutateAsync(params)}
+          onCreated={(task) => {
+            setDraft("");
+            setTaskTitle(null);
+            setTaskProjectId(undefined);
+            setCreatedTask(task);
+          }}
+          onCancel={() => {
+            setTaskTitle(null);
+            setTaskProjectId(undefined);
+          }}
+        />
       ) : null}
     </div>
   );

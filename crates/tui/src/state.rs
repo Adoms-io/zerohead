@@ -320,6 +320,9 @@ pub struct CompanyData {
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
+    /// The company's "Managing agents have full sub-agent control" (`companies.settings`, API
+    /// level 51, `plan/49`). `None` below that level or when the call failed.
+    pub full_subagent_control_company: Option<bool>,
     /// The company's default fallback chain (`companies.settings`, API level 33).
     pub default_fallback_chain: Vec<zerohead_core::FallbackTarget>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
@@ -386,6 +389,7 @@ impl Default for CompanyData {
             use_all_connectors_company: None,
             granular_connector_access_company: None,
             outside_calls_need_approval_company: None,
+            full_subagent_control_company: None,
             default_fallback_chain: Vec::new(),
             projects_known: false,
             decided: None,
@@ -2815,6 +2819,7 @@ impl AppState {
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
             teams: task_teams(self.api_level, &self.company_data),
+            model_catalogs: &self.model_catalogs,
         }
     }
 
@@ -2837,6 +2842,7 @@ impl AppState {
             projects_known: self.company_data.projects_known,
             run_logs: &self.company_data.run_logs,
             teams: task_teams(self.api_level, &self.company_data),
+            model_catalogs: &self.model_catalogs,
         };
         browse::reload_open(&mut self.browse, &view)
     }
@@ -3023,7 +3029,8 @@ impl AppState {
 
         // Active modal dialog owns all input (except Ctrl-C above).
         if let Some(dialog) = self.dialog.as_mut() {
-            return match dialog.handle_key(key) {
+            let agents = self.company_data.agents.clone();
+            return match dialog.handle_key(&agents, key) {
                 DialogOutcome::None => KeyAction::None,
                 DialogOutcome::Close => {
                     self.dialog = None;
@@ -3560,9 +3567,10 @@ impl AppState {
             &self.company_data.agents,
             &self.company_data.projects,
             self.company_data.projects_known,
+            self.api_level,
         );
         if let Some(agent_id) = assignee {
-            dialog.select_assignee(agent_id);
+            dialog.select_assignee(&self.company_data.agents, agent_id);
         }
         dialog.parent_task_id = parent;
         dialog.parent_label = parent_label;
@@ -3635,6 +3643,7 @@ impl AppState {
                 projects_known: self.company_data.projects_known,
                 run_logs: &self.company_data.run_logs,
                 teams: task_teams(self.api_level, &self.company_data),
+                model_catalogs: &self.model_catalogs,
             };
             browse::on_key(&mut self.browse, key, &view)?
         };
@@ -3746,6 +3755,7 @@ impl AppState {
                         projects_known: self.company_data.projects_known,
                         run_logs: &self.company_data.run_logs,
                         teams: task_teams(self.api_level, &self.company_data),
+                        model_catalogs: &self.model_catalogs,
                     };
                     browse::open_task(&mut self.browse, &view, &task.id)
                 };
@@ -4077,6 +4087,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                full_subagent_control_company: self.company_data.full_subagent_control_company,
                 is_remote: self.computers.is_remote(),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
@@ -4103,6 +4114,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                full_subagent_control_company: self.company_data.full_subagent_control_company,
                 is_remote: self.computers.is_remote(),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
@@ -4707,6 +4719,10 @@ impl AppState {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
                 }
+                if self.api_level >= crate::team::SUBAGENT_CONTROL_API_LEVEL {
+                    self.company_data.full_subagent_control_company =
+                        Some(settings.agents_full_subagent_control);
+                }
                 if self.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
                     self.company_data.default_fallback_chain =
                         settings.default_fallback_chain.clone();
@@ -5206,6 +5222,8 @@ mod tests {
 
     fn make_agent(id: &str, name: &str, holds: Vec<AgentHold>) -> Agent {
         Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from(id),
             name: name.into(),
             title: "Engineer".into(),
@@ -5232,6 +5250,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -5258,6 +5277,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,
@@ -6493,6 +6513,38 @@ mod tests {
             },
         });
         assert_eq!(app.company_data.own_instructions_company, Some(true));
+    }
+
+    /// The company's `agents_full_subagent_control` is read at API level 51 and kept current by
+    /// `company.settings_updated`; below that level it stays unknown.
+    #[test]
+    fn full_subagent_control_company_is_read_at_level_51_and_updated() {
+        let mut app = failed_home(crate::team::SUBAGENT_CONTROL_API_LEVEL);
+        app.company_data.full_subagent_control_company = Some(false);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_full_subagent_control: true,
+                    ..Default::default()
+                },
+            },
+        });
+        assert_eq!(app.company_data.full_subagent_control_company, Some(true));
+        let mut app = failed_home(crate::team::SUBAGENT_CONTROL_API_LEVEL - 1);
+        assert_eq!(app.company_data.full_subagent_control_company, None);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_full_subagent_control: true,
+                    ..Default::default()
+                },
+            },
+        });
+        assert_eq!(app.company_data.full_subagent_control_company, None);
     }
 
     #[test]
@@ -8009,6 +8061,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             created_at: 1,
             updated_at: 1,
         }];

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Approval, HireRequest } from "../api/types";
+import type { Approval, HireRequest, Project } from "../api/types";
 import { decidedWords, deleteSummary, hireFacts, hireSummary, ownInstructionsChoice, ownInstructionsWords } from "./hiring";
 
 const hire: HireRequest = {
@@ -42,6 +42,71 @@ describe("a hire in words", () => {
     ]);
     expect(hireFacts({ ...hire, model: undefined })[2]).toEqual({ label: "Tool", value: "Claude Code" });
     expect(hireSummary(hire)).toBe("Wants to hire Bo, Tester, on Claude Code.");
+  });
+
+  it("names the attached projects and which one is default", () => {
+    const website: Project = { id: "p1", name: "Website", path: "/repo/website", environment: "local", created_at: 1, updated_at: 1 };
+    const docs: Project = { id: "p2", name: "Docs", path: "/repo/docs", environment: "local", created_at: 1, updated_at: 1 };
+    const projects = [website, docs];
+    const hireWithProjects: HireRequest = {
+      ...hire,
+      project_ids: ["p1", "p2"],
+      default_project_id: "p2",
+    };
+    expect(hireFacts(hireWithProjects, projects)).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Projects", value: "Website, Docs (default)" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+    expect(hireFacts(hire, projects)).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+  });
+
+  it("names the fallback, the workspace and the start state of a full-control hire", () => {
+    expect(
+      hireFacts({ ...hire, fallback_mode: "off", workspace_mode: "in_place", paused: true }),
+    ).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Fallback", value: "Off" },
+      { label: "Workspace", value: "In place" },
+      { label: "Starts paused", value: "Yes" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+    expect(
+      hireFacts({
+        ...hire,
+        fallback_mode: "custom",
+        fallback_chain: [{ adapter: "codex", model: "o3" }],
+      }),
+    ).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Fallback", value: "Codex (o3)" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+    expect(hireFacts({ ...hire, fallback_mode: "inherit" })).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Fallback", value: "Follows company default" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
+    expect(hireFacts({ ...hire, fallback_mode: "custom" })).toEqual([
+      { label: "Name", value: "Bo" },
+      { label: "Role", value: "Tester" },
+      { label: "Tool", value: "Claude Code, model sonnet" },
+      { label: "Fallback", value: "None" },
+      { label: "Why", value: "Nobody tests." },
+    ]);
   });
 
   it("says what the decision did", () => {

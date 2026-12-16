@@ -2193,7 +2193,8 @@ fn render_task_create_dialog(
     palette: &Palette,
 ) {
     let w = area.width.saturating_sub(4).min(70);
-    let h = area.height.saturating_sub(2).min(19);
+    let height = if dialog.overrides_shown() { 22 } else { 19 };
+    let h = area.height.saturating_sub(2).min(height);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
 
@@ -2294,6 +2295,28 @@ fn render_task_create_dialog(
         dialog.focus == TaskCreateFocus::Project && !dialog.submitting,
         palette,
     ));
+    if dialog.project_defaults {
+        lines.push(Line::from(Span::styled(
+            "  u sets No project (skips the agent's default).",
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+
+    if dialog.overrides_shown() {
+        lines.push(Line::raw("Model override"));
+        lines.push(input_line(
+            &dialog.model_override,
+            "Follow the agent",
+            dialog.focus == TaskCreateFocus::ModelOverride && !dialog.submitting,
+            palette,
+        ));
+        lines.push(selector_line(
+            "Effort override",
+            dialog.selected_effort_label(),
+            dialog.focus == TaskCreateFocus::EffortOverride && !dialog.submitting,
+            palette,
+        ));
+    }
 
     lines.push(Line::raw(""));
     let create_label = if dialog.submitting {
@@ -2616,6 +2639,8 @@ mod tests {
     fn sample_app() -> AppState {
         let company_id = CompanyId::from("c1");
         let ada = Agent {
+            project_ids: Vec::new(),
+            default_project_id: None,
             id: AgentId::from("a1"),
             name: "Ada".into(),
             title: "Engineer".into(),
@@ -2642,6 +2667,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -2683,6 +2709,7 @@ mod tests {
             effective_adapter: None,
             effective_model: None,
             effective_effort: None,
+            model_source: None,
             fallback_reason: None,
             fallback_index: None,
             worktree_branch: None,
@@ -2874,6 +2901,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: zerohead_core::Actor::User,
             created_at: 1_000,
@@ -2986,6 +3016,7 @@ mod tests {
             &home.company_data.agents,
             &[project],
             true,
+            49,
         );
         task_dialog.title = "Add health endpoint".into();
         task_dialog.assignee_index = 1;
@@ -3190,6 +3221,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3265,6 +3299,8 @@ mod tests {
             parent_id: None,
             blocked_by: vec![],
             blocker_at: 0,
+            model_override: None,
+            effort_override: None,
             focus: DetailsFocus::Save,
             submitting: false,
             held: false,
@@ -3319,6 +3355,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3474,6 +3513,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3536,6 +3578,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3654,6 +3699,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -3673,6 +3721,8 @@ mod tests {
             parent_id: None,
             blocked_by: vec![],
             blocker_at: 0,
+            model_override: None,
+            effort_override: None,
             focus: DetailsFocus::Description,
             submitting: false,
             held: false,
@@ -3819,6 +3869,7 @@ mod tests {
                 tasks: &app.company_data.tasks,
                 zone: None,
                 model_catalogs: None,
+                full_subagent_control_company: None,
                 is_remote: false,
             };
             crate::team::archive_question(&app.company_data.agents[0], &view, 1_796_126_400_000)
@@ -3920,6 +3971,9 @@ mod tests {
         app.company_data.agents[0].instructions_updated_at = Some(1_796_205_600_000);
 
         let grace = Agent {
+            project_ids: Vec::new(),
+
+            default_project_id: None,
             id: AgentId::from("a2"),
             name: "Grace".into(),
             title: "Docs Engineer".into(),
@@ -3946,6 +4000,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 2,
             updated_at: 2,
         };
@@ -6753,6 +6808,9 @@ mod tests {
             promoted_from_task_id: None,
             workspace_mode: None,
             worktree: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
             status_version: 1,
             created_by: Actor::User,
             created_at: 1_000,
@@ -6771,6 +6829,8 @@ mod tests {
             parent_id: None,
             blocked_by: vec![],
             blocker_at: 0,
+            model_override: None,
+            effort_override: None,
             focus: DetailsFocus::Save,
             submitting: false,
             held: false,

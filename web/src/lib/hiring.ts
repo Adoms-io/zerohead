@@ -1,5 +1,6 @@
-import type { Approval, ApprovalDecision, DeleteRequest, HireRequest } from "../api/types";
+import type { Approval, ApprovalDecision, DeleteRequest, HireRequest, Project } from "../api/types";
 import { specFor } from "./agentSettings";
+import { fallbackTargetLabel } from "./fallback";
 import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord } from "./format";
 
 /** The kind of an approval an agent raised with `hire_agent` (`plan/21`). */
@@ -11,8 +12,24 @@ function toolWords(hire: HireRequest): string {
   return hire.model ? `${tool}, model ${hire.model}` : tool;
 }
 
+/**
+ * The projects a hire carries, in words: names from `projects` when they are known, an id on its
+ * own when not, and the default said beside its name. An empty list says nothing.
+ */
+function projectWords(hire: HireRequest, projects?: Project[]): string | null {
+  if (!hire.project_ids || hire.project_ids.length === 0) return null;
+  const nameOf = (id: string) => projects?.find((p) => p.id === id)?.name ?? id;
+  const names = hire.project_ids.map((id) =>
+    id === hire.default_project_id ? `${nameOf(id)} (default)` : nameOf(id),
+  );
+  return names.join(", ");
+}
+
 /** The facts of a hire, in the order the owner reads them. The first instructions go apart. */
-export function hireFacts(hire: HireRequest): { label: string; value: string }[] {
+export function hireFacts(
+  hire: HireRequest,
+  projects?: Project[],
+): { label: string; value: string }[] {
   const facts: { label: string; value: string }[] = [
     { label: "Name", value: hire.name },
     { label: "Role", value: hire.title },
@@ -20,6 +37,8 @@ export function hireFacts(hire: HireRequest): { label: string; value: string }[]
   ];
   const team = hire.team_name ?? hire.team_id;
   if (team) facts.push({ label: "Team", value: team });
+  const projectsLine = projectWords(hire, projects);
+  if (projectsLine) facts.push({ label: "Projects", value: projectsLine });
   if (hire.heartbeat_interval_s != null) {
     facts.push({ label: "Wakes", value: formatHeartbeat(hire.heartbeat_interval_s) });
   }
@@ -34,6 +53,28 @@ export function hireFacts(hire: HireRequest): { label: string; value: string }[]
   }
   if (hire.use_all_connectors != null) {
     facts.push({ label: "Uses every connector", value: hire.use_all_connectors ? "On" : "Off" });
+  }
+  if (hire.fallback_mode) {
+    const chain = hire.fallback_chain ?? [];
+    const mode = hire.fallback_mode;
+    if (mode === "off") {
+      facts.push({ label: "Fallback", value: "Off" });
+    } else {
+      const list = mode === "custom" ? chain.map(fallbackTargetLabel).join(" → ") : "";
+      facts.push({
+        label: "Fallback",
+        value: mode === "custom" ? list || "None" : `Follows company default${list ? ` (${list})` : ""}`,
+      });
+    }
+  }
+  if (hire.workspace_mode) {
+    facts.push({
+      label: "Workspace",
+      value: hire.workspace_mode === "worktree" ? "Worktree" : "In place",
+    });
+  }
+  if (hire.paused) {
+    facts.push({ label: "Starts paused", value: "Yes" });
   }
   if (hire.adapter_config) {
     const config = getAdapterConfigRecord(hire.adapter_config);

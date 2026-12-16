@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use zerohead_core::harness::ModelSource;
 use zerohead_core::rpc::HarnessWaiting;
 use zerohead_core::{
     AdapterKind, CompanyId, Event, HarnessCheck, HarnessConnection, HarnessInfo, HarnessInstall,
     HarnessInstallRun, HarnessModels, HarnessModelsParams, HarnessModelsResult, HarnessState,
-    InstallState, ModelSource, RpcError, enum_str, now_ms,
+    InstallState, RpcError, enum_str, now_ms,
 };
 use zerohead_runner::harness::{self, InstallPlan};
 use zerohead_store::{CachedModelCatalog, Store};

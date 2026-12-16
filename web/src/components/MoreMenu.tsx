@@ -6,6 +6,7 @@ import {
   ClipboardCheck,
   Ellipsis,
   FolderGit2,
+  Images,
   ListChecks,
   MessageSquare,
   Monitor,
@@ -18,7 +19,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasRemotes, hasRoutines, hasStandaloneChat } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasMediaLibrary, hasRemotes, hasRoutines, hasStandaloneChat } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -27,6 +28,7 @@ import { useUnsavedGuard } from "./UnsavedGuard";
 export const MORE_ITEMS = [
   // Only on a computer that keeps routines (`ROUTINES_API_LEVEL`).
   { to: "/routines", label: "Routines", icon: Repeat, match: ["/routines"] },
+  { to: "/media", label: "Media", icon: Images, match: ["/media"] },
   { to: "/projects", label: "Projects", icon: FolderGit2, match: ["/projects"] },
   { to: "/budgets", label: "Spending", icon: Wallet, match: ["/budgets", "/usage"] },
   { to: "/connectors", label: "Connectors", icon: Plug, match: ["/connectors"] },
@@ -70,7 +72,10 @@ export function MoreMenu({
   const teamInMore = hasCompanies && variant === "tab" && assistantsOn;
   const assistantsInMore = hasCompanies && variant === "tab" && assistantsOn && standaloneChatOn;
   const visibleMoreItems = hasCompanies
-    ? MORE_ITEMS.filter((item) => routinesOn || item.to !== "/routines")
+    ? MORE_ITEMS.filter((item) =>
+        (routinesOn || item.to !== "/routines") &&
+        (hasMediaLibrary(connection.server) || item.to !== "/media"),
+      )
     : MORE_ITEMS.filter((item) => item.to === "/settings");
   const current =
     isMorePath(pathname) ||
