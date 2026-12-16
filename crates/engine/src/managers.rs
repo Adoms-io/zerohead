@@ -314,9 +314,6 @@ impl Engine {
         if let Some(words) = self.harness_block(agent.adapter)? {
             return Err(EngineError::Conflict(words));
         }
-        if let Some(words) = self.openrouter_block(&agent)? {
-            return Err(EngineError::Conflict(words));
-        }
         let task = match task_id {
             Some(task_id) => {
                 let t = db.get_task(task_id)?;
@@ -330,6 +327,10 @@ impl Engine {
             }
             None => None,
         };
+        let (config, _) = crate::fallback::overlay_task_overrides(&agent, task.as_ref());
+        if let Some(words) = self.openrouter_block_for_config(agent.adapter, &config)? {
+            return Err(EngineError::Conflict(words));
+        }
         let now = now_ms();
         if self.sandbox_required_for_task(&db, &agent, task.as_ref()) {
             let _ = self.apply_holds(company_id, &db, &agent, now);

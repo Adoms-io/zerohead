@@ -9,6 +9,9 @@ import { formatErrorMessage } from "../../lib/errors";
 import { formatAttachmentBytes } from "../../lib/useAttachmentMedia";
 import "../../styles/media.css";
 
+/** Matches the server's concurrent staged-upload cap (`MAX_CONCURRENT_UPLOADS = 16`). */
+export const MAX_STAGED_FILES_PER_BATCH = 16;
+
 interface Progress {
   file: File;
   percent: number;
@@ -114,9 +117,21 @@ export function useMediaUploads(companyId?: string | null, taskId?: string) {
       if (result.ok) valid.push(file);
       else rejected.push(file.name + " — " + result.error);
     }
+    if (immediate && taskId) {
+      setErrors(rejected);
+      void upload(taskId, valid);
+      return;
+    }
+    const available = Math.max(0, MAX_STAGED_FILES_PER_BATCH - files.length);
+    const accepted = valid.slice(0, available);
+    const overflow = valid.length - accepted.length;
+    if (overflow > 0) {
+      rejected.push(
+        `At most ${MAX_STAGED_FILES_PER_BATCH} files can be attached to one submission (${overflow} skipped).`,
+      );
+    }
     setErrors(rejected);
-    if (immediate && taskId) void upload(taskId, valid);
-    else setFiles((prev) => [...prev, ...valid]);
+    if (accepted.length) setFiles((prev) => [...prev, ...accepted]);
   }
 
   function dropTarget(disabled: boolean, immediate = false) {

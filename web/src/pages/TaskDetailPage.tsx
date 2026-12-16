@@ -35,9 +35,8 @@ import { MediaUploads, useMediaUploads } from "../components/attachments/MediaUp
 import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
 import { RunFeedbackBar } from "../components/skills/RunFeedbackBar";
 import { Parts, Story } from "../components/run/Story";
-import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
-import { TaskCreateForm } from "../components/TaskCreateForm";
+import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
 import { MarkDoneSplitButton } from "../components/task/MarkDoneSplitButton";
 import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
@@ -1208,12 +1207,9 @@ export function TaskDetailPage() {
         />
       ) : null}
 
-      <Sheet
-        open={subtaskOpen}
-        onOpenChange={setSubtaskOpen}
-        title={`New subtask of #${task.number}`}
-      >
-        <TaskCreateForm
+      {subtaskOpen ? (
+        <TaskCreateSheet
+          title={`New subtask of #${task.number}`}
           companyId={companyId}
           agents={agents}
           teams={taskTeams}
@@ -1226,7 +1222,7 @@ export function TaskDetailPage() {
           onCreated={() => setSubtaskOpen(false)}
           onCancel={() => setSubtaskOpen(false)}
         />
-      </Sheet>
+      ) : null}
     </div>
   );
 }

@@ -1006,7 +1006,17 @@ fn check_tool_task_patch(
             .unwrap_or(&task.assignee_agent_id)
             .as_ref()
     };
-    let reassigned = next_agent != task.assignee_agent_id.as_ref();
+    let next_team = if matches!(patch.assignee_agent_id, Some(Some(_))) {
+        None
+    } else {
+        patch
+            .assignee_team_id
+            .as_ref()
+            .unwrap_or(&task.assignee_team_id)
+            .as_ref()
+    };
+    let reassigned_agent = next_agent != task.assignee_agent_id.as_ref();
+    let reassigned = reassigned_agent || next_team != task.assignee_team_id.as_ref();
     let model = patch
         .model_override
         .as_ref()
@@ -1018,14 +1028,14 @@ fn check_tool_task_patch(
     let carries_override = model.is_some() || effort.is_some();
     if (patch.model_override.is_some() || patch.effort_override.is_some())
         && (task.assignee_agent_id.as_ref() == Some(caller) || next_agent == Some(caller))
-        && !(reassigned && !carries_override)
+        && !(reassigned_agent && !carries_override)
     {
         return Err(StoreError::Invalid(
             "You cannot change model or effort overrides on your own task; ask your manager or the owner.".into(),
         ));
     }
     if let Some(agent) = next_agent
-        && reassigned
+        && reassigned_agent
         && carries_override
         && task
             .model_override_set_by
