@@ -353,7 +353,21 @@ async function noSideScroll(page, where) {
   if (over > 0) fail(`${where}: the page scrolls sideways by ${over}px`)
 }
 
+// Compare the hit boxes and visible icons, including those next to the changing label.
+async function headerLayout(page) {
+  return page.locator('header.bar :is(a, button, .i, .mark)').evaluateAll(elements =>
+    elements.filter(el => el.getClientRects().length).map(el => {
+      const { x, y, width, height } = el.getBoundingClientRect()
+      return [x, y, width, height]
+    }))
+}
+
 async function chooseAlpine(page, where) {
+  await page.evaluate(() => document.fonts.ready)
+  const layout = await headerLayout(page)
+  if (!await page.locator('.hero').evaluate(el => getComputedStyle(el, '::before').backgroundImage.includes('ridge'))) {
+    fail(where + ': Classic is missing its mountain')
+  }
   const bar = page.locator('header.bar')
   const initial = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)
   const opposite = initial === 'light' ? 'dark' : 'light'
@@ -364,6 +378,10 @@ async function chooseAlpine(page, where) {
       fail('reduced motion: appearance change should be instant')
     }
     await page.waitForFunction(() => !document.documentElement.hasAttribute('data-appearance-reveal'))
+    const next = await headerLayout(page)
+    if (JSON.stringify(next) !== JSON.stringify(layout)) {
+      fail(where + ': header shifted after ' + name + ' ' + JSON.stringify({ layout, next }))
+    }
   }
   await toggle('Use ' + opposite + ' theme')
   await colours(page, where + ' classic ' + opposite)
@@ -384,6 +402,7 @@ for (const scheme of ['dark', 'light']) {
     const { context, page } = await open(scheme, { width: 1440, height: 900 }, { permissions: ['clipboard-read', 'clipboard-write'] })
     await page.goto(url + '/', { waitUntil: 'networkidle' })
     await colours(page, `${scheme} classic home`)
+    if (shots) await page.screenshot({ path: `${shots}/classic-1440-${scheme}.png` })
     await chooseAlpine(page, scheme)
     await fonts(page, `${scheme} home`)
     await colours(page, `${scheme} home`)
@@ -502,6 +521,7 @@ for (const scheme of ['dark', 'light']) {
     const { context, page } = await open(scheme, { width: 360, height: 780 }, { hasTouch: true, isMobile: true })
     await page.goto(url + '/', { waitUntil: 'networkidle' })
     await noSideScroll(page, `${scheme} 360 classic home`)
+    if (shots) await page.screenshot({ path: `${shots}/classic-360-${scheme}.png` })
     await chooseAlpine(page, scheme + ' phone')
     await noSideScroll(page, `${scheme} 360 home`)
     if (shots) await page.screenshot({ path: `${shots}/home-360-${scheme}.png`, fullPage: true })
@@ -539,15 +559,33 @@ for (const scheme of ['dark', 'light']) {
 {
   const { context, page } = await open('dark', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
   await page.goto(url + '/', { waitUntil: 'networkidle' })
+  for (const width of [320, 375, 768, 1141, 1280]) {
+    await page.setViewportSize({ width, height: width === 375 ? 812 : 900 })
+    const classic = await headerLayout(page)
+    if (classic.some(([x, , w]) => x < 0 || x + w > width)) fail('header overflows at ' + width)
+    if (shots) await page.screenshot({ path: `${shots}/classic-${width}.png` })
+    await page.getByRole('button', { name: 'Switch to Alpine' }).click()
+    if (JSON.stringify(await headerLayout(page)) !== JSON.stringify(classic)) fail('header moved at ' + width)
+    if (shots) await page.screenshot({ path: `${shots}/alpine-${width}.png` })
+    await page.getByRole('button', { name: 'Switch to Classic' }).click()
+    if (JSON.stringify(await headerLayout(page)) !== JSON.stringify(classic)) fail('header moved on return at ' + width)
+  }
+  await page.setViewportSize({ width: 1440, height: 900 })
   await chooseAlpine(page, 'reduced motion')
   const hero = page.locator('.hero')
-  if (!await hero.evaluate(el => getComputedStyle(el).backgroundImage.includes('ridge'))) fail('missing ridge artwork')
+  const landscape = () => hero.evaluate(el => {
+    const style = getComputedStyle(el, '::before')
+    return { image: style.backgroundImage, filter: style.filter }
+  })
+  const alpine = await landscape()
+  if (!alpine.image.includes('ridge') || alpine.filter !== 'none') fail('missing full-colour Alpine artwork')
   if (await hero.getByRole('link', { name: 'Try the sample inbox' }).getAttribute('href') !== '#stage') fail('missing workspace link')
   if (await page.locator('.platforms a').count() !== 6) fail('expected six agent guides')
   const moving = await page.evaluate(() => document.getAnimations().some(a => a.playState === 'running'))
   if (moving) fail('reduced motion: the home page still animates')
   await page.getByRole('button', { name: 'Switch to Classic' }).click()
-  if (await hero.evaluate(el => getComputedStyle(el).backgroundImage.includes('ridge'))) fail('Classic retained Alpine artwork')
+  const classic = await landscape()
+  if (classic.image !== alpine.image || !classic.filter.includes('grayscale')) fail('missing Classic stone artwork')
   await context.close()
 }
 

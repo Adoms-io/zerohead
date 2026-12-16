@@ -44,7 +44,18 @@ test("Alpine shows live company work on desktop and phone, then switches back to
     await openSection(page, false, "Settings");
     const alpine = page.getByRole("button", { name: "Switch to Alpine" });
     const classic = page.getByRole("button", { name: "Switch to Classic" });
+    await page.evaluate(() => document.fonts.ready);
+    const headerLayout = () => page.locator(".workspace-bar button, #appearance [role=group] button").evaluateAll(
+      (elements) => elements.map((el) => {
+        const { x, width } = el.getBoundingClientRect();
+        return [x, width];
+      }),
+    );
+    await expect(alpine).toBeVisible();
+    const layout = await headerLayout();
     await alpine.click();
+    await expect(classic).toBeVisible();
+    expect(await headerLayout()).toEqual(layout);
     await expect(page.locator("html")).not.toHaveAttribute("data-appearance-reveal");
     await page.reload();
     await expect(classic).toBeVisible();
@@ -82,6 +93,12 @@ test("Alpine shows live company work on desktop and phone, then switches back to
     await page.getByRole("button", { name: "Use light theme" }).click();
     await openSection(page, false, "Home");
     await expect(page.getByRole("region", { name: "What needs you" })).toContainText("Publish the release notes");
+    const landscape = await page.locator(".overview-heading").evaluate((header) => {
+      const style = getComputedStyle(header, "::after");
+      return { image: style.backgroundImage, filter: style.filter };
+    });
+    expect(landscape.image).toContain("ridge-small");
+    expect(landscape.filter).toContain("grayscale");
     await saveScreenshot(page, "classic-light.png");
     watch.assertClean();
   } finally {

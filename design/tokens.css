@@ -312,6 +312,11 @@
   --success-soft: var(--current);
 }
 
+/* One locally served illustration, toned to match Classic stone or Alpine pine. */
+:root:not([data-design="alpine"]) {
+  --ridge-filter: grayscale(85%) sepia(32%) contrast(1.08);
+}
+
 /* The new view masks the old one. Capture final colours immediately, including
    on elements which normally transition between live agent states. */
 :root[data-appearance-reveal] * {
