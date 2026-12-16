@@ -290,6 +290,24 @@
   border-left: 2px solid var(--line);
   padding-left: 14px;
 }
+:where([data-design="alpine"]) .assistants-turn[data-role="owner"] {
+  border-left: 0;
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 12px 16px;
+  border-radius: var(--rounded-card);
+  background: var(--pine);
+}
+:where([data-design="alpine"]) .assistants-turn[data-role="owner"] .assistants-turn-meta {
+  --text: var(--pine-text);
+  --text-secondary: var(--pine-muted);
+  --accent: var(--pine-text);
+  color: var(--pine-muted);
+}
+:where([data-design="alpine"]) .assistants-turn[data-role="owner"] .assistants-turn-who,
+:where([data-design="alpine"]) .assistants-turn[data-role="owner"] .assistants-turn-body {
+  color: var(--pine-text);
+}
 
 .assistants-turn-meta {
   display: flex;
@@ -508,4 +526,12 @@
   .assistants-composer-dock {
     padding: 10px 16px 14px;
   }
+}
+
+[data-design="alpine"] .chat-owner {
+  background: var(--pine);
+  color: var(--pine-text);
+  --text-muted: var(--pine-muted);
+  padding: 12px 16px;
+  font-size: 15px;
 }

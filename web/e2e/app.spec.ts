@@ -13,6 +13,7 @@ import {
   LIGHT_PAGES,
   LIGHT_RAISED,
   openNewTaskForm,
+  fillProjectFolder,
   openSection,
   createAgent,
 } from "./helpers";
@@ -276,7 +277,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Platform");
-      await page.getByLabel("Working folder").fill(server.projectDir);
+      await fillProjectFolder(page, server.projectDir);
       await page.getByRole("button", { name: "Create project" }).click();
       await expect(page.getByText("Core Platform")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-projects`, vp);
@@ -423,6 +424,7 @@ for (const vp of VIEWPORTS) {
 
       // 11. Visit Settings
       await openSection(page, vp.isPhone, "Settings");
+      await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Devices/ }).click();
       await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
       await expect(page.locator("main").getByText("Connected", { exact: true })).toBeVisible();
       await expect(page.locator("main").getByText("This device").first()).toBeVisible();
@@ -578,7 +580,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Repo");
-      await page.getByLabel("Working folder").fill(server.projectDir);
+      await fillProjectFolder(page, server.projectDir);
       await page.getByRole("button", { name: "Create project" }).click();
       await expect(page.getByText("Core Repo")).toBeVisible();
 

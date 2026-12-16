@@ -1,4 +1,9 @@
 <script setup lang="ts">
+const adapters = [
+  ['Claude Code', 'claude-code'], ['Codex', 'codex'], ['Antigravity', 'antigravity'],
+  ['OpenCode', 'opencode'], ['Cursor', 'cursor'], ['Pi', 'pi']
+] as const
+
 interface InstallCommand {
   label: string
   code: string
@@ -203,165 +208,160 @@ useHead({
 
 <template>
   <div v-if="home">
-    <div class="runline" aria-hidden="true" />
-    <main id="main" class="inner">
+    <main id="main">
       <section class="hero">
-        <h1>{{ home.headline }}</h1>
-        <p class="lede">{{ home.lede }}</p>
-        <div v-if="hasCommand" class="hero-install">
-          <p v-if="lead!.label" class="code-label">{{ lead!.label }}</p>
-          <div class="hero-code-block">
-            <pre class="code">{{ lead!.code }}</pre>
-            <button
-              class="hero-copy"
-              type="button"
-              :aria-label="copyAriaLabel(lead!, copiedCode === lead!.code)"
-              @click="copyCommand(lead!.code)"
-            >
-              <UIcon :name="copiedCode === lead!.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
-              <span>{{ copiedCode === lead!.code ? 'Copied' : 'Copy' }}</span>
-            </button>
+        <div class="inner">
+          <NuxtLink class="edition" to="/changelog">
+            {{ repoUrl ? 'Open source' : 'zerohead' }} · v{{ appVersion }}
+          </NuxtLink>
+          <h1>{{ home.headline }}</h1>
+          <p class="lede">{{ home.lede }}</p>
+          <div class="acts">
+            <NuxtLink class="btn main" :to="home.primary.to">
+              {{ hasCommand ? home.installGuide.label : home.primary.label }}
+              <UIcon name="i-lucide-arrow-up-right" class="i" aria-hidden="true" />
+            </NuxtLink>
+            <a class="hero-action-link" :href="home.explore.to">
+              {{ home.explore.label }} <UIcon name="i-lucide-arrow-down" class="i" aria-hidden="true" />
+            </a>
           </div>
-          <p v-if="lead!.note" class="agents-line">{{ lead!.note }}</p>
-          <details v-if="others.length" class="other-systems">
-            <summary><UIcon name="i-lucide-chevron-right" class="i" aria-hidden="true" />{{ start.others ?? 'Other systems' }}</summary>
-            <template v-for="command in others" :key="command.label">
-              <p v-if="command.label" class="code-label">{{ command.label }}</p>
+          <p v-if="!hasCommand" class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
+        </div>
+      </section>
+      <nav class="platforms" aria-label="Supported agents">
+        <div class="inner">
+          <span>Works with</span>
+          <NuxtLink v-for="[name, slug] in adapters" :key="slug" :to="`/docs/agents/${slug}`">{{ name }}</NuxtLink>
+        </div>
+      </nav>
+      <div class="inner">
+        <section id="stage" class="stage-section" aria-label="Interactive Fieldnotes workspace">
+          <h2>Where you come in</h2>
+          <HomeWorkspaceStage />
+          <p class="stage-caption">{{ home.stageCaption }}</p>
+        </section>
+
+        <section
+          v-for="(chapter, idx) in home.chapters"
+          :id="chapter.id"
+          :key="chapter.id"
+          class="chapter"
+          :class="{ 'chapter-flip': idx % 2 === 1 }"
+        >
+          <div class="chapter-copy">
+            <h2>{{ chapter.headline }}</h2>
+            <p class="chapter-text">{{ chapter.copy }}</p>
+            <p class="chapter-links">
+              <NuxtLink v-for="link in chapter.links" :key="link.to" class="prose-link" :to="link.to">{{ link.label }}</NuxtLink>
+            </p>
+          </div>
+          <div class="chapter-visual">
+            <HomeChapterDemo :chapter-id="chapter.id" />
+          </div>
+        </section>
+
+        <section id="faq" class="faq-section">
+          <h2>{{ home.faq.title }}</h2>
+          <div class="faq-list">
+            <details v-for="item in faqItems" :key="item.question" class="faq-item">
+              <summary>
+                <span>{{ item.question }}</span>
+                <UIcon name="i-lucide-chevron-down" class="i faq-chevron" aria-hidden="true" />
+              </summary>
+              <p class="faq-answer">{{ item.answer }}</p>
+            </details>
+          </div>
+        </section>
+
+        <section class="momentum-section" aria-label="Recent releases and guides">
+          <p class="momentum-lead">
+            Actively shipped — <b>v{{ appVersion }}</b> {{ home.momentum.summary }}
+          </p>
+          <div class="momentum-rails">
+            <p class="momentum-rail">
+              <NuxtLink class="prose-link" to="/changelog">Changelog (v{{ appVersion }})</NuxtLink>
+              <template v-for="item in home.momentum.useCases" :key="item.to">
+                · <NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
+              </template>
+            </p>
+            <p class="momentum-rail">
+              <template v-for="(item, idx) in home.momentum.comparisons" :key="item.to">
+                <template v-if="idx > 0"> · </template><NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
+              </template>
+            </p>
+          </div>
+        </section>
+
+        <section class="closing-section">
+          <h2>{{ home.closing.headline }}</h2>
+          <p class="closing-sub">{{ home.closing.subcopy }}</p>
+          <template v-if="hasCommand">
+            <div class="hero-install">
+              <p v-if="lead!.label" class="code-label">{{ lead!.label }}</p>
               <div class="hero-code-block">
-                <pre class="code">{{ command.code }}</pre>
+                <pre class="code">{{ lead!.code }}</pre>
                 <button
                   class="hero-copy"
                   type="button"
-                  :aria-label="copyAriaLabel(command, copiedCode === command.code)"
-                  @click="copyCommand(command.code)"
+                  :aria-label="copyAriaLabel(lead!, copiedCode === lead!.code)"
+                  @click="copyCommand(lead!.code)"
                 >
-                  <UIcon :name="copiedCode === command.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
-                  <span>{{ copiedCode === command.code ? 'Copied' : 'Copy' }}</span>
+                  <UIcon :name="copiedCode === lead!.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
+                  <span>{{ copiedCode === lead!.code ? 'Copied' : 'Copy' }}</span>
                 </button>
               </div>
-              <p v-if="command.note" class="agents-line">{{ command.note }}</p>
-            </template>
-          </details>
-          <div class="hero-explore-row">
-            <a class="hero-action-link" :href="home.explore.to">
-              <span>{{ home.explore.label }}</span>
-              <UIcon name="i-lucide-arrow-down" class="i" aria-hidden="true" />
-            </a>
-            <NuxtLink class="hero-action-link" :to="home.installGuide.to">
-              <span>{{ home.installGuide.label }}</span>
-              <UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" />
-            </NuxtLink>
-          </div>
-          <p class="status trust-strip">
-            No <code>sudo</code> required — installs for your user.
-            {{ trustSource }}<template v-if="repoUrl"> (<a class="prose-link" :href="repoUrl">source on GitHub</a>)</template><template v-if="!trustSource.endsWith('.')">.</template><template v-if="start.scripts?.length">
-              Inspect
-              <template v-for="(script, idx) in start.scripts" :key="script.href">
-                <template v-if="idx > 0"> or </template><a class="prose-link" :href="script.href">{{ script.label }}</a>
-              </template>
-              before running.
-            </template><template v-if="downloadCountLabel">
-              · <NuxtLink class="prose-link" to="/stats">{{ downloadCountLabel }}</NuxtLink>
-            </template>
-          </p>
-          <p v-if="start.requires" class="status trust-requires">
-            {{ start.requires }}
-          </p>
-          <span class="sr-only" aria-live="polite">{{ copiedLabel }}</span>
-        </div>
-        <div v-else class="acts">
-          <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" /></NuxtLink>
-          <a class="btn" :href="home.secondary.to">{{ home.secondary.label }}</a>
-        </div>
-        <p v-if="!hasCommand" class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
-      </section>
-
-      <section id="stage" class="stage-section" aria-label="Interactive Fieldnotes workspace">
-        <HomeWorkspaceStage />
-        <p class="stage-caption">{{ home.stageCaption }}</p>
-      </section>
-
-      <section
-        v-for="(chapter, idx) in home.chapters"
-        :id="chapter.id"
-        :key="chapter.id"
-        class="chapter"
-        :class="{ 'chapter-flip': idx % 2 === 1 }"
-      >
-        <div class="chapter-copy">
-          <h2>{{ chapter.headline }}</h2>
-          <p class="chapter-text">{{ chapter.copy }}</p>
-          <p class="chapter-links">
-            <NuxtLink v-for="link in chapter.links" :key="link.to" class="prose-link" :to="link.to">{{ link.label }}</NuxtLink>
-          </p>
-        </div>
-        <div class="chapter-visual">
-          <HomeChapterDemo :chapter-id="chapter.id" />
-        </div>
-      </section>
-
-      <section id="faq" class="faq-section">
-        <h2>{{ home.faq.title }}</h2>
-        <div class="faq-list">
-          <details v-for="item in faqItems" :key="item.question" class="faq-item">
-            <summary>
-              <span>{{ item.question }}</span>
-              <UIcon name="i-lucide-chevron-down" class="i faq-chevron" aria-hidden="true" />
-            </summary>
-            <p class="faq-answer">{{ item.answer }}</p>
-          </details>
-        </div>
-      </section>
-
-      <section class="momentum-section" aria-label="Recent releases and guides">
-        <p class="momentum-lead">
-          Actively shipped — <b>v{{ appVersion }}</b> {{ home.momentum.summary }}
-        </p>
-        <div class="momentum-rails">
-          <p class="momentum-rail">
-            <NuxtLink class="prose-link" to="/changelog">Changelog (v{{ appVersion }})</NuxtLink>
-            <template v-for="item in home.momentum.useCases" :key="item.to">
-              · <NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
-            </template>
-          </p>
-          <p class="momentum-rail">
-            <template v-for="(item, idx) in home.momentum.comparisons" :key="item.to">
-              <template v-if="idx > 0"> · </template><NuxtLink class="prose-link" :to="item.to">{{ item.label }}</NuxtLink>
-            </template>
-          </p>
-        </div>
-      </section>
-
-      <section class="closing-section">
-        <h2>{{ home.closing.headline }}</h2>
-        <p class="closing-sub">{{ home.closing.subcopy }}</p>
-        <template v-if="hasCommand">
-          <div class="hero-code-block closing-code">
-            <pre class="code">{{ lead!.code }}</pre>
-            <button
-              class="hero-copy"
-              type="button"
-              :aria-label="copyAriaLabel(lead!, copiedCode === lead!.code)"
-              @click="copyCommand(lead!.code)"
-            >
-              <UIcon :name="copiedCode === lead!.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
-              <span>{{ copiedCode === lead!.code ? 'Copied' : 'Copy' }}</span>
-            </button>
-          </div>
-          <div class="acts closing-acts">
-            <NuxtLink class="btn main" :to="home.closing.primary.to">
-              {{ home.closing.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" />
-            </NuxtLink>
-            <NuxtLink class="btn" :to="home.closing.secondary.to">
-              {{ home.closing.secondary.label }}
-            </NuxtLink>
-          </div>
-        </template>
-        <template v-else>
-          <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
-          <p v-if="start.note" class="more">{{ start.note }}</p>
-        </template>
-      </section>
+              <p v-if="lead!.note" class="agents-line">{{ lead!.note }}</p>
+              <details v-if="others.length" class="other-systems">
+                <summary><UIcon name="i-lucide-chevron-right" class="i" aria-hidden="true" />{{ start.others ?? 'Other systems' }}</summary>
+                <template v-for="command in others" :key="command.label">
+                  <p v-if="command.label" class="code-label">{{ command.label }}</p>
+                  <div class="hero-code-block">
+                    <pre class="code">{{ command.code }}</pre>
+                    <button
+                      class="hero-copy"
+                      type="button"
+                      :aria-label="copyAriaLabel(command, copiedCode === command.code)"
+                      @click="copyCommand(command.code)"
+                    >
+                      <UIcon :name="copiedCode === command.code ? 'i-lucide-check' : 'i-lucide-copy'" class="i" aria-hidden="true" />
+                      <span>{{ copiedCode === command.code ? 'Copied' : 'Copy' }}</span>
+                    </button>
+                  </div>
+                  <p v-if="command.note" class="agents-line">{{ command.note }}</p>
+                </template>
+              </details>
+              <p class="status trust-strip">
+                No <code>sudo</code> required — installs for your user.
+                {{ trustSource }}<template v-if="repoUrl"> (<a class="prose-link" :href="repoUrl">source on GitHub</a>)</template><template v-if="!trustSource.endsWith('.')">.</template><template v-if="start.scripts?.length">
+                  Inspect
+                  <template v-for="(script, idx) in start.scripts" :key="script.href">
+                    <template v-if="idx > 0"> or </template><a class="prose-link" :href="script.href">{{ script.label }}</a>
+                  </template>
+                  before running.
+                </template><template v-if="downloadCountLabel">
+                  · <NuxtLink class="prose-link" to="/stats">{{ downloadCountLabel }}</NuxtLink>
+                </template>
+              </p>
+              <p v-if="start.requires" class="status trust-requires">
+                {{ start.requires }}
+              </p>
+              <span class="sr-only" aria-live="polite">{{ copiedLabel }}</span>
+            </div>
+            <div class="acts closing-acts">
+              <NuxtLink class="btn main" :to="home.closing.primary.to">
+                {{ home.closing.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" aria-hidden="true" />
+              </NuxtLink>
+              <NuxtLink class="btn" :to="home.closing.secondary.to">
+                {{ home.closing.secondary.label }}
+              </NuxtLink>
+            </div>
+          </template>
+          <template v-else>
+            <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
+            <p v-if="start.note" class="more">{{ start.note }}</p>
+          </template>
+        </section>
+      </div>
     </main>
   </div>
 </template>

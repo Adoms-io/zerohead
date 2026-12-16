@@ -215,6 +215,7 @@ fn content_type(extension: Option<&str>) -> &'static str {
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
@@ -252,6 +253,7 @@ mod tests {
     async fn the_embedded_app_answers_like_the_folder() {
         static FILES: &[(&str, &[u8])] = &[
             ("assets/index-B4x9qZ.js", b"console.log('app')"),
+            ("assets/ridge.webp", b"RIFF"),
             ("fonts/figtree.woff2", b"wOF2"),
             ("index.html", b"<h1>the app</h1>"),
             ("sw.js", b"self.addEventListener('fetch', () => {})"),
@@ -267,6 +269,7 @@ mod tests {
             "/index.html",
             "/assets/index-B4x9qZ.js",
             "/assets/index-B4x9qZ.js/",
+            "/assets/ridge.webp",
             "/fonts/figtree.woff2",
             "/sw.js",
             "/pair",
@@ -296,6 +299,11 @@ mod tests {
             let folder = folder.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(embedded, folder, "{path}");
         }
+        let ridge = super::serve_embedded(FILES, &"/assets/ridge.webp".parse().unwrap());
+        assert_eq!(
+            ridge.headers()[axum::http::header::CONTENT_TYPE],
+            "image/webp"
+        );
         let font = super::serve_embedded(FILES, &"/fonts/figtree.woff2".parse().unwrap());
         assert_eq!(
             font.headers()[axum::http::header::CONTENT_TYPE],

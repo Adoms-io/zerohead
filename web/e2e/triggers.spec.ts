@@ -13,6 +13,7 @@ import {
   assertScreenLayout,
   blockPushSubscribe,
   ensureScreenshotDirs,
+  fillProjectFolder,
   openSection,
   watchPage,
   createAgent,
@@ -93,7 +94,7 @@ async function setUp(page: Page, server: RunningServer, isPhone: boolean) {
   await openSection(page, isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Inbox");
-  await page.getByLabel("Working folder").fill(server.projectDir);
+  await fillProjectFolder(page, server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
 
   await openSection(page, isPhone, "Agents");
@@ -133,7 +134,9 @@ test("Composio triggers: turn on, add, events become one task, the cap holds, Ho
 
     // Settings → Composio: the key, then triggers on (once).
     await openSection(page, vp.isPhone, "Settings");
+    await page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: /^Tools/ }).click();
     const card = page.getByTestId("composio-card");
+    await card.getByRole("button", { name: "Use a project key instead" }).click();
     await card.getByLabel("Composio API key").fill(COMPOSIO_KEY);
     await card.getByRole("button", { name: "Save and test key" }).click();
     await expect(card.getByTestId("composio-key-state")).toHaveText("Set");

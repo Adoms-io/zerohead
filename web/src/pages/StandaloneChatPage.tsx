@@ -964,7 +964,7 @@ export function StandaloneChatPage() {
                   if (msg.role === "user") {
                     return (
                       <div key={msg.id} className="flex justify-end">
-                        <div className="max-w-[85%] rounded-[var(--rounded-card)] border border-[var(--line)] bg-[var(--raised)] px-3.5 py-2.5 text-sm text-[var(--text)] whitespace-pre-wrap">
+                        <div className="chat-owner max-w-[85%] rounded-[var(--rounded-card)] border border-[var(--line)] bg-[var(--raised)] px-3.5 py-2.5 text-sm text-[var(--text)] whitespace-pre-wrap [overflow-wrap:anywhere]">
                           <div>{msg.content}</div>
                           <div className="mt-1 text-right text-[11px] text-[var(--text-muted)]">
                             {agoWords(msg.created_at, now)}

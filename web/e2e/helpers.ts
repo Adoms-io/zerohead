@@ -70,8 +70,8 @@ export async function saveDarkScreenshot(page: Page, filename: string): Promise<
   await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGES);
 }
 
-/** The four sections with their own link; every other screen is under More. */
-const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory"];
+/** Sections with a direct sidebar link. */
+const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory", "Projects", "Spending", "Runs"];
 
 /**
  * Makes an agent through the protocol, for a test that needs one that runs a command of its own
@@ -103,25 +103,26 @@ export async function createAgent(
   return made.agent.id;
 }
 
-/**
- * Opens a screen through the shell, as the owner would: Home, Tasks, Team and Memory are links in
- * the sidebar (the bottom bar on a phone), the rest are items of the More menu. "Agents" is the
- * old name of Team.
- */
+/** The fixture is a plain directory. Wait for the blur inspection before submitting
+ * so the worktree default isn't sent before the server reports that Git is absent. */
+export async function fillProjectFolder(page: Page, path: string): Promise<void> {
+  const folder = page.getByLabel("Working folder");
+  await folder.fill(path);
+  await folder.blur();
+  await expect(page.getByLabel("Workspace mode")).toHaveValue("in_place");
+}
+
+/** Use the visible navigation, including the compact phone layout. */
 export async function openSection(page: Page, isPhone: boolean, name: string): Promise<void> {
   const label = name === "Agents" ? "Team" : name;
-  if (MAIN_SECTIONS.includes(label)) {
-    const nav = page.locator(`nav[aria-label="${isPhone ? "Primary navigation" : "Main navigation"}"]`);
-    await nav.getByRole("link", { name: new RegExp(`^${label}`) }).click();
+  if (isPhone && label === "Runs") {
+    await page.getByRole("button", { name: "Search workspace" }).click();
+    await page.getByRole("dialog").getByRole("link", { name: "Runs", exact: true }).click();
     return;
   }
-  if (label === "Runs") {
-    // Runs is in no menu (a run is reached from its task or its agent); its list still answers
-    // its address. The router follows it without reloading the page.
-    await page.evaluate(() => {
-      window.history.pushState({}, "", "/runs");
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
+  if (isPhone ? ["Home", "Tasks"].includes(label) : MAIN_SECTIONS.includes(label)) {
+    const nav = page.locator(`nav[aria-label="${isPhone ? "Primary navigation" : "Main navigation"}"]`);
+    await nav.getByRole("link", { name: new RegExp(`^${label}`) }).click();
     return;
   }
   await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();

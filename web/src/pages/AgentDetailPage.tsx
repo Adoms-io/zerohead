@@ -739,7 +739,7 @@ export function AgentDetailPage() {
                   {!retired && !editingFallback ? (
                     <button
                       type="button"
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                      className="btn btn-plain"
                       onClick={() => setEditingFallback(true)}
                     >
                       Edit

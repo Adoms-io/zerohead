@@ -292,7 +292,7 @@ export function PageHeader({
   return (
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="text-lg font-semibold tracking-tight text-[var(--text)] sm:text-xl">
+        <h1 className="screen-title text-lg font-semibold tracking-tight text-[var(--text)] sm:text-xl">
           {title}
         </h1>
         {subtitle ? (

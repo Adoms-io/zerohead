@@ -116,6 +116,114 @@
   --overlay: rgb(29 28 25 / 0.4);
 }
 
+/* Alpine is opt-in. Colour mode and agent state are independent of the design. */
+:root[data-design="alpine"] {
+  color-scheme: dark;
+
+  --working-page: #152724;
+  --working-side: #10231f;
+  --working-raised: #1d3430;
+  --quiet-page: #132422;
+  --quiet-side: #10211f;
+  --quiet-raised: #1a302d;
+  --needs-page: #1d2b25;
+  --needs-side: #17231f;
+  --needs-raised: #25382f;
+  --stopped-page: #101f1e;
+  --stopped-side: #0d1a19;
+  --stopped-raised: #192d2b;
+
+  --hover: rgb(233 238 230 / 0.06);
+  --current: rgb(233 238 230 / 0.09);
+  --line: rgb(233 238 230 / 0.12);
+
+  --text: #e9eee6;
+  --editorial: #ffb294;
+  --text-secondary: #c6dad0;
+  --text-muted: #b7cabe;
+  --water: #8cd7be;
+  --light: #f4b869;
+  --action: #b4e4c4;
+  --action-text: #102f2b;
+  --action-hover: #d7f4dc;
+  --field-line: #839b91;
+
+  /* Not in DESIGN.md: the dimmed page behind a dialog. */
+  --overlay: rgb(8 8 7 / 0.7);
+}
+
+/* Light, when the system prefers it and the owner did not pick Dark. */
+@media (prefers-color-scheme: light) {
+  :root[data-design="alpine"]:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --working-page: #faf9f3;
+    --working-side: #edf0e8;
+    --working-raised: #fffef9;
+    --quiet-page: #f6f8f3;
+    --quiet-side: #e8eee6;
+    --quiet-raised: #fefff9;
+    --needs-page: #faf7ee;
+    --needs-side: #efece1;
+    --needs-raised: #fffdf6;
+    --stopped-page: #f0f4ee;
+    --stopped-side: #e1e9e2;
+    --stopped-raised: #f9fcf7;
+
+    --hover: rgb(21 53 46 / 0.05);
+    --current: rgb(21 53 46 / 0.08);
+    --line: rgb(21 53 46 / 0.12);
+
+    --text: #15352e;
+    --editorial: #a13a1e;
+    --text-secondary: #38554c;
+    --text-muted: #475e54;
+    --water: #247465;
+    --light: #854317;
+    --action: #185344;
+    --action-text: #fffef9;
+    --action-hover: #10362f;
+    --field-line: #728179;
+
+    --overlay: rgb(21 53 46 / 0.4);
+  }
+}
+
+/* Light, picked by the owner. The same values as the block above (the check compares them). */
+:root[data-design="alpine"][data-theme="light"] {
+  color-scheme: light;
+
+  --working-page: #faf9f3;
+  --working-side: #edf0e8;
+  --working-raised: #fffef9;
+  --quiet-page: #f6f8f3;
+  --quiet-side: #e8eee6;
+  --quiet-raised: #fefff9;
+  --needs-page: #faf7ee;
+  --needs-side: #efece1;
+  --needs-raised: #fffdf6;
+  --stopped-page: #f0f4ee;
+  --stopped-side: #e1e9e2;
+  --stopped-raised: #f9fcf7;
+
+  --hover: rgb(21 53 46 / 0.05);
+  --current: rgb(21 53 46 / 0.08);
+  --line: rgb(21 53 46 / 0.12);
+
+  --text: #15352e;
+  --editorial: #a13a1e;
+  --text-secondary: #38554c;
+  --text-muted: #475e54;
+  --water: #247465;
+  --light: #854317;
+  --action: #185344;
+  --action-text: #fffef9;
+  --action-hover: #10362f;
+  --field-line: #728179;
+
+  --overlay: rgb(21 53 46 / 0.4);
+}
+
 /* The agents' state: which surfaces of the theme apply. */
 :root {
   --page: var(--working-page);
@@ -143,6 +251,14 @@
 
 /* Fonts, corners and spacing (the same in both themes). */
 :root {
+  /* The navigation rail and platform band stay pine in both themes. */
+  --pine: #10362f;
+  --pine-text: #f4f7ef;
+  --pine-muted: #c2d9cd;
+  --pine-current: #29574c;
+  --pine-water: #8cd7be;
+  --pine-light: #ffce91;
+  --sun: #e85a30;
   --font-title: "Newsreader", Georgia, serif;
   --font-body: "Figtree", system-ui, sans-serif;
   --font-code: "IBM Plex Mono", ui-monospace, monospace;
@@ -194,4 +310,15 @@
   --danger-soft: var(--current);
   --success: var(--text-secondary);
   --success-soft: var(--current);
+}
+
+/* The new view masks the old one. Capture final colours immediately, including
+   on elements which normally transition between live agent states. */
+:root[data-appearance-reveal] * {
+  transition: none !important;
+}
+:root[data-appearance-reveal]::view-transition-old(root),
+:root[data-appearance-reveal]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
 }

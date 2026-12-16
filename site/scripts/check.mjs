@@ -16,7 +16,7 @@
 // - checks the three fonts loaded from the site itself (the code font where code is shown);
 // - checks every colour on screen (search open too) is one of the design tokens;
 // - tabs through the home page and a docs page: every link and button is reached, with a ring;
-// - checks the running line stands still under reduced motion, an unknown address answers 404,
+// - checks the workspace demo stands still under reduced motion, an unknown address answers 404,
 //   /docs opens Install, and nothing scrolls sideways at 360 px;
 // - checks every corner on screen is a corner token;
 // - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: no file of the build (pages,
@@ -140,7 +140,7 @@ const caseName = repoUrl ? 'public' : 'private'
     if (!repoUrl && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
     if (repoUrl && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
   }
-  // With the installer out, the home page's hero is the commands alone and has no status line;
+  // With the installer out, the closing section includes the install commands;
   // the docs' notice above still says the source is not public.
   const homeHasCommand = indexHtml.includes('https://zerohead.app/install.sh')
   if (!repoUrl && !homeHasCommand && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
@@ -353,12 +353,38 @@ async function noSideScroll(page, where) {
   if (over > 0) fail(`${where}: the page scrolls sideways by ${over}px`)
 }
 
+async function chooseAlpine(page, where) {
+  const bar = page.locator('header.bar')
+  const initial = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)
+  const opposite = initial === 'light' ? 'dark' : 'light'
+  async function toggle(name) {
+    const button = bar.getByRole('button', { name })
+    await button.click({ timeout: 5000 })
+    if (where === 'reduced motion' && await page.evaluate(() => document.documentElement.hasAttribute('data-appearance-reveal'))) {
+      fail('reduced motion: appearance change should be instant')
+    }
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-appearance-reveal'))
+  }
+  await toggle('Use ' + opposite + ' theme')
+  await colours(page, where + ' classic ' + opposite)
+  await toggle('Switch to Alpine')
+  await page.reload({ waitUntil: 'networkidle' })
+  if (!await page.evaluate(mode => document.documentElement.dataset.design === 'alpine' &&
+    document.documentElement.dataset.theme === mode && getComputedStyle(document.documentElement).colorScheme === mode, opposite)) {
+    fail(where + ': preferences did not persist')
+  }
+  await toggle('Use ' + initial + ' theme')
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }))
+}
+
 try {
 for (const scheme of ['dark', 'light']) {
   // Computer width.
   {
     const { context, page } = await open(scheme, { width: 1440, height: 900 }, { permissions: ['clipboard-read', 'clipboard-write'] })
     await page.goto(url + '/', { waitUntil: 'networkidle' })
+    await colours(page, `${scheme} classic home`)
+    await chooseAlpine(page, scheme)
     await fonts(page, `${scheme} home`)
     await colours(page, `${scheme} home`)
     if (shots) await page.screenshot({ path: `${shots}/home-1440-${scheme}.png`, fullPage: true })
@@ -475,6 +501,8 @@ for (const scheme of ['dark', 'light']) {
   {
     const { context, page } = await open(scheme, { width: 360, height: 780 }, { hasTouch: true, isMobile: true })
     await page.goto(url + '/', { waitUntil: 'networkidle' })
+    await noSideScroll(page, `${scheme} 360 classic home`)
+    await chooseAlpine(page, scheme + ' phone')
     await noSideScroll(page, `${scheme} 360 home`)
     if (shots) await page.screenshot({ path: `${shots}/home-360-${scheme}.png`, fullPage: true })
     if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-360-${caseName}-${installer}.png` })
@@ -507,15 +535,19 @@ for (const scheme of ['dark', 'light']) {
   }
 }
 
-// Reduced motion: the running line's segment does not move.
+// The ridge stays local, and demo activity indicators respect reduced motion.
 {
   const { context, page } = await open('dark', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
   await page.goto(url + '/', { waitUntil: 'networkidle' })
-  const moving = await page.evaluate(() => {
-    const cs = getComputedStyle(document.querySelector('.runline'), '::after')
-    return cs.animationName !== 'none' && parseFloat(cs.animationDuration) > 0 && cs.opacity !== '0'
-  })
-  if (moving) fail('reduced motion: the running line still moves')
+  await chooseAlpine(page, 'reduced motion')
+  const hero = page.locator('.hero')
+  if (!await hero.evaluate(el => getComputedStyle(el).backgroundImage.includes('ridge'))) fail('missing ridge artwork')
+  if (await hero.getByRole('link', { name: 'Try the sample inbox' }).getAttribute('href') !== '#stage') fail('missing workspace link')
+  if (await page.locator('.platforms a').count() !== 6) fail('expected six agent guides')
+  const moving = await page.evaluate(() => document.getAnimations().some(a => a.playState === 'running'))
+  if (moving) fail('reduced motion: the home page still animates')
+  await page.getByRole('button', { name: 'Switch to Classic' }).click()
+  if (await hero.evaluate(el => getComputedStyle(el).backgroundImage.includes('ridge'))) fail('Classic retained Alpine artwork')
   await context.close()
 }
 

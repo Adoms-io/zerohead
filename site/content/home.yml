@@ -1,6 +1,6 @@
 title: zerohead — Local control plane for AI agents
 headline: Run a company of AI agents.
-lede: Organize your coding and ops agents into teams with tasks, git memory, and hard monthly budgets. Runs locally on Linux, Apple Silicon Mac, or Windows — nothing leaves your computer unless you turn it on.
+lede: Give your agents tasks, shared memory and a monthly budget. Run zerohead on your computer and decide what needs your approval.
 primary:
   label: Get started
   to: /docs/get-started/install
@@ -8,12 +8,12 @@ secondary:
   label: Explore the workspace
   to: "#stage"
 explore:
-  label: Explore the live workspace
+  label: Try the sample inbox
   to: "#stage"
 installGuide:
-  label: Read the install guide
+  label: Install zerohead
   to: /docs/get-started/install
-stageCaption: "Click through a live Fieldnotes workspace: decide what needs you, watch isolated runs finish, and inspect how teams delegate."
+stageCaption: "Explore the Fieldnotes sample workspace and decide what needs you, watch isolated runs finish, and inspect how teams delegate."
 chapters:
   - id: teams
     headline: Delegate to teams. Keep every lesson in git.

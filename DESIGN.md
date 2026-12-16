@@ -2,6 +2,15 @@
 name: zerohead
 description: A control plane for a company of AI agents. Stone, water and light.
 colors:
+  pine: "#10362f"
+  pine-text: "#f4f7ef"
+  pine-muted: "#c2d9cd"
+  pine-current: "#29574c"
+  pine-water: "#8cd7be"
+  pine-light: "#ffce91"
+  sun: "#e85a30"
+  editorial: "#ffb294"
+  light-editorial: "#a13a1e"
   stone-page: "#191917"
   stone-side: "#141412"
   stone-raised: "#272623"
@@ -51,27 +60,77 @@ colors:
   light-action-text: "#f3f1ec"
   light-action-hover: "#33312c"
   light-field-line: "#7f7a70"
+  # Alpine
+  alpine-stone-page: "#152724"
+  alpine-stone-side: "#10231f"
+  alpine-stone-raised: "#1d3430"
+  alpine-stone-hover: "rgb(233 238 230 / .06)"
+  alpine-stone-current: "rgb(233 238 230 / .09)"
+  alpine-stone-line: "rgb(233 238 230 / .12)"
+  alpine-quiet-page: "#132422"
+  alpine-quiet-side: "#10211f"
+  alpine-quiet-raised: "#1a302d"
+  alpine-needs-page: "#1d2b25"
+  alpine-needs-side: "#17231f"
+  alpine-needs-raised: "#25382f"
+  alpine-stopped-page: "#101f1e"
+  alpine-stopped-side: "#0d1a19"
+  alpine-stopped-raised: "#192d2b"
+  alpine-text: "#e9eee6"
+  alpine-text-secondary: "#c6dad0"
+  alpine-text-muted: "#b7cabe"
+  alpine-water: "#8cd7be"
+  alpine-light: "#f4b869"
+  alpine-action: "#b4e4c4"
+  alpine-action-text: "#102f2b"
+  alpine-action-hover: "#d7f4dc"
+  alpine-field-line: "#839b91"
+  # Light theme: the same roles, the same names with a light- prefix.
+  alpine-light-working-page: "#faf9f3"
+  alpine-light-working-side: "#edf0e8"
+  alpine-light-working-raised: "#fffef9"
+  alpine-light-quiet-page: "#f6f8f3"
+  alpine-light-quiet-side: "#e8eee6"
+  alpine-light-quiet-raised: "#fefff9"
+  alpine-light-needs-page: "#faf7ee"
+  alpine-light-needs-side: "#efece1"
+  alpine-light-needs-raised: "#fffdf6"
+  alpine-light-stopped-page: "#f0f4ee"
+  alpine-light-stopped-side: "#e1e9e2"
+  alpine-light-stopped-raised: "#f9fcf7"
+  alpine-light-hover: "rgb(21 53 46 / .05)"
+  alpine-light-current: "rgb(21 53 46 / .08)"
+  alpine-light-line: "rgb(21 53 46 / .12)"
+  alpine-light-text: "#15352e"
+  alpine-light-text-secondary: "#38554c"
+  alpine-light-text-muted: "#475e54"
+  alpine-light-water: "#247465"
+  alpine-light-light: "#854317"
+  alpine-light-action: "#185344"
+  alpine-light-action-text: "#fffef9"
+  alpine-light-action-hover: "#10362f"
+  alpine-light-field-line: "#728179"
 typography:
   title:
     fontFamily: "Newsreader, Georgia, serif"
-    fontSize: "30px"
-    fontWeight: 400
-    lineHeight: 1.12
-    letterSpacing: "-0.015em"
+    fontSize: "clamp(36px, 3.4vw, 48px)"
+    fontWeight: 500
+    lineHeight: 1.09
+    letterSpacing: "-0.04em"
   site-display:
     fontFamily: "Newsreader, Georgia, serif"
-    fontSize: "clamp(40px, 6vw, 66px)"
-    fontWeight: 400
-    lineHeight: 1.04
-    letterSpacing: "-0.022em"
+    fontSize: "clamp(48px, 6.95vw, 102px)"
+    fontWeight: 500
+    lineHeight: 0.98
+    letterSpacing: "-0.045em"
   body:
     fontFamily: "Figtree, system-ui, sans-serif"
-    fontSize: "14.5px"
+    fontSize: "15px"
     fontWeight: 400
     lineHeight: 1.5
   body-strong:
     fontFamily: "Figtree, system-ui, sans-serif"
-    fontSize: "14.5px"
+    fontSize: "15px"
     fontWeight: 650
     lineHeight: 1.4
   small:
@@ -130,12 +189,12 @@ components:
     rounded: "{rounded.input}"
     height: "48px"
   nav-item:
-    textColor: "{colors.text-secondary}"
+    textColor: "{colors.pine-text}"
     rounded: "{rounded.control}"
     height: "34px"
   nav-item-current:
-    backgroundColor: "{colors.stone-current}"
-    textColor: "{colors.text}"
+    backgroundColor: "{colors.pine-current}"
+    textColor: "{colors.pine-text}"
   agent-face:
     backgroundColor: "{colors.stone-raised}"
     textColor: "{colors.text-secondary}"
@@ -147,78 +206,38 @@ components:
 
 ## Overview
 
-**Stone, water and light.** The owner asked for something mountainous and rugged that can still hold life and be its cradle. Rugged means the app is bulletproof. Cradling life means the agents inside it do real, useful work. So the frame is **stone**: dark, still, hard corners, thin lines. What runs is **water**: a pale blue-green that moves only while an agent works. What needs the owner is **light**: amber, and nothing else is amber.
+Classic is the default. It keeps the original stone surfaces, compact type and neutral navigation. Alpine adds a mountain landscape, a pine navigation rail and warm paper or dark stone surfaces. The component and type examples above describe Alpine. Home opens with a sentence telling the owner what needs attention. Running work and spending follow the actions the owner can take.
 
-It is an app, not a website: a sidebar with the sections and the agents, and a working area. Screens hold few things. The owner should see in one glance whether anything needs them, and the eye should go nowhere else.
+The agents set a subtle page tint. Stopped takes priority over needs you, then working, then quiet. The Alpine sidebar stays pine in light and dark. Design and colour are independent. In Settings → General → Appearance the app offers Classic or Alpine, a light/dark switch and a way to resume following the system. The website has two buttons in the top bar. It follows the system colour scheme until the first manual colour change. Each origin stores its own preferences in the browser.
 
-The whole page follows the agents. One state wins, in this order: **stopped**, **needs you**, **working**, **quiet**. The state sets the page tint (a few shades apart, never more), the sentence that titles Home, and the sidebar's running line.
-
-There are two themes. **Dark** is the default and the one the pictures show; **light** keeps the same roles in light stone (warm off-white, a darker sidebar, near-white cards, near-black text, a darker water and amber so they stay readable). Settings offers System, Dark and Light. The approved pictures are in `plan/07-mockups/` (`app.html` and `site.html` are clickable).
+When a choice changes, a circle of squares expands from the button across the viewport. Switch instantly for reduced motion or when the browser lacks View Transitions.
 
 ## Colors
 
-### Primary
+- **Light** uses amber for work that needs the owner, such as a pending approval, a hold or an unseen failure. State the need in words too.
+- **Water** marks running work through dots, rings and the running line. Use a text token for its label.
+- **Pine** uses the same foregrounds and selected fill on the desktop sidebar and the website's platform band in both themes.
+- **Sun** is the vermilion dot in the mark and the landscape. Short site labels use the theme's editorial colour for contrast.
+- **Surfaces** use the state tokens above. Reserve the raised surface for grouped work and forms. Main actions use the action, action-text and action-hover tokens.
+- **Contrast** is checked by `pnpm --dir design check` for each theme, state and surface, including current rows. Text needs at least 4.5 to 1, field outlines and status marks at least 3 to 1.
 
-- **Light** (`#e9a43e`): only for what needs the owner. Words such as "Waiting on you" and "Held", the count on Home, the dot and ring of an agent that waits, the running line when something needs the owner, the underline in the Home sentence. Nothing else uses it: not failures, not warnings, not decoration.
-
-### Secondary
-
-- **Water** (`#9fcdc4`): only for what is running. The segment that travels down the running line, the ring around a working agent's face, the dot in the mark, the dot before "Running". Never text: the word "Running" is in the supporting text colour, beside a water dot.
-
-### Neutral
-
-- **Stone** surfaces: page `#191917`, sidebar `#141412` (one step darker), raised `#272623` for cards and the write box. These three are the working state; quiet, needs you and stopped have their own sets (see the frontmatter), only a few shades away. Hover, current and line are see-through and the same in every state.
-- **Text**: `#ece7dc` for what matters, `#c2bcaf` for supporting text, `#a8a295` for the quietest text.
-- **Measured contrast**, the lowest across every surface of every state, plain and under the current-item fill. Dark: text 9.4:1, supporting 6.2:1, quietest 4.6:1, amber 5.5:1, water 6.7:1. Light: text 11.5:1, supporting 6.3:1, quietest 4.6:1, amber 4.7:1. Water in the light theme is 3.2:1 and is never text. The main button's label is at least 14:1, and 11.5:1 on its hover in the light theme. The field line is at least 3:1 against every surface in both themes.
-- **The main button** is the text colour filled (`#ece7dc` with dark text). It is not a colour.
-
-### Named Rules
-
-**The one-colour rule.** Amber means "this needs you" and nothing else. If something is not waiting on the owner, it is not amber.
-
-**Water moves, stone never does.** Only things tied to a running agent move. Narrow exception: the New agent flow may use short transitions (`--motion-fast`, `--motion-base`) that only follow the owner's own action. Every animation stops under reduced motion, and the state is still said in words.
-
-**No red and no green.** A failed run the owner has not opened yet needs them, so it says "Failed" in amber; once opened (the run, or its task) it says "Failed" in plain text with an alert icon (`plan/07` §2). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
-
-**Both themes, one meaning.** Every rule here holds in light too: the light theme has its own values (the `light-` tokens) and each must pass the same contrast checks.
-
-**Tints stay subtle.** The page tints of the four states sit within a few shades of each other. The owner asked twice for less: never raise them.
+Keep successes and read failures in plain text. Use an icon and words to distinguish them. Destructive actions use an outline button and confirmation. Respect reduced motion and keep the state readable with all motion stopped.
 
 ## Typography
 
-**Title:** Newsreader, a serif, for the one sentence that titles a screen ("Three things need you.", "Fix the login redirect") and for the website's headlines.
-**Body:** Figtree for everything else: labels, rows, buttons, numbers (tabular figures).
-**Code:** IBM Plex Mono for commands, file names and logs, never as decoration.
-
-All three are SIL Open Font License fonts, self-hosted as `woff2` files.
-
-### Hierarchy
-
-- **Title** (Newsreader 400, 30 px, 1.12): one per screen. The website uses up to 66 px.
-- **Row title** (Figtree 650, 14.5–15 px): the first line of a card or row.
-- **Body** (Figtree 400, 14.5 px, 1.5).
-- **Small** (Figtree 400, 13 px): meta lines, times, costs, section labels such as "Running now".
-- **Code** (Plex Mono 13 px).
-
-### Named Rules
-
-**One sentence per screen.** The title says the state in plain words. No eyebrow labels above it.
+Use Newsreader 500 for screen titles (36–48 px, up to 56 px on Home) and the website headline (38–102 px). Figtree 400 at 15 px carries body text, with 650 for row titles and 13 px for supporting details. Use tabular figures for times and costs. IBM Plex Mono sets code, commands, logs and short labels. The three fonts are self-hosted WOFF2 files under the SIL Open Font License.
 
 ## Layout
 
-- **App:** a sidebar of 232 px on the left; the working area holds a column of at most 760 px, centred, with 44 px side padding. The box to write a task or a message is docked at the bottom of the working area.
-- **Sidebar, top to bottom:** the mark and name, the company switcher, Home, Tasks, Team and Memory with icons and counts, the agents (a face and what each is doing now), then the month's spend, setup steps left and More at the bottom. More holds Runs, Projects, Spending, Connectors, Activity, Approvals and Settings (decided approvals stay reachable there; pending ones are on Home).
-- **Below 900 px** the sidebar narrows to 206 px. **Below 600 px** (phone) it becomes a strip of agent faces at the top, and a bottom bar holds Home, Tasks, Team, Memory and More.
-- **Rows over cards.** Lists are rows divided by hairlines. Cards are only for things that need the owner. A row of work (a task, a run) is a link to it and carries no button of its own.
-- **Website:** a 1120 px column, top bar, then sections as two-column rows (a short title, then the text). The docs use a tree on the left, the page in a 68-character measure, and "On this page" on the right.
+- The app uses a 232 px sidebar and a centred working column up to 760 px wide. Home expands to 1000 px. The workspace bar provides search and task creation.
+- The sidebar groups navigation, agents and setup. Projects, Runs and Spending have direct links. More contains additional screens and settings.
+- Below 900 px the sidebar narrows to 206 px. Below 600 px the agent strip and bottom navigation take its place. On current servers the tabs are Home, Inbox, Chat, Tasks and More.
+- Separate rows with hairlines. Give work that needs a decision its own actions. Keep live work and spending side by side where space permits.
+- The website uses a 1320 px container, a sticky header and responsive landscape artwork. Docs use a left tree, a central reading column and an outline on the right.
 
 ## Elevation & Depth
 
-Flat. No shadows. Depth is one step of surface colour: the sidebar is darker than the page, cards are lighter.
-
-### Named Rules
-
-**No gradients, no texture, no glass, no glow.** The owner tried a paper texture and rejected it.
+Keep controls and panels flat. Separate them with thin lines or one step of surface colour. Confine landscape texture to the illustrations.
 
 ## Shapes
 
@@ -231,7 +250,7 @@ Flat. No shadows. Depth is one step of surface colour: the sidebar is darker tha
 
 ### Buttons
 
-- **Main:** filled with the text colour, dark label. **At most one per screen**, on the action the owner most likely wants (Approve, Raise budget).
+- **Main** uses the action fill and action-text label. **At most one per screen**, on the action the owner most likely wants (Approve, Raise budget).
 - **Outline:** a hairline border and text-coloured label, for other actions.
 - **Plain:** no border, supporting colour, for "Look first" and similar.
 - Height 34 px on a computer and 44 px on a phone.
@@ -246,11 +265,11 @@ The write box: raised surface, a `field-line` border (at least 3:1 against the p
 
 ### Navigation
 
-Sidebar items: icon, word, count on the right. The current item gets the `stone-current` fill and bold text. The count on Home is amber when something waits on the owner.
+Sidebar items: icon, word, count on the right. The current desktop item gets the `pine-current` fill and bold text. The count on Home is amber when something waits on the owner.
 
 ### The running line (signature)
 
-The sidebar's right edge is a 1 px line. It is still when the company is quiet. While any agent runs, a short 2 px segment of water travels down it every 6.5 seconds. It turns amber when something needs the owner (and the segment keeps travelling if an agent is still running). On a phone it is the 1 px line under the agent strip, in the state's colour (the plain line colour, or amber when something needs the owner or the company is stopped), and nothing moves along it: there is no water segment on a phone. A working agent's face still pulses in the strip. The website draws the same line down the left of the page.
+The sidebar's right edge is a 1 px line. It is still when the company is quiet. While any agent runs, a short 2 px segment of water travels down it every 6.5 seconds. It turns amber when something needs the owner (and the segment keeps travelling if an agent is still running). On a phone it is the 1 px line under the agent strip, in the state's colour (the plain line colour, or amber when something needs the owner or the company is stopped), and nothing moves along it: there is no water segment on a phone. A working agent's face still pulses in the strip.
 
 ### Agent faces (signature)
 
@@ -273,7 +292,7 @@ A task's history is told in passages with times: what was said (by the owner, by
 ### Don't:
 
 - **Don't** use amber for anything that does not need the owner.
-- **Don't** add gradients, textures, glass, glow, or shadows.
+- **Don't** add glass, glow, shadows or textures to controls.
 - **Don't** build dashboards of many panels, or tables of raw data on a main screen.
-- **Don't** put an eyebrow label above a title, or a coloured stripe on the side of a card.
+- **Don't** use a coloured stripe as the only signal on a card.
 - **Don't** make the state tints or the motion stronger.

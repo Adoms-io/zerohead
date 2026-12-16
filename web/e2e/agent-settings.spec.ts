@@ -14,6 +14,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  fillProjectFolder,
   openSection,
   openNewTaskForm,
   rpc,
@@ -110,8 +111,9 @@ for (const vp of VIEWPORTS) {
     const save = () => main.getByRole("button", { name: "Save", exact: true });
     const openAgent = async (name: string) => {
       await openSection(page, vp.isPhone, "Agents");
-      await main.getByRole("link", { name: new RegExp(`^${name}`) }).click();
-      await expect(main.getByRole("heading", { level: 1, name })).toBeVisible();
+      // A run link can start with the same agent name while Team is loading.
+      await main.getByRole("link", { name: new RegExp(`^${name}`) }).and(page.locator("a.tree-row")).click();
+      await expect(main.getByRole("heading", { level: 1, name, exact: true })).toBeVisible();
     };
 
     try {
@@ -130,7 +132,7 @@ for (const vp of VIEWPORTS) {
       await openSection(page, vp.isPhone, "Projects");
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Platform");
-      await page.getByLabel("Working folder").fill(server.projectDir);
+      await fillProjectFolder(page, server.projectDir);
       await page.getByRole("button", { name: "Create project" }).click();
       await expect(page.getByText("Core Platform")).toBeVisible();
 
@@ -166,7 +168,7 @@ for (const vp of VIEWPORTS) {
         .getByLabel("Runs on", { exact: true })
         .locator("option")
         .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
-      expect(kinds).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
+      expect(kinds).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "antigravity", "http", "process"]);
       await page.keyboard.press("Escape");
       await expect(line("Runs on")).toBeFocused();
 
@@ -297,13 +299,13 @@ for (const vp of VIEWPORTS) {
       await line("Model").click();
       const model = main.getByLabel("Model", { exact: true });
       const models = await model.locator("option").allTextContents();
-      expect(models[0]).toBe("Default");
-      expect(models).toContain("sonnet");
+      expect(models[0]).toBe("Default (Claude Opus)");
+      expect(models).toContain("Claude Sonnet");
       expect(models.at(-1)).toBe("Other model…");
       await shoot(page, vp, "picker-model-field");
       await model.selectOption("opus");
       await save().click();
-      await expect(line("Model")).toContainText("opus");
+      await expect(line("Model")).toContainText("Claude Opus");
       await line("Model").click();
       await model.selectOption({ label: "Other model…" });
       const otherModel = main.getByLabel("Other model", { exact: true });

@@ -6,6 +6,8 @@
   "license": "MIT",
   "type": "module",
   "exports": {
+    "./appearance": "./appearance.ts",
+    "./*.webp": "./*.webp",
     "./tokens.css": "./tokens.css",
     "./fonts.css": "./fonts.css",
     "./tailwind.css": "./tailwind.css",

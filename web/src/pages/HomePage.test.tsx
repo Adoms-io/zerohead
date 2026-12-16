@@ -106,6 +106,48 @@ afterEach(() => {
 });
 
 describe("Home", () => {
+  it("shows counted spend, estimates and unpriced usage against the company limit", async () => {
+    await home({
+      "budgets.list": () => ({ budgets: [COMPANY_BUDGET] }),
+      "costs.summary": () => ({
+        rows: [{ agent_id: ADA.id, cost_e7: 450_000_000, estimated_cost_e7: 50_000_000,
+          unpriced_input_tokens: 100, unpriced_output_tokens: 5 }],
+      }),
+    });
+    const region = await screen.findByRole("region", { name: "Monthly spend" });
+    expect(within(region).getByRole("link")).toHaveAttribute("href", "/budgets");
+    expect(region).toHaveTextContent("$50.00");
+    expect(region).toHaveTextContent("$150.00 remaining");
+    expect(region).toHaveTextContent("Includes estimates");
+    expect(region).toHaveTextContent("Unpriced usage excluded");
+    expect(within(region).getByRole("progressbar")).toHaveAttribute("value", "25");
+  });
+
+  it("shows only whole cents remaining when the cost includes a fraction of a cent", async () => {
+    await home({
+      "budgets.list": () => ({ budgets: [COMPANY_BUDGET] }),
+      "costs.summary": () => ({
+        rows: [{ agent_id: ADA.id, cost_e7: 35_150_000, estimated_cost_e7: 0,
+          unpriced_input_tokens: 0, unpriced_output_tokens: 0 }],
+      }),
+    });
+    const region = await screen.findByRole("region", { name: "Monthly spend" });
+    expect(region).toHaveTextContent("$3.52");
+    expect(region).toHaveTextContent("$196.48 remaining");
+  });
+
+  it("does not show a zero price for exclusively unpriced usage", async () => {
+    await home({
+      "costs.summary": () => ({
+        rows: [{ agent_id: ADA.id, cost_e7: 0, estimated_cost_e7: 0,
+          unpriced_input_tokens: 100, unpriced_output_tokens: 5 }],
+      }),
+    });
+    const region = await screen.findByRole("region", { name: "Monthly spend" });
+    expect(region).toHaveTextContent("Unpriced");
+    expect(region).not.toHaveTextContent("$0.00");
+  });
+
   it("is quiet: one sentence, and what finished today with its cost", async () => {
     const { calls } = await home({
       "agents.list": () => ({ agents: [ADA] }),

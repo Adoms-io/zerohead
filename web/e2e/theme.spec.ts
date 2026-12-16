@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { startZeroheadServer, type RunningServer } from "./server";
-import { DARK_PAGES, LIGHT_PAGES } from "./helpers";
+import { DARK_PAGES, LIGHT_PAGES, ensureScreenshotDirs } from "./helpers";
 
 // The page colours of @zerohead/design/tokens.css, in any of the agents' states.
 const DARK_PAGE = DARK_PAGES;
@@ -79,21 +79,47 @@ test("a theme picked in Settings wins over the system's, both ways", async ({ br
     await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGE);
 
     await page.goto(`${server.baseUrl}/settings`);
-    const theme = page.getByLabel("Theme");
-    await theme.selectOption("light");
+    const toggle = async (name: string) => {
+      await page.getByRole("button", { name }).click();
+      await page.waitForFunction(() => !document.documentElement.hasAttribute("data-appearance-reveal"));
+    };
+    await page.getByRole("button", { name: "Use light theme" }).click();
+    // Inspect the actual mask on the new page, including the intermediate frame.
+    const reveal = await page.waitForFunction(() => {
+      const animation = document.getAnimations().find(({ effect }) =>
+        effect instanceof KeyframeEffect && effect.pseudoElement === "::view-transition-new(root)"
+        && String(effect.getKeyframes()[0]?.clipPath).startsWith("path("),
+      );
+      if (!animation) return null;
+      animation.pause();
+      animation.currentTime = 130;
+      return animation;
+    }, undefined, { timeout: 3000 });
+    ensureScreenshotDirs();
+    await page.screenshot({ path: "e2e/screenshots/theme-reveal.png" });
+    await reveal.evaluate((animation) => animation.play());
+    await page.waitForFunction(() => !document.documentElement.hasAttribute("data-appearance-reveal"));
     await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGE);
     await page.reload();
     await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGE);
-    await expect(page.getByLabel("Theme")).toHaveValue("light");
+    await expect(page.getByRole("button", { name: "Use dark theme" })).toBeVisible();
 
     await page.emulateMedia({ colorScheme: "light" });
-    await page.getByLabel("Theme").selectOption("dark");
+    await toggle("Use dark theme");
     await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGE);
     await page.reload();
     await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGE);
 
-    // System follows the system again.
-    await page.getByLabel("Theme").selectOption("system");
+    // Both preferences survive reload. Classic returns to the same mode.
+    await toggle("Switch to Alpine");
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(19, 36, 34)");
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Switch to Classic" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use light theme" })).toBeVisible();
+    await page.getByRole("checkbox", { name: "Follow system" }).click();
+    await page.waitForFunction(() => !document.documentElement.hasAttribute("data-appearance-reveal"));
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(246, 248, 243)");
+    await toggle("Switch to Classic");
     await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGE);
     await page.emulateMedia({ colorScheme: "dark" });
     await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGE);

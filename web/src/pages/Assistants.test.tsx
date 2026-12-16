@@ -93,6 +93,28 @@ afterEach(() => {
 });
 
 describe("AssistantsPage", () => {
+  it("keeps unsent drafts with their recipient when switching via workspace search", async () => {
+    const user = userEvent.setup();
+    const mia = { ...BO, id: "agent-mia", name: "Mia" };
+    await renderInShell({
+      entry: "/assistants/agent-bo",
+      routes: [{ path: "assistants/:agentId", element: <AssistantsPage /> }],
+      serverApiLevel: ASSISTANTS_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [BO, mia] }),
+        "assistants.list_threads": () => ({ threads: [] }),
+      },
+    });
+    await user.type(await screen.findByRole("textbox", { name: "Message Bo" }), "For Bo");
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    await user.click(within(dialog).getByRole("link", { name: "Mia" }));
+    expect(await screen.findByRole("textbox", { name: "Message Mia" })).toHaveValue("");
+    const rail = screen.getByRole("list", { name: "Choose an assistant" });
+    await user.click(within(rail).getByRole("link", { name: /Bo/ }));
+    expect(await screen.findByRole("textbox", { name: "Message Bo" })).toHaveValue("For Bo");
+  });
+
   it("hides Assistants and makes zero assistants.* calls below ASSISTANTS_API_LEVEL", async () => {
     const calls: string[] = [];
     await renderInShell({

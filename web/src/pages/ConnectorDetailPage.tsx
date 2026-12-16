@@ -276,7 +276,7 @@ function ConnectorNameHeading({
         aria-label="Rename connector"
         title="Rename connector"
         onClick={start}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+        className="flex h-11 w-11 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
       >
         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
