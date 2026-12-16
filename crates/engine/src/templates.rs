@@ -675,6 +675,7 @@ fn apply_import_in_staging(
         None,
         None,
         Some(s.granular_connector_access),
+        None,
     )?;
 
     // 2. Projects (local paths never imported — empty until attached by owner)
@@ -707,6 +708,10 @@ fn apply_import_in_staging(
             paused: true,
             project_ids: Vec::new(),
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         let agent = if introduce_on_resume {
             let (intro_title, intro_desc) = if spec.independent {
@@ -2955,6 +2960,10 @@ mod tests {
                 paused: false,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2977,6 +2986,10 @@ mod tests {
                 paused: false,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         solo.can_edit_own_instructions = Some(true);
@@ -2996,6 +3009,10 @@ mod tests {
                 paused: true,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         db.archive_agent(&archived.id).unwrap();
@@ -3261,6 +3278,10 @@ mod tests {
                 paused: true,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let team = src_db

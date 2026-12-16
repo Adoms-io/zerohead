@@ -1570,6 +1570,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             project_ids: vec![],
             default_project_id: None,
             created_at: 1_000,
@@ -1683,6 +1684,10 @@ mod tests {
             agent_id: None,
             project_ids: vec![],
             default_project_id: None,
+            fallback_mode: None,
+            fallback_chain: Vec::new(),
+            workspace_mode: None,
+            paused: None,
         });
         hire.status = ApprovalStatus::Approved;
         assert_eq!(
@@ -1718,6 +1723,10 @@ mod tests {
             agent_id: None,
             project_ids: vec![],
             default_project_id: None,
+            fallback_mode: None,
+            fallback_chain: Vec::new(),
+            workspace_mode: None,
+            paused: None,
         };
         let words = super::hire_approval_words(&full_hire);
         assert!(words.contains("QA"), "{words}");
@@ -1752,6 +1761,10 @@ mod tests {
             agent_id: None,
             project_ids: vec![],
             default_project_id: None,
+            fallback_mode: None,
+            fallback_chain: Vec::new(),
+            workspace_mode: None,
+            paused: None,
         };
         let words = super::hire_approval_words(&hostile_hire);
         assert!(

@@ -34,4 +34,9 @@ project_ids?: Array<ProjectId>,
  * The project a work task without an explicit project belongs to (API level 50). It must be
  * in `project_ids` when that is set.
  */
-default_project_id?: ProjectId, };
+default_project_id?: ProjectId, 
+/**
+ * `true` or `false` for this agent; `null` or left out follows the company's setting
+ * (`plan/49`, API level 51).
+ */
+full_subagent_control?: boolean, };

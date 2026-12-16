@@ -168,6 +168,10 @@ fn insert_hire(
         paused,
         project_ids: request.project_ids.clone(),
         default_project_id: request.default_project_id.clone(),
+        fallback_chain: request.fallback_chain.clone(),
+        fallback_mode: request.fallback_mode,
+        workspace_mode: request.workspace_mode,
+        full_subagent_control: None,
     };
     let (mut agent, task) = super::insert_agent_with_introduction(
         tx,
@@ -297,7 +301,10 @@ impl CompanyDb {
         if let Some(invalid) = hire_setting_error(&tx, asker, hire)? {
             return Err(StoreError::Invalid(invalid));
         }
-        let made = insert_hire(&tx, asker, hire, intro_title, intro_description, false)?;
+        // `paused: true` on the request starts the hire paused even under hire-without-approval
+        // (`plan/49`, API level 51); without it the hire is made active.
+        let paused = hire.paused.unwrap_or(false);
+        let made = insert_hire(&tx, asker, hire, intro_title, intro_description, paused)?;
         super::tasks::insert_activity(
             &tx,
             &Actor::Agent(asker.clone()),
@@ -1005,6 +1012,10 @@ mod tests {
             instructions: "Test everything.".into(),
             reason: "Need tests.".into(),
             agent_id: None,
+            fallback_mode: None,
+            fallback_chain: Vec::new(),
+            workspace_mode: None,
+            paused: Some(false),
         }
     }
 

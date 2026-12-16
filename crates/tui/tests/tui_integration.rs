@@ -171,6 +171,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 introduce: Some(false),
                 paused: None,
                 independent: None,
+                full_subagent_control: None,
             },
         )
         .await
@@ -400,6 +401,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
                 introduce: Some(false),
                 paused: None,
                 independent: None,
+                full_subagent_control: None,
             },
         )
         .await

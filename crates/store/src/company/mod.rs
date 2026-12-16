@@ -25,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust,
     CompanySettings, Project, ProjectId, RunId, SandboxMode, Task, TaskId, TaskKind, TaskPriority,
-    TaskStatus, WakeReason, WorkspaceMode, enum_str, now_ms, parse_enum,
+    TaskStatus, TeamId, WakeReason, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
@@ -87,6 +87,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0031_attachments.sql"),
     include_str!("../../migrations/company/0032_task_model_override.sql"),
     include_str!("../../migrations/company/0033_agent_projects.sql"),
+    include_str!("../../migrations/company/0034_full_subagent_control.sql"),
 ];
 
 pub struct CompanyDb {
@@ -113,6 +114,17 @@ pub struct NewAgent {
     /// The project a work task without an explicit project belongs to (API level 50). When set
     /// it must be in `project_ids`.
     pub default_project_id: Option<ProjectId>,
+    /// Ordered fallback models for the new agent (`plan/32`, API level 51). Empty falls back to
+    /// the company default.
+    pub fallback_chain: Vec<zerohead_core::FallbackTarget>,
+    /// Fallback mode for the new agent (`inherit`, `custom`, `off`; `plan/32`). `None` leaves it
+    /// unset, which resolves to `inherit`.
+    pub fallback_mode: Option<zerohead_core::FallbackMode>,
+    /// Per-agent workspace mode override for the new agent (`plan/34`).
+    pub workspace_mode: Option<WorkspaceMode>,
+    /// `true` or `false` for this agent; `None` follows the company's setting
+    /// (`agents_full_subagent_control`, `plan/49`).
+    pub full_subagent_control: Option<bool>,
 }
 
 /// Works out the (project ids, default) an attachment change asks for, from the ids given (or
@@ -405,8 +417,10 @@ impl CompanyDb {
             tx.execute(
                 "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                      heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                     independent, created_at, updated_at, heartbeat_set_at, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
+                     independent, created_at, updated_at, heartbeat_set_at, status,
+                     fallback_chain, fallback_mode, workspace_mode, full_subagent_control)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14,
+                     ?15, ?16, ?17, ?18)",
                 params![
                     id.as_str(),
                     new.name,
@@ -422,6 +436,11 @@ impl CompanyDb {
                     now,
                     new.independent,
                     enum_str(&new_status(new.paused)),
+                    serde_json::to_string(&new.fallback_chain)
+                        .unwrap_or_else(|_| "[]".to_owned()),
+                    new.fallback_mode.map(|mode| enum_str(&mode)),
+                    new.workspace_mode.as_ref().map(enum_str),
+                    new.full_subagent_control,
                 ],
             )?;
             set_agent_projects_in(
@@ -577,6 +596,23 @@ impl CompanyDb {
         company_settings(&self.conn())
     }
 
+    /// Whether `agent_id` has full sub-agent control (`plan/49`, API level 51): the agent's own
+    /// `full_subagent_control` when set, else the company's `agents_full_subagent_control`.
+    /// Always false for a missing, archived, deleted, independent, or low-trust agent.
+    pub fn effective_full_subagent_control(&self, agent_id: &AgentId) -> Result<bool> {
+        let conn = self.conn();
+        let agent = teams::read_agent_opt(&conn, agent_id)?;
+        Ok(match agent {
+            None => false,
+            Some(agent) if agent.archived_at.is_some() || agent.deleted_at.is_some() => false,
+            Some(agent) if agent.independent => false,
+            Some(agent) if agent.trust == AgentTrust::Low => false,
+            Some(agent) => agent
+                .full_subagent_control
+                .unwrap_or(company_settings(&conn)?.agents_full_subagent_control),
+        })
+    }
+
     /// Changes the settings that are given, writes one activity row, and returns them all.
     #[allow(clippy::too_many_arguments)]
     pub fn update_company_settings(
@@ -600,11 +636,12 @@ impl CompanyDb {
             None,
             None,
             None,
+            None,
         )
     }
 
-    /// Extended settings updater including workspace/sandbox defaults (`plan/34`) and granular
-    /// connector access (`plan/41`).
+    /// Extended settings updater including workspace/sandbox defaults (`plan/34`), granular
+    /// connector access (`plan/41`) and full sub-agent control (`plan/49`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_company_settings_ext(
         &self,
@@ -618,6 +655,7 @@ impl CompanyDb {
         default_workspace_mode: Option<WorkspaceMode>,
         low_trust_requires_sandbox: Option<bool>,
         granular_connector_access: Option<bool>,
+        agents_full_subagent_control: Option<bool>,
     ) -> Result<CompanySettings> {
         let now = now_ms();
         let fallback_json = default_fallback_chain
@@ -639,6 +677,7 @@ impl CompanyDb {
                  default_workspace_mode = COALESCE(?9, default_workspace_mode),
                  low_trust_requires_sandbox = COALESCE(?10, low_trust_requires_sandbox),
                  granular_connector_access = COALESCE(?11, granular_connector_access),
+                 agents_full_subagent_control = COALESCE(?12, agents_full_subagent_control),
                  updated_at = ?2
              WHERE id = 1",
             params![
@@ -653,6 +692,7 @@ impl CompanyDb {
                 default_mode_str,
                 low_trust_requires_sandbox,
                 granular_connector_access,
+                agents_full_subagent_control,
             ],
         )?;
         let settings = company_settings(&tx)?;
@@ -673,6 +713,7 @@ impl CompanyDb {
                 "default_workspace_mode": settings.default_workspace_mode,
                 "low_trust_requires_sandbox": settings.low_trust_requires_sandbox,
                 "granular_connector_access": settings.granular_connector_access,
+                "agents_full_subagent_control": settings.agents_full_subagent_control,
             }),
             now,
         )?;
@@ -710,13 +751,19 @@ impl CompanyDb {
     /// Updates an agent below `caller` inside one transaction (`agent_update`), recording
     /// `agent.updated` with `caller` as actor. Refuses self, agents not below `caller`, and
     /// archived or deleted agents, saying what `caller` reaches. Wakes nobody.
+    ///
+    /// Optional `reports_to` and `team_id` tree changes (toggle-gated by the caller) are
+    /// validated and persisted atomically on the same transaction before settling the tree
+    /// (`plan/22`, API level 51), so cycles and out-of-scope moves never commit.
     pub fn update_agent_by<E: From<StoreError>>(
         &self,
         caller: &AgentId,
         target: &AgentId,
         run_id: &RunId,
+        reports_to: Option<Option<&AgentId>>,
+        team_id: Option<Option<&TeamId>>,
         apply: impl FnOnce(&Agent, &mut Agent) -> std::result::Result<(), E>,
-    ) -> std::result::Result<Agent, E> {
+    ) -> std::result::Result<(Agent, TeamsChanged), E> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn
@@ -749,7 +796,49 @@ impl CompanyDb {
             .into());
         }
         let mut agent = teams::read_agent(&tx, target)?;
+        if let Some(Some(tid)) = team_id
+            && !reach.has_team(tid)
+        {
+            return Err(StoreError::Invalid(format!(
+                "{tid} is not a team below you. {}",
+                reach.team_words()
+            ))
+            .into());
+        }
+        let team_after = match team_id {
+            Some(next) => next.cloned(),
+            None => agent.team_id.clone(),
+        };
+        if let Some(next_boss) = reports_to {
+            let Some(new_boss) = next_boss else {
+                return Err(StoreError::Invalid(
+                    "You cannot move an agent out from under you.".into(),
+                )
+                .into());
+            };
+            if team_after.is_some() {
+                return Err(StoreError::Invalid(format!(
+                    "{} is in a team. Take it out of its team before choosing its manager.",
+                    agent.name
+                ))
+                .into());
+            }
+            if new_boss == target {
+                return Err(StoreError::Invalid("An agent cannot report to itself.".into()).into());
+            }
+            if new_boss != caller && !reach.has_agent(new_boss) {
+                return Err(StoreError::Invalid(format!(
+                    "{new_boss} is not you or a live agent below you. {}",
+                    reach.agent_words()
+                ))
+                .into());
+            }
+            agent.reports_to = Some(new_boss.clone());
+        }
         apply(&reach.caller, &mut agent)?;
+        if let Some(team) = team_id {
+            teams::set_team(&tx, &Actor::Agent(caller.clone()), target, team, now)?;
+        }
         write_agent(&tx, &agent)?;
         tasks::insert_activity(
             &tx,
@@ -761,9 +850,24 @@ impl CompanyDb {
             now,
         )
         .map_err(StoreError::from)?;
-        let saved = teams::read_agent(&tx, target)?;
+        // The reporting tree is settled after the change, so a moved agent's team decides its
+        // manager afterwards and any cycle (direct or through teams) never commits.
+        let teams::Settled { mut agents, tasks } =
+            teams::settle(&tx, now, std::slice::from_ref(target))?;
+        let saved = if agents.is_empty() {
+            teams::read_agent(&tx, target)?
+        } else {
+            agents.remove(0)
+        };
         tx.commit().map_err(StoreError::from)?;
-        Ok(saved)
+        Ok((
+            saved,
+            TeamsChanged {
+                agents,
+                tasks,
+                ..TeamsChanged::default()
+            },
+        ))
     }
 
     /// Changes a live agent's status (`active` or `paused`) in one transaction with its
@@ -1029,8 +1133,10 @@ pub(super) fn insert_agent_with_introduction(
     conn.execute(
         "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
              heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-             independent, created_at, updated_at, heartbeat_set_at, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14)",
+             independent, created_at, updated_at, heartbeat_set_at, status,
+             fallback_chain, fallback_mode, workspace_mode, full_subagent_control)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12, ?14,
+             ?15, ?16, ?17, ?18)",
         params![
             agent_id.as_str(),
             new.name,
@@ -1046,6 +1152,10 @@ pub(super) fn insert_agent_with_introduction(
             now,
             new.independent,
             enum_str(&new_status(new.paused)),
+            serde_json::to_string(&new.fallback_chain).unwrap_or_else(|_| "[]".to_owned()),
+            new.fallback_mode.map(|mode| enum_str(&mode)),
+            new.workspace_mode.as_ref().map(enum_str),
+            new.full_subagent_control,
         ],
     )?;
     set_agent_projects_in(
@@ -1120,12 +1230,14 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         ws_mode,
         low_trust_sandbox,
         granular_connector_access,
-    ): (i64, i64, i64, i64, i64, String, i64, String, i64, i64) = conn.query_row(
+        full_subagent_control,
+    ): (i64, i64, i64, i64, i64, String, i64, String, i64, i64, i64) = conn.query_row(
         "SELECT agents_edit_own_instructions, agents_hire_without_approval,
                 agents_use_all_connectors, outside_calls_need_approval,
                 agents_delete_without_approval, default_fallback_chain,
                 company_skills_need_approval, default_workspace_mode,
-                low_trust_requires_sandbox, granular_connector_access
+                low_trust_requires_sandbox, granular_connector_access,
+                agents_full_subagent_control
          FROM company_settings WHERE id = 1",
         [],
         |row| {
@@ -1140,6 +1252,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
                 row.get(7)?,
                 row.get(8)?,
                 row.get(9)?,
+                row.get(10)?,
             ))
         },
     )?;
@@ -1158,6 +1271,7 @@ pub(super) fn company_settings(conn: &Connection) -> Result<CompanySettings> {
         default_workspace_mode,
         low_trust_requires_sandbox: low_trust_sandbox != 0,
         granular_connector_access: granular_connector_access != 0,
+        agents_full_subagent_control: full_subagent_control != 0,
     })
 }
 
@@ -1174,6 +1288,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
              instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
              updated_at = ?13, independent = ?14, can_edit_own_instructions = ?15,
              use_all_connectors = ?16, fallback_chain = ?17, fallback_mode = ?18, workspace_mode = ?19,
+             full_subagent_control = ?20,
              heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
          WHERE id = ?1",
         params![
@@ -1196,6 +1311,7 @@ pub(super) fn write_agent(conn: &Connection, agent: &Agent) -> Result<()> {
             fallback_chain,
             fallback_mode,
             agent.workspace_mode.as_ref().map(enum_str),
+            agent.full_subagent_control,
         ],
     )?;
     // The attachments travel with the agent, so write them whenever it was read hydrated; a
@@ -1327,6 +1443,9 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         use_all_connectors: row
             .get::<_, Option<i64>>("use_all_connectors")?
             .map(|value| value != 0),
+        full_subagent_control: row
+            .get::<_, Option<i64>>("full_subagent_control")?
+            .map(|value| value != 0),
         team_id: get_opt_id(row, "team_id")?,
         archived_at: row.get("archived_at")?,
         deleted_at: row.get("deleted_at")?,
@@ -1380,6 +1499,10 @@ pub(crate) mod tests {
             instructions: String::new(),
             independent: false,
             paused: false,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         }
     }
 
@@ -1822,7 +1945,7 @@ pub(crate) mod tests {
         assert!(cleared.project_ids.is_empty());
         assert_eq!(cleared.default_project_id, None);
 
-        db.set_agent_projects(&worker.id, &[alpha.id.clone()], None)
+        db.set_agent_projects(&worker.id, std::slice::from_ref(&alpha.id), None)
             .unwrap();
         let single = db.get_agent(&worker.id).unwrap();
         assert_eq!(single.project_ids, vec![alpha.id.clone()]);
@@ -1832,6 +1955,68 @@ pub(crate) mod tests {
             db.set_agent_projects(&worker.id, &[ProjectId::from("nope")], None),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn effective_full_subagent_control_truth_table() {
+        let (_dir, db) = company_db();
+        let mut trusted = db.create_agent(new_agent("Boss", None)).unwrap();
+        let mut low_new = new_agent("Low", None);
+        low_new.trust = AgentTrust::Low;
+        low_new.full_subagent_control = Some(true);
+        let low = db.create_agent(low_new).unwrap();
+        let mut solo_new = new_agent("Solo", None);
+        solo_new.independent = true;
+        solo_new.full_subagent_control = Some(true);
+        let solo = db.create_agent(solo_new).unwrap();
+        let archived_base = db.create_agent(new_agent("Old", None)).unwrap();
+        db.archive_agent(&archived_base.id).unwrap();
+
+        // Missing agent is false.
+        assert!(
+            !db.effective_full_subagent_control(&AgentId::from("missing"))
+                .unwrap()
+        );
+
+        // Company OFF by default: None -> false, Some(false) -> false, Some(true) -> true.
+        assert!(!db.effective_full_subagent_control(&trusted.id).unwrap());
+        trusted.full_subagent_control = Some(false);
+        db.save_agent(&trusted).unwrap();
+        assert!(!db.effective_full_subagent_control(&trusted.id).unwrap());
+        trusted.full_subagent_control = Some(true);
+        db.save_agent(&trusted).unwrap();
+        assert!(db.effective_full_subagent_control(&trusted.id).unwrap());
+
+        // Company ON: None -> true, Some(false) -> false, Some(true) -> true.
+        db.update_company_settings_ext(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        trusted.full_subagent_control = None;
+        db.save_agent(&trusted).unwrap();
+        assert!(db.effective_full_subagent_control(&trusted.id).unwrap());
+        trusted.full_subagent_control = Some(false);
+        db.save_agent(&trusted).unwrap();
+        assert!(!db.effective_full_subagent_control(&trusted.id).unwrap());
+
+        // Low-trust, independent, and archived agents are ALWAYS false even with company ON
+        // and explicit per-agent override ON.
+        assert!(!db.effective_full_subagent_control(&low.id).unwrap());
+        assert!(!db.effective_full_subagent_control(&solo.id).unwrap());
+        assert!(
+            !db.effective_full_subagent_control(&archived_base.id)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -320,6 +320,9 @@ pub struct CompanyData {
     /// The company's "Ask me before outside tool calls" (`companies.settings`, API level 27).
     /// `None` below that level or when the call failed.
     pub outside_calls_need_approval_company: Option<bool>,
+    /// The company's "Managing agents have full sub-agent control" (`companies.settings`, API
+    /// level 51, `plan/49`). `None` below that level or when the call failed.
+    pub full_subagent_control_company: Option<bool>,
     /// The company's default fallback chain (`companies.settings`, API level 33).
     pub default_fallback_chain: Vec<zerohead_core::FallbackTarget>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
@@ -386,6 +389,7 @@ impl Default for CompanyData {
             use_all_connectors_company: None,
             granular_connector_access_company: None,
             outside_calls_need_approval_company: None,
+            full_subagent_control_company: None,
             default_fallback_chain: Vec::new(),
             projects_known: false,
             decided: None,
@@ -4083,6 +4087,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                full_subagent_control_company: self.company_data.full_subagent_control_company,
                 is_remote: self.computers.is_remote(),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
@@ -4109,6 +4114,7 @@ impl AppState {
                 tasks: &self.company_data.tasks,
                 zone: Some(&self.local_zone),
                 model_catalogs: Some(&self.model_catalogs),
+                full_subagent_control_company: self.company_data.full_subagent_control_company,
                 is_remote: self.computers.is_remote(),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
@@ -4713,6 +4719,10 @@ impl AppState {
                     self.company_data.outside_calls_need_approval_company =
                         Some(settings.outside_calls_need_approval);
                 }
+                if self.api_level >= crate::team::SUBAGENT_CONTROL_API_LEVEL {
+                    self.company_data.full_subagent_control_company =
+                        Some(settings.agents_full_subagent_control);
+                }
                 if self.api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
                     self.company_data.default_fallback_chain =
                         settings.default_fallback_chain.clone();
@@ -5240,6 +5250,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -6502,6 +6513,38 @@ mod tests {
             },
         });
         assert_eq!(app.company_data.own_instructions_company, Some(true));
+    }
+
+    /// The company's `agents_full_subagent_control` is read at API level 51 and kept current by
+    /// `company.settings_updated`; below that level it stays unknown.
+    #[test]
+    fn full_subagent_control_company_is_read_at_level_51_and_updated() {
+        let mut app = failed_home(crate::team::SUBAGENT_CONTROL_API_LEVEL);
+        app.company_data.full_subagent_control_company = Some(false);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_full_subagent_control: true,
+                    ..Default::default()
+                },
+            },
+        });
+        assert_eq!(app.company_data.full_subagent_control_company, Some(true));
+        let mut app = failed_home(crate::team::SUBAGENT_CONTROL_API_LEVEL - 1);
+        assert_eq!(app.company_data.full_subagent_control_company, None);
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::CompanySettingsUpdated {
+                settings: zerohead_core::model::CompanySettings {
+                    agents_full_subagent_control: true,
+                    ..Default::default()
+                },
+            },
+        });
+        assert_eq!(app.company_data.full_subagent_control_company, None);
     }
 
     #[test]

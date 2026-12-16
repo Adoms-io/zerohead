@@ -692,6 +692,9 @@ impl Engine {
         } else {
             attached_project_briefs(db, agent)
         };
+        let full_subagent_control = db
+            .effective_full_subagent_control(&agent.id)
+            .unwrap_or(false);
         Ok((
             prompt::build_with_managing(
                 agent,
@@ -702,6 +705,7 @@ impl Engine {
                 &teams,
                 has_reports,
                 &attached_projects,
+                full_subagent_control,
             ),
             cwd,
             worktree_target,
@@ -1721,6 +1725,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             project_ids: vec![],
             default_project_id: None,
             created_at: 1_000_000,
@@ -1776,6 +1781,10 @@ mod tests {
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         // The pass listed the agents before "Late" was created and woken.
         let early = db.create_agent(new_agent("Early")).unwrap();
@@ -1826,6 +1835,10 @@ mod tests {
                 independent: false,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         engine
@@ -1911,6 +1924,10 @@ mod tests {
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         let routed = db
             .create_agent(new_agent(

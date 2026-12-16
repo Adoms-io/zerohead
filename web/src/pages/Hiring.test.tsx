@@ -2,8 +2,10 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, Approval } from "../api/types";
+import { SUBAGENT_CONTROL_API_LEVEL } from "../api/serverInfo";
 import { HiringCard } from "../components/HiringCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
+import { SubAgentControlCard } from "../components/SubAgentControlCard";
 import { ADA, renderInShell } from "../test/harness";
 import { AgentDetailPage } from "./AgentDetailPage";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
@@ -46,6 +48,7 @@ const ROUTES = [
   { path: "agents/:agentId", element: <AgentDetailPage /> },
   { path: "settings", element: <OwnInstructionsCard /> },
   { path: "hiring", element: <HiringCard /> },
+  { path: "subagent-control", element: <SubAgentControlCard /> },
 ];
 
 async function approvals(decide: (p: Record<string, unknown>) => Approval, entry = "/approvals/ap-hire") {
@@ -278,5 +281,117 @@ describe("own instructions", () => {
       ]),
     );
     expect(await screen.findByRole("button", { name: /^Can change its own instructions\b/ })).toHaveTextContent("Off");
+  });
+});
+
+describe("sub-agent control", () => {
+  it("the Settings switch sends the company setting once", async () => {
+    let on = false;
+    const settings = () => ({ settings: { agents_full_subagent_control: on } });
+    const { calls } = await renderInShell({
+      entry: "/subagent-control",
+      routes: ROUTES,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
+      handlers: {
+        "companies.settings": settings,
+        "companies.update_settings": (p) => {
+          on = p.agents_full_subagent_control as boolean;
+          return settings();
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const name = "Managing agents have full control of the agents below them";
+    const toggle = await screen.findByRole("switch", { name });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(screen.getByText(/never get them/)).toBeInTheDocument();
+    expect(calls.filter((c) => c.method === "companies.update_settings").map((c) => c.params)).toEqual([
+      { company_id: "comp-1", agents_full_subagent_control: true },
+    ]);
+  });
+
+  it("the switch is not drawn below level 51", async () => {
+    await renderInShell({
+      entry: "/subagent-control",
+      routes: ROUTES,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL - 1,
+      handlers: {},
+    });
+    expect(screen.queryByTestId("subagent-control-card")).toBeNull();
+  });
+
+  it("the agent's line follows the company and saves only its own choice", async () => {
+    let agent: Agent = { ...ADA };
+    const { calls } = await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [agent] }),
+        "agents.get": () => ({ agent }),
+        "companies.settings": () => ({ settings: { agents_full_subagent_control: false } }),
+        "agents.update": (p) => {
+          agent = { ...agent, full_subagent_control: (p.full_subagent_control as boolean | null) ?? undefined };
+          return { agent };
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const button = await screen.findByRole("button", { name: /^Has full control of its sub-agents\b/ });
+    expect(button).toHaveTextContent("Company setting (Off)");
+    await user.click(button);
+    await user.selectOptions(screen.getByLabelText("Has full control of its sub-agents"), "on");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.filter((c) => c.method === "agents.update").map((c) => c.params)).toEqual([
+        { company_id: "comp-1", agent_id: ADA.id, full_subagent_control: true },
+      ]),
+    );
+    expect(await screen.findByRole("button", { name: /^Has full control of its sub-agents\b/ })).toHaveTextContent("On");
+  });
+
+  it("the agent's line is not drawn below level 51", async () => {
+    await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL - 1,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: ADA }),
+      },
+    });
+    await screen.findByRole("heading", { level: 1, name: ADA.name });
+    expect(
+      screen.queryByRole("button", { name: /^Has full control of its sub-agents\b/ }),
+    ).toBeNull();
+  });
+
+  it("a hire's facts name the fallback, the workspace and the start state", async () => {
+    const full = hire({
+      hire: {
+        ...hire().hire!,
+        fallback_mode: "off",
+        workspace_mode: "in_place",
+      },
+    });
+    await renderInShell({
+      entry: "/approvals/ap-hire",
+      routes: ROUTES,
+      serverApiLevel: SUBAGENT_CONTROL_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: ADA }),
+        "approvals.list": () => ({ approvals: [full] }),
+        "approvals.get": () => ({ approval: full }),
+      },
+    });
+    const card = await screen.findByTestId("hire-request");
+    expect(card).toHaveTextContent("Fallback");
+    expect(card).toHaveTextContent("Off");
+    expect(card).toHaveTextContent("Workspace");
+    expect(card).toHaveTextContent("In place");
   });
 });

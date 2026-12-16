@@ -153,10 +153,113 @@ pub(crate) enum AgentAction {
         /// Whether it may use every connector.
         #[arg(long = "use-all-connectors")]
         use_all_connectors: Option<bool>,
+        /// Who it reports to (you or a live agent strictly below you).
+        #[arg(long = "reports-to")]
+        reports_to: Option<String>,
+        /// The team it belongs to (a team strictly below you).
+        #[arg(long = "team")]
+        team: Option<String>,
+        /// Its fallback model mode.
+        #[arg(long = "fallback-mode")]
+        fallback_mode: Option<String>,
+        /// Its ordered fallback models (repeatable); replaces the whole chain.
+        #[arg(long = "fallback")]
+        fallback: Vec<String>,
+        /// Clear its fallback chain.
+        #[arg(long = "clear-fallback", conflicts_with = "fallback")]
+        clear_fallback: bool,
+        /// Its default workspace mode.
+        #[arg(long = "workspace-mode")]
+        workspace_mode: Option<String>,
+        /// Clear its default workspace mode.
+        #[arg(long = "clear-workspace-mode", conflicts_with = "workspace_mode")]
+        clear_workspace_mode: bool,
     },
+    /// Read one agent strictly below you with its settings, adapter_config and grants (`agent_get`).
+    Agent { agent_id: String },
+    /// List and change one agent's connector grants (`agent_connector_grants`,
+    /// `agent_connector_grant`, `agent_connector_revoke`).
+    AgentGrants {
+        #[command(subcommand)]
+        action: AgentGrantsAction,
+    },
+    /// List, set and delete the monthly budgets on agents and teams below you.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetAction,
+    },
+    /// Read and cancel one run of yours or of an agent below you.
+    Run {
+        #[command(subcommand)]
+        action: RunAction,
+    },
+    /// List the skills you and the teams you lead or contain have (`skill_list`).
+    Skills,
     /// Bridge stdio MCP JSON-RPC to zerohead's `/mcp` endpoint using `ZEROHEAD_AGENT_SESSION`.
     #[command(hide = true)]
     McpStdio,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentGrantsAction {
+    /// List the connector grants one agent strictly below you holds (`agent_connector_grants`).
+    List { agent_id: String },
+    /// Give one agent strictly below you access to a connector you can access
+    /// (`agent_connector_grant`). Without `--tool` the whole connector.
+    Grant {
+        agent_id: String,
+        connector_id: String,
+        /// A tool name on the connector to grant (repeatable); replaces the whole set.
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+    },
+    /// Take one agent strictly below you's grant on a connector away (`agent_connector_revoke`).
+    Revoke {
+        agent_id: String,
+        connector_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BudgetAction {
+    /// List the monthly budgets on agents and teams below you (`budget_list`).
+    List,
+    /// Set the monthly spend budget of one agent or team below you (`budget_set`).
+    Set {
+        /// The agent strictly below you to budget.
+        #[arg(long = "agent", conflicts_with = "team")]
+        agent: Option<String>,
+        /// The team strictly below you to budget.
+        #[arg(long = "team", conflicts_with = "agent")]
+        team: Option<String>,
+        /// The monthly limit in units of $0.0000001.
+        #[arg(long = "limit")]
+        limit_e7: i64,
+        /// The percentage (1-100, default 80) that warns before the limit.
+        #[arg(long = "warn")]
+        warn_percent: Option<i64>,
+        /// Stop the agent hard at the limit (default true).
+        #[arg(long = "hard-stop")]
+        hard_stop: Option<bool>,
+        /// The reservation held before a run, in units of $0.0000001 (default 5000000).
+        #[arg(long = "reservation")]
+        reservation_e7: Option<i64>,
+    },
+    /// Delete the monthly budget of one agent or team below you (`budget_delete`).
+    Delete { budget_id: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RunAction {
+    /// Read one run of yours or of an agent below you with its log (`run_get`).
+    Show {
+        run_id: String,
+        /// Only log entries with a sequence number after this.
+        #[arg(long = "after-seq")]
+        after_seq: Option<u64>,
+    },
+    /// Cancel a running run of yours or of an agent below you (`run_cancel`).
+    Cancel { run_id: String },
 }
 
 #[derive(Subcommand)]
@@ -963,6 +1066,13 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             trust,
             can_edit_own_instructions,
             use_all_connectors,
+            reports_to,
+            team,
+            fallback_mode,
+            fallback,
+            clear_fallback,
+            workspace_mode,
+            clear_workspace_mode,
         } => {
             let instructions_value = match (&instructions, &instructions_file) {
                 (Some(text), _) => Some(Value::String(text.clone())),
@@ -975,6 +1085,10 @@ fn outcome(action: AgentAction) -> Result<String, String> {
                 ("title", title),
                 ("adapter", adapter),
                 ("trust", trust),
+                ("reports_to", reports_to),
+                ("team_id", team),
+                ("fallback_mode", fallback_mode),
+                ("workspace_mode", workspace_mode),
             ]);
             if let Some(instructions) = instructions_value {
                 arguments["instructions"] = instructions;
@@ -1000,8 +1114,86 @@ fn outcome(action: AgentAction) -> Result<String, String> {
             if let Some(all) = use_all_connectors {
                 arguments["use_all_connectors"] = json!(all);
             }
+            if !fallback.is_empty() {
+                arguments["fallback_chain"] = json!(fallback);
+            }
+            if clear_fallback {
+                arguments["fallback_chain"] = json!([]);
+            }
+            if clear_workspace_mode {
+                arguments["workspace_mode"] = Value::Null;
+            }
             ("agent_update".into(), arguments)
         }
+        AgentAction::Agent { agent_id } => ("agent_get".into(), json!({"agent_id": agent_id})),
+        AgentAction::AgentGrants { action } => match action {
+            AgentGrantsAction::List { agent_id } => (
+                "agent_connector_grants".into(),
+                json!({"agent_id": agent_id}),
+            ),
+            AgentGrantsAction::Grant {
+                agent_id,
+                connector_id,
+                tools,
+            } => {
+                let mut arguments = object([
+                    ("agent_id", Some(agent_id)),
+                    ("connector_id", Some(connector_id)),
+                ]);
+                if !tools.is_empty() {
+                    arguments["tools"] = json!(tools);
+                }
+                ("agent_connector_grant".into(), arguments)
+            }
+            AgentGrantsAction::Revoke {
+                agent_id,
+                connector_id,
+            } => (
+                "agent_connector_revoke".into(),
+                object([
+                    ("agent_id", Some(agent_id)),
+                    ("connector_id", Some(connector_id)),
+                ]),
+            ),
+        },
+        AgentAction::Budget { action } => match action {
+            BudgetAction::List => ("budget_list".into(), json!({})),
+            BudgetAction::Set {
+                agent,
+                team,
+                limit_e7,
+                warn_percent,
+                hard_stop,
+                reservation_e7,
+            } => {
+                let mut arguments = object([("agent_id", agent), ("team_id", team)]);
+                arguments["limit_e7"] = json!(limit_e7);
+                if let Some(warn) = warn_percent {
+                    arguments["warn_percent"] = json!(warn);
+                }
+                if let Some(hard) = hard_stop {
+                    arguments["hard_stop"] = json!(hard);
+                }
+                if let Some(reservation) = reservation_e7 {
+                    arguments["reservation_e7"] = json!(reservation);
+                }
+                ("budget_set".into(), arguments)
+            }
+            BudgetAction::Delete { budget_id } => {
+                ("budget_delete".into(), json!({"budget_id": budget_id}))
+            }
+        },
+        AgentAction::Run { action } => match action {
+            RunAction::Show { run_id, after_seq } => {
+                let mut arguments = json!({"run_id": run_id});
+                if let Some(after) = after_seq {
+                    arguments["after_seq"] = json!(after);
+                }
+                ("run_get".into(), arguments)
+            }
+            RunAction::Cancel { run_id } => ("run_cancel".into(), json!({"run_id": run_id})),
+        },
+        AgentAction::Skills => ("skill_list".into(), json!({})),
         AgentAction::McpStdio => unreachable!("handled in run()"),
     };
     session.call(&tool, arguments)

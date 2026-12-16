@@ -1429,6 +1429,7 @@ mod tests {
             None,
             None,
             Some(true),
+            None,
         )
         .unwrap();
 
@@ -1492,6 +1493,7 @@ mod tests {
             None,
             None,
             Some(false),
+            None,
         )
         .unwrap();
         let restored = db.effective_connector_grants(Some(&bob.id)).unwrap();

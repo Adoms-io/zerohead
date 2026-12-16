@@ -2492,6 +2492,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2550,6 +2555,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2636,6 +2646,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let team = db
@@ -2816,6 +2831,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let raw_opt = format!("Assign to {} ({})", agent.name, agent.id);
@@ -2869,6 +2888,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
 
@@ -2971,6 +2994,10 @@ mod tests {
                     instructions: "Test things.".into(),
                     reason: "Need release coverage.".into(),
                     agent_id: None,
+                    fallback_mode: None,
+                    fallback_chain: Vec::new(),
+                    workspace_mode: None,
+                    paused: Some(false),
                 }),
                 delete: None,
                 created_at: 103,
@@ -3171,6 +3198,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let agent_actor = Actor::Agent(agent.id.clone());
@@ -3520,6 +3552,11 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let emp = db
@@ -3536,6 +3573,10 @@ mod tests {
                 instructions: String::new(),
                 independent: false,
                 paused: false,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap();
         let emp_actor = Actor::Agent(emp.id.clone());

@@ -470,6 +470,7 @@ mod tests {
             fallback_chain: Vec::new(),
             workspace_mode: None,
             fallback_mode: None,
+            full_subagent_control: None,
             project_ids: vec![],
             default_project_id: None,
             created_at: 0,

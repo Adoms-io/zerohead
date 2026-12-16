@@ -585,6 +585,10 @@ pub struct AgentsCreateParams {
     /// in `project_ids` when that is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_project_id: Option<ProjectId>,
+    /// `true` or `false` for this agent; `null` or left out follows the company's setting
+    /// (`plan/49`, API level 51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_subagent_control: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -680,6 +684,15 @@ pub struct AgentsUpdateParams {
     )]
     #[ts(optional = nullable, as = "Option<ProjectId>")]
     pub default_project_id: Option<Option<ProjectId>>,
+    /// `true` or `false` for this agent; `null` follows the company's setting (`plan/49`,
+    /// API level 51).
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "boolean | null")]
+    pub full_subagent_control: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -713,6 +726,9 @@ pub struct CompanySettingsUpdateParams {
     pub low_trust_requires_sandbox: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granular_connector_access: Option<bool>,
+    /// Full sub-agent control for managing agents by default (`plan/49`, API level 51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_full_subagent_control: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

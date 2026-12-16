@@ -253,6 +253,13 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             instructions: String::new(),
             independent: false,
             paused: false,
+
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
         })
         .unwrap();
 
@@ -485,6 +492,8 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+
+            inherit_default_project: false,
         })
         .unwrap();
     let flagged = db
@@ -567,6 +576,8 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+
+            inherit_default_project: false,
         })
         .unwrap();
     let act_flagged = db
@@ -894,6 +905,13 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
             instructions: String::new(),
             independent: false,
             paused: false,
+
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
         })
         .unwrap();
 
@@ -1020,6 +1038,8 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+
+                inherit_default_project: false,
             },
         )
         .unwrap();
@@ -1103,6 +1123,13 @@ async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_
             instructions: String::new(),
             independent: false,
             paused: false,
+
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
         })
         .unwrap();
     let real_target = db
@@ -1117,6 +1144,12 @@ async fn delete_agent_confirmation_uses_authoritative_delete_field_and_disabled_
             instructions: String::new(),
             independent: false,
             paused: false,
+            project_ids: Vec::new(),
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
 
@@ -1693,6 +1726,12 @@ async fn slack_socket_mode_validates_xapp_handles_ping_and_links_quick_task_thre
             instructions: String::new(),
             independent: false,
             paused: false,
+            project_ids: Vec::new(),
+            default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
 

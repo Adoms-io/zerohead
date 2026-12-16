@@ -2650,6 +2650,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -3851,6 +3852,7 @@ mod tests {
                 tasks: &app.company_data.tasks,
                 zone: None,
                 model_catalogs: None,
+                full_subagent_control_company: None,
                 is_remote: false,
             };
             crate::team::archive_question(&app.company_data.agents[0], &view, 1_796_126_400_000)
@@ -3981,6 +3983,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 2,
             updated_at: 2,
         };

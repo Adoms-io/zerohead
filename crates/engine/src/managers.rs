@@ -6,7 +6,8 @@
 use serde_json::Value;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId,
-    DELETE_AGENT_KIND, Event, ProjectId, RunId, Team, TeamId, TeamPlace, now_ms,
+    DELETE_AGENT_KIND, Event, FallbackMode, FallbackTarget, ProjectId, RunId, Team, TeamId,
+    TeamPlace, WorkspaceMode, now_ms,
 };
 
 use crate::approvals::{ApprovalAsk, checked_request};
@@ -56,6 +57,18 @@ pub struct AgentUpdate {
     /// The project a work task without an explicit project belongs to; `None` clears it. When
     /// set it must be in the attached set.
     pub default_project_id: Option<Option<ProjectId>>,
+    /// Reparents the target (`plan/49`, API level 51): `Some(None)` means the agent leaves its
+    /// manager's subtree — refused today — and `Some(Some(id))` moves it under a new manager.
+    pub reports_to: Option<Option<AgentId>>,
+    /// Moves the target into a team (`plan/49`): `Some(Some(id))` joins a team below the caller,
+    /// `Some(None)` takes it out of its team.
+    pub team_id: Option<Option<TeamId>>,
+    /// The fallback mode (`plan/49`); `Some(None)` clears it.
+    pub fallback_mode: Option<Option<FallbackMode>>,
+    /// The fallback chain (`plan/49`).
+    pub fallback_chain: Option<Vec<FallbackTarget>>,
+    /// The run workspace mode (`plan/49`); `Some(None)` clears it back to the company default.
+    pub workspace_mode: Option<Option<WorkspaceMode>>,
 }
 /// What a manager's `delete_agent` call did.
 #[allow(clippy::large_enum_variant)]
@@ -118,9 +131,37 @@ impl Engine {
             ));
         }
         if let Some(adapter) = ask.adapter
+            && matches!(adapter, AdapterKind::Http | AdapterKind::Process)
+        {
+            return Err(EngineError::Conflict(format!(
+                "You cannot move {} onto {} or process: an agent you manage runs on a tool, not a \
+                 program.",
+                ask.target,
+                match adapter {
+                    AdapterKind::Http => "http",
+                    _ => "process",
+                }
+            )));
+        }
+        if let Some(adapter) = ask.adapter
             && let Some(block) = self.hire_tool_block(adapter)?
         {
             return Err(EngineError::Conflict(block));
+        }
+        // An agent a manager updates always runs on a tool, never a program (plan/49 invariant):
+        // a `command` in `adapter_config` is refused whether or not full sub-agent control is on.
+        let config_has_command = ask
+            .adapter_config
+            .as_ref()
+            .and_then(|config| config.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if config_has_command {
+            return Err(EngineError::Invalid(
+                "adapter_config must not set `command`: an agent you manage runs on a tool, not a \
+                 program"
+                    .into(),
+            ));
         }
         let non_harness_block = if ask.adapter.is_none() && ask.adapter_config.is_some() {
             Some((
@@ -130,9 +171,28 @@ impl Engine {
         } else {
             None
         };
+        // The plan/49 fields (reparent, team, fallback, workspace) unlock only with full
+        // sub-agent control on for the caller; every other field works without it.
         let db = self.inner.store.company(company_id)?;
-        let updated =
-            db.update_agent_by(&ask.caller, &ask.target, &ask.run_id, |caller, agent| {
+        let reparenting = ask.reports_to.is_some()
+            || ask.team_id.is_some()
+            || ask.fallback_mode.is_some()
+            || ask.fallback_chain.is_some()
+            || ask.workspace_mode.is_some();
+        if reparenting && !db.effective_full_subagent_control(&ask.caller)? {
+            return Err(EngineError::Conflict(
+                "Full sub-agent control is turned off for you.".into(),
+            ));
+        }
+        let reports_to_ref = ask.reports_to.as_ref().map(|opt| opt.as_ref());
+        let team_id_ref = ask.team_id.as_ref().map(|opt| opt.as_ref());
+        let (updated, others) = db.update_agent_by(
+            &ask.caller,
+            &ask.target,
+            &ask.run_id,
+            reports_to_ref,
+            team_id_ref,
+            |caller, agent| {
                 if let Some((http_block, process_block)) = &non_harness_block {
                     match agent.adapter {
                         AdapterKind::Http => {
@@ -228,13 +288,20 @@ impl Engine {
                     agent.project_ids = project_ids;
                     agent.default_project_id = default_project_id;
                 }
+                if let Some(mode) = ask.fallback_mode {
+                    agent.fallback_mode = mode;
+                }
+                if let Some(chain) = ask.fallback_chain.clone() {
+                    let primary = (agent.adapter, &agent.adapter_config);
+                    agent.fallback_chain = self.validate_fallback_chain(Some(primary), &chain)?;
+                }
+                if let Some(mode) = ask.workspace_mode {
+                    agent.workspace_mode = mode;
+                }
                 Ok(())
-            })?;
-        Ok(self.announce_agent_updated(
-            company_id,
-            updated,
-            zerohead_store::TeamsChanged::default(),
-        ))
+            },
+        )?;
+        Ok(self.announce_agent_updated(company_id, updated, others))
     }
 
     /// Announces an updated agent (with secrets masked) and any team/manager/hold changes.

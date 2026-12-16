@@ -2219,6 +2219,7 @@ fn company_settings_update(
         default_workspace_mode: None,
         low_trust_requires_sandbox: None,
         granular_connector_access,
+        agents_full_subagent_control: None,
     }
 }
 
@@ -2659,6 +2660,7 @@ pub(crate) mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1,
             updated_at: 1,
         }

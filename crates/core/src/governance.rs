@@ -72,6 +72,25 @@ pub struct HireRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub default_project_id: Option<ProjectId>,
+    /// Ordered fallback models for the new agent (`plan/32`, API level 51). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub fallback_chain: Vec<crate::fallback::FallbackTarget>,
+    /// Fallback mode for the new agent (`inherit`, `custom`, `off`; `plan/32`, API level 51).
+    /// Left out when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_mode: Option<crate::fallback::FallbackMode>,
+    /// Per-agent workspace mode override for the new agent (`plan/34`, API level 51). Left out
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_mode: Option<crate::worktrees::WorkspaceMode>,
+    /// `true` starts the new agent paused even when the company hires without approval
+    /// (`plan/49`, API level 51). Left out when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub paused: Option<bool>,
     /// The first draft of the new agent's instructions.
     pub instructions: String,
     /// Why the agent that asked needs it.

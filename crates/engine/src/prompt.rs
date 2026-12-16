@@ -191,7 +191,17 @@ pub(crate) fn build(
     approvals: &[Approval],
     memory: Option<&MemoryBrief>,
 ) -> String {
-    build_with_managing(agent, brief, approvals, memory, false, &[], false, &[])
+    build_with_managing(
+        agent,
+        brief,
+        approvals,
+        memory,
+        false,
+        &[],
+        false,
+        &[],
+        false,
+    )
 }
 
 /// `connectors`: the agent holds a grant on an outside connector, so the prompt says how to
@@ -214,10 +224,14 @@ pub(crate) fn build_with(
         teams,
         !teams.is_empty(),
         &[],
+        false,
     )
 }
 
 /// Like `build_with`, also noting when an agent with no teams still has reports below it.
+///
+/// `full_subagent_control`: the agent has the full sub-agent control tools (`plan/49`), so the
+/// prompt tells it what it may do with the agents below it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_with_managing(
     agent: &Agent,
@@ -228,6 +242,7 @@ pub(crate) fn build_with_managing(
     teams: &[TeamBrief],
     has_reports: bool,
     attached_projects: &[AttachedProjectBrief],
+    full_subagent_control: bool,
 ) -> String {
     let is_chat = brief.is_some_and(|b| b.task.kind == TaskKind::Chat);
     // An agent that works on its own works for the owner, not in a team (`plan/14`).
@@ -276,6 +291,9 @@ pub(crate) fn build_with_managing(
     }
     if !is_chat {
         teams_section(&mut prompt, teams, has_reports);
+    }
+    if !is_chat && full_subagent_control && !agent.independent {
+        full_subagent_control_section(&mut prompt);
     }
     // The owner's own words: zerohead's part of the prompt, never inside the quoted memory.
     approval_section(&mut prompt, approvals);
@@ -438,6 +456,23 @@ fn teams_section(prompt: &mut String, teams: &[TeamBrief], has_reports: bool) {
         };
         let _ = writeln!(prompt, "- {name}{place} (team {}): {people}", brief.team.id);
     }
+}
+
+/// The full sub-agent control tools a managing agent gains with the owner's setting or the
+/// agent's own override (`plan/49`). Only listed when the agent has them.
+fn full_subagent_control_section(prompt: &mut String) {
+    prompt.push_str(
+        "\n## Full sub-agent control\n\nThe owner has given you full control of the agents \
+         strictly below you in the org tree (never yourself, your manager, or your peers): \
+         agent_get reads one of them in full; agent_update changes one's team, fallback chain, \
+         fallback mode, workspace mode or reports-to; agent_connector_grants lists one's \
+         connector grants and agent_connector_grant / agent_connector_revoke change them; \
+         budget_list, budget_set and budget_delete manage the budgets of the agents and teams \
+         below you (never the company's); agent_run_now starts one of them now; run_get and \
+         run_cancel inspect and stop its runs; skill_list shows the skills you can read. Hiring \
+         and deleting still follow the company's approval settings. None of these wakes anyone \
+         except agent_run_now.\n",
+    );
 }
 
 fn approval_section(prompt: &mut String, approvals: &[Approval]) {
@@ -944,6 +979,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             project_ids: vec![],
             default_project_id: None,
             created_at: 0,
@@ -1112,7 +1148,8 @@ mod tests {
             "{prompt}"
         );
         assert!(!build(&agent(), None, &[], None).contains("## Your teams"));
-        let reports_only = build_with_managing(&agent(), None, &[], None, false, &[], true, &[]);
+        let reports_only =
+            build_with_managing(&agent(), None, &[], None, false, &[], true, &[], false);
         assert!(
             reports_only.contains("## Managing agents below you"),
             "{reports_only}"
@@ -1625,8 +1662,17 @@ mod tests {
             },
         ];
         // Heartbeat / no-task run still sees attached projects.
-        let heartbeat =
-            build_with_managing(&agent(), None, &[], None, false, &[], false, &projects);
+        let heartbeat = build_with_managing(
+            &agent(),
+            None,
+            &[],
+            None,
+            false,
+            &[],
+            false,
+            &projects,
+            false,
+        );
         assert!(heartbeat.contains("## Attached projects"), "{heartbeat}");
         assert!(
             heartbeat.contains(
@@ -1659,6 +1705,7 @@ mod tests {
             &[],
             false,
             &projects,
+            false,
         );
         assert!(
             !chat_prompt.contains("## Attached projects"),

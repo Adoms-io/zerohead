@@ -996,6 +996,10 @@ impl RpcClient {
                 data.outside_calls_need_approval_company =
                     Some(res.settings.outside_calls_need_approval);
             }
+            if api_level >= crate::team::SUBAGENT_CONTROL_API_LEVEL {
+                data.full_subagent_control_company =
+                    Some(res.settings.agents_full_subagent_control);
+            }
             if api_level >= crate::fallback::FALLBACK_MODELS_API_LEVEL {
                 data.default_fallback_chain = res.settings.default_fallback_chain;
             }

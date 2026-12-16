@@ -95,6 +95,12 @@ pub(crate) fn tool_input(name: &str, input: &serde_json::Value) -> String {
         ],
         "run_list_recent" => &["agent_id", "status", "task_id"],
         "agent_list" => &["team_id", "status"],
+        "agent_get" | "agent_update" | "agent_run_now" | "agent_connector_grants" => &["agent_id"],
+        "agent_connector_grant" => &["agent_id", "connector_id"],
+        "budget_delete" => &["budget_id"],
+        "agent_connector_revoke" | "run_cancel" => &["run_id", "budget_id"],
+        "budget_set" => &["agent_id", "team_id"],
+        "run_get" => &["run_id"],
         "routine_create" => &["title", "agent_id"],
         "routine_update" => &["title", "routine_id", "agent_id"],
         "routine_pause" | "routine_resume" | "routine_delete" | "routine_run_now" => {
@@ -235,6 +241,27 @@ mod tests {
                 json!({"status": "active"}),
                 "active",
             ),
+            (
+                "mcp__zerohead__agent_update",
+                json!({"agent_id": "a1", "title": "Senior Engineer"}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__agent_run_now",
+                json!({"agent_id": "a1"}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__agent_connector_grant",
+                json!({"agent_id": "a1", "connector_id": "c1"}),
+                "a1",
+            ),
+            (
+                "mcp__zerohead__budget_delete",
+                json!({"budget_id": "b1"}),
+                "b1",
+            ),
+            ("mcp__zerohead__run_cancel", json!({"run_id": "r1"}), "r1"),
             (
                 "mcp__zerohead__routine_create",
                 json!({"title": "Daily triage", "time_zone": "UTC"}),

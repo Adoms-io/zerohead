@@ -477,6 +477,7 @@ fn companies_update_settings(
         p.default_workspace_mode,
         p.low_trust_requires_sandbox,
         p.granular_connector_access,
+        p.agents_full_subagent_control,
     )?;
     state.engine.publish(
         &p.company_id,
@@ -846,6 +847,10 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         paused: p.paused == Some(true),
         project_ids,
         default_project_id,
+        fallback_chain: Vec::new(),
+        fallback_mode: None,
+        workspace_mode: None,
+        full_subagent_control: p.full_subagent_control,
     };
     let agent = if p.introduce == Some(true) {
         let (intro_title, description) = if independent {
@@ -899,6 +904,7 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         && p.workspace_mode.is_none()
         && p.project_ids.is_none()
         && p.default_project_id.is_none()
+        && p.full_subagent_control.is_none()
     {
         let agent = state
             .engine
@@ -974,6 +980,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(ws_mode) = p.workspace_mode {
         agent.workspace_mode = ws_mode;
+    }
+    if let Some(full_control) = p.full_subagent_control {
+        agent.full_subagent_control = full_control;
     }
     if p.project_ids.is_some() || p.default_project_id.is_some() {
         let (project_ids, default_project_id) = normalize_agent_projects(

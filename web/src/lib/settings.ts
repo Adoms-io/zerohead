@@ -77,6 +77,7 @@ export const SETTINGS_HASH_SECTIONS: Readonly<Record<string, SettingsSection>> =
   instructions: "company",
   hiring: "company",
   "company-skills": "company",
+  "subagent-control": "company",
   "outside-tools": "company",
   connectors: "company",
   worktrees: "company",

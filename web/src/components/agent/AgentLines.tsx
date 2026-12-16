@@ -820,6 +820,11 @@ export interface AgentLinesProps {
   /** The computer is at `ALL_CONNECTORS_API_LEVEL`: the company's setting (undefined while
    * not known). Left out, the line "Uses every connector" is not drawn. */
   useAllConnectors?: { company: boolean | undefined } | undefined;
+  /** The computer is at `SUBAGENT_CONTROL_API_LEVEL`: the company's setting (undefined while
+   * not known). Left out, the line "Has full control of its sub-agents" is not drawn. */
+  fullSubagentControl?: { company: boolean | undefined } | undefined;
+  /** The computer supports per-agent workspace mode overrides (`WORKTREES_API_LEVEL`). */
+  canWorkspaceMode?: boolean | undefined;
   /** The computer is at `TEAMS_API_LEVEL`: the company's teams (plan/22). Left out, no Team line
    * is drawn and Reports to is a line to change, as before. */
   teams?: Team[] | undefined;
@@ -855,6 +860,8 @@ export function AgentLines({
   budget,
   ownInstructions,
   useAllConnectors,
+  fullSubagentControl,
+  canWorkspaceMode = false,
   teams,
   projects,
   canModelCatalog = true,
@@ -1569,6 +1576,75 @@ export function AgentLines({
                   : `Off: ${agent.name} sees and can call only the connectors you explicitly grant it.`
               }
               save={(value) => onUpdate({ use_all_connectors: ownInstructionsChoice(value) })}
+            />
+          ) : null}
+          {fullSubagentControl && fullSubagentControl.company !== undefined && !agent.independent ? (
+            agent.trust === "low" ? (
+              <li className="line">
+                <div className="line-row">
+                  <span className="line-name">Has full control of its sub-agents</span>
+                  <span className="line-value">{quiet("Unavailable for low-trust agents")}</span>
+                </div>
+              </li>
+            ) : (
+              <Line<OwnInstructionsChoice>
+                {...line}
+                id="full-subagent-control"
+                label="Has full control of its sub-agents"
+                shown={ownInstructionsWords(agent.full_subagent_control, fullSubagentControl.company)}
+                saved={ownInstructionsCurrent(agent.full_subagent_control)}
+                field={({ draft, set, id, busy }) => (
+                  <Pick
+                    id={id}
+                    value={draft}
+                    onChange={(e) => set(e.target.value as OwnInstructionsChoice)}
+                    disabled={busy}
+                  >
+                    <option value="company">
+                      {ownInstructionsWords(null, fullSubagentControl.company ?? false)}
+                    </option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </Pick>
+                )}
+                hint={(draft) =>
+                  (ownInstructionsChoice(draft) ?? fullSubagentControl.company)
+                    ? `On: ${agent.name} can inspect subordinates, reparent or move teams, adjust fallback and workspace settings, manage connector grants, set subordinate or team budgets, run or cancel runs, and list skills. Hiring and deleting still follow your Hiring settings.`
+                    : `Off: ${agent.name} gets the narrow tools only.`
+                }
+                save={(value) => onUpdate({ full_subagent_control: ownInstructionsChoice(value) })}
+              />
+            )
+          ) : null}
+          {canWorkspaceMode ? (
+            <Line<"" | "worktree" | "in_place">
+              {...line}
+              id="workspace-mode"
+              label="Workspace mode"
+              shown={
+                agent.workspace_mode === "worktree"
+                  ? "Per-task git worktree"
+                  : agent.workspace_mode === "in_place"
+                    ? "In place (shared folder)"
+                    : quiet("Follow project setting")
+              }
+              saved={agent.workspace_mode ?? ""}
+              field={({ draft, set, id, busy }) => (
+                <Pick
+                  id={id}
+                  value={draft}
+                  onChange={(e) => set(e.target.value as "" | "worktree" | "in_place")}
+                  disabled={busy}
+                >
+                  <option value="">Follow project setting</option>
+                  <option value="worktree">Per-task git worktree</option>
+                  <option value="in_place">In place (shared folder)</option>
+                </Pick>
+              )}
+              hint={() =>
+                "Overrides the project's workspace mode when this agent runs on a git project."
+              }
+              save={(value) => onUpdate({ workspace_mode: value || null })}
             />
           ) : null}
           <li className="line">

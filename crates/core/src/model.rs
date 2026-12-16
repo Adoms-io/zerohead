@@ -255,6 +255,11 @@ pub struct CompanySettings {
     /// enabled tools (`plan/41`, API level 41).
     #[serde(default)]
     pub granular_connector_access: bool,
+    /// When on, a managing agent has full control of the agents strictly below it in the org
+    /// tree: the run, budget, connector-grant, reparent, fallback, workspace and run tools
+    /// (`plan/49`, API level 51). An agent's own `full_subagent_control` wins. Off by default.
+    #[serde(default)]
+    pub agents_full_subagent_control: bool,
 }
 
 impl Default for CompanySettings {
@@ -270,6 +275,7 @@ impl Default for CompanySettings {
             default_workspace_mode: WorkspaceMode::Worktree,
             low_trust_requires_sandbox: false,
             granular_connector_access: false,
+            agents_full_subagent_control: false,
         }
     }
 }
@@ -376,6 +382,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub use_all_connectors: Option<bool>,
+    /// Whether this agent has full control of the agents strictly below it in the org tree:
+    /// `true` or `false` for this agent, left out to follow the company's setting
+    /// ([`CompanySettings::agents_full_subagent_control`], `plan/49`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub full_subagent_control: Option<bool>,
     /// The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
     /// above that team, worked out by the computer. Left out when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7,4 +7,8 @@ export type CompanySettingsUpdateParams = { company_id: CompanyId, agents_edit_o
 /**
  * Company-wide default ordered fallback chain (`plan/32`, API level 34).
  */
-default_fallback_chain?: Array<FallbackTarget>, company_skills_need_approval?: boolean, default_workspace_mode?: WorkspaceMode, low_trust_requires_sandbox?: boolean, granular_connector_access?: boolean, };
+default_fallback_chain?: Array<FallbackTarget>, company_skills_need_approval?: boolean, default_workspace_mode?: WorkspaceMode, low_trust_requires_sandbox?: boolean, granular_connector_access?: boolean, 
+/**
+ * Full sub-agent control for managing agents by default (`plan/49`, API level 51).
+ */
+agents_full_subagent_control?: boolean, };

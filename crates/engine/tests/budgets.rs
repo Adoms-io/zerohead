@@ -203,6 +203,10 @@ impl Harness {
                 independent: false,
                 project_ids: vec![],
                 default_project_id: None,
+                fallback_chain: Vec::new(),
+                fallback_mode: None,
+                workspace_mode: None,
+                full_subagent_control: None,
             })
             .unwrap()
     }
@@ -1525,6 +1529,10 @@ fn other_company(h: &Harness) -> (Company, Arc<CompanyDb>, Agent) {
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     (company, db, agent)

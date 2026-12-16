@@ -132,7 +132,11 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `AgentsCreateParams` and `AgentsUpdateParams`, and `TasksCreateParams.project_id` distinguishing
 /// an omitted value from an explicit `null` so a work task may opt out of inheriting its
 /// assignee's `default_project_id`).
-pub const API_LEVEL: u32 = 50;
+/// 51: full sub-agent control (`CompanySettings.agents_full_subagent_control`,
+/// `Agent.full_subagent_control`, the same fields on `AgentsCreateParams`,
+/// `AgentsUpdateParams` and `CompanySettingsUpdateParams`, and the new `HireRequest` fields
+/// `fallback_mode`, `fallback_chain`, `workspace_mode` and `paused`).
+pub const API_LEVEL: u32 = 51;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

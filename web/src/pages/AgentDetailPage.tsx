@@ -49,6 +49,8 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSeenMark,
+  hasSubagentControl,
+  hasWorktrees,
 } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentLines } from "../components/agent/AgentLines";
@@ -698,6 +700,12 @@ export function AgentDetailPage() {
                   ? { company: companySettings.data?.agents_use_all_connectors }
                   : undefined
               }
+              fullSubagentControl={
+                hasSubagentControl(connection.server)
+                  ? { company: companySettings.data?.agents_full_subagent_control }
+                  : undefined
+              }
+              canWorkspaceMode={hasWorktrees(connection.server)}
               noInstructions={
                 introducing
                   ? `${agent.name} is reading ${memoryWords} and writing its instructions.`

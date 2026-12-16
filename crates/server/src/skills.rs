@@ -74,7 +74,10 @@ fn to_mem_frontmatter(fm: &SkillFrontmatter) -> MemFrontmatter {
     }
 }
 
-fn connector_statuses(required: &[String], connectors: &[Connector]) -> Vec<SkillConnectorStatus> {
+pub(crate) fn connector_statuses(
+    required: &[String],
+    connectors: &[Connector],
+) -> Vec<SkillConnectorStatus> {
     required
         .iter()
         .map(|req| {

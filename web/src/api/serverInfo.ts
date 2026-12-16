@@ -522,3 +522,19 @@ export const AGENT_PROJECTS_API_LEVEL = 50;
 export function hasAgentProjects(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= AGENT_PROJECTS_API_LEVEL;
 }
+
+/**
+ * From this level a company can turn on full sub-agent control by default
+ * (`CompanySettings.agents_full_subagent_control`, `companies.update_settings` accepts it),
+ * agents carry `Agent.full_subagent_control` (null = follow the company, some = this agent's
+ * own), `agents.create`/`agents.update` accept it, and a gated agent gets the tree-scoped MCP
+ * tools (`agent_list`, `team_list`, `task_list_below`, …) plus the extra `agent_update`
+ * properties; `plan/49`, API level 51. Below it the Settings card, the agent page's line and
+ * the hire facts say nothing about it.
+ */
+export const SUBAGENT_CONTROL_API_LEVEL = 51;
+
+/** Whether the computer supports full sub-agent control. */
+export function hasSubagentControl(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SUBAGENT_CONTROL_API_LEVEL;
+}

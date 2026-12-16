@@ -1,5 +1,6 @@
 import type { Approval, ApprovalDecision, DeleteRequest, HireRequest, Project } from "../api/types";
 import { specFor } from "./agentSettings";
+import { fallbackTargetLabel } from "./fallback";
 import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord } from "./format";
 
 /** The kind of an approval an agent raised with `hire_agent` (`plan/21`). */
@@ -52,6 +53,28 @@ export function hireFacts(
   }
   if (hire.use_all_connectors != null) {
     facts.push({ label: "Uses every connector", value: hire.use_all_connectors ? "On" : "Off" });
+  }
+  if (hire.fallback_mode) {
+    const chain = hire.fallback_chain ?? [];
+    const mode = hire.fallback_mode;
+    if (mode === "off") {
+      facts.push({ label: "Fallback", value: "Off" });
+    } else {
+      const list = mode === "custom" ? chain.map(fallbackTargetLabel).join(" → ") : "";
+      facts.push({
+        label: "Fallback",
+        value: mode === "custom" ? list || "None" : `Follows company default${list ? ` (${list})` : ""}`,
+      });
+    }
+  }
+  if (hire.workspace_mode) {
+    facts.push({
+      label: "Workspace",
+      value: hire.workspace_mode === "worktree" ? "Worktree" : "In place",
+    });
+  }
+  if (hire.paused) {
+    facts.push({ label: "Starts paused", value: "Yes" });
   }
   if (hire.adapter_config) {
     const config = getAdapterConfigRecord(hire.adapter_config);

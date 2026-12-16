@@ -64,6 +64,7 @@ struct Held {
     client: Client,
     company_id: String,
     agent_id: String,
+    subordinate_id: String,
     task_id: String,
     spec: RunSpec,
     session: PathBuf,
@@ -80,8 +81,14 @@ async fn held() -> Held {
     let mut client = server.client().await;
     let company = client.ok("companies.create", json!({"name": "Acme"})).await;
     let company_id = company["company"]["id"].as_str().unwrap().to_owned();
-    let agent = json!({"company_id": company_id, "name": "Ada", "title": "Engineer", "adapter": "claude_code"});
+    let agent = json!({"company_id": company_id, "name": "Ada", "title": "Engineer", "adapter": "claude_code", "full_subagent_control": true});
     let agent_id = client.ok("agents.create", agent).await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A subordinate under Ada with full sub-agent control on, so the gated tools have a target.
+    let subordinate = json!({"company_id": company_id, "name": "Bo", "title": "Junior", "adapter": "claude_code", "reports_to": agent_id, "full_subagent_control": true});
+    let subordinate_id = client.ok("agents.create", subordinate).await["agent"]["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -104,6 +111,7 @@ async fn held() -> Held {
         client,
         company_id,
         agent_id,
+        subordinate_id,
         task_id,
         spec,
         session,
@@ -309,6 +317,25 @@ async fn each_short_form_calls_its_tool() {
     assert!(said.ok && said.out.contains("\"projects\""), "{}", said.err);
     let said = agent(session, &["runs", "--limit", "5"], "").await;
     assert!(said.ok && said.out.contains("\"runs\""), "{}", said.err);
+
+    // Full sub-agent control short forms reach their gated MCP tools.
+    let sub = held.subordinate_id.clone();
+    let said = agent(session, &["agent", &sub], "").await;
+    assert!(said.ok && said.out.contains("Bo"), "{}", said.err);
+    let said = agent(session, &["agent-grants", "list", &sub], "").await;
+    assert!(said.ok && said.out.contains("\"grants\""), "{}", said.err);
+    let said = agent(session, &["budget", "list"], "").await;
+    assert!(said.ok && said.out.contains("\"budgets\""), "{}", said.err);
+    let said = agent(session, &["skills"], "").await;
+    assert!(said.ok, "{}", said.err);
+    // A run of the subordinate: `run show` and `run cancel` on it.
+    let said = agent(session, &["run", "show", "no-such-run"], "").await;
+    assert!(!said.ok, "{}", said.out);
+    let said = agent(session, &["run", "cancel", "no-such-run"], "").await;
+    assert!(!said.ok, "{}", said.out);
+    // The company's own budget is out of reach: `budget set` on no agent or team is refused.
+    let said = agent(session, &["budget", "set", "--limit", "10000000"], "").await;
+    assert!(!said.ok, "{}", said.out);
 
     // Routine short forms: create (daily), list, update (weekdays), pause, resume, run-now, delete.
     let said = agent(

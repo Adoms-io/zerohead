@@ -19,6 +19,7 @@ import {
   hasOpenRouter,
   hasOwnInstructions,
   hasSkills,
+  hasSubagentControl,
   hasTemplates,
   hasWorktrees,
 } from "../api/serverInfo";
@@ -36,6 +37,7 @@ import { OutsideToolsCard } from "../components/OutsideToolsCard";
 import { OwnInstructionsCard } from "../components/OwnInstructionsCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
+import { SubAgentControlCard } from "../components/SubAgentControlCard";
 import { ThemeCard } from "../components/ThemeCard";
 import { UpdatesCard } from "../components/UpdatesCard";
 import { WorkspaceSettingsCard } from "../components/WorkspaceSettingsCard";
@@ -137,7 +139,8 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
     hasHireWithoutApproval(server) ||
     hasSkills(server) ||
     hasComposioDirect(server) ||
-    hasAllConnectors(server);
+    hasAllConnectors(server) ||
+    hasSubagentControl(server);
   const hasExecutionCards =
     hasWorktrees(server) || hasFallbackModels(server) || hasTemplates(server);
   const hasToolsCards =
@@ -223,6 +226,7 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
                         <OwnInstructionsCard />
                         <HiringCard />
                         <CompanySkillsApprovalCard />
+                        <SubAgentControlCard />
                         <ConnectorsForAgentsCard />
                         <OutsideToolsCard />
                       </div>

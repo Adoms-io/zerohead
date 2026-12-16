@@ -197,6 +197,10 @@ impl Harness {
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         };
         change(&mut new);
         self.db.create_agent(new).unwrap()
@@ -1693,6 +1697,10 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
 
@@ -1834,6 +1842,10 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
 
@@ -2011,6 +2023,10 @@ async fn low_trust_runs_write_no_handoff_or_proposal() {
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     let _low_task = h.task("Low trust work", Some(&junior));
@@ -2075,6 +2091,10 @@ async fn an_unconnected_harness_starts_no_run_and_connecting_it_lets_the_wakeup_
             independent: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     let task = engine
@@ -2167,6 +2187,10 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
             independent: true,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     assert!(bo.independent);
@@ -2764,6 +2788,10 @@ async fn an_introduction_stays_open_until_the_agent_has_instructions() {
         independent: false,
         project_ids: vec![],
         default_project_id: None,
+        fallback_chain: Vec::new(),
+        fallback_mode: None,
+        workspace_mode: None,
+        full_subagent_control: None,
     };
     let (_agent, intro) =
         h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")
@@ -2795,6 +2823,10 @@ async fn an_introduction_is_done_once_the_agent_wrote_its_instructions() {
         independent: false,
         project_ids: vec![],
         default_project_id: None,
+        fallback_chain: Vec::new(),
+        fallback_mode: None,
+        workspace_mode: None,
+        full_subagent_control: None,
     };
     let (agent, intro) =
         h.db.create_agent_with_introduction(new, "Introduce yourself", "Read memory.")

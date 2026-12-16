@@ -649,6 +649,17 @@ fn render_agent_detail(
             palette,
         ));
     }
+    if app.api_level >= crate::team::SUBAGENT_CONTROL_API_LEVEL
+        && !agent.independent
+        && let Some(company) = app.company_data.full_subagent_control_company
+    {
+        let value = if agent.trust == zerohead_core::AgentTrust::Low {
+            "Unavailable (low trust)".to_owned()
+        } else {
+            own_instructions_words(agent.full_subagent_control, company)
+        };
+        lines.push(meta_pair("Full sub-agent control", &value, palette));
+    }
 
     // Budget
     lines.push(Line::raw(""));
@@ -1439,6 +1450,27 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
             "Space attaches the first project"
         };
         body.push(muted_line(hint, palette));
+    }
+    if form.fields().contains(&AgentFormField::SubagentControl) {
+        let word = match form.full_subagent_control {
+            None => format!(
+                "Company setting ({})",
+                if form.full_subagent_control_company.unwrap_or(false) {
+                    "On"
+                } else {
+                    "Off"
+                }
+            ),
+            Some(true) => "On".into(),
+            Some(false) => "Off".into(),
+        };
+        push_field(
+            focused == AgentFormField::SubagentControl,
+            "Has full control of its sub-agents",
+            picker_value(&word, focused == AgentFormField::SubagentControl, palette),
+            &mut body,
+            &mut focus_row,
+        );
     }
     push_field(
         focused == AgentFormField::Adapter,

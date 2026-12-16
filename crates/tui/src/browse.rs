@@ -1313,7 +1313,7 @@ pub fn override_field_values<'a>(
     let models = override_models(agent, view.model_catalogs);
     let model = match draft.model_override.as_deref() {
         None => format!("Follow {name}"),
-        Some(id) if id.is_empty() => format!("Follow {name}"),
+        Some("") => format!("Follow {name}"),
         Some(id) => {
             let resolved = crate::models::resolve_model(&models, id);
             let label = match agent {
@@ -1965,6 +1965,7 @@ mod tests {
             fallback_chain: Vec::new(),
             fallback_mode: None,
             workspace_mode: None,
+            full_subagent_control: None,
             created_at: 1_000,
             updated_at: 1_000,
         }

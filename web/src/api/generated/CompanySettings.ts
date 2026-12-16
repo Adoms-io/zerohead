@@ -60,4 +60,10 @@ low_trust_requires_sandbox: boolean,
  * When off (default), every live agent can use every enabled connector and all its
  * enabled tools (`plan/41`, API level 41).
  */
-granular_connector_access: boolean, };
+granular_connector_access: boolean, 
+/**
+ * When on, a managing agent has full control of the agents strictly below it in the org
+ * tree: the run, budget, connector-grant, reparent, fallback, workspace and run tools
+ * (`plan/49`, API level 51). An agent's own `full_subagent_control` wins. Off by default.
+ */
+agents_full_subagent_control: boolean, };

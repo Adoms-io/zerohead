@@ -6,8 +6,8 @@
 
 use serde_json::{Map, Value};
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, HIRE_AGENT_KIND,
-    HireRequest, ProjectId, RunId, TeamId,
+    AdapterKind, Agent, AgentId, AgentTrust, Approval, CompanyId, Event, FallbackMode,
+    FallbackTarget, HIRE_AGENT_KIND, HireRequest, ProjectId, RunId, TeamId, WorkspaceMode,
 };
 use zerohead_runner::harness;
 
@@ -66,6 +66,13 @@ pub struct HireAsk {
     pub project_ids: Vec<ProjectId>,
     /// The project the new agent's work tasks without an explicit project belong to.
     pub default_project_id: Option<ProjectId>,
+    /// The fallback chain and mode (`plan/49`, API level 51).
+    pub fallback_mode: Option<FallbackMode>,
+    pub fallback_chain: Vec<FallbackTarget>,
+    /// The run workspace mode (`plan/49`, API level 51).
+    pub workspace_mode: Option<WorkspaceMode>,
+    /// `true` starts the hire paused even under hire-without-approval (`plan/49`).
+    pub paused: Option<bool>,
     pub instructions: String,
     pub reason: String,
 }
@@ -326,6 +333,17 @@ impl Engine {
             }
         }
         let sent_value = Value::Object(sent_config);
+        if sent_value
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(EngineError::Invalid(
+                "adapter_config must not set `command`: an agent you hire runs on a tool, not a \
+                 program"
+                    .into(),
+            ));
+        }
         crate::agent_config::check_strings(&sent_value).map_err(EngineError::Invalid)?;
         let prepared = crate::agent_config::prepare(ask.adapter, None, &sent_value)
             .map_err(EngineError::Invalid)?;
@@ -333,11 +351,25 @@ impl Engine {
             .get("model")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let db = self.inner.store.company(company_id)?;
+        let uses_full_control_fields = ask.fallback_mode.is_some()
+            || !ask.fallback_chain.is_empty()
+            || ask.workspace_mode.is_some()
+            || ask.paused.is_some();
+        if uses_full_control_fields && !db.effective_full_subagent_control(&ask.agent_id)? {
+            return Err(EngineError::Conflict(
+                "Full sub-agent control is turned off for you.".into(),
+            ));
+        }
+        let fallback_chain = if ask.fallback_chain.is_empty() {
+            Vec::new()
+        } else {
+            self.validate_fallback_chain(Some((ask.adapter, &prepared)), &ask.fallback_chain)?
+        };
         let adapter_config = prepared
             .as_object()
             .is_some_and(|map| !map.is_empty())
             .then_some(prepared);
-        let db = self.inner.store.company(company_id)?;
         let team_name = match &ask.team_id {
             Some(team_id) => db.get_team(team_id).ok().map(|t| t.name),
             None => None,
@@ -372,6 +404,10 @@ impl Engine {
             agent_id: None,
             project_ids,
             default_project_id,
+            fallback_chain,
+            fallback_mode: ask.fallback_mode,
+            workspace_mode: ask.workspace_mode,
+            paused: ask.paused,
         };
         let intro = intro_task_description(&hire.title);
         if let Some((agent, task)) =
@@ -456,6 +492,10 @@ mod tests {
             instructions: "Test everything.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
+            fallback_chain: vec![],
+            fallback_mode: None,
+            workspace_mode: None,
+            paused: None,
         };
         let details = hire_details(&hire);
         assert!(details.contains("Tool: Codex, model gpt-5"), "{details}");
@@ -482,6 +522,10 @@ mod tests {
             instructions: "Test.".into(),
             reason: "Nobody tests.".into(),
             agent_id: None,
+            fallback_chain: vec![],
+            fallback_mode: None,
+            workspace_mode: None,
+            paused: None,
         };
         let details = hire_details(&hire);
         let tool = details.lines().find(|l| l.starts_with("Tool: ")).unwrap();

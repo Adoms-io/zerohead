@@ -65,6 +65,12 @@ can_edit_own_instructions?: boolean,
  */
 use_all_connectors?: boolean, 
 /**
+ * Whether this agent has full control of the agents strictly below it in the org tree:
+ * `true` or `false` for this agent, left out to follow the company's setting
+ * ([`CompanySettings::agents_full_subagent_control`], `plan/49`).
+ */
+full_subagent_control?: boolean, 
+/**
  * The team the agent is in (`plan/22`). While it is in one, `reports_to` is the agent
  * above that team, worked out by the computer. Left out when none.
  */

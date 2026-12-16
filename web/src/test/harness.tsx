@@ -41,8 +41,24 @@ export const NEVER_ANSWERED = Symbol("never answered");
 
 export type RpcHandlers = Record<string, (params: Record<string, unknown>) => unknown>;
 
+/** The company's settings the default answers give (`plan/21`); tests override per method. */
+const COMPANY_SETTINGS = {
+  agents_edit_own_instructions: false,
+  agents_hire_without_approval: false,
+  agents_use_all_connectors: false,
+  outside_calls_need_approval: true,
+  agents_delete_without_approval: false,
+  agents_full_subagent_control: false,
+  company_skills_need_approval: false,
+  default_workspace_mode: "worktree" as const,
+  low_trust_requires_sandbox: false,
+  granular_connector_access: false,
+  default_fallback_chain: [],
+};
+
 /** Empty answers for everything the shell and pages ask for, unless a test overrides them. */
 const DEFAULT_RESULTS: Record<string, unknown> = {
+  "companies.settings": { settings: COMPANY_SETTINGS },
   "agents.list": { agents: [] },
   "tasks.list": { tasks: [] },
   "runs.list": { runs: [] },

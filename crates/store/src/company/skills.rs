@@ -628,6 +628,10 @@ mod tests {
             instructions: String::new(),
             independent,
             paused: false,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap()
         .id

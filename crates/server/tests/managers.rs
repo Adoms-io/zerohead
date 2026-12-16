@@ -908,7 +908,8 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
     assert_eq!(dee["adapter"], "codex");
     assert_eq!(dee["adapter_config"]["model"], "gpt-5");
 
-    // A subordinate already on `process` cannot have its `adapter_config` edited without switching adapter.
+    // A subordinate already on `process` cannot have its `adapter_config` edited without switching
+    // adapter (plan/49: an agent a manager updates runs on a tool, never a program).
     o.client
         .ok(
             "agents.update",
@@ -922,9 +923,17 @@ async fn agent_update_enforces_adapter_config_controls_bounds_harness_and_delete
         )
         .await
         .unwrap_err();
+    assert!(proc_err.contains("must not set `command`"), "{proc_err}");
+    let adapter_err = o
+        .call(
+            "agent_update",
+            json!({"agent_id": o.dee["id"], "adapter": "process"}),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        proc_err.contains("not a connected agent tool"),
-        "{proc_err}"
+        adapter_err.contains("runs on a tool, not a program"),
+        "{adapter_err}"
     );
 
     // Deleted agent cannot be updated.

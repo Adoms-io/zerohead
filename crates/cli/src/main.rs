@@ -124,7 +124,7 @@ enum Command {
     /// same powers as its tools and nothing more. Works only while the run lasts.
     Agent {
         #[command(subcommand)]
-        action: agent::AgentAction,
+        action: Box<agent::AgentAction>,
     },
     /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode,
     /// Pi, Antigravity). Only a connected tool runs agents.
@@ -340,7 +340,7 @@ fn main() -> Result<()> {
     };
     // Needs no data directory: it reads only the run's session file.
     if let Command::Agent { action } = cli.command {
-        std::process::exit(agent::run(action));
+        std::process::exit(agent::run(*action));
     }
     let home_given = cli.home.is_some();
     let home = match cli.home {

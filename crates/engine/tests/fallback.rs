@@ -183,6 +183,10 @@ fn new_claude_agent(name: &str) -> NewAgent {
         paused: false,
         project_ids: vec![],
         default_project_id: None,
+        fallback_chain: Vec::new(),
+        fallback_mode: None,
+        workspace_mode: None,
+        full_subagent_control: None,
     }
 }
 
@@ -605,6 +609,10 @@ async fn same_tool_fallback_preserves_primary_safety_settings() {
             paused: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     codex_agent.fallback_chain = vec![FallbackTarget {
@@ -664,6 +672,10 @@ async fn http_and_process_adapters_never_create_cooldowns_or_auth_inbox_items() 
             paused: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     let proc_agent = db
@@ -680,6 +692,10 @@ async fn http_and_process_adapters_never_create_cooldowns_or_auth_inbox_items() 
             paused: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
 
@@ -875,6 +891,10 @@ async fn antigravity_five_hour_limit_falls_back_to_same_tool_different_model() {
             paused: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     agent.fallback_chain = vec![FallbackTarget {
@@ -939,6 +959,10 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
             paused: false,
             project_ids: vec![],
             default_project_id: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
         })
         .unwrap();
     agent.fallback_chain = vec![

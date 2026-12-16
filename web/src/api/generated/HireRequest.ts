@@ -2,8 +2,11 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentTrust } from "./AgentTrust";
+import type { FallbackMode } from "./FallbackMode";
+import type { FallbackTarget } from "./FallbackTarget";
 import type { ProjectId } from "./ProjectId";
 import type { TeamId } from "./TeamId";
+import type { WorkspaceMode } from "./WorkspaceMode";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
@@ -26,6 +29,25 @@ project_ids?: Array<ProjectId>,
  * 50). Left out when none.
  */
 default_project_id?: ProjectId, 
+/**
+ * Ordered fallback models for the new agent (`plan/32`, API level 51). Left out when empty.
+ */
+fallback_chain?: Array<FallbackTarget>, 
+/**
+ * Fallback mode for the new agent (`inherit`, `custom`, `off`; `plan/32`, API level 51).
+ * Left out when unset.
+ */
+fallback_mode?: FallbackMode, 
+/**
+ * Per-agent workspace mode override for the new agent (`plan/34`, API level 51). Left out
+ * when unset.
+ */
+workspace_mode?: WorkspaceMode, 
+/**
+ * `true` starts the new agent paused even when the company hires without approval
+ * (`plan/49`, API level 51). Left out when unset.
+ */
+paused?: boolean, 
 /**
  * The first draft of the new agent's instructions.
  */
