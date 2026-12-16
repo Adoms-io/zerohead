@@ -1,6 +1,6 @@
 //! Monthly dollar budgets and the incidents they raise.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use zerohead_core::{
     AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind, BudgetScope,
     IncidentId, TeamId, enum_str, now_ms, parse_enum,
@@ -19,14 +19,7 @@ impl CompanyDb {
     }
 
     pub fn get_budget(&self, id: &BudgetId) -> Result<Budget> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM budgets WHERE id = ?1",
-                [id.as_str()],
-                budget_from_row,
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(format!("budget {id}")))
+        get_budget(&self.conn(), id)
     }
 
     /// Inserts or replaces the one budget for this scope: one for the company, one per agent,
@@ -41,6 +34,30 @@ impl CompanyDb {
         warn_percent: i64,
         hard_stop: bool,
         reservation_e7: i64,
+    ) -> Result<Budget> {
+        self.upsert_budget_as(
+            scope,
+            agent_id,
+            team_id,
+            limit_e7,
+            warn_percent,
+            hard_stop,
+            reservation_e7,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_budget_as(
+        &self,
+        scope: BudgetScope,
+        agent_id: Option<&AgentId>,
+        team_id: Option<&TeamId>,
+        limit_e7: i64,
+        warn_percent: i64,
+        hard_stop: bool,
+        reservation_e7: i64,
+        caller: Option<&AgentId>,
     ) -> Result<Budget> {
         let now = now_ms();
         let id = BudgetId::new();
@@ -61,7 +78,12 @@ impl CompanyDb {
                  updated_at = excluded.updated_at
              RETURNING *"
         );
-        let budget = self.conn().query_row(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(caller) = caller {
+            check_budget_scope(&tx, caller, scope, agent_id, team_id)?;
+        }
+        let budget = tx.query_row(
             &sql,
             params![
                 id.as_str(),
@@ -76,16 +98,32 @@ impl CompanyDb {
             ],
             budget_from_row,
         )?;
+        tx.commit()?;
         Ok(budget)
     }
 
     pub fn delete_budget(&self, id: &BudgetId) -> Result<()> {
-        let deleted = self
-            .conn()
-            .execute("DELETE FROM budgets WHERE id = ?1", [id.as_str()])?;
+        self.delete_budget_as(id, None)
+    }
+
+    pub fn delete_budget_as(&self, id: &BudgetId, caller: Option<&AgentId>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(caller) = caller {
+            let budget = get_budget(&tx, id)?;
+            check_budget_scope(
+                &tx,
+                caller,
+                budget.scope,
+                budget.agent_id.as_ref(),
+                budget.team_id.as_ref(),
+            )?;
+        }
+        let deleted = tx.execute("DELETE FROM budgets WHERE id = ?1", [id.as_str()])?;
         if deleted != 1 {
             return Err(StoreError::NotFound(format!("budget {id}")));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -241,6 +279,38 @@ impl CompanyDb {
             return Err(StoreError::NotFound(format!("agent {id}")));
         }
         self.get_agent(id)
+    }
+}
+
+fn get_budget(conn: &Connection, id: &BudgetId) -> Result<Budget> {
+    conn.query_row(
+        "SELECT * FROM budgets WHERE id = ?1",
+        [id.as_str()],
+        budget_from_row,
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::NotFound(format!("budget {id}")))
+}
+
+fn check_budget_scope(
+    conn: &Connection,
+    caller: &AgentId,
+    scope: BudgetScope,
+    agent_id: Option<&AgentId>,
+    team_id: Option<&TeamId>,
+) -> Result<()> {
+    let reach = super::teams::full_control_reach(conn, caller)?;
+    match (scope, agent_id, team_id) {
+        (BudgetScope::Agent, Some(agent_id), None) => {
+            super::teams::require_subordinate(&reach, agent_id)
+        }
+        (BudgetScope::Team, None, Some(team_id)) if reach.has_team(team_id) => Ok(()),
+        (BudgetScope::Team, None, Some(team_id)) => Err(StoreError::Invalid(format!(
+            "team {team_id} is not below you"
+        ))),
+        _ => Err(StoreError::Invalid(
+            "only budgets for agents or teams below you can be changed here".into(),
+        )),
     }
 }
 

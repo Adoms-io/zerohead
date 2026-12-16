@@ -932,8 +932,8 @@ agents cannot change the overrides on their own tasks.",
 - agent_list: list subordinate agents below you (operational metadata only).\n\
 - team_list: list teams below you and their members.\n",
             "- hire_agent: hire a new agent that reports to you (or goes in a team below you), \
-with its name, role, tool, first instructions, why you need it, and optionally any of its settings \
-(adapter_config, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
+with its name, role, tool, first instructions, why you need it, and optional settings \
+(adapter_config for model and effort, heartbeat_interval_s, trust up to yours, can_edit_own_instructions, \
 use_all_connectors, team_id, project_ids, default_project_id). Hire only when the work truly needs another agent: every agent \
 spends the owner's money each time it runs, so first give the work to the agents you have or do \
 it yourself, and never hire two agents for one job. Depending on the owner's setting the hire \

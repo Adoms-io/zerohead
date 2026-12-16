@@ -210,6 +210,17 @@ fn hire_setting_error(
     hire: &HireRequest,
 ) -> Result<Option<String>> {
     let asker_agent = super::teams::read_agent(tx, asker)?;
+    if (hire.fallback_mode.is_some()
+        || !hire.fallback_chain.is_empty()
+        || hire.workspace_mode.is_some()
+        || hire.paused.is_some())
+        && let Err(error) = super::teams::require_full_control(tx, &asker_agent)
+    {
+        return match error {
+            StoreError::Conflict(reason) => Ok(Some(reason)),
+            other => Err(other),
+        };
+    }
     if hire.trust == Some(zerohead_core::AgentTrust::Trusted)
         && asker_agent.trust != zerohead_core::AgentTrust::Trusted
     {
@@ -1015,7 +1026,7 @@ mod tests {
             fallback_mode: None,
             fallback_chain: Vec::new(),
             workspace_mode: None,
-            paused: Some(false),
+            paused: None,
         }
     }
 
@@ -1030,6 +1041,78 @@ mod tests {
             actor: Actor::Agent(asker.clone()).to_string(),
         };
         db.request_hire(&req, &hire_request(secret)).unwrap()
+    }
+
+    #[test]
+    fn losing_full_control_blocks_gated_pending_and_automatic_hires() {
+        let (_dir, db) = company_db();
+        let mut ada = new_agent("Ada", None);
+        ada.full_subagent_control = Some(true);
+        let ada = db.create_agent(ada).unwrap();
+        db.add_wakeup(&ada.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        let request = ApprovalRequest {
+            kind: HIRE_AGENT_KIND.into(),
+            title: "Hire Bo".into(),
+            details: "Name: Bo".into(),
+            agent_id: ada.id.clone(),
+            run_id: run.id,
+            task_id: None,
+            actor: Actor::Agent(ada.id.clone()).to_string(),
+        };
+        let mut hire = hire_request("");
+        hire.adapter_config = Some(serde_json::json!({"model": "opus"}));
+        hire.paused = Some(true);
+        let pending = db.request_hire(&request, &hire).unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET full_subagent_control = 0 WHERE id = ?1",
+                [ada.id.as_str()],
+            )
+            .unwrap();
+        let result = db
+            .decide_approval(
+                &pending.id,
+                ApprovalDecision::Approved,
+                None,
+                "user",
+                Some(&HireDecision {
+                    harness_block: None,
+                    intro_title: "Intro",
+                    intro_description: "Welcome",
+                }),
+            )
+            .unwrap();
+        assert_eq!(result.approval.status, ApprovalStatus::Rejected);
+        assert!(
+            result
+                .approval
+                .reason
+                .unwrap()
+                .contains("Full sub-agent control is turned off")
+        );
+        assert!(result.hired.is_none());
+
+        db.update_company_settings(None, Some(true), None, None, None, None, None)
+            .unwrap();
+        let error = db
+            .hire_at_once(&ada.id, &hire, "Intro", "Welcome")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Full sub-agent control is turned off")
+        );
+        assert_eq!(db.list_agents().unwrap().len(), 1);
+
+        hire.paused = None;
+        assert!(
+            db.hire_at_once(&ada.id, &hire, "Intro", "Welcome")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

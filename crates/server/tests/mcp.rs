@@ -2439,6 +2439,31 @@ async fn mcp_task_model_and_effort_overrides_enforce_subordinate_scope_and_block
     assert!(fetched.get("model_override").is_none());
     assert_eq!(fetched["effort_override"], "low");
 
+    let retained = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "assignee_agent_id": boss_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retained.contains("Clear the task's model and effort overrides"),
+        "{retained}"
+    );
+    let reassigned: Value = serde_json::from_str(
+        &org.tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": task_id, "assignee_agent_id": boss_id, "effort_override": null}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reassigned["assignee_agent_id"], boss_id);
+    assert!(reassigned["effort_override"].is_null());
+
     org.server.stop().await;
 }
 
@@ -2773,6 +2798,37 @@ async fn agent_projects_attach_detach_and_restrict_tasks_by_attachment() {
         .map(|p| p["id"].as_str().unwrap())
         .collect();
     assert_eq!(scoped_boss_ids, vec![alpha_id.as_str()]);
+
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": worker_id, "project_ids": [beta_id]}),
+        )
+        .await;
+    let inherited = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Inherited Beta", "assignee_agent_id": worker_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        inherited.contains("Boss is restricted to its attached projects"),
+        "{inherited}"
+    );
+    let retained = org
+        .tool(
+            "Boss",
+            "task_update",
+            json!({"task_id": boss_beta_task_id, "assignee_agent_id": worker_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retained.contains("Boss is restricted to its attached projects"),
+        "{retained}"
+    );
 
     // 11. hire_agent with a single project auto-defaults default_project_id, and rejects unknown
     //     project IDs cleanly.
@@ -3214,6 +3270,41 @@ async fn full_subagent_control_reaches_only_agents_below_the_caller() {
         json!({"tools": ["read", "write"]})
     );
 
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "granular_connector_access": true}),
+        )
+        .await;
+    let rejected = org
+        .tool(
+            "Boss",
+            "agent_connector_revoke",
+            json!({"agent_id": worker, "connector_id": conn}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.contains("would widen inherited access"),
+        "{rejected}"
+    );
+    let agent: Value = serde_json::from_str(
+        &org.tool("Boss", "agent_get", json!({"agent_id": worker}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent["effective_connector_grants"][0]["scope"],
+        json!({"tools": ["read", "write"]})
+    );
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": c, "agent_id": worker, "use_all_connectors": false}),
+        )
+        .await;
+
     // Revoking takes the grant away; revoking twice says so.
     let revoked = org
         .tool(
@@ -3462,6 +3553,88 @@ async fn full_subagent_control_reaches_only_agents_below_the_caller() {
         .is_ok()
     );
 
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn run_get_paginates_by_entry_count_and_serialized_bytes() {
+    use std::io::Write;
+
+    let mut org = org().await;
+    let c = org.company_id.clone();
+    let worker = org.member("Worker").id.clone();
+    org.client
+        .ok(
+            "companies.update_settings",
+            json!({"company_id": c, "agents_full_subagent_control": true}),
+        )
+        .await;
+    let runs = org
+        .client
+        .ok("runs.list", json!({"company_id": c, "agent_id": worker}))
+        .await;
+    let run_id = runs["runs"][0]["id"].as_str().unwrap();
+    let path = org
+        .server
+        .server
+        .store()
+        .company_dir(&c.as_str().into())
+        .join("runs")
+        .join(format!("{run_id}.ndjson"));
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    // Start beyond the events already recorded by the holding adapter.
+    let first_seq = 10_000;
+    let last_seq = first_seq + 499;
+    for seq in first_seq..=last_seq {
+        let text = if seq < first_seq + 39 {
+            "🦊".repeat(2000)
+        } else {
+            "ok".to_owned()
+        };
+        let entry = zerohead_core::RunLogEntry {
+            seq,
+            at: 1,
+            event: zerohead_core::RunEvent::Text { text },
+        };
+        serde_json::to_writer(&mut file, &entry).unwrap();
+        writeln!(file).unwrap();
+    }
+    drop(file);
+
+    let mut cursor = first_seq - 1;
+    let mut sizes = Vec::new();
+    loop {
+        let result = org
+            .tool(
+                "Boss",
+                "run_get",
+                json!({"run_id": run_id, "after_seq": cursor, "limit": 1000}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.len() <= 64 * 1024,
+            "response has {} bytes",
+            result.len()
+        );
+        let page: Value = serde_json::from_str(&result).unwrap();
+        let entries = page["log"].as_array().unwrap();
+        assert!(!entries.is_empty() && entries.len() <= 200);
+        sizes.push(entries.len());
+        for entry in entries {
+            cursor += 1;
+            assert_eq!(entry["seq"], cursor);
+        }
+        if let Some(next) = page["next_after_seq"].as_u64() {
+            assert_eq!(next, cursor);
+            assert_eq!(page["truncated"], true);
+        } else {
+            assert_eq!(page["truncated"], false);
+            break;
+        }
+    }
+    assert_eq!(cursor, last_seq);
+    assert!(sizes[0] < 39 && sizes.contains(&200), "{sizes:?}");
     org.server.stop().await;
 }
 

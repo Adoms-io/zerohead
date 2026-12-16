@@ -14,6 +14,61 @@ pub fn marker() -> Value {
     json!({"set": true})
 }
 
+fn delegated_key(key: &str) -> bool {
+    matches!(key, "model" | "effort" | "provider" | "thinking" | "agent")
+}
+
+pub(crate) fn check_delegated(config: &Value) -> Result<(), String> {
+    check_strings(config)?;
+    if let Some(key) = config
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|key| !delegated_key(key))
+    {
+        return Err(format!(
+            "adapter_config must not set `{key}`: only the owner can change this setting"
+        ));
+    }
+    Ok(())
+}
+
+/// Patches only delegated settings. Changing harnesses with an owner-controlled setting
+/// would change what policy the harness enforces, so that change requires the owner.
+pub(crate) fn for_delegated_update(
+    current: AdapterKind,
+    stored: &Value,
+    next: Option<AdapterKind>,
+    sent: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let kind = next.unwrap_or(current);
+    if kind == current && sent.is_none() {
+        return Ok(None);
+    }
+    let stored = stored.as_object().cloned().unwrap_or_default();
+    if kind != current && stored.keys().any(|key| !delegated_key(key)) {
+        return Err("Only the owner can switch an adapter with owner-controlled settings.".into());
+    }
+    let mut delegated = Map::new();
+    if kind == current {
+        delegated.extend(
+            stored
+                .iter()
+                .filter(|(key, _)| delegated_key(key))
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    if let Some(sent) = sent.and_then(Value::as_object) {
+        delegated.extend(sent.clone());
+    }
+    let mut prepared = prepare(kind, None, &Value::Object(delegated))?;
+    prepared
+        .as_object_mut()
+        .unwrap()
+        .extend(stored.into_iter().filter(|(key, _)| !delegated_key(key)));
+    Ok(Some(prepared))
+}
+
 /// Checks that no string inside `config` contains disallowed control or invisible formatting
 /// characters (for `hire_agent` and `agent_update`).
 ///

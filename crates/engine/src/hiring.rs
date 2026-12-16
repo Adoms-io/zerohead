@@ -333,18 +333,7 @@ impl Engine {
             }
         }
         let sent_value = Value::Object(sent_config);
-        if sent_value
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err(EngineError::Invalid(
-                "adapter_config must not set `command`: an agent you hire runs on a tool, not a \
-                 program"
-                    .into(),
-            ));
-        }
-        crate::agent_config::check_strings(&sent_value).map_err(EngineError::Invalid)?;
+        crate::agent_config::check_delegated(&sent_value).map_err(EngineError::Invalid)?;
         let prepared = crate::agent_config::prepare(ask.adapter, None, &sent_value)
             .map_err(EngineError::Invalid)?;
         let model = prepared

@@ -333,8 +333,8 @@ const TOOLS: [Tool; 47] = [
                       lets agents hire without approval); then it starts paused, and its \
                       introduction waits for the owner to resume it. Give its name, its role \
                       (title), the tool that runs it, its first instructions, and why you need \
-                      it; optionally give adapter_config (model and any tool setting including \
-                      env secrets), heartbeat_interval_s, trust (never higher than yours), \
+                      it; optionally give adapter_config for model, effort or harness-specific \
+                      model selection, heartbeat_interval_s, trust (never higher than yours), \
                       can_edit_own_instructions, use_all_connectors, or team_id. You do not need \
                       to stop: you are run again when the owner decides.",
         properties: r#"{"name": {"type": "string"}, "title": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "model": {"type": "string"}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": "integer"}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": "boolean"}, "use_all_connectors": {"type": "boolean"}, "team_id": {"type": "string"}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": "string"}, "instructions": {"type": "string"}, "reason": {"type": "string"}}"#,
@@ -344,8 +344,8 @@ const TOOLS: [Tool; 47] = [
         name: "agent_update",
         description: "Change the settings, name, role, instructions or tool of an agent below you \
                       (at any depth, never yourself, never status, and never to higher memory trust \
-                      than yours). You can only attach projects that are attached to you. Wakes \
-                      nobody.",
+                      than yours). Use adapter_config for model and effort settings. You can only \
+                      attach projects that are attached to you. Wakes nobody.",
         properties: r#"{"agent_id": {"type": "string"}, "name": {"type": "string"}, "title": {"type": "string"}, "instructions": {"type": "string"}, "adapter": {"type": "string", "enum": ["claude_code", "codex", "opencode", "cursor", "pi", "antigravity"]}, "adapter_config": {"type": "object"}, "heartbeat_interval_s": {"type": ["integer", "null"]}, "trust": {"type": "string", "enum": ["trusted", "low"]}, "can_edit_own_instructions": {"type": ["boolean", "null"]}, "use_all_connectors": {"type": ["boolean", "null"]}, "project_ids": {"type": "array", "items": {"type": "string"}}, "default_project_id": {"type": ["string", "null"]}}"#,
         required: &["agent_id"],
     },
@@ -361,9 +361,9 @@ const TOOLS: [Tool; 47] = [
         name: "task_assign",
         description: "Give a task that was given to a team under you to one of its people (or \
                       to someone in a team inside it). Only a task you were asked about, and \
-                      never to yourself. Optionally set model_override or effort_override for the \
-                      task as it changes hands. The agent you pick is woken once.",
-        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}, "model_override": {"type": "string"}, "effort_override": {"type": "string"}}"#,
+                      never to yourself. Set model_override or effort_override as the task \
+                      changes hands, or pass null to clear them. The agent you pick is woken once.",
+        properties: r#"{"task_id": {"type": "string"}, "agent_id": {"type": "string"}, "model_override": {"type": ["string", "null"]}, "effort_override": {"type": ["string", "null"]}}"#,
         required: &["task_id", "agent_id"],
     },
     Tool {
@@ -654,8 +654,8 @@ const FULL_SUBAGENT_TOOLS: [Tool; 11] = [
         name: "run_get",
         description: "Read one run of yourself or an agent strictly below you in the org tree, \
                       with its log entries (text, tool calls and stderr redacted for secrets and \
-                      cut short). `after_seq` returns only entries after that sequence number.",
-        properties: r#"{"run_id": {"type": "string"}, "after_seq": {"type": "integer", "minimum": 0, "description": "Only log entries with a sequence number after this."}}"#,
+                      cut short). Pass `next_after_seq` as `after_seq` to continue a truncated page.",
+        properties: r#"{"run_id": {"type": "string"}, "after_seq": {"type": "integer", "minimum": 0, "description": "Only log entries with a sequence number after this."}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}"#,
         required: &["run_id"],
     },
     Tool {
@@ -1221,10 +1221,10 @@ struct AgentUpdateArgs {
 struct TaskAssignArgs {
     task_id: TaskId,
     agent_id: AgentId,
-    #[serde(default)]
-    model_override: Option<String>,
-    #[serde(default)]
-    effort_override: Option<String>,
+    #[serde(default, deserialize_with = "patch")]
+    model_override: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch")]
+    effort_override: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1458,6 +1458,8 @@ struct RunGetArgs {
     run_id: zerohead_core::RunId,
     #[serde(default)]
     after_seq: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1694,18 +1696,6 @@ impl Caller<'_> {
                 args.adapter
             )
         })?;
-        if let Some(config) = args.adapter_config.as_ref()
-            && config
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err(
-                "adapter_config must not set `command`: an agent you hire runs on a tool, \
-                not a program"
-                    .into(),
-            );
-        }
         let fallback_mode = args
             .fallback_mode
             .as_deref()
@@ -2098,9 +2088,6 @@ impl Caller<'_> {
             .db
             .get_connector(&args.connector_id)
             .map_err(|e| e.to_string())?;
-        if !connector.enabled {
-            return Err(format!("connector {} is disabled", connector.slug));
-        }
         let scope = match args.tools {
             None => ConnectorGrantScope::Connector,
             Some(tools) => {
@@ -2116,12 +2103,6 @@ impl Caller<'_> {
                     {
                         return Err("a tool name is 1 to 64 letters, digits, `_` or `-`".into());
                     }
-                    if connector.disabled_tools.contains(tool) {
-                        return Err(format!(
-                            "tool `{tool}` is disabled on connector {}",
-                            connector.slug
-                        ));
-                    }
                 }
                 let mut set = std::collections::BTreeSet::new();
                 for tool in tools {
@@ -2132,21 +2113,14 @@ impl Caller<'_> {
         };
         let grant = self
             .db
-            .set_connector_grant(&agent.id, &connector.id, &scope)
-            .map_err(|e| e.to_string())?;
-        let scope_out = match &grant.scope {
-            ConnectorGrantScope::Connector => json!("connector"),
-            ConnectorGrantScope::Tools(tools) => json!({"tools": tools.iter().collect::<Vec<_>>()}),
-        };
-        self.db
-            .add_activity(
-                &self.actor(),
-                "connector.granted",
-                "connector",
-                connector.id.as_str(),
-                json!({"agent_id": agent.id, "slug": connector.slug, "scope": scope_out}),
+            .change_connector_grant_by(
+                &self.context.agent_id,
+                &agent.id,
+                &connector.id,
+                Some(&scope),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .expect("a grant write returns its saved scope");
         self.state
             .engine
             .publish(&self.context.company_id, Event::ConnectorGranted { grant });
@@ -2162,24 +2136,8 @@ impl Caller<'_> {
             .db
             .get_connector(&args.connector_id)
             .map_err(|e| e.to_string())?;
-        if !self
-            .db
-            .delete_connector_grant(&agent.id, &connector.id)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!(
-                "{} holds no grant on connector {}",
-                agent.name, connector.slug
-            ));
-        }
         self.db
-            .add_activity(
-                &self.actor(),
-                "connector.revoked",
-                "connector",
-                connector.id.as_str(),
-                json!({"agent_id": agent.id, "slug": connector.slug}),
-            )
+            .change_connector_grant_by(&self.context.agent_id, &agent.id, &connector.id, None)
             .map_err(|e| e.to_string())?;
         self.state.engine.publish(
             &self.context.company_id,
@@ -2278,7 +2236,7 @@ impl Caller<'_> {
         let budget = self
             .state
             .engine
-            .set_budget(
+            .set_budget_as(
                 &self.context.company_id,
                 BudgetsSetParams {
                     company_id: self.context.company_id.clone(),
@@ -2290,6 +2248,7 @@ impl Caller<'_> {
                     hard_stop,
                     reservation_e7,
                 },
+                Some(&self.context.agent_id),
             )
             .map_err(|e| e.to_string())?;
         let mut out = json!({"budget": budget_summary(&budget)});
@@ -2324,7 +2283,11 @@ impl Caller<'_> {
         }
         self.state
             .engine
-            .delete_budget(&self.context.company_id, &args.budget_id)
+            .delete_budget_as(
+                &self.context.company_id,
+                &args.budget_id,
+                Some(&self.context.agent_id),
+            )
             .map_err(|e| e.to_string())?;
         Ok("Budget deleted.".to_string())
     }
@@ -2342,31 +2305,77 @@ impl Caller<'_> {
         }
         self.state
             .engine
-            .run_now(&self.context.company_id, &agent.id, args.task_id.as_ref())
+            .run_now_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &agent.id,
+                args.task_id.as_ref(),
+            )
             .map_err(|e| e.to_string())?;
         Ok(format!("{} will run now.", agent.name))
     }
 
     fn run_get(&self, args: RunGetArgs) -> ToolOutcome {
         let run = self.run_in_scope(&args.run_id)?;
-        let after_seq = args.after_seq.unwrap_or(0);
-        let entries = self
-            .state
-            .engine
-            .read_run_log(&self.context.company_id, &args.run_id, after_seq)
-            .map_err(|e| e.to_string())?;
+        const MAX_LOG_ENTRIES: usize = 200;
+        const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+        let limit = args
+            .limit
+            .unwrap_or(MAX_LOG_ENTRIES)
+            .clamp(1, MAX_LOG_ENTRIES);
         let config = self
             .db
             .get_agent(&run.agent_id)
             .ok()
-            .map(|a| a.adapter_config);
-        let entries_out: Vec<Value> = entries
-            .into_iter()
-            .map(|entry| run_log_entry_json(entry, config.as_ref()))
-            .collect();
+            .map(|agent| agent.adapter_config);
         let mut out = run_summary(&run, config.as_ref());
-        let obj = out.as_object_mut().expect("run_summary builds an object");
-        obj.insert("log".into(), json!(entries_out));
+        out["log"] = json!([]);
+        out["truncated"] = json!(false);
+        out["next_after_seq"] = json!(u64::MAX);
+        // Reserve space for the envelope and the largest cursor.
+        let mut remaining = MAX_RESPONSE_BYTES
+            .checked_sub(out.to_string().len())
+            .filter(|bytes| *bytes >= 128)
+            .ok_or("run metadata exceeds the response byte limit")?;
+        let mut entries = Vec::new();
+        let mut last_seq = None;
+        let mut has_more = false;
+        let mut omitted_content = false;
+        self.state
+            .engine
+            .visit_run_log(
+                &self.context.company_id,
+                &args.run_id,
+                args.after_seq.unwrap_or(0),
+                |entry| {
+                    if entries.len() == limit {
+                        has_more = true;
+                        return false;
+                    }
+                    let seq = entry.seq;
+                    let at = entry.at;
+                    let mut rendered = run_log_entry_json(entry, config.as_ref());
+                    let mut size = rendered.to_string().len() + 1;
+                    if size > remaining {
+                        if !entries.is_empty() {
+                            has_more = true;
+                            return false;
+                        }
+                        // A single oversized entry should not keep later entries unreachable.
+                        rendered = json!({"seq": seq, "at": at, "event": {"type": "omitted"}});
+                        size = rendered.to_string().len() + 1;
+                        omitted_content = true;
+                    }
+                    remaining -= size;
+                    entries.push(rendered);
+                    last_seq = Some(seq);
+                    true
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        out["log"] = json!(entries);
+        out["truncated"] = json!(has_more || omitted_content);
+        out["next_after_seq"] = json!(last_seq.filter(|_| has_more));
         Ok(out.to_string())
     }
 
@@ -2378,7 +2387,11 @@ impl Caller<'_> {
         self.agent_below(&run.agent_id)?;
         self.state
             .engine
-            .cancel_run(&self.context.company_id, &args.run_id)
+            .cancel_run_by(
+                &self.context.company_id,
+                &self.context.agent_id,
+                &args.run_id,
+            )
             .map_err(|e| e.to_string())?;
         Ok(format!("Run {} cancelled.", run.id))
     }
@@ -2912,19 +2925,10 @@ impl Caller<'_> {
             .db
             .get_working_agent(&args.agent_id)
             .map_err(|error| error.to_string())?;
-        if let Some(ref pid) = task.project_id
-            && !agent.project_ids.is_empty()
-            && !agent.project_ids.contains(pid)
-        {
-            return Err(format!(
-                "{} is restricted to its attached projects; attach project {pid} to {} first.",
-                agent.name, agent.name
-            ));
-        }
         let patch = TaskPatch {
             assignee_agent_id: Some(Some(args.agent_id.clone())),
-            model_override: args.model_override.map(Some),
-            effort_override: args.effort_override.map(Some),
+            model_override: args.model_override,
+            effort_override: args.effort_override,
             ..TaskPatch::default()
         };
         self.state
@@ -3349,45 +3353,6 @@ impl Caller<'_> {
                 .get_project(project_id)
                 .map_err(|error| error.to_string())?;
         }
-        // Both caller and target assignee project restrictions apply (API level 50): an agent
-        // with attached projects may only work on or create tasks in those projects (or with no
-        // project); an unrestricted agent (empty `project_ids`) may use any project, except it
-        // still cannot assign an out-of-scope project to a restricted subordinate.
-        let caller = self
-            .db
-            .get_working_agent(me)
-            .map_err(|error| error.to_string())?;
-        if !caller.project_ids.is_empty()
-            && let Some(Some(ref project_id)) = args.project_id
-            && !caller.project_ids.contains(project_id)
-        {
-            return Err(format!(
-                "{} is restricted to its attached projects; attach project {project_id} to {} first.",
-                caller.name, caller.name
-            ));
-        }
-        if let Some(ref target_id) = assignee_agent_id {
-            let target = if target_id == me {
-                caller.clone()
-            } else {
-                self.db
-                    .get_working_agent(target_id)
-                    .map_err(|error| error.to_string())?
-            };
-            let effective_project_id = match &args.project_id {
-                Some(explicit) => explicit.as_ref(),
-                None => target.default_project_id.as_ref(),
-            };
-            if !target.project_ids.is_empty()
-                && let Some(project_id) = effective_project_id
-                && !target.project_ids.contains(project_id)
-            {
-                return Err(format!(
-                    "{} is restricted to its attached projects; attach project {project_id} to {} first.",
-                    target.name, target.name
-                ));
-            }
-        }
         if let Some(parent) = &args.parent_task_id {
             self.task_in_scope(parent)?;
         }
@@ -3478,62 +3443,6 @@ impl Caller<'_> {
                 "a task updated by an agent must remain assigned to an agent or team in your scope"
                     .into(),
             );
-        }
-        if (args.model_override.is_some() || args.effort_override.is_some())
-            && (task.assignee_agent_id.as_ref() == Some(&self.context.agent_id)
-                || next_agent.as_ref() == Some(&self.context.agent_id))
-        {
-            return Err(
-                "You cannot change model or effort overrides on your own task; ask your manager \
-                 or the owner."
-                    .into(),
-            );
-        }
-
-        if let Some(Some(ref project_id)) = args.project_id {
-            self.db
-                .get_project(project_id)
-                .map_err(|error| error.to_string())?;
-        }
-        // Both caller and target assignee project restrictions apply (API level 50). Setting
-        // `project_id` checks both caller and `next_agent`; reassigning an existing task checks
-        // `next_agent` against the task's effective project, while leaving untouched owner-
-        // overridden project assignments editable for status/description updates.
-        let caller = self
-            .db
-            .get_working_agent(&self.context.agent_id)
-            .map_err(|error| error.to_string())?;
-        if !caller.project_ids.is_empty()
-            && let Some(Some(ref project_id)) = args.project_id
-            && !caller.project_ids.contains(project_id)
-        {
-            return Err(format!(
-                "{} is restricted to its attached projects; attach project {project_id} to {} first.",
-                caller.name, caller.name
-            ));
-        }
-        let project_or_assignee_changed =
-            args.project_id.is_some() || next_agent != task.assignee_agent_id;
-        if project_or_assignee_changed
-            && let Some(ref target_id) = next_agent
-            && let Some(project_id) = match &args.project_id {
-                Some(explicit) => explicit.as_ref(),
-                None => task.project_id.as_ref(),
-            }
-        {
-            let target = if target_id == &self.context.agent_id {
-                caller.clone()
-            } else {
-                self.db
-                    .get_working_agent(target_id)
-                    .map_err(|error| error.to_string())?
-            };
-            if !target.project_ids.is_empty() && !target.project_ids.contains(project_id) {
-                return Err(format!(
-                    "{} is restricted to its attached projects; attach project {project_id} to {} first.",
-                    target.name, target.name
-                ));
-            }
         }
         if let Some(Some(ref parent_id)) = args.parent_task_id {
             self.task_in_scope(parent_id)?;

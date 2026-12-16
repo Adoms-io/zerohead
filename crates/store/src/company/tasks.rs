@@ -330,6 +330,12 @@ impl CompanyDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before_root = get_task(&tx, id)?;
 
+        if let Some(("task_update" | "task_assign", _)) = tool_run
+            && let Some(caller) = actor.agent_id()
+        {
+            check_tool_task_patch(&tx, caller, &before_root, &patch)?;
+        }
+
         if patch.include_subtasks && before_root.kind == TaskKind::Chat {
             return Err(StoreError::Invalid(
                 "chat threads cannot cascade subtasks".into(),
@@ -868,6 +874,12 @@ fn insert_task_bundle_with_uploads(
     } else {
         None
     };
+    if tool_run.is_some()
+        && let Some(caller) = new.created_by.agent_id()
+        && let Some(project) = &effective_project_id
+    {
+        check_tool_project(tx, caller, new.assignee_agent_id.as_ref(), project)?;
+    }
     let set_by = if new.model_override.is_some() || new.effort_override.is_some() {
         Some(
             new.model_override_set_by
@@ -954,6 +966,78 @@ pub(super) fn update_task_inner(
     patch: TaskPatch,
 ) -> Result<(Task, Task)> {
     update_task_inner_at(tx, id, patch, now_ms(), &Actor::System)
+}
+
+fn check_tool_project(
+    conn: &Connection,
+    caller: &AgentId,
+    assignee: Option<&AgentId>,
+    project: &ProjectId,
+) -> Result<()> {
+    for id in std::iter::once(caller).chain(assignee.filter(|id| *id != caller)) {
+        let agent = super::teams::read_agent(conn, id)?;
+        if !agent.project_ids.is_empty() && !agent.project_ids.contains(project) {
+            return Err(StoreError::Invalid(format!(
+                "{} is restricted to its attached projects; attach project {project} to {} first.",
+                agent.name, agent.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_tool_task_patch(
+    conn: &Connection,
+    caller: &AgentId,
+    task: &Task,
+    patch: &TaskPatch,
+) -> Result<()> {
+    let next_agent = if matches!(patch.assignee_team_id, Some(Some(_))) {
+        None
+    } else {
+        patch
+            .assignee_agent_id
+            .as_ref()
+            .unwrap_or(&task.assignee_agent_id)
+            .as_ref()
+    };
+    let reassigned = next_agent != task.assignee_agent_id.as_ref();
+    let model = patch
+        .model_override
+        .as_ref()
+        .unwrap_or(&task.model_override);
+    let effort = patch
+        .effort_override
+        .as_ref()
+        .unwrap_or(&task.effort_override);
+    let carries_override = model.is_some() || effort.is_some();
+    if (patch.model_override.is_some() || patch.effort_override.is_some())
+        && (task.assignee_agent_id.as_ref() == Some(caller) || next_agent == Some(caller))
+        && !(reassigned && !carries_override)
+    {
+        return Err(StoreError::Invalid(
+            "You cannot change model or effort overrides on your own task; ask your manager or the owner.".into(),
+        ));
+    }
+    if let Some(agent) = next_agent
+        && reassigned
+        && carries_override
+        && task
+            .model_override_set_by
+            .as_ref()
+            .and_then(Actor::agent_id)
+            == Some(agent)
+    {
+        return Err(StoreError::Invalid(
+            "Clear the task's model and effort overrides before assigning it to the agent who set them.".into(),
+        ));
+    }
+    if (patch.project_id.is_some() || reassigned)
+        && let Some(project) = patch.project_id.as_ref().unwrap_or(&task.project_id)
+    {
+        check_tool_project(conn, caller, next_agent, project)?;
+    }
+    Ok(())
 }
 
 fn update_task_inner_at(

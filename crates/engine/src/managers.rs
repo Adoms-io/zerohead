@@ -6,7 +6,7 @@
 use serde_json::Value;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId,
-    DELETE_AGENT_KIND, Event, FallbackMode, FallbackTarget, ProjectId, RunId, Team, TeamId,
+    DELETE_AGENT_KIND, Event, FallbackMode, FallbackTarget, ProjectId, RunId, TaskId, Team, TeamId,
     TeamPlace, WorkspaceMode, now_ms,
 };
 
@@ -121,7 +121,7 @@ impl Engine {
             })
             .transpose()?;
         if let Some(config) = &ask.adapter_config {
-            crate::agent_config::check_strings(config).map_err(EngineError::Invalid)?;
+            crate::agent_config::check_delegated(config).map_err(EngineError::Invalid)?;
         }
         if let Some(Some(seconds)) = ask.heartbeat_interval_s
             && seconds <= 0
@@ -148,21 +148,6 @@ impl Engine {
         {
             return Err(EngineError::Conflict(block));
         }
-        // An agent a manager updates always runs on a tool, never a program (plan/49 invariant):
-        // a `command` in `adapter_config` is refused whether or not full sub-agent control is on.
-        let config_has_command = ask
-            .adapter_config
-            .as_ref()
-            .and_then(|config| config.get("command"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if config_has_command {
-            return Err(EngineError::Invalid(
-                "adapter_config must not set `command`: an agent you manage runs on a tool, not a \
-                 program"
-                    .into(),
-            ));
-        }
         let non_harness_block = if ask.adapter.is_none() && ask.adapter_config.is_some() {
             Some((
                 self.hire_tool_block(AdapterKind::Http)?,
@@ -179,11 +164,9 @@ impl Engine {
             || ask.fallback_mode.is_some()
             || ask.fallback_chain.is_some()
             || ask.workspace_mode.is_some();
-        if reparenting && !db.effective_full_subagent_control(&ask.caller)? {
-            return Err(EngineError::Conflict(
-                "Full sub-agent control is turned off for you.".into(),
-            ));
-        }
+        let control_reader = reparenting
+            .then(|| db.delegated_control_reader())
+            .transpose()?;
         let reports_to_ref = ask.reports_to.as_ref().map(|opt| opt.as_ref());
         let team_id_ref = ask.team_id.as_ref().map(|opt| opt.as_ref());
         let (updated, others) = db.update_agent_by(
@@ -193,6 +176,9 @@ impl Engine {
             reports_to_ref,
             team_id_ref,
             |caller, agent| {
+                if let Some(check) = control_reader {
+                    check(&caller.id)?;
+                }
                 if let Some((http_block, process_block)) = &non_harness_block {
                     match agent.adapter {
                         AdapterKind::Http => {
@@ -223,7 +209,7 @@ impl Engine {
                 if let Some(title) = &title {
                     agent.title = title.clone();
                 }
-                if let Some(config) = crate::agent_config::for_update(
+                if let Some(config) = crate::agent_config::for_delegated_update(
                     agent.adapter,
                     &agent.adapter_config,
                     ask.adapter,
@@ -302,6 +288,80 @@ impl Engine {
             },
         )?;
         Ok(self.announce_agent_updated(company_id, updated, others))
+    }
+
+    /// Requests a subordinate run with the usual run admission checks. Authorization and
+    /// task assignment are checked again in the same transaction that queues the wakeup.
+    pub fn run_now_by(
+        &self,
+        company_id: &CompanyId,
+        caller: &AgentId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) -> Result<()> {
+        // Held for the whole request: an update cannot start its hold between this check and the
+        // wakeup below.
+        let _not_held = self.run_gate()?;
+        let db = self.inner.store.company(company_id)?;
+        // An archived agent is a conflict, a deleted one is not found.
+        let agent = db.get_working_agent(agent_id)?;
+        if agent.status == AgentStatus::Paused {
+            return Err(EngineError::Conflict(format!(
+                "{} is paused; resume the agent before running it",
+                agent.name
+            )));
+        }
+        if let Some(words) = self.harness_block(agent.adapter)? {
+            return Err(EngineError::Conflict(words));
+        }
+        if let Some(words) = self.openrouter_block(&agent)? {
+            return Err(EngineError::Conflict(words));
+        }
+        let task = match task_id {
+            Some(task_id) => {
+                let t = db.get_task(task_id)?;
+                if t.assignee_agent_id.as_ref() != Some(agent_id) {
+                    return Err(EngineError::Invalid(format!(
+                        "the task is not assigned to {}",
+                        agent.name
+                    )));
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        let now = now_ms();
+        if self.sandbox_required_for_task(&db, &agent, task.as_ref()) {
+            let _ = self.apply_holds(company_id, &db, &agent, now);
+            return Err(EngineError::Conflict(format!(
+                "{} is a low-trust agent and this company requires a Docker or SSH sandbox. Assign the task to a sandboxed project or turn off the low-trust sandbox rule in Settings.",
+                agent.name
+            )));
+        }
+        // Never answers success for a run that cannot start.
+        if self.fault_in(company_id, &db)?.is_some() {
+            return Err(Self::spend_fault_error());
+        }
+        match self.budget_blocks_agent(&db, agent_id, now) {
+            Ok(true) => {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now).or_else(|_| {
+                    self.fail_closed_budget(company_id, &db, agent_id)
+                        .map(|()| agent.clone())
+                }) {
+                    tracing::error!(%error, "could not mark the agent budget-blocked");
+                }
+                return Err(EngineError::BudgetExceeded("monthly budget reached".into()));
+            }
+            Ok(false) => {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now) {
+                    tracing::error!(%error, "could not refresh holds; the run will not start");
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        db.request_run_by(caller, agent_id, task_id)?;
+        Ok(())
     }
 
     /// Announces an updated agent (with secrets masked) and any team/manager/hold changes.

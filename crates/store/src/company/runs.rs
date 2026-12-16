@@ -89,6 +89,57 @@ impl CompanyDb {
         Ok(added == 1)
     }
 
+    pub fn request_run_by(
+        &self,
+        caller: &AgentId,
+        agent_id: &AgentId,
+        task_id: Option<&TaskId>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reach = super::teams::full_control_reach(&tx, caller)?;
+        super::teams::require_subordinate(&reach, agent_id)?;
+        if let Some(task_id) = task_id {
+            let task = super::tasks::get_task(&tx, task_id)?;
+            if task.assignee_agent_id.as_ref() != Some(agent_id) {
+                return Err(StoreError::Invalid(format!(
+                    "task #{} is not assigned to {agent_id}",
+                    task.number
+                )));
+            }
+        }
+        let now = now_ms();
+        super::tasks::insert_wakeup(&tx, agent_id, task_id, WakeReason::Manual, now)?;
+        super::tasks::insert_activity(
+            &tx,
+            &zerohead_core::Actor::Agent(caller.clone()),
+            "agent.run_requested",
+            "agent",
+            agent_id.as_str(),
+            serde_json::json!({"task_id": task_id}),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delivers cancellation while authorization is held. The callback must not use this DB.
+    pub fn cancel_run_by<E: From<StoreError>>(
+        &self,
+        caller: &AgentId,
+        run_id: &RunId,
+        cancel: impl FnOnce(&Run) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let run = get_run(&tx, run_id)?;
+        let reach = super::teams::full_control_reach(&tx, caller)?;
+        super::teams::require_subordinate(&reach, &run.agent_id)?;
+        cancel(&run)
+    }
+
     /// Pending wakeups, oldest first.
     pub fn pending_wakeups(&self) -> Result<Vec<Wakeup>> {
         let conn = self.conn();

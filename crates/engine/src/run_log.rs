@@ -1,7 +1,7 @@
 //! A run's event log: one JSON object per line in `companies/<id>/runs/<run-id>.ndjson`.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
 
 use zerohead_core::{RunEvent, RunLogEntry, now_ms};
@@ -40,16 +40,34 @@ impl RunLog {
 /// The entries after `after_seq`. A run that has not logged anything yet has no entries. A last
 /// line that is still being written is left out.
 pub(crate) fn read(path: &Path, after_seq: u64) -> io::Result<Vec<RunLogEntry>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    let mut entries = Vec::new();
+    visit(path, after_seq, |entry| {
+        entries.push(entry);
+        true
+    })?;
+    Ok(entries)
+}
+
+/// Streams entries to the visitor until it returns false.
+pub(crate) fn visit(
+    path: &Path,
+    after_seq: u64,
+    mut visitor: impl FnMut(RunLogEntry) -> bool,
+) -> io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<RunLogEntry>(line).ok())
-        .filter(|entry| entry.seq > after_seq)
-        .collect())
+    for line in BufReader::new(file).lines() {
+        if let Ok(entry) = serde_json::from_str::<RunLogEntry>(&line?)
+            && entry.seq > after_seq
+            && !visitor(entry)
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
