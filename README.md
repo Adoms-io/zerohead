@@ -73,7 +73,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 | `crates/` | The Rust server: the API, the scheduler, the agent adapters, company memory, connectors, the Connect client, and the `zerohead` command |
 | `web/` | The web app (React) |
 | `design/` | The design tokens and fonts the web app and the website share |
-| `site/` | The website and its docs (Nuxt, static files, and the Worker that serves downloads), at https://zerohead.app. See [`site/README.md`](site/README.md) |
+| `site/` | The website and its docs (Next.js static export and the Worker that serves downloads), at https://zerohead.app. See [`site/README.md`](site/README.md) |
 | `connect/` | The hosted Connect service (TypeScript, for Cloudflare Workers) and the library a browser uses to reach a computer |
 | `plan/` | How zerohead is designed and built. Start with [`plan/04-first-build.md`](plan/04-first-build.md) and [`plan/05-technical-design.md`](plan/05-technical-design.md) |
 | `docs/` | Background specifications written before the build |

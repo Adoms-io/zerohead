@@ -1,6 +1,8 @@
-.nuxt/
+.next/
+out/
 .output/
-.data/
+next-env.d.ts
+*.tsbuildinfo
 .wrangler/
 node_modules/
 dist

@@ -3,63 +3,14 @@
  * no colour value is typed here.
  */
 @import "tailwindcss";
-@import "@nuxt/ui";
 @import "@zerohead/design/fonts.css";
 @import "@zerohead/design/tokens.css";
 @import "@zerohead/design/tailwind.css";
 
-/* ---------- The bridge: design tokens into Nuxt UI's theme variables ----------
- * Unlayered, so these win over Nuxt UI's own (layered) values in both themes. The tokens
- * switch between dark and light by themselves, so Nuxt UI's .dark class is never needed. */
 :root {
-  --ui-bg: var(--page);
-  --ui-bg-muted: var(--side);
-  --ui-bg-elevated: var(--raised);
-  --ui-bg-accented: var(--current);
-  --ui-bg-inverted: var(--action);
-  --ui-text: var(--text-secondary);
-  --ui-text-dimmed: var(--text-muted);
-  --ui-text-muted: var(--text-muted);
-  --ui-text-toned: var(--text-secondary);
-  --ui-text-highlighted: var(--text);
-  --ui-text-inverted: var(--action-text);
-  --ui-border: var(--line);
-  --ui-border-muted: var(--line);
-  --ui-border-accented: var(--field-line);
-  --ui-border-inverted: var(--action);
-
-  /* Nuxt UI's semantic colours. No red, no green; amber only means "needs the owner". */
-  --ui-primary: var(--text);
-  --ui-secondary: var(--text-secondary);
-  --ui-neutral: var(--text-secondary);
-  --ui-info: var(--text-secondary);
-  --ui-success: var(--text-secondary);
-  --ui-error: var(--text);
-  --ui-warning: var(--light);
-
-  --ui-radius: var(--rounded-control);
-  --ui-container: var(--col);
-  --ui-header-height: 76px;
-
-  /* Shared layout for the site and docs. */
+  --site-header-height: 76px;
   --col: 1120px;
   --gut: clamp(20px, 5vw, 56px);
-}
-
-/* Nuxt UI's corner utilities compute from --ui-radius (7 px x 1.5 = 10.5 px for rounded-md), with the
-   value written into each utility. Unlayered, these set them to the corner tokens instead. */
-.rounded-xs,
-.rounded-sm,
-.rounded-md {
-  border-radius: var(--rounded-control);
-}
-.rounded-lg {
-  border-radius: var(--rounded-card);
-}
-.rounded-xl,
-.rounded-2xl,
-.rounded-3xl {
-  border-radius: var(--rounded-input);
 }
 
 /* ---------- Base ---------- */
@@ -146,7 +97,7 @@ svg.i {
   display: flex;
   align-items: center;
   gap: 28px;
-  height: var(--ui-header-height);
+  height: var(--site-header-height);
 }
 .brand {
   display: inline-flex;
@@ -1722,7 +1673,7 @@ svg.i {
 }
 .tree-wrap {
   position: sticky;
-  top: calc(var(--ui-header-height) + 18px);
+  top: calc(var(--site-header-height) + 18px);
   max-height: calc(100dvh - 110px);
   overflow-y: auto;
   margin-left: -14px;
@@ -2103,7 +2054,7 @@ svg.i {
 /* ---------- Phone menu ---------- */
 .sheet {
   position: fixed;
-  top: var(--ui-header-height);
+  top: var(--site-header-height);
   left: 0;
   right: 0;
   bottom: 0;
@@ -2391,7 +2342,7 @@ svg.i {
 }
 @media (max-width: 700px) {
   :root {
-    --ui-header-height: 62px;
+    --site-header-height: 62px;
   }
   .hero {
     padding: 42px 0 calc(58.75vw + 13px);
@@ -2523,16 +2474,93 @@ svg.i {
   }
 }
 
-/* ---------- Search (Nuxt UI's command palette), kept to the tokens ----------
- * Unlayered, so these win over Nuxt UI's utility classes (which mix colours with transparency). */
-[role="option"] mark {
-  background: var(--current);
+/* ---------- Search ---------- */
+.search-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(768px, calc(100vw - 32px));
+  height: min(448px, calc(100dvh - 64px));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: transparent;
   color: var(--text);
 }
-[role="option"][data-highlighted]::before {
-  background: var(--hover);
+.search-dialog::backdrop { background: var(--overlay); }
+body:has(.search-dialog[open]) { overflow: hidden; }
+.search-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  outline: 1px solid var(--line);
+  border-radius: var(--rounded-input);
+  background: var(--page);
 }
-/* The search field is the box's only field and holds the caret; the box itself shows where focus is. */
-[role="dialog"] input:focus-visible {
-  outline: none;
+.search-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 49px;
+  flex: none;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--line);
+}
+.search-input-row > .i { width: 18px; height: 18px; }
+.search-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0;
+  font-size: 16px;
+  line-height: 20px;
+  color: var(--text);
+}
+.search-input-row input::placeholder { color: var(--text-muted); }
+.search-input-row input:focus-visible { outline: none; }
+.search-input-row input::-webkit-search-cancel-button { display: none; }
+.search-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--rounded-control);
+}
+.search-close:hover { background: var(--raised); }
+.search-results { overflow: auto; overscroll-behavior: contain; }
+.search-results:empty { display: none; }
+.search-group { padding: 4px; }
+.search-group + .search-group { border-top: 1px solid var(--line); }
+.search-group-title {
+  padding: 6px 6px 4px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+}
+.search-results [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 6px;
+  border-radius: var(--rounded-control);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--text-secondary);
+}
+.search-results [role="option"] .i { width: 20px; height: 20px; }
+.search-results [aria-selected="true"] { background: var(--hover); }
+.search-result-label { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.search-result-title { color: var(--text); }
+.search-results mark { background: var(--current); color: var(--text); }
+.search-status { padding: 16px; text-align: center; color: var(--text-muted); }
+.search-status button { text-decoration: underline; }
+@media (max-width: 639px) {
+  .search-dialog {
+    width: min(512px, calc(100vw - 32px));
+    height: calc(100dvh - 32px);
+  }
 }

@@ -66,7 +66,7 @@ jobs:
       - name: Connect service
         run: pnpm --dir connect install --frozen-lockfile && pnpm --dir connect test
 
-      - name: Website (the download Worker and the policy script)
+      - name: Website unit tests
         run: pnpm --dir site install --frozen-lockfile && pnpm --dir site test
 
   install:

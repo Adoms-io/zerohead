@@ -1,214 +1,41 @@
-// Browser checks of the generated site, run locally after `pnpm generate` (not in CI: it needs
-// Playwright's Chromium, `pnpm exec playwright install chromium`).
-//
-//   node scripts/check.mjs [screenshot folder]
-//
-// Serves .output/public as Cloudflare would, headers included (`wrangler dev --local`, which reads
-// wrangler.jsonc, _redirects and the _headers that `pnpm generate` wrote) and, in dark and light:
-// - opens the home page and two docs pages, follows a link, opens search (Ctrl K), types, follows a
-//   result, closes it with Escape, presses a copy button and opens the phone menu; fails on any
-//   request to another address, any same-origin request that fails, any console error and any
-//   Content-Security-Policy violation (a securitypolicyviolation event); opens every generated page
-//   with that listener on; checks every page that answers has the policy header, the one _headers
-//   holds, that the policy blocks an inline script it has no hash for, lets through a script tag shaped
-//   like the one Cloudflare injects (beacon.min.js/v<version>, answered by a stand-in) and blocks
-//   any other script of that host;
-// - checks the three fonts loaded from the site itself (the code font where code is shown);
-// - checks every colour on screen (search open too) is one of the design tokens;
-// - tabs through the home page and a docs page: every link and button is reached, with a ring;
-// - checks the workspace demo stands still under reduced motion, an unknown address answers 404,
-//   /docs opens Install, and nothing scrolls sideways at 360 px;
-// - checks every corner on screen is a corner token;
-// - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: no file of the build (pages,
-//   payloads, content dumps, scripts) holds the sentences of the words file not in use; empty, a
-//   notice on every docs page and no clone command or GitHub link; set, the GitHub links and the
-//   clone command on Build from source;
-// - checks the words follow the installer switch (content/installer.yml), read from the build: off,
-//   no file of the build mentions /install.sh or curl -fsSL, or holds the words of content/install/ready.yml, and
-//   /install.sh is not served; on, the command is on the home page and the Install page, and
-//   /install.sh is served as public/install.sh; either way, no page outside Contributing shows a
-//   build command (cargo, pnpm, git clone);
-// - checks the words follow the macOS and Windows switch (macos_windows in content/installer.yml):
-//   off, no file of the build mentions /install.ps1 or irm, or holds the words of the install files
-//   not in use, and /install.ps1 is not served; on, the Windows command is on the home page and the
-//   Install page, and /install.ps1 is served as public/install.ps1;
-// - on the phone, Escape and a search opened from the menu return focus to the menu button;
-// - with a folder given, saves screenshots of the home page (full) and Install at
-//   1440x900 and 360x780, and of the top of both, dark, ending -private or -public.
-import { mkdir, readFile, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
-import { gunzipSync } from 'node:zlib'
-import { spawn } from 'node:child_process'
-import { createServer } from 'node:net'
+// Run after generate. The optional screenshot folder is outside the deployment.
+import assert from 'node:assert/strict'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
+import { audit } from './audit.mjs'
+import { exportedRoutes, run } from './csp.mjs'
+import { localSite } from './local-site.mjs'
 
-// The only colours allowed on screen: the values of the custom properties design/tokens.css declares.
-const tokenNames = [...new Set([...(await readFile('node_modules/@zerohead/design/tokens.css', 'utf8'))
-  .matchAll(/(--[\w-]+)\s*:/g)].map(m => m[1]))]
-const shots = process.argv[2]
+const root = fileURLToPath(new URL('../', import.meta.url))
+const staged = process.env.ZEROHEAD_CHECK_DIR ? resolve(process.env.ZEROHEAD_CHECK_DIR) : join(root, '.output')
+const output = join(staged, 'public')
+const report = JSON.parse(await readFile(join(staged, 'build-report.json'), 'utf8'))
+const { installer: flags, repoUrl } = report
+const tokenNames = [...new Set([...(await readFile(join(root, 'node_modules/@zerohead/design/tokens.css'), 'utf8'))
+  .matchAll(/(--[\w-]+)\s*:/g)].map(match => match[1]))]
+const shots = process.argv[2] && resolve(process.argv[2])
 if (shots) await mkdir(shots, { recursive: true })
 
-// wrangler dev --local in its own process group, stopped by that group's id (never by name).
-const freePort = () => new Promise((resolve, reject) => {
-  const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
-  s.on('error', reject)
-})
-const port = await freePort()
-const wrangler = spawn('node_modules/.bin/wrangler', ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port)], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-let wranglerLog = ''
-wrangler.stdout.on('data', d => { wranglerLog += d })
-wrangler.stderr.on('data', d => { wranglerLog += d })
-const stopWrangler = () => { try { process.kill(-wrangler.pid) } catch {} }
-process.on('exit', stopWrangler)
-const url = `http://127.0.0.1:${port}`
-for (let i = 0; ; i++) {
-  if (i === 120) { stopWrangler(); console.error(`wrangler dev did not answer:\n${wranglerLog}`); process.exit(1) }
-  if (await fetch(url + '/favicon.svg').then(r => r.ok, () => false)) break
-  await new Promise(r => setTimeout(r, 500))
-}
+const pagesOfBuild = report.paths
+assert.equal(pagesOfBuild.length, 49)
+const { policies, longest } = await run(output, true, exportedRoutes(pagesOfBuild))
+assert.equal(policies.size, report.csp.rules)
+assert.equal(longest, report.csp.longest)
+const scanned = await audit(output, report)
+const served = await localSite(output, { seed: true })
+const { url } = served
 const origin = new URL(url).origin
-const headersFile = await readFile('.output/public/_headers', 'utf8')
-const expectedPolicy = (headersFile.match(/^\s*Content-Security-Policy:\s*(.+)$/m) ?? [])[1]
-if (!expectedPolicy) { stopWrangler(); console.error('.output/public/_headers has no Content-Security-Policy (pnpm generate writes it)'); process.exit(1) }
-const browser = await chromium.launch()
+const browser = await chromium.launch().catch(async error => { await served.close(); throw error })
 const failures = []
-const fail = msg => failures.push(msg)
+const fail = message => failures.push(message)
 const INSTALL = '/docs/get-started/install'
-const COMMAND = 'curl -fsSL https://zerohead.app/install.sh | sh'
-const WINDOWS_COMMAND = 'irm https://zerohead.app/install.ps1 | iex'
-
-// The address of every generated page (the 404 page is opened separately, by an unknown address).
-const pagesOfBuild = []
-{
-  const walk = async (dir) => {
-    for (const e of await readdir(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name)
-      if (e.isDirectory()) await walk(p)
-      else if (e.name.endsWith('.html') && !['200.html', '404.html', 'docs.html'].includes(p.replace('.output/public/', ''))) {
-        pagesOfBuild.push('/' + p.replace('.output/public/', '').replace(/(^|\/)index\.html$/, '').replace(/\.html$/, ''))
-      }
-    }
-  }
-  await walk('.output/public')
-  pagesOfBuild.sort()
-}
-
-// Which build this is: the public repository address as the pages carry it.
-const indexHtml = await readFile('.output/public/index.html', 'utf8')
-const repoUrl = (indexHtml.match(/repoUrl:"([^"]*)"/) ?? [, ''])[1]
+const missing = '/no-such-page/deep'
+const installer = flags.ready ? 'on' : 'off'
+const everywhere = flags.macos_windows
 const caseName = repoUrl ? 'public' : 'private'
-{
-  // Every file of the build, not only the pages: the payloads and content dumps the browser downloads
-  // would carry the words of the case not in use if they ever reached the build.
-  const files = []
-  const walk = async (dir) => {
-    for (const e of await readdir(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name)
-      if (e.isDirectory()) await walk(p)
-      else files.push(p)
-    }
-  }
-  await walk('.output/public')
-  // The sentences of the words file this build must not contain: every value of the other file
-  // (content/source/), plus the clone command and a link to a repository in a private build.
-  const unused = await readFile(`content/source/${repoUrl ? 'private' : 'public'}.yml`, 'utf8')
-  const banned = [...unused.matchAll(/^\s*\w+:\s*(.+)$/gm)]
-    .map(m => m[1].trim().replace(/^["']|["']$/g, ''))
-    .filter(v => v.length > 20)
-  if (!repoUrl) banned.push('Free and open source', 'git clone', 'https://github.com/')
-  else banned.push('not public yet')
-  // Skipped: the SQLite WASM helper Nuxt Content ships (_nuxt/sqlite3-opfs-async-proxy.*.js) is
-  // third-party code that names its own project's address on GitHub; it holds none of our words.
-  const thirdParty = name => /^_nuxt\/sqlite3-opfs-async-proxy\.[\w-]+\.js$/.test(name)
-  for (const p of files) {
-    const name = p.replace('.output/public/', '')
-    let text = await readFile(p, 'latin1')
-    // Nuxt Content's dumps (__nuxt_content/<collection>/sql_dump.txt) are gzip in base64: search
-    // what they hold, not their encoding.
-    if (text.startsWith('H4sI')) text = gunzipSync(Buffer.from(text.trim(), 'base64')).toString('utf8')
-    for (const phrase of banned) {
-      if (phrase === 'https://github.com/' && thirdParty(name)) continue
-      if (text.includes(phrase)) fail(`${caseName}: ${name} contains "${phrase}"`)
-    }
-  }
-
-  // What each case must show.
-  const NOTICE = 'The source is not public yet. It will be published under MIT. The pages under Contributing'
-  for (const p of files.filter(f => f.endsWith('.html') && f.startsWith('.output/public/docs/'))) {
-    const html = await readFile(p, 'utf8')
-    const name = p.replace('.output/public/', '')
-    if (!repoUrl && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
-    if (repoUrl && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
-  }
-  // With the installer out, the closing section includes the install commands;
-  // the docs' notice above still says the source is not public.
-  const homeHasCommand = indexHtml.includes('https://zerohead.app/install.sh')
-  if (!repoUrl && !homeHasCommand && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
-  if (repoUrl && !indexHtml.includes('Free and open source under MIT.')) fail('public: the home page has no "Free and open source" status')
-  if (repoUrl) {
-    for (const page of ['docs/contributing/build-from-source.html']) {
-      if (!(await readFile(`.output/public/${page}`, 'utf8')).includes(`git clone ${repoUrl.replace(/\/$/, '')}.git`)) fail(`public: ${page} has no clone command with the address`)
-    }
-  }
-}
-
-// Which installer position this build is in: the command on the home page means on, and the
-// Windows command there means macOS and Windows are on too (content/installer.yml).
-const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
-const everywhere = indexHtml.includes(WINDOWS_COMMAND)
-const inUse = installer === 'off' ? 'coming' : everywhere ? 'ready-everywhere' : 'ready'
-{
-  const files = []
-  const walk = async (dir) => {
-    for (const e of await readdir(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name)
-      if (e.isDirectory()) await walk(p)
-      else files.push(p)
-    }
-  }
-  await walk('.output/public')
-  // The sentences of the install words not in use (not their link addresses, which they share,
-  // nor a sentence the words in use say too).
-  const sentences = text => [...text.matchAll(/^[\s-]*\w+:\s*(.+)$/gm)]
-    .map(m => m[1].trim().replace(/^["']|["']$/g, ''))
-    .filter(v => v.length > 20 && !v.startsWith('/'))
-  const used = new Set(sentences(await readFile(`content/install/${inUse}.yml`, 'utf8')))
-  const banned = []
-  for (const other of ['coming', 'ready', 'ready-everywhere'].filter(f => f !== inUse)) {
-    banned.push(...sentences(await readFile(`content/install/${other}.yml`, 'utf8')).filter(v => !used.has(v)))
-  }
-  if (installer === 'off') banned.push('/install.sh', 'curl -fsSL')
-  if (!everywhere) banned.push('/install.ps1', 'irm https://zerohead.app')
-  for (const p of files) {
-    const name = p.replace('.output/public/', '')
-    let text = await readFile(p, 'latin1')
-    if (text.startsWith('H4sI')) text = gunzipSync(Buffer.from(text.trim(), 'base64')).toString('utf8')
-    for (const phrase of banned) {
-      if (text.includes(phrase)) fail(`installer ${installer}: ${name} contains "${phrase}"`)
-    }
-    // No build command on the user's path: every page outside Contributing.
-    if (name.endsWith('.html') && !name.startsWith('docs/contributing/')) {
-      const shown = text.replace(/<script[\s\S]*?<\/script>/g, '')
-      for (const command of ['cargo ', 'pnpm ', 'git clone', 'rustup ']) {
-        if (shown.includes(command)) fail(`installer ${installer}: ${name} shows a build command ("${command.trim()}")`)
-      }
-    }
-  }
-  const served = files.includes('.output/public/install.sh')
-  if (installer === 'off' && served) fail('installer off: the build serves /install.sh')
-  if (installer === 'on') {
-    if (!served) fail('installer on: the build does not serve /install.sh')
-    else if (await readFile('.output/public/install.sh', 'utf8') !== await readFile('public/install.sh', 'utf8')) fail('installer on: /install.sh is not public/install.sh')
-    if (!(await readFile('.output/public/docs/get-started/install.html', 'utf8')).includes(COMMAND)) fail('installer on: the Install page has no install command')
-  }
-  const servedPs1 = files.includes('.output/public/install.ps1')
-  if (!everywhere && servedPs1) fail('macOS and Windows off: the build serves /install.ps1')
-  if (everywhere) {
-    if (!servedPs1) fail('macOS and Windows on: the build does not serve /install.ps1')
-    else if (await readFile('.output/public/install.ps1', 'utf8') !== await readFile('public/install.ps1', 'utf8')) fail('macOS and Windows on: /install.ps1 is not public/install.ps1')
-    if (!(await readFile('.output/public/docs/get-started/install.html', 'utf8')).includes(WINDOWS_COMMAND)) fail('macOS and Windows on: the Install page has no Windows command')
-  }
-}
+const policyFor = path => (policies.get(path) ?? policies.get('/*')).value
 
 // Set while the policy probe breaks the policy on purpose (its console error is expected).
 const expectViolation = { on: false }
@@ -219,7 +46,7 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
   const context = await browser.newContext({ colorScheme: scheme, viewport, ...extra })
   const page = await context.newPage()
   const label = `${scheme} ${viewport.width}`
-  page.on('console', m => m.type() === 'error' && !page.url().includes('/no-such-page') && !expectViolation.on && fail(`[${label}] console error on ${page.url()}: ${m.text()}`))
+  page.on('console', m => ['error', 'warning'].includes(m.type()) && !(m.text().includes('404') && new URL(page.url()).pathname === missing) && !expectViolation.on && fail(`[${label}] console error on ${page.url()}: ${m.text()}`))
   page.on('pageerror', e => fail(`[${label}] page error on ${page.url()}: ${e.message}`))
   page.on('request', r => {
     const u = new URL(r.url())
@@ -227,10 +54,10 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
     if (/sql_dump|\.wasm/.test(u.pathname)) fail(`[${label}] the browser loaded the content database: ${u.pathname}`)
   })
   page.on('response', r => {
-    if (r.status() >= 400 && !r.url().includes('/no-such-page')) fail(`[${label}] ${r.status()} for ${r.url()}`)
+    if (r.status() >= 400 && new URL(r.url()).pathname !== missing) fail(`[${label}] ${r.status()} for ${r.url()}`)
     // Every page the site answers, the 404 page included, carries the policy.
     if (new URL(r.url()).origin === origin && (r.headers()['content-type'] ?? '').startsWith('text/html')
-      && r.headers()['content-security-policy'] !== expectedPolicy) {
+      && r.headers()['content-security-policy'] !== policyFor(new URL(r.url()).pathname)) {
       fail(`[${label}] ${r.status()} for ${r.url()} has the wrong Content-Security-Policy: ${r.headers()['content-security-policy']}`)
     }
   })
@@ -320,6 +147,11 @@ async function fonts(page, where) {
 
 // Tab through the page: every visible link and button gets focus, with a visible ring.
 async function keyboard(page, where) {
+  await page.evaluate(() => {
+    document.activeElement?.blur()
+    document.body.focus()
+    document.querySelectorAll('[data-tabbed]').forEach(element => delete element.dataset.tabbed)
+  })
   const targets = await page.evaluate(() => [...document.querySelectorAll('a[href], button')]
     .filter((el) => {
       const r = el.getBoundingClientRect()
@@ -396,6 +228,7 @@ async function chooseAlpine(page, where) {
 }
 
 try {
+await checkHttp()
 for (const scheme of ['dark', 'light']) {
   // Computer width.
   {
@@ -411,7 +244,7 @@ for (const scheme of ['dark', 'light']) {
     await keyboard(page, `${scheme} home`)
 
     // Follow "Get started" (client-side navigation).
-    await page.getByRole('link', { name: 'Get started' }).first().click()
+    await page.locator('header.bar').getByRole('link', { name: 'Get started', exact: true }).click()
     await page.waitForURL(url + INSTALL)
     await page.getByRole('heading', { level: 1, name: 'Install' }).waitFor()
     await page.goto(url + INSTALL, { waitUntil: 'networkidle' })
@@ -442,13 +275,20 @@ for (const scheme of ['dark', 'light']) {
     const input = page.getByPlaceholder('Search the docs')
     await input.waitFor()
     await input.fill('budget')
-    const result = page.locator('[role="option"]', { hasText: /^Budgets and approvals/ }).first()
+    const result = page.locator('[role="option"][href="/docs/using-zerohead/budgets-and-approvals"]')
     await result.waitFor()
     await page.waitForTimeout(600) // let the list settle (it re-sorts as results come in) and the box finish opening
     await colours(page, `${scheme} search open`)
     if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/search-1440-${scheme}.png` })
-    await result.click()
+    await input.press('ArrowDown')
+    await input.press('ArrowUp')
+    await input.press('Enter')
     await page.waitForFunction(() => location.pathname === '/docs/using-zerohead/budgets-and-approvals')
+    await page.goBack({ waitUntil: 'load' })
+    await page.waitForURL(url + '/docs/get-started/pair-a-browser')
+    await page.goForward({ waitUntil: 'load' })
+    await page.getByRole('heading', { level: 1, name: 'Budgets and approvals' }).waitFor()
+    await page.reload({ waitUntil: 'networkidle' })
     await page.keyboard.press('Control+k')
     await input.waitFor()
     await page.keyboard.press('Escape')
@@ -482,7 +322,7 @@ for (const scheme of ['dark', 'light']) {
 
     // Cloudflare's analytics tag (seen on the live page) is allowed, and nothing else of its host is.
     // The scripts are stand-ins served by the browser's own route, with no real request.
-    await page.route('https://static.cloudflareinsights.com/**', r => r.fulfill({ contentType: 'text/javascript', body: '' }))
+    await page.route('https://static.cloudflareinsights.com/**', r => r.fulfill({ contentType: 'text/javascript', headers: { 'Access-Control-Allow-Origin': '*' }, body: 'window.beaconStandInRan = true' }))
     const loadScript = src => page.evaluate(src => new Promise((resolve) => {
       const script = document.createElement('script')
       script.type = 'module'
@@ -493,7 +333,7 @@ for (const scheme of ['dark', 'light']) {
       document.head.append(script)
     }), src)
     expectBeacon.on = true
-    if (!(await loadScript('https://static.cloudflareinsights.com/beacon.min.js/vTEST'))) fail(`${scheme}: the policy blocks Cloudflare's analytics script`)
+    if (!(await loadScript('https://static.cloudflareinsights.com/beacon.min.js/vTEST')) || !(await page.evaluate(() => window.beaconStandInRan))) fail(`${scheme}: the policy blocks Cloudflare's analytics script`)
     expectViolation.on = true
     await page.evaluate(() => { window.__cspExpect = true })
     if (await loadScript('https://static.cloudflareinsights.com/other.js')) fail(`${scheme}: the policy lets another script of Cloudflare's analytics host run`)
@@ -501,16 +341,12 @@ for (const scheme of ['dark', 'light']) {
     expectViolation.on = false
     expectBeacon.on = false
 
-    // Every generated page, with the violation listener on (the pages above are only a sample).
-    for (const route of pagesOfBuild) {
-      const res = await page.goto(url + route, { waitUntil: 'networkidle' })
-      if (res.status() !== 200) fail(`${scheme}: ${route} answered ${res.status()}`)
-    }
+
 
     // /docs opens Install; an unknown address answers 404 with the 404 page.
     await page.goto(url + '/docs', { waitUntil: 'networkidle' })
     if (new URL(page.url()).pathname !== INSTALL) fail(`${scheme}: /docs went to ${page.url()}`)
-    const res = await page.goto(url + '/no-such-page', { waitUntil: 'networkidle' })
+    const res = await page.goto(url + missing, { waitUntil: 'networkidle' })
     if (res.status() !== 404) fail(`${scheme}: unknown address answered ${res.status()}`)
     if (!(await page.getByText('There is no page here.').isVisible())) fail(`${scheme}: the 404 page is missing its words`)
     await context.close()
@@ -559,16 +395,27 @@ for (const scheme of ['dark', 'light']) {
 {
   const { context, page } = await open('dark', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
   await page.goto(url + '/', { waitUntil: 'networkidle' })
-  for (const width of [320, 375, 768, 1141, 1280]) {
-    await page.setViewportSize({ width, height: width === 375 ? 812 : 900 })
-    const classic = await headerLayout(page)
-    if (classic.some(([x, , w]) => x < 0 || x + w > width)) fail('header overflows at ' + width)
-    if (shots) await page.screenshot({ path: `${shots}/classic-${width}.png` })
-    await page.getByRole('button', { name: 'Switch to Alpine' }).click()
-    if (JSON.stringify(await headerLayout(page)) !== JSON.stringify(classic)) fail('header moved at ' + width)
-    if (shots) await page.screenshot({ path: `${shots}/alpine-${width}.png` })
-    await page.getByRole('button', { name: 'Switch to Classic' }).click()
-    if (JSON.stringify(await headerLayout(page)) !== JSON.stringify(classic)) fail('header moved on return at ' + width)
+  const uiLayout = async () => ({
+    header: await headerLayout(page),
+    hero: await page.locator('.hero, .hero h1, .hero .acts, .hero .acts a').evaluateAll(elements =>
+      elements.map(element => {
+        const { x, y, width, height } = element.getBoundingClientRect()
+        return [x, y, width, height]
+      })),
+  })
+  for (const width of [320, 360, 375, 380, 381, 640, 641, 700, 701, 768, 1140, 1141, 1240, 1241, 1280, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.evaluate(() => document.fonts.ready)
+    const classic = await uiLayout()
+    if (classic.header.some(([x, , w]) => x < 0 || x + w > width)) fail('header overflows at ' + width)
+    for (const name of ['Switch to Alpine', 'Use light theme', 'Switch to Classic', 'Use dark theme']) {
+      await page.getByRole('button', { name }).click()
+      const after = await uiLayout()
+      if (JSON.stringify(after) !== JSON.stringify(classic)) {
+        fail(`geometry changed at ${width}px after ${name}: ${JSON.stringify({ classic, after })}`)
+      }
+      await noSideScroll(page, `${width}px after ${name}`)
+    }
   }
   await page.setViewportSize({ width: 1440, height: 900 })
   await chooseAlpine(page, 'reduced motion')
@@ -589,15 +436,333 @@ for (const scheme of ['dark', 'light']) {
   await context.close()
 }
 
+await checkCanonicalPages()
+await checkFirstPaint()
+await checkDemos()
+await checkInstallControls()
+await checkSearchStates()
+await measureBundle()
 } catch (e) {
   fail(`stopped: ${e.message.split('\n')[0]} at ${e.stack.split('\n').find(l => l.includes('check.mjs'))?.trim()}`)
 }
 
 await browser.close()
-stopWrangler()
+await served.close()
 if (failures.length) {
   console.error([...new Set(failures)].join('\n'))
   console.error(`\n${new Set(failures).size} failure(s).`)
-  process.exit(1)
+  process.exitCode = 1
+} else {
+  console.log(`Browser checks passed (${caseName}, installer ${installer}, macOS and Windows ${everywhere ? 'on' : 'off'}). 49 canonical pages and 404 in four design/theme pairs, 16 header widths, ${scanned} files audited.`)
 }
-console.log(`Browser checks passed (${caseName} build, installer ${installer}, macOS and Windows ${everywhere ? 'on' : 'off'}): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording, install.sh, install.ps1.`)
+
+async function checkHttp() {
+  for (const [path, location, code] of [
+    ['/docs', INSTALL, 301], ['/docs/', INSTALL, 301],
+    ['/docs/get-started/quickstart', INSTALL, 301],
+    ['/docs/get-started/build-from-source', '/docs/contributing/build-from-source', 301],
+    [INSTALL + '/', INSTALL, 307], [INSTALL + '.html', INSTALL, 307],
+    ['/stats/', '/stats', 307], ['/404.html', '/404', 307],
+  ]) {
+    const response = await fetch(url + path, { redirect: 'manual' })
+    assert.equal(response.status, code, path)
+    assert.equal(response.headers.get('location'), location, path)
+    await response.body?.cancel()
+  }
+
+  for (const [path, type] of [['/llms.txt', 'text/plain'], ['/llms-full.txt', 'text/plain'],
+    ['/sitemap.xml', 'application/xml'], ['/robots.txt', 'text/plain'], ['/search.json', 'application/json']]) {
+    const response = await fetch(url + path)
+    assert.equal(response.status, 200, path)
+    assert.match(response.headers.get('content-type'), new RegExp('^' + type), path)
+    assert.ok((await response.text()).length, path)
+  }
+
+  for (const [path, status] of [['/?probe=1', 200], [INSTALL + '?probe=1', 200], ['/stats', 200], [missing, 404]]) {
+    const response = await fetch(url + path)
+    assert.equal(response.status, status, path)
+    assert.equal(response.headers.get('content-security-policy'), policyFor(path.split('?')[0]), path)
+    if (status === 404) assert.equal(await response.text(), await readFile(join(output, '404.html'), 'utf8'))
+    else await response.body?.cancel()
+  }
+
+  for (const path of ['/install.sh', '/install.ps1']) {
+    const response = await fetch(url + path)
+    const enabled = flags.scripts.includes(path)
+    assert.equal(response.status, enabled ? 200 : 404, path)
+    if (enabled) assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(join(output, path)))
+    else await response.body?.cancel()
+  }
+
+  const latest = await fetch(url + '/download/latest/linux-x86_64', { method: 'HEAD' })
+  assert.equal(latest.status, 200)
+  assert.equal(latest.headers.get('cache-control'), 'public, max-age=300')
+  const archive = url + '/download/releases/0.0.0/zerohead-0.0.0-linux-x86_64.tar.gz'
+  const head = await fetch(archive, { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('cache-control'), 'public, max-age=31536000, immutable')
+  const range = await fetch(archive, { headers: { range: 'bytes=2-5', 'x-zerohead-check': '1' } })
+  assert.equal(range.status, 206)
+  assert.equal(range.headers.get('content-range'), 'bytes 2-5/10')
+  assert.equal(await range.text(), '2345')
+  assert.equal((await fetch(archive, { method: 'POST' })).status, 405)
+  assert.equal((await fetch(url + '/download/missing')).status, 404)
+  const stats = async () => {
+    const response = await fetch(url + '/api/stats')
+    assert.equal(response.status, 200)
+    assert.notEqual(response.headers.get('cache-control'), 'no-store', 'D1 fallback')
+    const { total, installs, updates } = await response.json()
+    return [total, installs, updates]
+  }
+  assert.deepEqual(await stats(), [45, 21, 24])
+  const download = await fetch(archive)
+  assert.equal(download.status, 200)
+  assert.equal(await download.text(), '0123456789')
+  for (let i = 0; ; i++) {
+    const totals = await stats()
+    if (totals[0] === 46 || i === 15) { assert.deepEqual(totals, [46, 22, 24]); break }
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  console.log('Wrangler: redirects, file MIME types, CSP, installer bytes, R2 range and D1 45 → 46 downloads verified.')
+}
+
+async function checkCanonicalPages() {
+  for (const scheme of ['dark', 'light']) {
+    for (const design of ['classic', 'alpine']) {
+      const { context, page } = await open(scheme, { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
+      await context.addInitScript(({ design, scheme }) => {
+        localStorage.setItem('zerohead.theme', scheme)
+        if (design === 'alpine') localStorage.setItem('zerohead.design', design)
+      }, { design, scheme })
+      for (const path of [...pagesOfBuild, '/404']) {
+        const response = await page.goto(url + path, { waitUntil: 'load' })
+        assert.equal(response.status(), 200, path)
+        assert.equal(response.headers()['content-security-policy'], policyFor(path), path)
+        assert.equal(await page.getByRole('heading', { level: 1 }).count(), 1, path)
+        await page.waitForFunction(() => Boolean(window.next))
+      }
+      await context.close()
+    }
+  }
+
+  const context = await browser.newContext({ javaScriptEnabled: false })
+  const page = await context.newPage()
+  const fragment = '/docs/using-zerohead/companies-and-agents#archive-restore-and-delete'
+  await page.goto(url + fragment)
+  assert.equal(await page.locator('#archive-restore-and-delete').innerText(), 'Archive, restore and delete')
+  assert.equal(await page.getByRole('navigation', { name: 'Docs' }).isVisible(), true)
+  await context.close()
+}
+
+async function checkFirstPaint() {
+  for (const scheme of ['dark', 'light']) {
+    const saved = scheme === 'dark' ? 'light' : 'dark'
+    const { context, page } = await open(scheme, { width: 360, height: 780 }, { reducedMotion: 'reduce' })
+    await context.addInitScript(saved => {
+      localStorage.setItem('zerohead.design', 'alpine')
+      localStorage.setItem('zerohead.theme', saved)
+    }, saved)
+    let resume
+    const bundles = new Promise(resolve => { resume = resolve })
+    await page.route('**/_next/**/*.js', async route => {
+      await bundles
+      await route.continue()
+    })
+    try {
+      for (const path of ['/', INSTALL, '/changelog', missing]) {
+        await page.goto(url + path, { waitUntil: 'commit' })
+        await page.getByRole('heading', { level: 1 }).waitFor()
+        await page.waitForFunction(saved => document.documentElement.dataset.design === 'alpine' &&
+          getComputedStyle(document.documentElement).colorScheme === saved &&
+          performance.getEntriesByName('first-contentful-paint').length === 1, saved)
+      }
+    } finally {
+      resume()
+      await page.unrouteAll({ behavior: 'wait' })
+      await context.close()
+    }
+  }
+
+  const { context, page } = await open('light', { width: 360, height: 780 }, { reducedMotion: 'reduce' })
+  await context.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', { get: () => { throw new DOMException('Blocked', 'SecurityError') } })
+  })
+  await page.goto(url + '/', { waitUntil: 'networkidle' })
+  const appearance = () => page.evaluate(() => [
+    document.documentElement.dataset.design ?? 'classic', getComputedStyle(document.documentElement).colorScheme,
+  ])
+  assert.deepEqual(await appearance(), ['classic', 'light'])
+  await page.getByRole('button', { name: 'Switch to Alpine' }).click()
+  await page.getByRole('button', { name: 'Use dark theme' }).click()
+  assert.deepEqual(await appearance(), ['alpine', 'dark'])
+  await page.reload({ waitUntil: 'networkidle' })
+  assert.deepEqual(await appearance(), ['classic', 'light'])
+  await context.close()
+}
+
+async function checkDemos() {
+  const { context, page } = await open('dark', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
+  await page.goto(url + '/', { waitUntil: 'networkidle' })
+  const click = (selector, name) => page.locator(selector).getByRole('button', { name, exact: true }).click()
+  const visible = async (selector, text) => assert.ok(await page.locator(selector).getByText(text).first().isVisible(), text)
+  const stage = '#stage'
+  await click(stage, 'Approve & send')
+  await visible(stage, 'Approved — sent via Gmail connector.')
+  await click(stage, '7 days (ship in v2.4)')
+  await visible(stage, '0 items waiting on you')
+  await click(stage, 'Reset demo')
+  await click(stage, 'Reject')
+  await visible(stage, 'Rejected — Nadia stopped without sending.')
+  await click(stage, '30 days (add migration)')
+  await visible(stage, 'Mira resumed Task #48.')
+  await page.locator(stage).getByRole('button', { name: /Running now/ }).click()
+  await visible(stage, 'Running webhook retry integration tests')
+  await click(stage, 'Team & Delegation')
+  await visible(stage, 'Shared git memory')
+  await page.locator(stage).getByRole('button', { name: /Needs you/ }).click()
+  await click(stage, 'Reset demo')
+  await visible(stage, '2 items waiting on you')
+
+  for (const [selector, steps] of [
+    ['#teams', [
+      ['Mark #48 and 2 subtasks as done', 'Marked #48, #49, and #50 done'],
+      ['Reset', '1 decision reported up'],
+      ['Git memory', 'memory.git'],
+      ['Undo', 'Ready to restore'],
+      ['Restore', '7-day payload retention policy'],
+      ['Not helpful', 'Flagged for next weekly reflection'],
+      ['Helpful', 'Kept in Engineering prompt context'],
+      ['Delegation', 'Ship v2.4 webhook retry queue'],
+    ]],
+    ['#guardrails', [
+      ['Fallback chain', 'Fallback #1: Antigravity'],
+      ['No auto-retry', 'Stopped — 0 automatic retries'],
+      ['Fail-closed budget', 'Cap check simulation'],
+    ]],
+    ['#local', [
+      ['zerohead tui', '[a] Approve [r] Reject'],
+      ['Standalone Chat', 'Zero companies required'],
+      ['Phone Connect', 'End-to-end encrypted'],
+      ['Approve & send', 'Approved from phone — sent via Gmail.'],
+      ['Reset', 'Send reply to acme-ops@customer.example'],
+      ['Reject', 'Rejected from phone'],
+      ['Web app', '127.0.0.1'],
+    ]],
+    ['#integrations', [
+      ['Scheduled Routine', 'Weekdays 08:30'],
+      ['Chat Bridge', '@Mira add 7-day payload retention'],
+      ['Event Trigger', 'Issue #312 opened'],
+    ]],
+  ]) {
+    for (const [label, text] of steps) {
+      await click(selector, label)
+      await visible(selector, text)
+    }
+  }
+  const faq = page.locator('#faq details').first()
+  await faq.locator('summary').click()
+  assert.equal(await faq.evaluate(element => element.open), true)
+  await faq.locator('summary').click()
+  assert.equal(await faq.evaluate(element => element.open), false)
+  if (flags.ready) await visible('.trust-strip', '46 downloads')
+  await page.goto(url + '/stats', { waitUntil: 'networkidle' })
+  await visible('.stats-summary', '46')
+  await visible('.stats-summary', '22')
+  assert.ok(await page.locator('.stats-chart rect').count())
+  await context.close()
+}
+
+async function checkInstallControls() {
+  if (!flags.ready) return
+  const linux = 'curl -fsSL https://zerohead.app/install.sh | sh'
+  const windows = 'irm https://zerohead.app/install.ps1 | iex'
+  for (const [platform, clientPlatform, expected] of [
+    ['Windows', 'Windows', everywhere ? windows : linux],
+    ['Macintosh', 'macOS', linux], ['Android', 'Android', linux], ['X11; Linux x86_64', 'Linux', linux],
+  ]) {
+    const { context, page } = await open('dark', { width: 360, height: 780 }, {
+      permissions: ['clipboard-read', 'clipboard-write'],
+      userAgent: `Mozilla/5.0 (${platform})`,
+    })
+    await context.addInitScript(clientPlatform => {
+      Object.defineProperty(navigator, 'userAgentData', { value: { platform: clientPlatform } })
+    }, clientPlatform)
+    try {
+      await page.goto(url + '/', { waitUntil: 'networkidle' })
+      const leading = page.locator('.hero-install > .hero-code-block')
+      assert.equal(await leading.locator('pre').textContent(), expected, platform)
+      if (everywhere) {
+        const fold = page.locator('.other-systems')
+        assert.equal(await fold.evaluate(details => details.open), false, platform)
+        await fold.locator('summary').click()
+        assert.equal(await fold.locator('pre').textContent(), expected === windows ? linux : windows)
+        assert.ok(await page.locator('.trust-strip a[href="/install.ps1"]').isVisible())
+      }
+      assert.ok(await page.locator('.trust-strip a[href="/install.sh"]').isVisible())
+      if (platform === 'Windows') {
+        const copy = leading.getByRole('button', { name: /^Copy .*install command$/ })
+        await copy.click()
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected)
+        await leading.getByRole('button', { name: /^Copied / }).waitFor()
+        await copy.waitFor({ timeout: 3000 })
+      }
+    } finally {
+      await context.close()
+    }
+  }
+}
+
+async function checkSearchStates() {
+  const { context, page } = await open('light', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
+  try {
+    let requests = 0
+    await page.route('**/search.json', route => {
+      requests++
+      return requests === 1 ? route.fulfill({ status: 200, body: 'unavailable' }) : route.continue()
+    })
+    await page.goto(url + '/docs/get-started/pair-a-browser', { waitUntil: 'networkidle' })
+    assert.equal(requests, 0)
+    const opener = page.getByRole('button', { name: 'Search the docs', exact: true })
+    await opener.click()
+    await page.getByRole('button', { name: 'Try again' }).click()
+    const input = page.getByPlaceholder('Search the docs')
+    await input.fill('zzzznomatchingsectionzzzz')
+    await page.getByText('No results found.').waitFor()
+    await input.fill('pair the first browser')
+    const section = page.locator('[role="option"][href="/docs/get-started/pair-a-browser#pair-the-first-browser"]')
+    await section.click()
+    await page.waitForURL('**/pair-a-browser#pair-the-first-browser')
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    await page.keyboard.press('Meta+k')
+    await input.waitFor()
+    assert.equal(requests, 2)
+    await page.keyboard.press('Escape')
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    assert.equal(await opener.evaluate(button => document.activeElement === button), true)
+  } finally {
+    await context.close()
+  }
+}
+
+async function measureBundle() {
+  const results = []
+  for (const path of ['/', '/docs/using-zerohead/composio', '/changelog', '/404']) {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    let requests = 0
+    page.on('request', () => { requests++ })
+    await page.goto(url + path, { waitUntil: 'networkidle' })
+    const sizes = await page.evaluate(() => {
+      const js = performance.getEntriesByType('resource').filter(entry => new URL(entry.name).pathname.endsWith('.js'))
+      return {
+        jsRequests: js.length,
+        jsEncodedBodyBytes: js.reduce((total, entry) => total + entry.encodedBodySize, 0),
+        jsTransferBytes: js.reduce((total, entry) => total + entry.transferSize, 0),
+      }
+    })
+    results.push({ path, requests, ...sizes })
+    await context.close()
+  }
+  if (shots) await writeFile(join(shots, 'browser-metrics.json'), JSON.stringify(results, null, 2) + '\n')
+  console.table(results)
+}

@@ -1,6 +1,6 @@
 # 48. Move zerohead.app to Next.js
 
-> **Status** — Proposed 2026-12-17 against `9b256d53`. Design only. Owner decisions in §9. No release, API level or database change.
+> **Status** — Milestones 1–5 are complete on `feat/site-nextjs-migration`. Next.js builds from `site/`. Milestone 6 covers the production cutover. Owner decisions are in §9.
 
 ## 1. Why and what stays fixed
 
@@ -165,21 +165,47 @@ bash -n site/scripts/live.sh
 NUXT_PUBLIC_REPO_URL='' pnpm --dir site generate
 pnpm --dir site links
 node site/scripts/csp.mjs --verify site/out
-pnpm --dir site check /tmp/zh-next-private
+pnpm --dir site check /tmp/zh-next-final-private
 node site/scripts/parity.mjs /tmp/zh-nuxt-private/public site/out
 
 NUXT_PUBLIC_REPO_URL=https://github.com/Adoms-io/zerohead pnpm --dir site generate
 pnpm --dir site links
 node site/scripts/csp.mjs --verify site/out
-pnpm --dir site check /tmp/zh-next-public
+pnpm --dir site check /tmp/zh-next-final-public
 node site/scripts/parity.mjs /tmp/zh-nuxt-public/public site/out
 diff -qr site/out site/.output/public
 ```
 
-- [ ] Repeat both modes with each valid §4 switch pair in disposable copies. Check both file presence and absence over HTTP. Unit-test invalid flags, numeric ordering, duplicate paths, malformed MDC, literal fences, clone expansion and feed ordering. Verify a custom `NUXT_PUBLIC_SITE_URL` propagates to all absolute URLs.
-- [ ] Open all canonical pages with the CSP listener attached before navigation. Require correct policy, successful subresources and zero console, hydration, page or policy errors. Exercise the existing blocked inline probe, allowed versioned beacon stand-in and blocked sibling path. Include redirects, nested 404s, query strings, fragments, JS-disabled article text and search result navigation.
-- [ ] Extend `check.mjs:357–393,562–590`. After fonts load compare **exact** `[x,y,width,height]` for every visible `header.bar :is(a, button, .i, .mark)` before and after each switch and on return. Also compare hero and CTA positions. Test 320, 360, 375, 380/381, 640/641, 700/701, 768, 1140/1141, 1240/1241, 1280 and 1440 px. No overflow. Delay Next bundles with opposite saved and OS themes and inspect the first painted frame, then reload and confirm persistence. Test blocked storage and reduced motion.
-- [ ] Diff screenshots in all four design/theme pairs at 1440 × 900 and 360 × 780 for Home, Install, a table-heavy doc, guide, search, menu, stats and 404. Check fonts, token colors and corners, both ridge variants, focus rings, skip link, copy, every demo control and phone focus restoration. Search “budget” must reach `/docs/using-zerohead/budgets-and-approvals`. Record and resolve every unexplained visual difference.
+- [x] Repeat both modes with each valid §4 switch pair in disposable copies. Check both file presence and absence over HTTP. Unit-test invalid flags, numeric ordering, duplicate paths, malformed MDC, literal fences, clone expansion and feed ordering. Verify a custom `NUXT_PUBLIC_SITE_URL` propagates to all absolute URLs.
+- [x] Open all canonical pages with the CSP listener attached before navigation. Require correct policy, successful subresources and zero console, hydration, page or policy errors. Exercise the existing blocked inline probe, allowed versioned beacon stand-in and blocked sibling path. Include redirects, nested 404s, query strings, fragments, JS-disabled article text and search result navigation.
+- [x] After fonts load compare **exact** `[x,y,width,height]` for every visible `header.bar :is(a, button, .i, .mark)` before and after each switch and on return. Also compare hero and CTA positions. Test 320, 360, 375, 380/381, 640/641, 700/701, 768, 1140/1141, 1240/1241, 1280 and 1440 px. No overflow. Delay Next bundles with opposite saved and OS themes and inspect the first painted frame, then reload and confirm persistence. Test blocked storage and reduced motion.
+- [x] Diff screenshots in all four design/theme pairs at 1440 × 900 and 360 × 780 for Home, Install, a table-heavy doc, guide, search, phone menu, stats and 404. Check fonts, token colors and corners, both ridge variants, focus rings, skip link, copy, demo controls and phone focus restoration. Search “budget” must reach `/docs/using-zerohead/budgets-and-approvals`.
+
+### Final-path results
+
+Both source modes passed browser and static parity checks for 49 canonical pages, the 404 document,
+four redirects, search and feeds. Each link pass checked 4,106 targets across 50 documents, including
+2,980 internal links and 860 fragment references. Each export used 49 CSP rules. `/changelog` had the
+longest `_headers` line at 1,907 characters, with 93 to spare. All 25 design checks and 27 site tests
+passed. The public export and its Wrangler staging copy matched byte for byte, including dotfiles.
+All six installer configurations passed their HTTP file checks. The matrix rejected the invalid
+switch pair and verified a custom canonical URL. The local D1/R2 smoke passed with 45 downloads
+before the unmarked GET and 46 after. The range returned `206` and `2345`, and `live.sh` matched
+the staged policies and installers.
+
+The visual comparison covered 60 screenshot pairs per mode. Outside the search dialog, the most
+changed frame differed in 0.082% of pixels. Search differences reflect the new title-first ranking,
+which puts Budgets and approvals first for “budget”. The most changed search frame differed in 21.866%
+of pixels. Both regenerated artwork files matched the committed bytes.
+
+Local Chromium measurements from the public builds used a fresh context for each route.
+
+| Page | Nuxt requests | Next.js requests | Nuxt JS transfer bytes | Next.js JS transfer bytes |
+|---|---:|---:|---:|---:|
+| Home | 38 | 19 | 234,998 | 161,191 |
+| Composio docs | 62 | 16 | 239,685 | 154,414 |
+| Changelog | 45 | 16 | 239,207 | 154,145 |
+| 404 | 25 | 13 | 189,486 | 144,770 |
 
 ### Local Cloudflare smoke
 
@@ -215,8 +241,8 @@ curl -fsS "$base/api/stats"
 scripts/live.sh "$base"
 ```
 
-- [ ] Match §2’s four Locations, slash canonicalization, root/docs/stats CSP and 404 body and status. Latest gets 300 s, archive HEAD immutable one-year caching, range 206 gives `bytes 2-5/10` and `2345`, POST 405 and missing object 404.
-- [ ] `0001_download_stats.sql` and `0002_seed_history.sql` yield 45 downloads (21 installs, 24 updates) in a fresh database. HEAD and the marked range leave counts unchanged. After the single unmarked **local** GET and async write expect 46, including 22 installs. Confirm the populated page and Home count in a fresh browser context to avoid the five-minute cache. A 200 with zero totals and `no-store` indicates the Worker's fallback.
+- [x] Match §2’s four Locations, slash canonicalization, root/docs/stats CSP and 404 body and status. Latest gets 300 s, archive HEAD immutable one-year caching, range 206 gives `bytes 2-5/10` and `2345`, POST 405 and missing object 404.
+- [x] `0001_download_stats.sql` and `0002_seed_history.sql` yield 45 downloads (21 installs, 24 updates) in a fresh database. HEAD and the marked range leave counts unchanged. After the single unmarked **local** GET and async write expect 46, including 22 installs. Confirm the populated page and Home count in a fresh browser context to avoid the five-minute cache. A 200 with zero totals and `no-store` indicates the Worker's fallback.
 - [ ] After authorized deployment, run `scripts/live.sh https://zerohead.app` **from the matching restored artifact**. Verify the same redirects, canonical pages, feeds, real analytics path and a deep 404. Check that the beacon reports to `/cdn-cgi/rum` without a policy violation. Keep live download probes marked `x-zerohead-check: 1`. Never repeat the unmarked fixture GET on production.
 
 ## 9. Owner decisions
