@@ -190,7 +190,7 @@ export function AgentDetailPage() {
   const restoring = useRef(false);
 
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
-  const [taskProjectId, setTaskProjectId] = useState<string | null>(null);
+  const [taskProjectId, setTaskProjectId] = useState<string | null | undefined>(undefined);
   const [createdTask, setCreatedTask] = useState<Awaited<ReturnType<typeof createTask.mutateAsync>> | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(settingsWereOpen);
   const [draft, setDraft] = useState("");
@@ -957,12 +957,12 @@ export function AgentDetailPage() {
           onCreated={(task) => {
             setDraft("");
             setTaskTitle(null);
-            setTaskProjectId(null);
+            setTaskProjectId(undefined);
             setCreatedTask(task);
           }}
           onCancel={() => {
             setTaskTitle(null);
-            setTaskProjectId(null);
+            setTaskProjectId(undefined);
           }}
         />
       ) : null}

@@ -199,11 +199,11 @@ describe("TaskDockComposer", () => {
     render(<Harness agents={[ADA]} onCreateTask={onCreateTask} onOpenDetails={onOpenDetails} />);
 
     await user.click(screen.getByRole("button", { name: "Add details" }));
-    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "", assigneeId: ADA.id, projectId: null });
+    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "", assigneeId: ADA.id, projectId: undefined });
 
     await user.type(screen.getByLabelText("New task"), "  Write changelog  ");
     await user.click(screen.getByRole("button", { name: "Add details" }));
-    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Write changelog", assigneeId: ADA.id, projectId: null });
+    expect(onOpenDetails).toHaveBeenLastCalledWith({ title: "Write changelog", assigneeId: ADA.id, projectId: undefined });
     expect(onCreateTask).not.toHaveBeenCalled();
   });
 
@@ -258,7 +258,7 @@ describe("TaskDockComposer", () => {
     expect(onOpenDetails).toHaveBeenLastCalledWith({
       title: "Design review",
       assigneeId: "team:team-2",
-      projectId: null,
+      projectId: undefined,
     });
 
     await user.click(screen.getByRole("button", { name: "Send task" }));
@@ -294,6 +294,7 @@ describe("TaskDockComposer", () => {
 
   it("sends an explicit null project when No project is chosen even though the assignee has a default", async () => {
     const user = userEvent.setup();
+    const onOpenDetails = vi.fn();
     const onCreateTask = vi.fn(async (params: TasksCreateParams) =>
       makeTask({ number: 31, title: params.title, project_id: params.project_id ?? null }),
     );
@@ -304,10 +305,16 @@ describe("TaskDockComposer", () => {
         projects={[PROJECT, PROJECT_2]}
         canAttachProjects
         onCreateTask={onCreateTask}
+        onOpenDetails={onOpenDetails}
       />,
     );
 
+    const details = screen.getByRole("button", { name: "Add details" });
+    await user.click(details);
+    expect(onOpenDetails).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: undefined }));
     await user.selectOptions(screen.getByLabelText("Project"), "");
+    await user.click(details);
+    expect(onOpenDetails).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: null }));
     await user.type(screen.getByLabelText("New task"), "Ship release{Enter}");
     await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
     expect(onCreateTask.mock.calls[0]![0]).toHaveProperty("project_id", null);

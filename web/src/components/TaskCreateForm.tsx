@@ -12,6 +12,9 @@ import type {
   TasksCreateParams,
   Team,
 } from "../api/types";
+import { useApi } from "../api/provider";
+import { hasTaskModelOverride } from "../api/serverInfo";
+import { effortLabel, EFFORT_LEVELS } from "../lib/models";
 import { MediaUploads, useMediaUploads } from "./attachments/MediaUploads";
 import { formatErrorMessage } from "../lib/errors";
 import {
@@ -38,8 +41,7 @@ export interface TaskCreateFormProps {
   defaultParentTaskId?: TaskId;
   /** An agent id or `team:<id>` value from the dock's quick-assignee selector. */
   defaultAssigneeId?: string;
-  /** The project the task goes to when opened from a quick composer that already followed the
-   * assignee's default (API level 50). `null` is a choice: the assignee has no default. */
+  /** A project explicitly chosen in the quick composer. `null` means No project. */
   defaultProjectId?: string | null;
   /** The computer is at `AGENT_PROJECTS_API_LEVEL` (API level 50): the Project field starts from
    * the assignee's default project, and "No project" means none, sent as an explicit null. */
@@ -82,6 +84,7 @@ export function TaskCreateForm({
   onCancel,
   onBusyChange,
 }: TaskCreateFormProps) {
+  const { connection } = useApi();
   const media = useMediaUploads(companyId);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
@@ -92,14 +95,16 @@ export function TaskCreateForm({
   const [priority, setPriority] = useState<TaskPriority>("medium");
   const [kind, setKind] = useState<TaskKind>("work");
   const [assigneeId, setAssigneeId] = useState<string>(defaultAssigneeId ?? "");
-  // The assignee's default project when there is one (API level 50): the owner never chose a
-  // project yet, and "No project" now means none, not "inherit".
-  const defaultProjectIdOfAgent = canAttachProjects
-    ? agents.find((a) => a.id === assigneeId)?.default_project_id ?? null
+  const assignee = agents.find((agent) => agent.id === assigneeId);
+  const [projectChoice, setProjectChoice] = useState(defaultProjectId);
+  const inheritedProjectId = canAttachProjects && kind !== "chat"
+    ? assignee?.default_project_id ?? null
     : null;
-  const [projectId, setProjectId] = useState<string | null>(
-    defaultProjectId !== undefined ? defaultProjectId : defaultProjectIdOfAgent,
-  );
+  const projectId = projectChoice === undefined ? inheritedProjectId : projectChoice;
+  const canOverrideModel = hasTaskModelOverride(connection.server) && kind !== "chat"
+    && assignee?.adapter !== "http" && assignee?.adapter !== "process";
+  const [modelOverride, setModelOverride] = useState("");
+  const [effortOverride, setEffortOverride] = useState("");
   const [parentTaskId, setParentTaskId] = useState<string>(
     defaultParentTaskId ?? "",
   );
@@ -137,9 +142,11 @@ export function TaskCreateForm({
       // Without an assignee there is no default to inherit, so nothing is sent.
       ...(projectId
         ? { project_id: projectId }
-        : canAttachProjects && assigneeId && !assigneeId.startsWith(TEAM_ASSIGNEE)
+        : canAttachProjects && projectChoice === null && assignee
           ? { project_id: null }
           : {}),
+      ...(canOverrideModel && modelOverride.trim() ? { model_override: modelOverride.trim() } : {}),
+      ...(canOverrideModel && effortOverride ? { effort_override: effortOverride } : {}),
       ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
     };
@@ -194,13 +201,7 @@ export function TaskCreateForm({
         <Select
           id="task-create-assignee"
           value={assigneeId}
-          onChange={(e) => {
-            const next = e.target.value;
-            setAssigneeId(next);
-            if (canAttachProjects) {
-              setProjectId(agents.find((a) => a.id === next)?.default_project_id ?? null);
-            }
-          }}
+          onChange={(e) => setAssigneeId(e.target.value)}
           disabled={submitting}
         >
           <option value="">Unassigned</option>
@@ -269,9 +270,7 @@ export function TaskCreateForm({
               label="Project"
               htmlFor="task-create-project"
               hint={
-                canAttachProjects &&
-                projectId !== null &&
-                projectId === defaultProjectIdOfAgent
+                projectChoice === undefined && inheritedProjectId !== null
                   ? "Pre-filled from the assignee's default project."
                   : undefined
               }
@@ -279,7 +278,7 @@ export function TaskCreateForm({
               <Select
                 id="task-create-project"
                 value={projectId ?? ""}
-                onChange={(e) => setProjectId(e.target.value || null)}
+                onChange={(e) => setProjectChoice(e.target.value || null)}
                 disabled={submitting}
               >
                 <option value="">No project</option>
@@ -290,6 +289,34 @@ export function TaskCreateForm({
                 ))}
               </Select>
             </Field>
+          ) : null}
+
+          {canOverrideModel ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field label="Model override" htmlFor="task-create-model">
+                <Input
+                  id="task-create-model"
+                  value={modelOverride}
+                  placeholder="Follow the agent"
+                  onChange={(e) => setModelOverride(e.target.value)}
+                  maxLength={256}
+                  disabled={submitting}
+                />
+              </Field>
+              <Field label="Effort override" htmlFor="task-create-effort">
+                <Select
+                  id="task-create-effort"
+                  value={effortOverride}
+                  onChange={(e) => setEffortOverride(e.target.value)}
+                  disabled={submitting}
+                >
+                  <option value="">Follow the agent</option>
+                  {EFFORT_LEVELS.map((level) => (
+                    <option key={level} value={level}>{effortLabel(level)}</option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
           ) : null}
 
           {tasks.length > 0 ? (

@@ -65,7 +65,7 @@ export function TasksPage() {
   const [createSheet, setCreateSheet] = useState<{
     title: string;
     assigneeId: string;
-    projectId: string | null;
+    projectId: string | null | undefined;
   } | null>(null);
   const [createdTask, setCreatedTask] = useState<Task | null>(null);
   const [draft, setDraft] = useState("");

@@ -2193,7 +2193,8 @@ fn render_task_create_dialog(
     palette: &Palette,
 ) {
     let w = area.width.saturating_sub(4).min(70);
-    let h = area.height.saturating_sub(2).min(19);
+    let height = if dialog.overrides_shown() { 22 } else { 19 };
+    let h = area.height.saturating_sub(2).min(height);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
 
@@ -2299,6 +2300,22 @@ fn render_task_create_dialog(
             "  u sets No project (skips the agent's default).",
             Style::default().fg(palette.text_muted),
         )));
+    }
+
+    if dialog.overrides_shown() {
+        lines.push(Line::raw("Model override"));
+        lines.push(input_line(
+            &dialog.model_override,
+            "Follow the agent",
+            dialog.focus == TaskCreateFocus::ModelOverride && !dialog.submitting,
+            palette,
+        ));
+        lines.push(selector_line(
+            "Effort override",
+            dialog.selected_effort_label(),
+            dialog.focus == TaskCreateFocus::EffortOverride && !dialog.submitting,
+            palette,
+        ));
     }
 
     lines.push(Line::raw(""));

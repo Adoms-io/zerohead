@@ -74,7 +74,7 @@ type Dialog =
   | { type: "budget"; scope: "agent"; agent: Agent }
   | { type: "budget"; scope: "team"; team: Team; budget: Budget }
   | { type: "acknowledge"; fault: SpendFault }
-  | { type: "task"; title: string; assigneeId: string; projectId: string | null }
+  | { type: "task"; title: string; assigneeId: string; projectId: string | null | undefined }
   | null;
 
 /**

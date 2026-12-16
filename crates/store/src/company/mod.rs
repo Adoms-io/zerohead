@@ -1182,12 +1182,13 @@ pub(super) fn insert_agent_with_introduction(
     } else {
         (TaskStatus::Todo, TaskKind::Work)
     };
+    let project_id = tasks::inherited_task_project(conn, intro_kind, Some(&agent_id))?;
     conn.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
              project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
              last_message_at)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             NULL, ?7, NULL, ?8, ?9, ?9, ?9)",
+             ?10, ?7, NULL, ?8, ?9, ?9, ?9)",
         params![
             task_id.as_str(),
             intro_title,
@@ -1198,6 +1199,7 @@ pub(super) fn insert_agent_with_introduction(
             agent_id.as_str(),
             Actor::User.to_string(),
             now,
+            project_id.as_ref().map(ProjectId::as_str),
         ],
     )?;
     conn.execute(
@@ -1818,6 +1820,36 @@ pub(crate) mod tests {
         let active = db.create_agent(new_agent("Cy", None)).unwrap();
         assert_eq!(active.status, AgentStatus::Active);
         assert_eq!(db.pending_wakeups().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn work_introduction_inherits_the_default_project_while_chat_does_not() {
+        let (_dir, db) = company_db();
+        let project = db
+            .create_project_with_options(
+                "Sandbox",
+                "/work",
+                WorkspaceMode::InPlace,
+                None,
+                SandboxMode::Docker,
+                None,
+            )
+            .unwrap();
+
+        for (independent, kind, expected) in [
+            (false, TaskKind::Work, Some(project.id.clone())),
+            (true, TaskKind::Chat, None),
+        ] {
+            let mut new = new_agent(if independent { "Solo" } else { "Worker" }, None);
+            new.independent = independent;
+            new.project_ids = vec![project.id.clone()];
+            new.default_project_id = Some(project.id.clone());
+
+            let (agent, task) = db.create_agent_with_introduction(new, "Intro", "").unwrap();
+            assert_eq!(agent.default_project_id, Some(project.id.clone()));
+            assert_eq!(task.kind, kind);
+            assert_eq!(task.project_id, expected);
+        }
     }
 
     #[test]

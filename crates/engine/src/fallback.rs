@@ -286,14 +286,21 @@ pub fn target_config_for_agent_with_primary(
     Value::Object(map)
 }
 
-/// Effective fallback chain for `agent` given `settings`.
 /// Copies `agent.adapter_config` in memory and overlays any per-task model and/or effort
 /// override (API level 49). Never mutates the stored agent: the task's overrides apply only to
 /// this run, and each override is independent (overriding only effort keeps the agent's model;
 /// overriding only model keeps the agent's effort). When `effort_override` is set, legacy
 /// `thinking` is cleared so Pi's effort takes effect cleanly.
 pub fn overlay_task_overrides(agent: &Agent, task: Option<&Task>) -> (Value, bool) {
-    let Some(task) = task else {
+    let Some(task) = task.filter(|task| {
+        task.assignee_agent_id.as_ref() == Some(&agent.id)
+            && task.assignee_team_id.is_none()
+            && task
+                .model_override_set_by
+                .as_ref()
+                .and_then(Actor::agent_id)
+                != Some(&agent.id)
+    }) else {
         return (agent.adapter_config.clone(), false);
     };
     let model_override = task

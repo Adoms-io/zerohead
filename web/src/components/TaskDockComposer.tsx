@@ -31,7 +31,7 @@ export interface TaskDockComposerProps {
   createdTask?: Task | null;
   isPending: boolean;
   onCreateTask: (params: TasksCreateParams) => Promise<Task>;
-  onOpenDetails: (info: { title: string; assigneeId: string; projectId: string | null }) => void;
+  onOpenDetails: (info: { title: string; assigneeId: string; projectId: string | null | undefined }) => void;
 }
 
 type DockNotice =
@@ -306,7 +306,7 @@ export function TaskDockComposer({
             disabled={isPending}
             onClick={() => {
               if (submittingRef.current) return;
-              onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget, projectId });
+              onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget, projectId: projectChoice });
             }}
           >
             <SlidersHorizontal className="icon" aria-hidden="true" />

@@ -820,6 +820,25 @@ impl CompanyDb {
     }
 }
 
+/// Resolves an omitted project inside the task creation transaction.
+pub(super) fn inherited_task_project(
+    conn: &Connection,
+    kind: TaskKind,
+    assignee: Option<&AgentId>,
+) -> Result<Option<ProjectId>> {
+    let Some(agent_id) = assignee.filter(|_| kind != TaskKind::Chat) else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            "SELECT project_id FROM agent_projects
+             WHERE agent_id = ?1 AND is_default = 1",
+            [agent_id.as_str()],
+            |row| Ok(ProjectId::from(row.get::<_, String>(0)?)),
+        )
+        .optional()?)
+}
+
 /// Inserts a task with its blockers, its activity and its assignee's `assignment` wakeup, inside
 /// the caller's transaction. Triggers use it too (`triggers.rs`), so a task a trigger makes wakes
 /// its agent exactly as any other task does.
@@ -853,26 +872,12 @@ fn insert_task_bundle_with_uploads(
         Some(team) => super::teams::agent_to_ask(tx, team)?,
         None => None,
     };
-    // A non-chat task created without a project inherits its assignee's `default_project_id`
-    // (API level 50) inside the same transaction, covering routines, triggers, chat promotion,
-    // and direct task creation. An explicit `null` (`inherit_default_project == false`) or chat
-    // never inherits.
-    let effective_project_id: Option<ProjectId> = if new.project_id.is_some() {
-        new.project_id.clone()
-    } else if new.kind != TaskKind::Chat && new.inherit_default_project {
-        match &new.assignee_agent_id {
-            Some(agent_id) => tx
-                .query_row(
-                    "SELECT project_id FROM agent_projects
-                     WHERE agent_id = ?1 AND is_default = 1 LIMIT 1",
-                    [agent_id.as_str()],
-                    |row| Ok(ProjectId::from(row.get::<_, String>(0)?)),
-                )
-                .optional()?,
-            None => None,
+    let effective_project_id = match &new.project_id {
+        Some(id) => Some(id.clone()),
+        None if new.inherit_default_project => {
+            inherited_task_project(tx, new.kind, new.assignee_agent_id.as_ref())?
         }
-    } else {
-        None
+        None => None,
     };
     if tool_run.is_some()
         && let Some(caller) = new.created_by.agent_id()

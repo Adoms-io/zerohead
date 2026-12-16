@@ -9,7 +9,9 @@ use zerohead_core::{
 };
 use zerohead_store::{CompanyDb, NewTask, OwnerUpload, TaskPatch, TaskUpdateOutcome};
 
-use crate::{Engine, EngineError, Result, agent_config, openrouter};
+use crate::{
+    Engine, EngineError, Result, agent_config, fallback::overlay_task_overrides, openrouter,
+};
 
 impl Engine {
     /// Creates a task and wakes its assignee.
@@ -197,40 +199,43 @@ impl Engine {
             check_parent(&db, task_id, parent)?;
         }
 
-        // Per-task model and effort overrides (API level 49). Normalize any patched override
-        // strings (rejecting empty/whitespace strings; callers pass null to clear) and validate
-        // the resulting overrides against the task's resulting assignee.
+        // Validate new override values and changes of assignee. Existing overrides may
+        // outlive their credentials and must still be clearable while editing the task.
         let mut patch = patch;
         let current = db.get_task(task_id)?;
-        let mut next_agent_id = current.assignee_agent_id.clone();
-        if let Some(ref agent_patch) = patch.assignee_agent_id {
-            next_agent_id = agent_patch.clone();
-        }
-        if matches!(patch.assignee_team_id, Some(Some(_))) {
-            next_agent_id = None;
-        }
         if let Some(model_patch) = patch.model_override.take() {
-            let normalized = normalize_override_value(model_patch.as_deref(), "model")?;
-            patch.model_override = Some(normalized);
+            patch.model_override = Some(normalize_override_value(model_patch.as_deref(), "model")?);
         }
         if let Some(effort_patch) = patch.effort_override.take() {
-            let normalized = normalize_override_value(effort_patch.as_deref(), "effort")?;
-            patch.effort_override = Some(normalized);
+            patch.effort_override =
+                Some(normalize_override_value(effort_patch.as_deref(), "effort")?);
         }
-        let next_model = match &patch.model_override {
-            Some(v) => v.clone(),
-            None => current.model_override.clone(),
+        let next_agent_id = if matches!(patch.assignee_team_id, Some(Some(_))) {
+            &None
+        } else {
+            patch
+                .assignee_agent_id
+                .as_ref()
+                .unwrap_or(&current.assignee_agent_id)
         };
-        let next_effort = match &patch.effort_override {
-            Some(v) => v.clone(),
-            None => current.effort_override.clone(),
-        };
-        if next_model.is_some() || next_effort.is_some() {
-            let assignee = match &next_agent_id {
-                Some(agent_id) => Some(db.get_working_agent(agent_id)?),
-                None => None,
-            };
-            self.validate_overrides(current.kind, assignee.as_ref(), &next_model, &next_effort)?;
+        let next_model = patch
+            .model_override
+            .as_ref()
+            .unwrap_or(&current.model_override);
+        let next_effort = patch
+            .effort_override
+            .as_ref()
+            .unwrap_or(&current.effort_override);
+        let sets_model = next_model.is_some() && next_model != &current.model_override;
+        let sets_effort = next_effort.is_some() && next_effort != &current.effort_override;
+        if (sets_model || sets_effort || next_agent_id != &current.assignee_agent_id)
+            && (next_model.is_some() || next_effort.is_some())
+        {
+            let assignee = next_agent_id
+                .as_ref()
+                .map(|id| db.get_working_agent(id))
+                .transpose()?;
+            self.validate_overrides(current.kind, assignee.as_ref(), next_model, next_effort)?;
         }
 
         if let Some(blockers) = &patch.blocked_by {
@@ -389,9 +394,6 @@ impl Engine {
         if let Some(words) = self.harness_block(agent.adapter)? {
             return Err(EngineError::Conflict(words));
         }
-        if let Some(words) = self.openrouter_block(&agent)? {
-            return Err(EngineError::Conflict(words));
-        }
         let task = match task_id {
             Some(task_id) => {
                 let t = db.get_task(task_id)?;
@@ -405,6 +407,10 @@ impl Engine {
             }
             None => None,
         };
+        let (config, _) = overlay_task_overrides(&agent, task.as_ref());
+        if let Some(words) = self.openrouter_block_for_config(agent.adapter, &config)? {
+            return Err(EngineError::Conflict(words));
+        }
         let now = now_ms();
         if self.sandbox_required_for_task(&db, &agent, task.as_ref()) {
             let _ = self.apply_holds(company_id, &db, &agent, now);

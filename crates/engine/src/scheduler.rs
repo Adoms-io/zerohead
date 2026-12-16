@@ -2040,6 +2040,157 @@ mod tests {
         }
     }
 
+    fn task_with_overrides(assignee: Option<AgentId>) -> zerohead_store::NewTask {
+        zerohead_store::NewTask {
+            title: "Write the report".into(),
+            description: String::new(),
+            status: zerohead_core::TaskStatus::Todo,
+            kind: zerohead_core::TaskKind::Work,
+            priority: zerohead_core::TaskPriority::Medium,
+            project_id: None,
+            inherit_default_project: false,
+            assignee_agent_id: assignee,
+            assignee_team_id: None,
+            parent_task_id: None,
+            created_by: Actor::User,
+            blocked_by: vec![],
+            workspace_mode: None,
+            model_override: Some("openrouter/vendor/model".into()),
+            effort_override: Some("high".into()),
+            model_override_set_by: None,
+        }
+    }
+
+    #[test]
+    fn scheduling_uses_agent_defaults_for_team_routing_and_self_authored_overrides() {
+        use zerohead_core::{TeamPlace, model::ModelSource};
+
+        let (_dir, engine, company_id, db, mut worker, mut lead) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        lead.adapter_config = json!({"model": "native-model", "effort": "low"});
+        worker.adapter_config = lead.adapter_config.clone();
+        let lead = db.save_agent(&lead).unwrap();
+        let worker = db.save_agent(&worker).unwrap();
+        for wakeup in db.pending_wakeups().unwrap() {
+            db.drop_wakeup(&wakeup.id).unwrap();
+        }
+
+        let team = db
+            .create_team(
+                "Design",
+                &TeamPlace {
+                    agent_id: Some(lead.id.clone()),
+                    team_id: None,
+                },
+            )
+            .unwrap();
+        let mut routed = task_with_overrides(None);
+        routed.assignee_team_id = Some(team.id);
+        let routed = db.create_task_with_side_effects(routed).unwrap();
+        let mut authored = task_with_overrides(Some(worker.id.clone()));
+        authored.model_override_set_by = Some(Actor::Agent(worker.id.clone()));
+        let authored = db.create_task_with_side_effects(authored).unwrap();
+
+        let listed = HashMap::from([(lead.id.clone(), lead), (worker.id.clone(), worker)]);
+        let (mut free, mut planned) = (2, Vec::new());
+        engine
+            .plan_wakeups(&company_id, &db, 0, &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(planned.len(), 2);
+        for task in [&routed, &authored] {
+            let run = planned
+                .iter()
+                .find(|p| p.context.task_id.as_ref() == Some(&task.id))
+                .unwrap();
+            let row = db.get_run(&run.context.run_id).unwrap();
+            assert_eq!(row.model_source, Some(ModelSource::AgentDefault));
+            assert_eq!(row.effective_model.as_deref(), Some("native-model"));
+            assert_eq!(row.effective_effort.as_deref(), Some("low"));
+        }
+    }
+
+    #[test]
+    fn a_task_with_a_stale_openrouter_override_can_be_closed_edited_and_cleared() {
+        use zerohead_core::TaskStatus;
+        use zerohead_store::TaskPatch;
+
+        let (_dir, engine, company_id, db, routed, _) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        let task = db
+            .create_task_with_side_effects(task_with_overrides(Some(routed.id)))
+            .unwrap();
+
+        let updated = engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &task.id,
+                TaskPatch {
+                    title: Some("Close the report".into()),
+                    status: Some(TaskStatus::Done),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.status, TaskStatus::Done);
+        assert_eq!(updated.title, "Close the report");
+        assert_eq!(updated.model_override, task.model_override);
+
+        let updated = engine
+            .update_task(
+                &company_id,
+                &Actor::User,
+                &task.id,
+                TaskPatch {
+                    effort_override: Some(None),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.model_override, task.model_override);
+        assert_eq!(updated.effort_override, None);
+
+        assert!(matches!(
+            engine.update_task(&company_id, &Actor::User, &task.id, TaskPatch {
+                model_override: Some(Some("openrouter/vendor/other".into())),
+                ..TaskPatch::default()
+            }),
+            Err(EngineError::Conflict(words)) if words == crate::openrouter::MISSING_KEY
+        ));
+    }
+
+    #[test]
+    fn run_now_checks_the_tasks_effective_openrouter_model() {
+        let (_dir, engine, company_id, db, mut agent, _) =
+            openrouter_rig(std::sync::Arc::new(|| Ok(None)));
+        agent.adapter_config = json!({"model": "native-model"});
+        db.save_agent(&agent).unwrap();
+        let input = task_with_overrides(Some(agent.id.clone()));
+        let task = db.create_task(input.clone()).unwrap();
+        assert!(matches!(
+            engine.run_now(&company_id, &agent.id, Some(&task.id)),
+            Err(EngineError::Conflict(words)) if words == crate::openrouter::MISSING_KEY
+        ));
+
+        agent.adapter_config = json!({"model": "openrouter/vendor/model"});
+        db.save_agent(&agent).unwrap();
+        let task = db
+            .create_task(zerohead_store::NewTask {
+                model_override: Some("native-model".into()),
+                ..input
+            })
+            .unwrap();
+        engine
+            .run_now(&company_id, &agent.id, Some(&task.id))
+            .unwrap();
+        assert!(
+            db.pending_wakeups()
+                .unwrap()
+                .iter()
+                .any(|w| w.task_id.as_ref() == Some(&task.id))
+        );
+    }
+
     #[test]
     fn a_key_that_cannot_be_read_starts_nothing() {
         let broken: crate::OpenRouterKeySource =

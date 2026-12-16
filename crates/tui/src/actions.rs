@@ -15,8 +15,9 @@ use zerohead_core::governance::{
 };
 use zerohead_core::rpc::{CompaniesCreateParams, TasksCreateParams};
 use zerohead_core::{
-    Agent, AgentId, AgentStatus, BundleSource, CompaniesImportParams, CompanyId, ErrorCode,
-    Project, ProjectId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, TemplateSummary,
+    Agent, AgentId, AgentStatus, BundleSource, CompaniesImportParams, CompanyId, EffortLevel,
+    ErrorCode, Project, ProjectId, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+    TemplateSummary,
 };
 
 /// Minimum server `api_level` supporting Company templates & portable export/import (`plan/36`).
@@ -1038,6 +1039,8 @@ pub enum TaskCreateFocus {
     Kind,
     Assignee,
     Project,
+    ModelOverride,
+    EffortOverride,
     Submit,
     Cancel,
 }
@@ -1049,7 +1052,7 @@ impl crate::keys::WritesOnPress for TaskCreateFocus {
 }
 
 impl TaskCreateFocus {
-    fn next(self) -> Self {
+    fn next(self, overrides: bool) -> Self {
         match self {
             Self::Title => Self::Description,
             Self::Description => Self::Status,
@@ -1057,13 +1060,15 @@ impl TaskCreateFocus {
             Self::Priority => Self::Kind,
             Self::Kind => Self::Assignee,
             Self::Assignee => Self::Project,
-            Self::Project => Self::Submit,
+            Self::Project if overrides => Self::ModelOverride,
+            Self::Project | Self::EffortOverride => Self::Submit,
+            Self::ModelOverride => Self::EffortOverride,
             Self::Submit => Self::Cancel,
             Self::Cancel => Self::Title,
         }
     }
 
-    fn prev(self) -> Self {
+    fn prev(self, overrides: bool) -> Self {
         match self {
             Self::Title => Self::Cancel,
             Self::Description => Self::Title,
@@ -1072,6 +1077,9 @@ impl TaskCreateFocus {
             Self::Kind => Self::Priority,
             Self::Assignee => Self::Kind,
             Self::Project => Self::Assignee,
+            Self::ModelOverride => Self::Project,
+            Self::EffortOverride => Self::ModelOverride,
+            Self::Submit if overrides => Self::EffortOverride,
             Self::Submit => Self::Project,
             Self::Cancel => Self::Submit,
         }
@@ -1090,6 +1098,10 @@ pub struct TaskCreateDialog {
     pub assignee_index: usize,
     pub project_options: Vec<(Option<ProjectId>, String)>,
     pub project_index: usize,
+    project_explicit: bool,
+    pub model_override: String,
+    effort_index: usize,
+    model_overrides: bool,
     pub focus: TaskCreateFocus,
     pub title_error: Option<String>,
     pub form_error: Option<String>,
@@ -1151,6 +1163,10 @@ impl TaskCreateDialog {
             assignee_index: 0,
             project_options,
             project_index: 0,
+            project_explicit: false,
+            model_override: String::new(),
+            effort_index: 0,
+            model_overrides: api_level >= crate::tasks_model::TASK_MODEL_OVERRIDE_API_LEVEL,
             project_defaults: api_level >= AGENT_DEFAULT_PROJECT_API_LEVEL,
             focus: TaskCreateFocus::Title,
             title_error: None,
@@ -1181,26 +1197,24 @@ impl TaskCreateDialog {
         }
     }
 
-    /// Points the project at the selected agent's default (`plan/2B`), so the owner sees the
-    /// project the task will land in. Below API level 50, and for an agent with no default,
-    /// the neutral "No project" stays.
+    /// Keep the project line in sync with the assignee until the owner chooses a project.
     fn prefill_project_for_assignee(&mut self, agents: &[Agent]) {
-        let Some(default) = self.selected_agent_default_project(agents) else {
-            return;
-        };
-        if let Some(idx) = self
-            .project_options
-            .iter()
-            .position(|(id, _)| id.as_ref() == Some(&default))
-        {
-            self.project_index = idx;
+        if !self.project_explicit {
+            self.project_index = self
+                .selected_agent_default_project(agents)
+                .and_then(|default| {
+                    self.project_options
+                        .iter()
+                        .position(|(id, _)| id.as_ref() == Some(&default))
+                })
+                .unwrap_or(0);
         }
     }
 
     /// The default project of the agent the owner is about to assign (`plan/2B`, API level 50).
     /// `None` for "Unassigned", for a team, and below the level.
-    pub fn selected_agent_default_project(&self, agents: &[Agent]) -> Option<ProjectId> {
-        if !self.project_defaults {
+    fn selected_agent_default_project(&self, agents: &[Agent]) -> Option<ProjectId> {
+        if !self.project_defaults || self.kind == TaskKind::Chat {
             return None;
         }
         let agent_id = self
@@ -1220,6 +1234,21 @@ impl TaskCreateDialog {
             .unwrap_or("No project")
     }
 
+    pub fn overrides_shown(&self) -> bool {
+        self.model_overrides && self.kind != TaskKind::Chat
+    }
+
+    fn selected_effort(&self) -> Option<EffortLevel> {
+        self.effort_index
+            .checked_sub(1)
+            .map(|i| EffortLevel::ALL[i])
+    }
+
+    pub fn selected_effort_label(&self) -> &str {
+        self.selected_effort()
+            .map_or("Follow the agent", crate::models::effort_label)
+    }
+
     pub fn handle_key(&mut self, agents: &[Agent], key: KeyEvent) -> DialogOutcome {
         if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
@@ -1227,19 +1256,21 @@ impl TaskCreateDialog {
         if key.code == KeyCode::Esc {
             return DialogOutcome::Close;
         }
+        let overrides = self.overrides_shown();
         match key.code {
             KeyCode::Tab | KeyCode::Down => {
-                self.focus = self.focus.next();
+                self.focus = self.focus.next(overrides);
                 DialogOutcome::None
             }
             KeyCode::BackTab | KeyCode::Up => {
-                self.focus = self.focus.prev();
+                self.focus = self.focus.prev(overrides);
                 DialogOutcome::None
             }
             _ => match self.focus {
                 TaskCreateFocus::Title => {
                     if key.code == KeyCode::Enter {
-                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        self.focus =
+                            crate::keys::enter_next(self.focus, self.focus.next(overrides));
                     } else if edit_text(&mut self.title, key, 200) {
                         self.title_error = None;
                         self.form_error = None;
@@ -1248,7 +1279,8 @@ impl TaskCreateDialog {
                 }
                 TaskCreateFocus::Description => {
                     if key.code == KeyCode::Enter {
-                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        self.focus =
+                            crate::keys::enter_next(self.focus, self.focus.next(overrides));
                     } else if edit_text(&mut self.description, key, 4_000) {
                         self.form_error = None;
                     }
@@ -1273,7 +1305,8 @@ impl TaskCreateDialog {
                                 TASK_STATUSES[cycle_index(idx, TASK_STATUSES.len(), true)];
                         }
                         KeyCode::Enter => {
-                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
                         }
                         _ => {}
                     }
@@ -1298,7 +1331,8 @@ impl TaskCreateDialog {
                                 TASK_PRIORITIES[cycle_index(idx, TASK_PRIORITIES.len(), true)];
                         }
                         KeyCode::Enter => {
-                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
                         }
                         _ => {}
                     }
@@ -1309,13 +1343,16 @@ impl TaskCreateDialog {
                         KeyCode::Left | KeyCode::Char('h') => {
                             let idx = TASK_KINDS.iter().position(|&k| k == self.kind).unwrap_or(0);
                             self.kind = TASK_KINDS[cycle_index(idx, TASK_KINDS.len(), false)];
+                            self.prefill_project_for_assignee(agents);
                         }
                         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
                             let idx = TASK_KINDS.iter().position(|&k| k == self.kind).unwrap_or(0);
                             self.kind = TASK_KINDS[cycle_index(idx, TASK_KINDS.len(), true)];
+                            self.prefill_project_for_assignee(agents);
                         }
                         KeyCode::Enter => {
-                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
                         }
                         _ => {}
                     }
@@ -1337,7 +1374,8 @@ impl TaskCreateDialog {
                             self.prefill_project_for_assignee(agents);
                         }
                         KeyCode::Enter => {
-                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
                         }
                         _ => {}
                     }
@@ -1348,16 +1386,46 @@ impl TaskCreateDialog {
                         KeyCode::Left | KeyCode::Char('h') => {
                             self.project_index =
                                 cycle_index(self.project_index, self.project_options.len(), false);
+                            self.project_explicit = true;
                         }
                         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
                             self.project_index =
                                 cycle_index(self.project_index, self.project_options.len(), true);
+                            self.project_explicit = true;
                         }
                         KeyCode::Char('u') if self.project_defaults => {
                             self.project_index = 0;
+                            self.project_explicit = true;
                         }
                         KeyCode::Enter => {
-                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
+                        }
+                        _ => {}
+                    }
+                    DialogOutcome::None
+                }
+                TaskCreateFocus::ModelOverride => {
+                    if key.code == KeyCode::Enter {
+                        self.focus =
+                            crate::keys::enter_next(self.focus, self.focus.next(overrides));
+                    } else if edit_text(&mut self.model_override, key, 256) {
+                        self.form_error = None;
+                    }
+                    DialogOutcome::None
+                }
+                TaskCreateFocus::EffortOverride => {
+                    let len = EffortLevel::ALL.len() + 1;
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            self.effort_index = cycle_index(self.effort_index, len, false);
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                            self.effort_index = cycle_index(self.effort_index, len, true);
+                        }
+                        KeyCode::Enter => {
+                            self.focus =
+                                crate::keys::enter_next(self.focus, self.focus.next(overrides));
                         }
                         _ => {}
                     }
@@ -1365,7 +1433,7 @@ impl TaskCreateDialog {
                 }
                 TaskCreateFocus::Submit => {
                     if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-                        self.validate_and_submit(agents)
+                        self.validate_and_submit()
                     } else {
                         DialogOutcome::None
                     }
@@ -1381,7 +1449,7 @@ impl TaskCreateDialog {
         }
     }
 
-    fn validate_and_submit(&mut self, agents: &[Agent]) -> DialogOutcome {
+    fn validate_and_submit(&mut self) -> DialogOutcome {
         let trimmed = self.title.trim();
         if trimmed.is_empty() {
             self.title_error = Some("Title is required.".into());
@@ -1407,26 +1475,11 @@ impl TaskCreateDialog {
             .project_options
             .get(self.project_index)
             .and_then(|(id, _)| id.clone());
-        // API level 50: omitting `project_id` inherits the assignee's default; explicit `Some(None)`
-        // ("No project") skips inheritance when the assignee has a default. Below API level 50,
-        // "No project" omits `project_id` rather than sending `null`.
-        let default_project = self.selected_agent_default_project(agents);
-        let project_choice = match project_id {
-            Some(id) => {
-                if self.project_defaults && default_project.as_ref() == Some(&id) {
-                    None
-                } else {
-                    Some(Some(id))
-                }
-            }
-            None => {
-                if self.project_defaults && default_project.is_some() {
-                    Some(None)
-                } else {
-                    None
-                }
-            }
-        };
+        let project_choice = (self.project_explicit
+            && (project_id.is_some() || (self.project_defaults && assignee_agent_id.is_some())))
+        .then_some(project_id);
+        let model = self.model_override.trim();
+        let overrides = self.overrides_shown();
         DialogOutcome::CreateTask(TasksCreateParams {
             staged_upload_ids: None,
             company_id: self.company_id.clone(),
@@ -1441,8 +1494,11 @@ impl TaskCreateDialog {
             parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
             workspace_mode: None,
-            model_override: None,
-            effort_override: None,
+            model_override: (overrides && !model.is_empty()).then(|| model.to_owned()),
+            effort_override: self
+                .selected_effort()
+                .filter(|_| overrides)
+                .map(|effort| effort.as_str().to_owned()),
         })
     }
 
@@ -2079,7 +2135,7 @@ mod tests {
             &[sample_agent("a1", "Ada")],
             &[],
             true,
-            49,
+            48,
         );
         task.title = "Ship the notes".into();
         task.focus = TaskCreateFocus::Project;
@@ -2340,6 +2396,81 @@ mod tests {
                 effort_override: None,
             })
         );
+    }
+
+    #[test]
+    fn create_task_follows_assignee_projects_until_the_owner_chooses() {
+        let agents = [
+            sample_agent_with_default("a1", "Ada", "p1"),
+            sample_agent_with_default("a2", "Bo", "p2"),
+            sample_agent("a3", "Cy"),
+        ];
+        let projects = [sample_project("p1", "Core"), sample_project("p2", "Docs")];
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &agents, &projects, true, 50);
+        dialog.title = "Review docs".into();
+        dialog.focus = TaskCreateFocus::Assignee;
+        for expected in ["Core", "Docs", "No project", "No project", "Core"] {
+            dialog.handle_key(&agents, key(KeyCode::Right));
+            assert_eq!(dialog.selected_project_label(), expected);
+        }
+        dialog.focus = TaskCreateFocus::Kind;
+        dialog.handle_key(&agents, key(KeyCode::Right));
+        assert_eq!(dialog.kind, TaskKind::Chat);
+        assert_eq!(dialog.selected_project_label(), "No project");
+        dialog.handle_key(&agents, key(KeyCode::Left));
+        assert_eq!(dialog.selected_project_label(), "Core");
+
+        dialog.focus = TaskCreateFocus::Project;
+        dialog.handle_key(&agents, key(KeyCode::Right));
+        dialog.focus = TaskCreateFocus::Assignee;
+        dialog.handle_key(&agents, key(KeyCode::Right)); // The explicit choice now equals Bo's default.
+        dialog.handle_key(&agents, key(KeyCode::Right)); // Cy has no default.
+        assert_eq!(dialog.selected_project_label(), "Docs");
+        let DialogOutcome::CreateTask(params) = dialog.validate_and_submit() else {
+            panic!("expected a task");
+        };
+        assert_eq!(params.project_id, Some(Some(ProjectId::from("p2"))));
+    }
+
+    #[test]
+    fn create_task_model_and_effort_fields_follow_the_api_level_and_kind() {
+        for (level, kind, enabled) in [
+            (48, TaskKind::Work, false),
+            (49, TaskKind::Work, true),
+            (49, TaskKind::Chat, false),
+        ] {
+            let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[], &[], true, level);
+            dialog.title = "Draft copy".into();
+            dialog.kind = kind;
+            dialog.focus = TaskCreateFocus::Project;
+            dialog.handle_key(&[], key(KeyCode::Tab));
+            if enabled {
+                assert_eq!(dialog.focus, TaskCreateFocus::ModelOverride);
+                for ch in " sonnet ".chars() {
+                    dialog.handle_key(&[], key(KeyCode::Char(ch)));
+                }
+                dialog.handle_key(&[], key(KeyCode::Tab));
+                assert_eq!(dialog.focus, TaskCreateFocus::EffortOverride);
+                dialog.handle_key(&[], key(KeyCode::Right));
+                dialog.handle_key(&[], key(KeyCode::Tab));
+            } else {
+                dialog.model_override = "sonnet".into();
+                dialog.effort_index = 1;
+            }
+            assert_eq!(dialog.focus, TaskCreateFocus::Submit);
+            let DialogOutcome::CreateTask(params) = dialog.handle_key(&[], key(KeyCode::Enter))
+            else {
+                panic!("expected a task");
+            };
+            assert_eq!(
+                params.model_override.as_deref(),
+                enabled.then_some("sonnet")
+            );
+            assert_eq!(
+                params.effort_override.as_deref(),
+                enabled.then_some(EffortLevel::ALL[0].as_str())
+            );
+        }
     }
 
     #[test]
