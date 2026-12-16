@@ -373,8 +373,8 @@ export function TasksPage() {
             defaultProjectId={createSheet.projectId}
             canAttachProjects={canAttachProjects}
             submitting={createTask.isPending}
-            onSubmit={async (params) => {
-              const task = await createTask.mutateAsync(params);
+            onSubmit={(params) => createTask.mutateAsync(params)}
+            onCreated={(task) => {
               setDraft("");
               setCreateSheet(null);
               setCreatedTask(task);

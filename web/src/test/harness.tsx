@@ -228,3 +228,16 @@ export async function renderInShell(options: {
 
   return { sockets, client, queryClient, router, calls, emit, emitInstall };
 }
+
+/** Isolated form tests run before connecting, with version-gated features off. */
+export function renderWithApi(ui: React.ReactElement) {
+  const cache = new QueryClient();
+  function Wrapper({ children }: { children: React.ReactNode }) {
+    return (
+      <QueryClientProvider client={cache}>
+        <ApiProvider>{children}</ApiProvider>
+      </QueryClientProvider>
+    );
+  }
+  return render(ui, { wrapper: Wrapper });
+}

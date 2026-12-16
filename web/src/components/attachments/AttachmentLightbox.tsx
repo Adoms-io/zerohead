@@ -29,13 +29,15 @@ export function AttachmentLightbox({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const current = images[index];
+  const isVideo = current?.kind === "video";
+  const navLabel = images.some((item) => item.kind === "video") ? "attachment" : "image";
   const hasMultiple = images.length > 1;
   const [imgFailed, setImgFailed] = useState(false);
 
   const media = useAttachmentMedia(
     current ?? images[0]!,
     scope,
-    { enabled: Boolean(current), autoLoad: true },
+    { enabled: Boolean(current), explicitVideoRequest: isVideo },
   );
 
   useEffect(() => {
@@ -99,6 +101,10 @@ export function AttachmentLightbox({
 
   const sizeLabel = formatAttachmentBytes(current.bytes);
 
+  function handleError() {
+    if (!media.handleMediaError()) setImgFailed(true);
+  }
+
   return createPortal(
     <div
       ref={dialogRef}
@@ -137,7 +143,7 @@ export function AttachmentLightbox({
             type="button"
             className="attachment-btn"
             onClick={onClose}
-            aria-label="Close image preview"
+            aria-label={isVideo ? "Close video preview" : "Close image preview"}
           >
             <X size={16} aria-hidden="true" />
             <span>Close</span>
@@ -155,7 +161,7 @@ export function AttachmentLightbox({
           <button
             type="button"
             className="attachment-lightbox-nav attachment-lightbox-nav--prev"
-            aria-label="Previous image"
+            aria-label={`Previous ${navLabel}`}
             onClick={() => onIndexChange((index - 1 + images.length) % images.length)}
           >
             <ChevronLeft size={20} aria-hidden="true" />
@@ -163,19 +169,26 @@ export function AttachmentLightbox({
         )}
 
         {media.url && !imgFailed ? (
-          <img
-            src={media.url}
-            alt={current.title}
-            className="attachment-lightbox-img"
-            onError={() => {
-              if (!media.handleMediaError()) {
-                setImgFailed(true);
-              }
-            }}
-          />
+          isVideo ? (
+            <video
+              className="attachment-lightbox-img"
+              controls
+              playsInline
+              src={media.url}
+              aria-label={current.title}
+              onError={handleError}
+            />
+          ) : (
+            <img
+              src={media.url}
+              alt={current.title}
+              className="attachment-lightbox-img"
+              onError={handleError}
+            />
+          )
         ) : media.error || imgFailed ? (
           <div className="attachment-error">
-            <span>Could not load image</span>
+            <span>Could not load {current.kind}</span>
             <button
               type="button"
               className="attachment-btn"
@@ -188,14 +201,14 @@ export function AttachmentLightbox({
             </button>
           </div>
         ) : (
-          <div className="attachment-skeleton">Loading image…</div>
+          <div className="attachment-skeleton">Loading {current.kind}…</div>
         )}
 
         {hasMultiple && (
           <button
             type="button"
             className="attachment-lightbox-nav attachment-lightbox-nav--next"
-            aria-label="Next image"
+            aria-label={`Next ${navLabel}`}
             onClick={() => onIndexChange((index + 1) % images.length)}
           >
             <ChevronRight size={20} aria-hidden="true" />

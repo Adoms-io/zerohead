@@ -264,6 +264,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const drawn =
     isHome ||
     isStandaloneChat ||
+    location.pathname === "/media" ||
     location.pathname === "/inbox" ||
     location.pathname === "/assistants" ||
     location.pathname.startsWith("/assistants/") ||

@@ -3318,6 +3318,9 @@ export function useDeleteAttachment() {
   return useMutation<AttachmentsDeleteResult, unknown, AttachmentsDeleteParams>({
     mutationFn: async (params) => await client.rpc("attachments.delete", params),
     onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: params.company_id ? queryKeys.mediaLibrary(params.company_id) : ["media-library"],
+      });
       if (params.company_id) {
         void queryClient.invalidateQueries({
           predicate: (q) => q.queryKey[0] === "task-attachments" && q.queryKey[1] === params.company_id,

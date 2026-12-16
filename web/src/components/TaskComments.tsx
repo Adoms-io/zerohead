@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { Bot, MessageSquare, Send, Terminal, User } from "lucide-react";
 import type { Agent, AgentId, Attachment, CompanyId, TaskComment } from "../api/types";
+import { MediaUploads, useMediaUploads } from "./attachments/MediaUploads";
 import { AttachmentGallery } from "./attachments/AttachmentGallery";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
@@ -16,7 +17,7 @@ export interface TaskCommentsProps {
   submitting?: boolean;
   /** The task's page writes from its docked box, so it asks for the list only. */
   listOnly?: boolean;
-  onAddComment?: (body: string) => Promise<void> | void;
+  onAddComment?: (body: string) => Promise<TaskComment>;
 }
 
 export function TaskComments({
@@ -25,10 +26,12 @@ export function TaskComments({
   companyId,
   attachments = [],
   loading = false,
-  submitting = false,
+  submitting: saving = false,
   listOnly = false,
   onAddComment,
 }: TaskCommentsProps) {
+  const media = useMediaUploads(companyId);
+  const submitting = saving || !!media.progress;
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -41,8 +44,11 @@ export function TaskComments({
     }
     setError(null);
     try {
-      await onAddComment?.(trimmed);
+      const comment = await onAddComment?.(trimmed);
       setBody("");
+      if (comment && !(await media.upload(comment.task_id, comment.id))) {
+        setError("Comment saved. Some files were not attached.");
+      }
     } catch (err) {
       setError(formatErrorMessage(err, "Could not post comment."));
     }
@@ -123,6 +129,7 @@ export function TaskComments({
                   <AttachmentGallery
                     attachments={attachments.filter((a) => a.comment_id === comment.id)}
                     scope={{ companyId }}
+                    allowDelete={media.enabled}
                   />
                 ) : null}
               </li>
@@ -132,7 +139,7 @@ export function TaskComments({
       )}
 
       {listOnly ? null : (
-        <form onSubmit={handleSubmit} className="space-y-2 pt-1">
+        <form {...media.dropTarget(submitting)} onSubmit={handleSubmit} className="space-y-2 pt-1">
           <label htmlFor="task-comment-input" className="sr-only">
             Add a comment
           </label>
@@ -146,6 +153,7 @@ export function TaskComments({
             readOnly={submitting}
             aria-busy={submitting}
           />
+          <MediaUploads queue={media} label="Attach to comment" disabled={submitting} />
           {error ? (
             <p role="alert" className="text-xs text-[var(--danger)]">
               {error}

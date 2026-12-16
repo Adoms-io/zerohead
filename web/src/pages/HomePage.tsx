@@ -687,8 +687,8 @@ export function HomePage() {
             defaultProjectId={dialog.projectId}
             canAttachProjects={canAttachProjects}
             submitting={createTask.isPending}
-            onSubmit={async (params) => {
-              const task = await createTask.mutateAsync(params);
+            onSubmit={(params) => createTask.mutateAsync(params)}
+            onCreated={(task) => {
               setDraft("");
               close();
               setCreatedTask(task);

@@ -538,3 +538,10 @@ export const SUBAGENT_CONTROL_API_LEVEL = 51;
 export function hasSubagentControl(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= SUBAGENT_CONTROL_API_LEVEL;
 }
+
+/** Owner task uploads and the company Media library. */
+export const MEDIA_LIBRARY_API_LEVEL = 52;
+
+export function hasMediaLibrary(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= MEDIA_LIBRARY_API_LEVEL;
+}

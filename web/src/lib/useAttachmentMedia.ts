@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type React from "react";
+import { MAX_ATTACHMENT_CHUNK_BYTES, MAX_VIDEO_ATTACHMENT_BYTES } from "./attachmentUpload";
 import { useApi } from "../api/provider";
 import type { Attachment, CompanyId, StandaloneChatId } from "../api/types";
 
@@ -7,7 +8,6 @@ export type AttachmentScope =
   | { companyId: CompanyId }
   | { chatId: StandaloneChatId };
 
-const CHUNK_BYTES = 512 * 1024;
 /** Cap automatic/relay video downloads over Connect to protect mobile memory & bandwidth. */
 export const MAX_REMOTE_VIDEO_BYTES = 25 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 40;
@@ -258,7 +258,7 @@ export interface AttachmentMediaState {
 export function useAttachmentMedia(
   attachment: Attachment,
   scope: AttachmentScope,
-  options: { enabled?: boolean; autoLoad?: boolean } = {},
+  options: { enabled?: boolean; autoLoad?: boolean; explicitVideoRequest?: boolean } = {},
 ): AttachmentMediaState {
   const { enabled = true, autoLoad = true } = options;
   const { client, hosted, isRemote, token } = useApi();
@@ -269,10 +269,12 @@ export function useAttachmentMedia(
   const scopeChatId = "chatId" in scope ? scope.chatId : null;
   const key = cacheKeyFromPrimitives(scopeCompanyId, scopeChatId, attachment.id);
   const totalBytesNum = Number(attachment.bytes ?? 0);
+  // The library only fetches a remote video after an explicit preview or download.
+  const videoLimit = options.explicitVideoRequest ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_REMOTE_VIDEO_BYTES;
   const tooLargeForRelay =
     isRemoteDelivery &&
     attachment.kind === "video" &&
-    totalBytesNum > MAX_REMOTE_VIDEO_BYTES;
+    totalBytesNum > videoLimit;
 
   const heldEntryRef = useRef<CacheEntry | null>(null);
   const swapHeldEntry = useCallback((next: CacheEntry | null) => {
@@ -394,7 +396,7 @@ export function useAttachmentMedia(
               : { chat_id: scopeChatId! }),
             attachment_id: attachment.id,
             offset,
-            limit: CHUNK_BYTES,
+            limit: MAX_ATTACHMENT_CHUNK_BYTES,
           });
           if (controller.signal.aborted || !mountedRef.current) return;
           mimeType = res.mime_type || mimeType;
@@ -402,9 +404,9 @@ export function useAttachmentMedia(
           const chunkLen = Number(res.bytes_read);
           if (
             attachment.kind === "video" &&
-            (total > MAX_REMOTE_VIDEO_BYTES || offset + chunkLen > MAX_REMOTE_VIDEO_BYTES)
+            (total > videoLimit || offset + chunkLen > videoLimit)
           ) {
-            throw new Error("Video exceeds the 25 MB remote preview limit");
+            throw new Error(`Video exceeds the ${videoLimit / 1024 / 1024} MB remote preview limit`);
           }
           if (res.data_base64) {
             chunks.push(decodeBase64ToBytes(res.data_base64));
@@ -442,6 +444,7 @@ export function useAttachmentMedia(
       token,
       tooLargeForRelay,
       totalBytesNum,
+      videoLimit,
     ],
   );
 

@@ -9,14 +9,16 @@ import {
   type AttachmentScope,
 } from "../../lib/useAttachmentMedia";
 import { AttachmentLightbox } from "./AttachmentLightbox";
+import { DeleteAttachment } from "./DeleteAttachment";
 import "./attachments.css";
 
 export interface AttachmentGalleryProps {
   attachments: Attachment[];
   scope: AttachmentScope;
+  allowDelete?: boolean;
 }
 
-function useInViewOnce(): [React.RefObject<HTMLDivElement | null>, boolean] {
+export function useInViewOnce(): [React.RefObject<HTMLDivElement | null>, boolean] {
   const ref = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(
     () => typeof IntersectionObserver === "undefined",
@@ -48,10 +50,12 @@ function useInViewOnce(): [React.RefObject<HTMLDivElement | null>, boolean] {
 function ImageAttachmentTile({
   attachment,
   scope,
+  allowDelete,
   onOpen,
 }: {
   attachment: Attachment;
   scope: AttachmentScope;
+  allowDelete?: boolean;
   onOpen: () => void;
 }) {
   const [containerRef, inView] = useInViewOnce();
@@ -103,12 +107,13 @@ function ImageAttachmentTile({
         <div className="attachment-skeleton">Loading image…</div>
       )}
 
-      {(attachment.title || attachment.caption) && (
+      {(attachment.title || attachment.caption || allowDelete) && (
         <div className="attachment-meta">
           <span className="attachment-title">{attachment.title}</span>
           {attachment.caption && (
             <span className="attachment-caption">{attachment.caption}</span>
           )}
+          {allowDelete && <DeleteAttachment attachment={attachment} scope={scope} />}
         </div>
       )}
     </div>
@@ -118,9 +123,13 @@ function ImageAttachmentTile({
 function VideoAttachmentCard({
   attachment,
   scope,
+  allowDelete,
+  onOpen,
 }: {
   attachment: Attachment;
   scope: AttachmentScope;
+  allowDelete?: boolean;
+  onOpen?: () => void;
 }) {
   const [containerRef, inView] = useInViewOnce();
   // Local videos auto-prepare the session cookie and stream via HTTP Range;
@@ -163,6 +172,12 @@ function VideoAttachmentCard({
             }
           }}
         />
+      ) : onOpen && media.isRemoteDelivery ? (
+        <div className="attachment-video-poster">
+          <button type="button" className="btn" onClick={onOpen}>
+            Preview video{sizeLabel ? ` · ${sizeLabel}` : ""}
+          </button>
+        </div>
       ) : media.tooLargeForRelay ? (
         <div className="attachment-video-poster">
           <span className="attachment-title">{attachment.title}</span>
@@ -219,6 +234,13 @@ function VideoAttachmentCard({
             <span className="attachment-caption">{attachment.caption}</span>
           )}
         </div>
+        {onOpen && media.url && (
+          <button type="button" className="btn btn-plain" onClick={() => {
+            containerRef.current?.querySelector("video")?.pause();
+            onOpen();
+          }}>Preview</button>
+        )}
+        {allowDelete && <DeleteAttachment attachment={attachment} scope={scope} />}
         {media.downloadUrl && (
           <a
             href={media.downloadUrl}
@@ -259,14 +281,17 @@ function LinkAttachmentCard({ attachment }: { attachment: Attachment }) {
   );
 }
 
-export function AttachmentGallery({ attachments, scope }: AttachmentGalleryProps) {
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+export function AttachmentGallery({ attachments, scope, allowDelete }: AttachmentGalleryProps) {
+  const [openId, setOpenId] = useState<string | null>(null);
 
   if (attachments.length === 0) return null;
 
   const images = attachments.filter((a) => a.kind === "image");
   const videos = attachments.filter((a) => a.kind === "video");
   const links = attachments.filter((a) => a.kind === "link");
+
+  const previews = allowDelete ? [...images, ...videos] : images;
+  const lightboxIndex = previews.findIndex((item) => item.id === openId);
 
   const imageGridClass =
     images.length === 1
@@ -279,12 +304,13 @@ export function AttachmentGallery({ attachments, scope }: AttachmentGalleryProps
     <div className="attachment-gallery">
       {images.length > 0 && (
         <div className={imageGridClass}>
-          {images.map((attachment, idx) => (
+          {images.map((attachment) => (
             <ImageAttachmentTile
               key={attachment.id}
               attachment={attachment}
               scope={scope}
-              onOpen={() => setLightboxIndex(idx)}
+              allowDelete={allowDelete && !attachment.agent_id}
+              onOpen={() => setOpenId(attachment.id)}
             />
           ))}
         </div>
@@ -297,6 +323,8 @@ export function AttachmentGallery({ attachments, scope }: AttachmentGalleryProps
               key={attachment.id}
               attachment={attachment}
               scope={scope}
+              allowDelete={allowDelete && !attachment.agent_id}
+              onOpen={allowDelete ? () => setOpenId(attachment.id) : undefined}
             />
           ))}
         </div>
@@ -310,13 +338,13 @@ export function AttachmentGallery({ attachments, scope }: AttachmentGalleryProps
         </div>
       )}
 
-      {lightboxIndex !== null && images.length > 0 && (
+      {lightboxIndex >= 0 && (
         <AttachmentLightbox
-          images={images}
+          images={previews}
           index={lightboxIndex}
           scope={scope}
-          onIndexChange={setLightboxIndex}
-          onClose={() => setLightboxIndex(null)}
+          onIndexChange={(next) => setOpenId(previews[next]!.id)}
+          onClose={() => setOpenId(null)}
         />
       )}
     </div>

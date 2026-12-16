@@ -124,6 +124,10 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "standalone_chat.delete",
   "fs.create_dir",
   "attachments.delete",
+  "attachments.upload_start",
+  "attachments.upload_chunk",
+  "attachments.upload_finish",
+  "attachments.upload_abort",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -208,6 +212,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "standalone_chat.get",
   "fs.list_dirs",
   "attachments.list",
+  "attachments.list_company",
   "attachments.read",
   "standalone_chat.attachments",
 ]);

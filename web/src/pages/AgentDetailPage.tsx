@@ -963,8 +963,8 @@ export function AgentDetailPage() {
             defaultProjectId={taskProjectId}
             canAttachProjects={canAttachProjects}
             submitting={createTask.isPending}
-            onSubmit={async (params) => {
-              const task = await createTask.mutateAsync(params);
+            onSubmit={(params) => createTask.mutateAsync(params)}
+            onCreated={(task) => {
               setDraft("");
               setTaskTitle(null);
               setTaskProjectId(null);

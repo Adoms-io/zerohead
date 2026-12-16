@@ -12,6 +12,7 @@ import type {
   TasksCreateParams,
   Team,
 } from "../api/types";
+import { MediaUploads, useMediaUploads } from "./attachments/MediaUploads";
 import { formatErrorMessage } from "../lib/errors";
 import {
   TASK_KIND_LABELS,
@@ -45,7 +46,8 @@ export interface TaskCreateFormProps {
   /** A title the owner already typed (Home's write box). */
   defaultTitle?: string;
   submitting?: boolean;
-  onSubmit: (params: TasksCreateParams) => Promise<void> | void;
+  onSubmit: (params: TasksCreateParams) => Promise<Task>;
+  onCreated?: (task: Task) => void;
   onCancel?: () => void;
 }
 
@@ -60,10 +62,14 @@ export function TaskCreateForm({
   defaultProjectId,
   defaultTitle,
   canAttachProjects = false,
-  submitting = false,
+  submitting: saving = false,
+  onCreated,
   onSubmit,
   onCancel,
 }: TaskCreateFormProps) {
+  const media = useMediaUploads(companyId);
+  const submitting = saving || !!media.progress;
+  const [created, setCreated] = useState<Task | null>(null);
   const [title, setTitle] = useState(defaultTitle ?? "");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<TaskStatus>("todo");
@@ -92,6 +98,7 @@ export function TaskCreateForm({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submitting || created) return;
     const trimmed = title.trim();
     if (!trimmed) {
       setError("Title is required.");
@@ -122,14 +129,29 @@ export function TaskCreateForm({
     };
 
     try {
-      await onSubmit(params);
+      const task = await onSubmit(params);
+      if (media.files.length && !(await media.upload(task.id))) {
+        setCreated(task);
+        return;
+      }
+      onCreated?.(task);
     } catch (err) {
       setError(formatErrorMessage(err, "Could not create task."));
     }
   }
 
+  if (created) {
+    return (
+      <div className="space-y-3">
+        <p role="alert">Task #{created.number} was created. Some files were not attached.</p>
+        {media.errors.map((error, index) => <p key={index}>{error}</p>)}
+        <button type="button" className="btn" onClick={() => onCreated?.(created)}>Done</button>
+      </div>
+    );
+  }
+
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
+    <form onSubmit={handleSubmit} className="space-y-4" {...media.dropTarget(submitting)}>
       <Field label="Title" htmlFor="task-create-title" error={error}>
         <Input
           id="task-create-title"
@@ -173,6 +195,8 @@ export function TaskCreateForm({
           <AssigneeOptions agents={agents} teams={teams} />
         </Select>
       </Field>
+
+      <MediaUploads queue={media} label="Attach photos or videos" disabled={submitting} />
 
       {/* The rest have defaults (To do, Medium, Work, none), so they wait under one toggle. */}
       <details className="group min-w-0" open={defaultParentTaskId ? true : undefined}>

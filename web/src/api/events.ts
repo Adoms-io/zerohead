@@ -196,6 +196,7 @@ export const queryKeys = {
   fsListDirsAll: () => ["fs-list-dirs"] as const,
   fsListDirs: (path: string | undefined, showHidden: boolean, query: string | undefined) =>
     ["fs-list-dirs", path ?? null, showHidden, query ?? ""] as const,
+  mediaLibrary: (companyId: CompanyId) => ["media-library", companyId] as const,
   taskAttachments: (companyId: CompanyId, taskId: TaskId) =>
     ["task-attachments", companyId, taskId] as const,
   standaloneChatAttachments: (chatId: StandaloneChatId) =>
@@ -809,17 +810,13 @@ export function applyEventToQueryCache(
 
     case "attachment.created": {
       const { attachment } = frame.data;
-      if (attachment.task_id) {
-        queryClient.setQueryData<Attachment[]>(
-          queryKeys.taskAttachments(companyId, attachment.task_id),
-          (prev) => upsertIfLoaded(prev, attachment),
-        );
-      }
+      applyTaskAttachmentCreated(queryClient, companyId, attachment);
       return;
     }
 
     case "attachment.deleted": {
       const { attachment_id, task_id } = frame.data;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibrary(companyId) });
       queryClient.setQueryData<Attachment[]>(
         queryKeys.taskAttachments(companyId, task_id),
         (prev) => removeIfLoaded(prev, attachment_id),
@@ -986,11 +983,26 @@ export function applyStandaloneChatDeleted(
   queryClient.removeQueries({ queryKey: queryKeys.standaloneChatAttachments(chatId), exact: true });
 }
 
+export function applyTaskAttachmentCreated(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  attachment: Attachment,
+): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.mediaLibrary(companyId) });
+  if (attachment.task_id) {
+    queryClient.setQueryData<Attachment[]>(
+      queryKeys.taskAttachments(companyId, attachment.task_id),
+      (prev) => upsertIfLoaded(prev, attachment),
+    );
+  }
+}
+
 export function applyStandaloneChatAttachmentCreated(
   queryClient: QueryClient,
   chatId: StandaloneChatId,
   attachment: Attachment,
 ): void {
+  void queryClient.invalidateQueries({ queryKey: ["media-library"] });
   queryClient.setQueryData<Attachment[]>(
     queryKeys.standaloneChatAttachments(chatId),
     (prev) => upsertIfLoaded(prev, attachment),
@@ -1002,6 +1014,7 @@ export function applyStandaloneChatAttachmentDeleted(
   chatId: StandaloneChatId,
   attachmentId: AttachmentId,
 ): void {
+  void queryClient.invalidateQueries({ queryKey: ["media-library"] });
   queryClient.setQueryData<Attachment[]>(
     queryKeys.standaloneChatAttachments(chatId),
     (prev) => removeIfLoaded(prev, attachmentId),
