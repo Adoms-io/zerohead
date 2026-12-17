@@ -48,18 +48,19 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      # The whole site as static files, in .output/public. A page that fails to render fails here.
+      # The whole site as static files in out/.
       - name: Generate
         run: pnpm generate
 
       - name: Every internal link resolves
         run: pnpm links
 
-      # `pnpm generate` wrote the policy; the deployment must not be without it.
-      - name: Content-Security-Policy is in the build
-        run: |
-          grep -q "^  Content-Security-Policy: default-src 'self'; " .output/public/_headers
+      - name: Verify Content-Security-Policy against the exported HTML
+        run: node scripts/csp.mjs --verify out
 
       # The install command is plain POSIX sh: it must at least parse.
       - name: install.sh parses
         run: sh -n public/install.sh
+
+      - name: live.sh parses
+        run: bash -n scripts/live.sh

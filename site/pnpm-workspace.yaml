@@ -1,5 +1,5 @@
 allowBuilds:
-  esbuild: true
   sharp: false
-  vue-demi: false
+  unrs-resolver: false
+  esbuild: true
   workerd: true
