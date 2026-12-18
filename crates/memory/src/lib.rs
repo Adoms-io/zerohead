@@ -1313,12 +1313,16 @@ impl MemoryRepo {
             }
         }
 
+        let previous_head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_owned());
+
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         let mut created_dir_set: HashSet<PathBuf> = HashSet::new();
         let mut written: Vec<(&str, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
         let mut paths: Vec<String> = Vec::with_capacity(files.len());
 
-        let result = (|| {
+        let pre_commit_result = (|| -> Result<CommitOutcome, MemoryError> {
             for ((path, content), backup) in files.iter().zip(backups) {
                 if let Some(rel_parent) = Path::new(path).parent() {
                     let mut cur = self.repo.clone();
@@ -1337,21 +1341,45 @@ impl MemoryRepo {
                 written.push((path.as_str(), backup));
                 paths.push(path.clone());
             }
-            self.commit_paths(author, message, &paths)
+            self.stage_paths(&paths)?;
+            self.stage_and_commit_selected(author, message, &paths)
         })();
 
-        if result.is_err() && (!written.is_empty() || !created_dirs.is_empty()) {
-            rollback_batch(&self.repo, &self.git_program, &written, &created_dirs);
+        match pre_commit_result {
+            Err(err) => {
+                // Only roll back if `HEAD` has not advanced past `previous_head`.
+                let current_head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])
+                    .ok()
+                    .map(|s| s.trim().to_owned());
+                if current_head == previous_head
+                    && (!written.is_empty() || !created_dirs.is_empty())
+                {
+                    let rollback_errors = rollback_batch(
+                        &self.repo,
+                        &self.git_program,
+                        previous_head.is_some(),
+                        &written,
+                        &created_dirs,
+                    );
+                    if !rollback_errors.is_empty() {
+                        return Err(MemoryError::Git(format!(
+                            "{err}; rollback also encountered errors: {}",
+                            rollback_errors.join("; ")
+                        )));
+                    }
+                }
+                Err(err)
+            }
+            Ok(CommitOutcome::NoChange(change)) => Ok(change),
+            // Once `git commit` has succeeded, never roll back committed files on post-commit
+            // indexing errors (otherwise a later `sync_external_locked` could commit deletions).
+            Ok(CommitOutcome::Committed { previous_head }) => {
+                self.finalize_commit_locked(previous_head.as_deref())
+            }
         }
-        result
     }
 
-    fn commit_paths(
-        &self,
-        author: &Author,
-        message: &str,
-        paths: &[String],
-    ) -> Result<Change, MemoryError> {
+    fn stage_paths(&self, paths: &[String]) -> Result<(), MemoryError> {
         let mut add = vec!["add", "--"];
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         add.extend(refs);
@@ -1363,8 +1391,22 @@ impl MemoryRepo {
                 ),
                 e,
             )
-        })?;
-        self.commit_selected(author, message, paths)
+        })
+    }
+
+    fn commit_paths(
+        &self,
+        author: &Author,
+        message: &str,
+        paths: &[String],
+    ) -> Result<Change, MemoryError> {
+        self.stage_paths(paths)?;
+        match self.stage_and_commit_selected(author, message, paths)? {
+            CommitOutcome::NoChange(change) => Ok(change),
+            CommitOutcome::Committed { previous_head } => {
+                self.finalize_commit_locked(previous_head.as_deref())
+            }
+        }
     }
     fn commit_all(&self, author: &Author, message: &str) -> Result<Change, MemoryError> {
         let status = git_output(
@@ -1407,12 +1449,12 @@ impl MemoryRepo {
         self.apply_change_to_index_locked(&change, previous_head.as_deref())?;
         Ok(change)
     }
-    fn commit_selected(
+    fn stage_and_commit_selected(
         &self,
         author: &Author,
         message: &str,
         paths: &[String],
-    ) -> Result<Change, MemoryError> {
+    ) -> Result<CommitOutcome, MemoryError> {
         let status = git_output(
             &self.repo,
             &self.git_program,
@@ -1420,7 +1462,9 @@ impl MemoryRepo {
             None,
         )?;
         if status.stdout.is_empty() {
-            return self.no_change(author, message, "");
+            return Ok(CommitOutcome::NoChange(
+                self.no_change(author, message, "")?,
+            ));
         }
         let previous_head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])
             .ok()
@@ -1444,9 +1488,13 @@ impl MemoryRepo {
         args.extend(refs);
         git_run(&self.repo, &self.git_program, &args, Some((&env, author)))
             .map_err(|e| wrap_git_error("commit", e))?;
+        Ok(CommitOutcome::Committed { previous_head })
+    }
+
+    fn finalize_commit_locked(&self, previous_head: Option<&str>) -> Result<Change, MemoryError> {
         let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         let change = self.get_change(id.trim())?;
-        self.apply_change_to_index_locked(&change, previous_head.as_deref())?;
+        self.apply_change_to_index_locked(&change, previous_head)?;
         Ok(change)
     }
     fn no_change(&self, a: &Author, m: &str, path: &str) -> Result<Change, MemoryError> {
@@ -1704,12 +1752,19 @@ fn ensure_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryE
     }
     Ok(())
 }
+enum CommitOutcome {
+    NoChange(Change),
+    Committed { previous_head: Option<String> },
+}
+
 fn rollback_batch(
     repo: &Path,
     git_program: &Path,
+    has_head: bool,
     written: &[(&str, Option<Vec<u8>>)],
     created_dirs: &[PathBuf],
-) {
+) -> Vec<String> {
+    let mut errors = Vec::new();
     if !written.is_empty() {
         let mut unique: Vec<&str> = Vec::with_capacity(written.len());
         let mut seen: HashSet<&str> = HashSet::with_capacity(written.len());
@@ -1718,27 +1773,47 @@ fn rollback_batch(
                 unique.push(*path);
             }
         }
-        let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
-        reset_args.extend(unique.iter().copied());
-        if git_run(repo, git_program, &reset_args, None).is_err() {
+        if has_head {
+            let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
+            reset_args.extend(unique.iter().copied());
+            if let Err(reset_err) = git_run(repo, git_program, &reset_args, None) {
+                errors.push(format!("unstage failed ({reset_err})"));
+            }
+        } else {
             let mut rm_args = vec!["rm", "--cached", "-f", "--ignore-unmatch", "--"];
             rm_args.extend(unique.iter().copied());
-            let _ = git_run(repo, git_program, &rm_args, None);
+            if let Err(rm_err) = git_run(repo, git_program, &rm_args, None) {
+                errors.push(format!("unstage failed ({rm_err})"));
+            }
         }
         for (path, backup) in written.iter().rev() {
             match backup {
                 Some(prev) => {
-                    let _ = atomic_write_page(repo, path, prev);
+                    if let Err(e) = atomic_write_page(repo, path, prev) {
+                        errors.push(format!("restore `{path}` failed: {e}"));
+                    }
                 }
                 None => {
-                    let _ = fs::remove_file(repo.join(path));
+                    if let Err(e) = fs::remove_file(repo.join(path))
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        errors.push(format!("remove `{path}` failed: {e}"));
+                    }
                 }
             }
         }
     }
     for dir in created_dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
+        if let Err(e) = fs::remove_dir(dir)
+            && !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            errors.push(format!("remove dir `{}` failed: {e}", dir.display()));
+        }
     }
+    errors
 }
 
 fn ensure_page_parent_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryError> {

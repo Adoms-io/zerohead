@@ -435,3 +435,190 @@ fn multi_page_write_rolls_back_on_later_write_failure_and_git_commit_failure() {
         String::from_utf8_lossy(&status.stdout)
     );
 }
+
+#[test]
+fn frontmatter_roundtrips_control_chars_and_rejects_bad_unicode_escapes() {
+    let weird = "a\x01b\x1bc\x7fd\0e\nf\rg\th";
+    let pfm = PersonFrontmatter {
+        name: "Control Test".into(),
+        aliases: vec![weird.to_owned()],
+        ..Default::default()
+    };
+    let rendered = render_person_document(&pfm, None);
+    let parsed = parse_person_document("people/control-test.md", &rendered);
+    assert_eq!(parsed.meta.aliases, vec![weird]);
+
+    // Lone surrogate and invalid hex in `\uXXXX` are rejected cleanly (gracefully ignored in parse).
+    let bad_surrogate = "---\nname: \"\\ud800\"\n---\n\n# Fallback\n";
+    let parsed_surrogate = parse_person_document("people/fallback.md", bad_surrogate);
+    assert_eq!(parsed_surrogate.meta.name, "Fallback");
+
+    let bad_hex = "---\nname: \"\\u12zz\"\n---\n\n# Fallback\n";
+    let parsed_hex = parse_person_document("people/fallback.md", bad_hex);
+    assert_eq!(parsed_hex.meta.name, "Fallback");
+}
+
+#[test]
+fn rollback_preserves_post_commit_files_and_restores_overwritten_files_on_pre_commit_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = MemoryRepo::open(dir.path()).unwrap();
+
+    // Seed an existing page.
+    repo.write(
+        "knowledge/existing.md",
+        "# Existing\nOriginal content\n",
+        &author(),
+        "Seed existing",
+    )
+    .unwrap();
+
+    // 1. Pre-commit failure while overwriting existing file & creating a new file.
+    let index_lock = repo.repo_path().join(".git/index.lock");
+    std::fs::write(&index_lock, b"locked").unwrap();
+    let err = repo.write_many(
+        &[
+            (
+                "knowledge/existing.md".into(),
+                "# Existing\nOverwritten\n".into(),
+            ),
+            ("knowledge/new-page.md".into(), "# New\n".into()),
+        ],
+        &author(),
+        "Should restore existing and remove new",
+    );
+    assert!(err.is_err());
+    std::fs::remove_file(&index_lock).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(repo.repo_path().join("knowledge/existing.md")).unwrap(),
+        "# Existing\nOriginal content\n"
+    );
+    assert!(!repo.repo_path().join("knowledge/new-page.md").exists());
+    let status = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "git index/worktree must be clean after rollback: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    // 2. Post-commit indexing failure: replace memory-index.sqlite with a directory so
+    //    `git commit` succeeds and advances HEAD, then `apply_change_to_index_locked` fails.
+    let index_path = dir.path().join("memory-index.sqlite");
+    std::fs::remove_file(&index_path).unwrap();
+    std::fs::create_dir(&index_path).unwrap();
+
+    let head_before = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let err = repo.write_capture(
+        &[(
+            PersonFrontmatter {
+                name: "Committed Person".into(),
+                ..Default::default()
+            },
+            None,
+        )],
+        NoteFrontmatter {
+            captured_at: parse_utc_iso_ms("2026-12-17T12:00:00Z").unwrap(),
+            source: "web_text".into(),
+            ..Default::default()
+        },
+        "Committed Note",
+        "Must stay intact after post-commit index failure.",
+        &author(),
+        "Post-commit index failure test",
+    );
+    assert!(err.is_err(), "expected post-commit index failure");
+
+    let head_after = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert_ne!(
+        head_before.stdout, head_after.stdout,
+        "HEAD must have advanced"
+    );
+    assert!(
+        repo.repo_path().join("people/committed-person.md").exists(),
+        "committed person file must remain on disk"
+    );
+    assert!(
+        repo.repo_path()
+            .join("notes/2026-12-17-committed-note.md")
+            .exists(),
+        "committed note file must remain on disk"
+    );
+    let status2 = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        status2.stdout.is_empty(),
+        "committed files must remain clean in git: {}",
+        String::from_utf8_lossy(&status2.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_unstages_files_on_pre_commit_partial_staging_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let company_dir = dir.path().join("company");
+    let fail_flag = dir.path().join("fail-commit");
+    let git_wrapper = dir.path().join("git-wrapper");
+    // Delegate all commands to real `git`, except fail `commit` when `fail_flag` exists so
+    // `git add` actually stages files before `write_many` fails and invokes `rollback_batch`.
+    let script = format!(
+        "#!/bin/sh\nif [ -f '{}' ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = \"commit\" ]; then\n      echo 'injected commit failure' >&2\n      exit 1\n    fi\n  done\nfi\nexec git \"$@\"\n",
+        fail_flag.display()
+    );
+    std::fs::write(&git_wrapper, script).unwrap();
+    std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let repo = MemoryRepo::open_with_git(&company_dir, &git_wrapper).unwrap();
+    repo.write(
+        "knowledge/tracked.md",
+        "# Tracked\nBefore\n",
+        &author(),
+        "Seed tracked",
+    )
+    .unwrap();
+
+    std::fs::write(&fail_flag, b"1").unwrap();
+    let err = repo.write_many(
+        &[
+            ("knowledge/tracked.md".into(), "# Tracked\nAfter\n".into()),
+            ("knowledge/staged-new.md".into(), "# Staged New\n".into()),
+        ],
+        &author(),
+        "Should fail after staging",
+    );
+    assert!(err.is_err(), "expected injected commit failure");
+    std::fs::remove_file(&fail_flag).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(repo.repo_path().join("knowledge/tracked.md")).unwrap(),
+        "# Tracked\nBefore\n"
+    );
+    assert!(!repo.repo_path().join("knowledge/staged-new.md").exists());
+    let status = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "no staged or untracked entries may remain after rollback: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}

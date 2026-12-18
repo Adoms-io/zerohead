@@ -166,22 +166,65 @@ pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<u32, VoiceError> {
         ]);
         let payload_start = offset + 8;
         if id == b"fmt " {
-            if size < 16 || payload_start + 16 > bytes.len() {
+            let payload_end = payload_start
+                .checked_add(size as usize)
+                .filter(|&end| end <= bytes.len())
+                .ok_or_else(|| VoiceError::InvalidAudio("truncated WAV fmt chunk".into()))?;
+            if size < 16 || payload_end < payload_start + 16 {
                 return Err(VoiceError::InvalidAudio("truncated WAV fmt chunk".into()));
             }
+            let audio_format = u16::from_le_bytes([bytes[payload_start], bytes[payload_start + 1]]);
+            if !matches!(audio_format, 1 | 3 | 6 | 7 | 0xFFFE) {
+                return Err(VoiceError::InvalidAudio(
+                    "invalid WAV header: unsupported audio format".into(),
+                ));
+            }
+            let channels = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+            let sample_rate = u32::from_le_bytes([
+                bytes[payload_start + 4],
+                bytes[payload_start + 5],
+                bytes[payload_start + 6],
+                bytes[payload_start + 7],
+            ]);
             let br = u32::from_le_bytes([
                 bytes[payload_start + 8],
                 bytes[payload_start + 9],
                 bytes[payload_start + 10],
                 bytes[payload_start + 11],
             ]);
-            if br == 0 {
+            let block_align =
+                u16::from_le_bytes([bytes[payload_start + 12], bytes[payload_start + 13]]);
+            let bits_per_sample =
+                u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
+            if channels == 0 || sample_rate == 0 || br == 0 || bits_per_sample == 0 {
                 return Err(VoiceError::InvalidAudio(
-                    "invalid WAV header: byte rate is zero".into(),
+                    "invalid WAV header: zero channel, rate, or bit depth".into(),
                 ));
+            }
+            if matches!(audio_format, 1 | 3) {
+                if !bits_per_sample.is_multiple_of(8) {
+                    return Err(VoiceError::InvalidAudio(
+                        "invalid WAV header: PCM bits per sample must be byte-aligned".into(),
+                    ));
+                }
+                let expected_align = channels.checked_mul(bits_per_sample / 8);
+                let expected_rate = u32::from(block_align).checked_mul(sample_rate);
+                if expected_align != Some(block_align) || expected_rate != Some(br) {
+                    return Err(VoiceError::InvalidAudio(
+                        "invalid WAV header: inconsistent PCM byte rate or block align".into(),
+                    ));
+                }
             }
             byte_rate = Some(br);
         } else if id == b"data" {
+            let valid_end = payload_start
+                .checked_add(size as usize)
+                .is_some_and(|end| end <= bytes.len());
+            if !valid_end {
+                return Err(VoiceError::InvalidAudio(
+                    "truncated WAV data chunk exceeds payload length".into(),
+                ));
+            }
             data_bytes = Some(data_bytes.unwrap_or(0).saturating_add(u64::from(size)));
         }
         let padded = (size as usize).checked_add((size & 1) as usize);
@@ -211,9 +254,16 @@ pub(crate) fn check_flac_duration(bytes: &[u8]) -> Result<Option<u32>, VoiceErro
     }
     let block_type = bytes[4] & 0x7F;
     let block_len = ((bytes[5] as usize) << 16) | ((bytes[6] as usize) << 8) | (bytes[7] as usize);
-    if block_type != 0 || block_len < 34 {
+    if block_type != 0 || block_len != 34 {
         return Err(VoiceError::InvalidAudio(
-            "invalid FLAC header: missing STREAMINFO block".into(),
+            "invalid FLAC header: malformed STREAMINFO block".into(),
+        ));
+    }
+    let min_block_size = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let max_block_size = u16::from_be_bytes([bytes[10], bytes[11]]);
+    if min_block_size < 16 || max_block_size < min_block_size {
+        return Err(VoiceError::InvalidAudio(
+            "invalid FLAC header: invalid STREAMINFO block sizes".into(),
         ));
     }
     let packed = u64::from_be_bytes([
@@ -238,9 +288,22 @@ pub(crate) fn check_flac_duration(bytes: &[u8]) -> Result<Option<u32>, VoiceErro
     ))
 }
 
-/// Probes duration of a compressed audio file using `ffprobe` when installed on `PATH`.
-/// Returns `Ok(None)` if `ffprobe` is absent or cannot report a numeric duration.
-fn probe_compressed_duration(
+const DURATION_UNVERIFIED_MSG: &str = "could not verify audio duration; install ffprobe or ffmpeg, or send WAV/FLAC with known duration";
+
+fn binary_available(program: &str) -> bool {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        candidate.is_file()
+    } else {
+        find_in_path(program)
+    }
+}
+
+/// Probes duration of a compressed or streamed audio file using `ffprobe_bin`.
+/// Returns `Ok(None)` if `ffprobe_bin` is absent, fails, or outputs non-numeric duration (e.g. `N/A`).
+#[allow(clippy::too_many_arguments)]
+fn probe_compressed_duration_with(
+    ffprobe_bin: &str,
     data_dir: &Path,
     format: AudioFormat,
     bytes: &[u8],
@@ -248,7 +311,7 @@ fn probe_compressed_duration(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Option<f64>, VoiceError> {
-    if !find_in_path("ffprobe") {
+    if !binary_available(ffprobe_bin) {
         return Ok(None);
     }
     let _owned_temp;
@@ -260,7 +323,7 @@ fn probe_compressed_duration(
         }
     };
     let probe_deadline = deadline.min(Instant::now() + FFPROBE_TIMEOUT);
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(ffprobe_bin);
     cmd.arg("-v")
         .arg("error")
         .arg("-show_entries")
@@ -293,28 +356,67 @@ fn probe_compressed_duration(
     }
 }
 
-/// Validates actual audio duration using pure-Rust parsers (WAV/FLAC) and `ffprobe` (compressed).
-pub(crate) fn check_actual_duration(
+/// Validates actual audio duration (pure-Rust for WAV/FLAC; `ffprobe` -> bounded `ffmpeg` decode
+/// for compressed and streamed FLAC). Fails closed if duration cannot be verified.
+///
+/// When `keep_decoded_wav` is `true` and bounded `ffmpeg` decoding was used, returns the verified
+/// WAV [`TempAudioFile`] so local mode can pass it directly to `whisper-cli` without decoding twice.
+#[allow(clippy::too_many_arguments)]
+fn verify_duration_and_maybe_decode_with(
+    ffprobe_bin: &str,
+    ffmpeg_bin: &str,
     data_dir: &Path,
     format: AudioFormat,
     bytes: &[u8],
     existing_path: Option<&Path>,
+    keep_decoded_wav: bool,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<(), VoiceError> {
+) -> Result<Option<TempAudioFile>, VoiceError> {
     match format {
         AudioFormat::Wav => {
             check_wav_duration(bytes)?;
-            Ok(())
+            return Ok(None);
         }
         AudioFormat::Flac => {
-            check_flac_duration(bytes)?;
-            Ok(())
+            if check_flac_duration(bytes)?.is_some() {
+                return Ok(None);
+            }
+            // Streamed FLAC (`total_samples == 0`): fall through to probe / bounded decode.
         }
-        AudioFormat::Webm | AudioFormat::Ogg | AudioFormat::Mp4 | AudioFormat::Mp3 => {
-            probe_compressed_duration(data_dir, format, bytes, existing_path, deadline, cancel)?;
-            Ok(())
+        AudioFormat::Webm | AudioFormat::Ogg | AudioFormat::Mp4 | AudioFormat::Mp3 => {}
+    }
+
+    if probe_compressed_duration_with(
+        ffprobe_bin,
+        data_dir,
+        format,
+        bytes,
+        existing_path,
+        deadline,
+        cancel,
+    )?
+    .is_some()
+    {
+        return Ok(None);
+    }
+
+    // `ffprobe` was absent, failed, or reported non-numeric duration: run bounded `ffmpeg` decode.
+    if !binary_available(ffmpeg_bin) {
+        return Err(VoiceError::InvalidAudio(DURATION_UNVERIFIED_MSG.into()));
+    }
+    let _owned_in;
+    let input_path = match existing_path {
+        Some(p) => p,
+        None => {
+            _owned_in = TempAudioFile::create(data_dir, format.ext(), bytes)?;
+            _owned_in.path()
         }
+    };
+    match transcode_to_wav_with(ffmpeg_bin, data_dir, input_path, deadline, cancel) {
+        Ok(wav) => Ok(keep_decoded_wav.then_some(wav)),
+        Err(err @ (VoiceError::TooLong | VoiceError::Cancelled)) => Err(err),
+        Err(_) => Err(VoiceError::InvalidAudio(DURATION_UNVERIFIED_MSG.into())),
     }
 }
 
@@ -388,6 +490,7 @@ pub(crate) fn ensure_private_tmp_dir(data_dir: &Path) -> Result<PathBuf, VoiceEr
                     "temp directory path is not a real directory".into(),
                 ));
             }
+            tighten_dir_permissions(&tmp_dir, &meta)?;
             return Ok(tmp_dir);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -424,7 +527,24 @@ pub(crate) fn ensure_private_tmp_dir(data_dir: &Path) -> Result<PathBuf, VoiceEr
             "temp directory path is not a real directory".into(),
         ));
     }
+    tighten_dir_permissions(&tmp_dir, &meta)?;
     Ok(tmp_dir)
+}
+
+#[cfg(unix)]
+fn tighten_dir_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<(), VoiceError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            VoiceError::Failed(format!("could not tighten temp dir permissions: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_dir_permissions(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), VoiceError> {
+    Ok(())
 }
 
 /// RAII temp-file guard that always deletes the private audio file on drop.
@@ -622,11 +742,14 @@ pub(crate) fn transcribe_audio_with_settings(
         VoiceMode::Local => {
             let deadline = Instant::now() + LOCAL_WHISPER_TIMEOUT;
             let temp = TempAudioFile::create(data_dir, format.ext(), audio_bytes)?;
-            check_actual_duration(
+            let decoded_wav = verify_duration_and_maybe_decode_with(
+                "ffprobe",
+                "ffmpeg",
                 data_dir,
                 format,
                 audio_bytes,
                 Some(temp.path()),
+                true,
                 deadline,
                 cancel,
             )?;
@@ -635,8 +758,13 @@ pub(crate) fn transcribe_audio_with_settings(
                 .filter(|p| !p.is_empty())
                 .unwrap_or("whisper-cli");
 
+            if let Some(wav) = decoded_wav {
+                return run_whisper(program, wav.path(), deadline, cancel)
+                    .map_err(WhisperError::into_voice_error);
+            }
+
             if matches!(format, AudioFormat::Webm | AudioFormat::Mp4) {
-                let wav = transcode_to_wav(data_dir, temp.path(), deadline, cancel)?;
+                let wav = transcode_to_wav_with("ffmpeg", data_dir, temp.path(), deadline, cancel)?;
                 return run_whisper(program, wav.path(), deadline, cancel)
                     .map_err(WhisperError::into_voice_error);
             }
@@ -644,12 +772,12 @@ pub(crate) fn transcribe_audio_with_settings(
             match run_whisper(program, temp.path(), deadline, cancel) {
                 Ok(text) => Ok(text),
                 Err(WhisperError::Failed(msg)) if format != AudioFormat::Wav => {
-                    let wav = transcode_to_wav(data_dir, temp.path(), deadline, cancel).map_err(
-                        |transcode_err| match transcode_err {
-                            VoiceError::TooLong | VoiceError::Cancelled => transcode_err,
-                            _ => VoiceError::Failed(msg),
-                        },
-                    )?;
+                    let wav =
+                        transcode_to_wav_with("ffmpeg", data_dir, temp.path(), deadline, cancel)
+                            .map_err(|transcode_err| match transcode_err {
+                                VoiceError::TooLong | VoiceError::Cancelled => transcode_err,
+                                _ => VoiceError::Failed(msg),
+                            })?;
                     run_whisper(program, wav.path(), deadline, cancel)
                         .map_err(WhisperError::into_voice_error)
                 }
@@ -667,7 +795,17 @@ pub(crate) fn transcribe_audio_with_settings(
             validate_api_url(url).map_err(VoiceError::Failed)?;
 
             let deadline = Instant::now() + API_VOICE_TIMEOUT;
-            check_actual_duration(data_dir, format, audio_bytes, None, deadline, cancel)?;
+            let _ = verify_duration_and_maybe_decode_with(
+                "ffprobe",
+                "ffmpeg",
+                data_dir,
+                format,
+                audio_bytes,
+                None,
+                false,
+                deadline,
+                cancel,
+            )?;
             if cancel.is_cancelled() {
                 return Err(VoiceError::Cancelled);
             }
@@ -698,6 +836,7 @@ pub(crate) fn transcribe_audio_with_settings(
             }
             let auth_header = Zeroizing::new(format!("Bearer {}", secret.as_str()));
             let agent = build_http_agent(remaining);
+            let _cancel_guard = watch_http_cancel(&agent, cancel);
             let mut resp = agent
                 .post(url)
                 .header("Authorization", auth_header.as_str())
@@ -706,12 +845,24 @@ pub(crate) fn transcribe_audio_with_settings(
                     &format!("multipart/form-data; boundary={boundary}"),
                 )
                 .send(body.as_slice())
-                .map_err(|e| VoiceError::Failed(format!("transcription API error: {e}")))?;
+                .map_err(|e| {
+                    if cancel.is_cancelled() {
+                        VoiceError::Cancelled
+                    } else {
+                        VoiceError::Failed(format!("transcription API error: {e}"))
+                    }
+                })?;
             let status = resp.status().as_u16();
-            let resp_text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| VoiceError::Failed(format!("invalid transcription response: {e}")))?;
+            let resp_text = resp.body_mut().read_to_string().map_err(|e| {
+                if cancel.is_cancelled() {
+                    VoiceError::Cancelled
+                } else {
+                    VoiceError::Failed(format!("invalid transcription response: {e}"))
+                }
+            })?;
+            if cancel.is_cancelled() {
+                return Err(VoiceError::Cancelled);
+            }
             if !(200..300).contains(&status) {
                 return Err(VoiceError::Failed(format!(
                     "transcription API returned HTTP {status}"
@@ -735,13 +886,76 @@ pub(crate) fn transcribe_audio_with_settings(
 }
 
 fn build_http_agent(timeout: Duration) -> ureq::Agent {
+    let connect_timeout = timeout.min(Duration::from_secs(10));
     let builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .timeout_connect(Some(connect_timeout))
         .http_status_as_error(false)
         .max_redirects(0);
     #[cfg(not(feature = "test-chat"))]
     let builder = builder.https_only(true);
     builder.build().new_agent()
+}
+
+struct HttpCancelGuard {
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    done_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Drop for HttpCancelGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(flag) = self.done_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Watches `cancel` and shuts down `agent`'s active sockets immediately via `ureq::Agent::shutdown`.
+fn watch_http_cancel(agent: &ureq::Agent, cancel: &CancellationToken) -> HttpCancelGuard {
+    if cancel.is_cancelled() {
+        agent.clone().shutdown();
+        return HttpCancelGuard {
+            done_tx: None,
+            done_flag: None,
+        };
+    }
+    let agent = agent.clone();
+    let cancel = cancel.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    agent.shutdown();
+                }
+                _ = done_rx => {}
+            }
+        });
+        return HttpCancelGuard {
+            done_tx: Some(done_tx),
+            done_flag: None,
+        };
+    }
+    let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_clone = done_flag.clone();
+    let _ = std::thread::Builder::new()
+        .name("voice-http-cancel".into())
+        .spawn(move || {
+            while !flag_clone.load(std::sync::atomic::Ordering::Acquire) {
+                if cancel.is_cancelled() {
+                    agent.shutdown();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+    HttpCancelGuard {
+        done_tx: None,
+        done_flag: Some(done_flag),
+    }
 }
 
 fn random_boundary() -> Result<String, VoiceError> {
@@ -776,14 +990,15 @@ pub(crate) fn validate_api_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn transcode_to_wav(
+fn transcode_to_wav_with(
+    ffmpeg_bin: &str,
     data_dir: &Path,
     input: &Path,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<TempAudioFile, VoiceError> {
     let out = TempAudioFile::create(data_dir, "wav", &[])?;
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-y")
         .arg("-i")
         .arg(input)
@@ -919,9 +1134,74 @@ fn drain_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
     retained
 }
 
-/// Runs `cmd` while draining `stdout` and `stderr` concurrently on bounded reader threads so
-/// output larger than the OS pipe buffer never deadlocks. Kills and reaps the child promptly on
-/// `deadline` expiry or `cancel`.
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: `child` was spawned with `process_group(0)` in its own process group. This is
+            // called either before reaping `child` or while a surviving descendant still holds the
+            // open pipe (keeping that PGID active), so `-pid` targets only that process group.
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    cap: usize,
+) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, std::io::Error> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("voice-pipe".into())
+        .spawn(move || {
+            let data = drain_bounded(pipe, cap);
+            let _ = tx.send(data);
+        })?;
+    Ok(rx)
+}
+
+fn recv_pipe_with_deadline(
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    child: &mut std::process::Child,
+    label: &str,
+) -> Result<Vec<u8>, CommandError> {
+    loop {
+        match rx.try_recv() {
+            Ok(data) => return Ok(data),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(Vec::new()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if cancel.is_cancelled() {
+            kill_child_tree(child);
+            return Err(CommandError::Cancelled);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            kill_child_tree(child);
+            return Err(CommandError::TimedOut(format!("{label} timed out")));
+        };
+        if remaining.is_zero() {
+            kill_child_tree(child);
+            return Err(CommandError::TimedOut(format!("{label} timed out")));
+        }
+        match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(data) => return Ok(data),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+        }
+    }
+}
+
+/// Runs `cmd` in its own Unix process group while draining `stdout` and `stderr` concurrently on
+/// bounded reader threads so output larger than the OS pipe buffer never deadlocks. Terminates the
+/// entire process group and reaps the child promptly on `deadline` expiry or `cancel`, without ever
+/// blocking indefinitely on reader threads.
 fn run_command_with_deadline(
     mut cmd: Command,
     deadline: Instant,
@@ -934,6 +1214,11 @@ fn run_command_with_deadline(
     if Instant::now() >= deadline {
         return Err(CommandError::TimedOut(format!("{label} timed out")));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CommandError::NotFound
@@ -941,63 +1226,65 @@ fn run_command_with_deadline(
             CommandError::Other(format!("could not start {label}: {e}"))
         }
     })?;
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, MAX_STDOUT_CAPTURE)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, MAX_STDERR_CAPTURE)));
+    let stdout_rx = match child.stdout.take() {
+        Some(pipe) => match spawn_pipe_reader(pipe, MAX_STDOUT_CAPTURE) {
+            Ok(rx) => Some(rx),
+            Err(e) => {
+                kill_child_tree(&mut child);
+                let _ = child.wait();
+                return Err(CommandError::Other(format!(
+                    "could not start {label} stdout reader: {e}"
+                )));
+            }
+        },
+        None => None,
+    };
+    let stderr_rx = match child.stderr.take() {
+        Some(pipe) => match spawn_pipe_reader(pipe, MAX_STDERR_CAPTURE) {
+            Ok(rx) => Some(rx),
+            Err(e) => {
+                kill_child_tree(&mut child);
+                let _ = child.wait();
+                return Err(CommandError::Other(format!(
+                    "could not start {label} stderr reader: {e}"
+                )));
+            }
+        },
+        None => None,
+    };
 
     let status = loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
+            kill_child_tree(&mut child);
             let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
             return Err(CommandError::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
                     return Err(CommandError::TimedOut(format!("{label} timed out")));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_child_tree(&mut child);
                 let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
                 return Err(CommandError::Other(format!("{label} wait failed: {e}")));
             }
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout = match stdout_rx {
+        Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr_rx {
+        Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
+        None => Vec::new(),
+    };
     Ok(CommandOutput {
         status,
         stdout,
@@ -1277,6 +1564,7 @@ async fn test_config(state: &AppState, cancel: &CancellationToken) -> Outcome<Vo
                     .unwrap_or_else(|| raw_url.to_owned());
                 let auth_header = Zeroizing::new(format!("Bearer {}", key.as_str()));
                 let agent = build_http_agent(Duration::from_secs(15));
+                let _cancel_guard = watch_http_cancel(&agent, &cancel);
                 match agent
                     .get(&probe_url)
                     .header("Authorization", auth_header.as_str())
@@ -1308,10 +1596,19 @@ async fn test_config(state: &AppState, cancel: &CancellationToken) -> Outcome<Vo
                             })
                         }
                     }
-                    Err(e) => Ok(VoiceTestResult {
-                        ok: false,
-                        message: format!("Could not reach voice transcription API: {e}"),
-                    }),
+                    Err(e) => {
+                        if cancel.is_cancelled() {
+                            Ok(VoiceTestResult {
+                                ok: false,
+                                message: "Voice check was cancelled.".into(),
+                            })
+                        } else {
+                            Ok(VoiceTestResult {
+                                ok: false,
+                                message: format!("Could not reach voice transcription API: {e}"),
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -1323,21 +1620,22 @@ async fn test_config(state: &AppState, cancel: &CancellationToken) -> Outcome<Vo
 mod tests {
     use super::*;
 
-    fn wav_with_rate_and_data(byte_rate: u32, data_bytes: u32) -> Vec<u8> {
-        let mut wav = Vec::with_capacity(44);
+    fn valid_pcm_wav_8bit_mono(sample_rate: u32, data_bytes: u32) -> Vec<u8> {
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
         wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
         wav.extend_from_slice(b"WAVE");
         wav.extend_from_slice(b"fmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&16000u32.to_le_bytes());
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes()); // byte_rate == sample_rate * 1 * 1
+        wav.extend_from_slice(&1u16.to_le_bytes()); // block_align
+        wav.extend_from_slice(&8u16.to_le_bytes()); // bits_per_sample
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
         wav
     }
 
@@ -1346,6 +1644,8 @@ mod tests {
         flac[0..4].copy_from_slice(b"fLaC");
         flac[4] = 0x80; // last block, type 0 (STREAMINFO)
         flac[7] = 34; // STREAMINFO length
+        flac[8..10].copy_from_slice(&4096u16.to_be_bytes()); // min_block_size
+        flac[10..12].copy_from_slice(&4096u16.to_be_bytes()); // max_block_size
         let packed = ((sample_rate as u64) << 44) | (total_samples & ((1u64 << 36) - 1));
         flac[18..26].copy_from_slice(&packed.to_be_bytes());
         flac
@@ -1365,22 +1665,38 @@ mod tests {
     }
 
     #[test]
-    fn wav_and_flac_duration_checks_enforce_300s_limit() {
-        // 300s exact WAV passes; 301s fails; zero byte rate fails.
+    fn wav_and_flac_duration_checks_enforce_300s_limit_and_validate_headers() {
+        // 300s exact WAV passes; 301s fails (using low sample-rate 8-bit mono so buffers stay tiny).
         assert_eq!(
-            check_wav_duration(&wav_with_rate_and_data(32_000, 9_600_000)).unwrap(),
+            check_wav_duration(&valid_pcm_wav_8bit_mono(100, 30_000)).unwrap(),
             300
         );
         assert!(matches!(
-            check_wav_duration(&wav_with_rate_and_data(32_000, 9_632_000)),
+            check_wav_duration(&valid_pcm_wav_8bit_mono(100, 30_100)),
             Err(VoiceError::TooLong)
         ));
         assert!(matches!(
-            check_wav_duration(&wav_with_rate_and_data(0, 100)),
+            check_wav_duration(&valid_pcm_wav_8bit_mono(0, 0)),
             Err(VoiceError::InvalidAudio(_))
         ));
 
-        // 300s exact FLAC passes; 301s fails; zero sample rate fails.
+        // Truncated WAV data chunk extent (header claims 1000 bytes, payload has 10) rejected.
+        let mut truncated = valid_pcm_wav_8bit_mono(100, 100);
+        truncated[40..44].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(matches!(
+            check_wav_duration(&truncated),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // Inconsistent PCM byte_rate rejected.
+        let mut bad_rate = valid_pcm_wav_8bit_mono(100, 10);
+        bad_rate[28..32].copy_from_slice(&999u32.to_le_bytes());
+        assert!(matches!(
+            check_wav_duration(&bad_rate),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // 300s exact FLAC passes; 301s fails; zero sample rate fails; malformed STREAMINFO fails.
         assert_eq!(
             check_flac_duration(&flac_with_rate_and_samples(16_000, 4_800_000)).unwrap(),
             Some(300)
@@ -1391,6 +1707,25 @@ mod tests {
         ));
         assert!(matches!(
             check_flac_duration(&flac_with_rate_and_samples(0, 100)),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+        let mut bad_len = flac_with_rate_and_samples(16_000, 100);
+        bad_len[7] = 35;
+        assert!(matches!(
+            check_flac_duration(&bad_len),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+        let mut bad_block = flac_with_rate_and_samples(16_000, 100);
+        bad_block[8..10].copy_from_slice(&8u16.to_be_bytes());
+        assert!(matches!(
+            check_flac_duration(&bad_block),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+        let mut inverted_block = flac_with_rate_and_samples(16_000, 100);
+        inverted_block[8..10].copy_from_slice(&4096u16.to_be_bytes());
+        inverted_block[10..12].copy_from_slice(&1024u16.to_be_bytes());
+        assert!(matches!(
+            check_flac_duration(&inverted_block),
             Err(VoiceError::InvalidAudio(_))
         ));
     }
@@ -1552,5 +1887,177 @@ mod tests {
         let extracted = take_voice_api_key(&mut raw).map_err(|f| f.0).unwrap();
         assert!(raw.get("api_key").is_none());
         assert!(!format!("{extracted:?}").contains(plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_permissive_tmp_dir_is_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_tmp_dir(dir.path()).unwrap();
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_duration_compressed_and_streamed_flac_fail_closed_or_use_bounded_decode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let streamed_flac = flac_with_rate_and_samples(16_000, 0);
+        let webm = [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02];
+
+        // Neither ffprobe nor ffmpeg available -> fails closed for both streamed FLAC and WebM.
+        let missing = dir.path().join("does-not-exist");
+        let missing_s = missing.to_str().unwrap();
+        assert!(matches!(
+            verify_duration_and_maybe_decode_with(
+                missing_s,
+                missing_s,
+                dir.path(),
+                AudioFormat::Flac,
+                &streamed_flac,
+                None,
+                false,
+                deadline,
+                &cancel,
+            ),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+        assert!(matches!(
+            verify_duration_and_maybe_decode_with(
+                missing_s,
+                missing_s,
+                dir.path(),
+                AudioFormat::Webm,
+                &webm,
+                None,
+                false,
+                deadline,
+                &cancel,
+            ),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // Fake ffprobe returning "N/A" + fake ffmpeg writing a valid 1s WAV -> succeeds & returns WAV in local mode.
+        let good_wav_path = dir.path().join("good.wav");
+        std::fs::write(&good_wav_path, valid_pcm_wav_8bit_mono(100, 100)).unwrap();
+        let fake_probe_na = dir.path().join("ffprobe-na");
+        std::fs::write(&fake_probe_na, "#!/bin/sh\necho N/A\n").unwrap();
+        std::fs::set_permissions(&fake_probe_na, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = dir.path().join("ffmpeg-good");
+        std::fs::write(
+            &fake_ffmpeg,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ncp '{}' \"$last\"\n",
+                good_wav_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let decoded = verify_duration_and_maybe_decode_with(
+            fake_probe_na.to_str().unwrap(),
+            fake_ffmpeg.to_str().unwrap(),
+            dir.path(),
+            AudioFormat::Webm,
+            &webm,
+            None,
+            true,
+            deadline,
+            &cancel,
+        )
+        .unwrap();
+        assert!(decoded.is_some());
+
+        // Fake ffprobe returning "305.0" -> TooLong.
+        let fake_probe_long = dir.path().join("ffprobe-long");
+        std::fs::write(&fake_probe_long, "#!/bin/sh\necho 305.0\n").unwrap();
+        std::fs::set_permissions(&fake_probe_long, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            verify_duration_and_maybe_decode_with(
+                fake_probe_long.to_str().unwrap(),
+                fake_ffmpeg.to_str().unwrap(),
+                dir.path(),
+                AudioFormat::Webm,
+                &webm,
+                None,
+                true,
+                deadline,
+                &cancel,
+            ),
+            Err(VoiceError::TooLong)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_holding_pipe_open_does_not_block_past_deadline() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("(sleep 30) & exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let res = run_command_with_deadline(
+            cmd,
+            Instant::now() + Duration::from_millis(150),
+            &cancel,
+            "descendant-pipe",
+        );
+        assert!(matches!(res, Err(CommandError::TimedOut(_))));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(feature = "test-chat")]
+    #[test]
+    fn stalled_api_transcription_is_cancelled_promptly() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                let mut buf = [0u8; 64];
+                // Block reading without sending any HTTP response until the client cancels.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = valid_pcm_wav_8bit_mono(100, 100);
+        let key = Zeroizing::new("sk-test".to_owned());
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        std::thread::spawn(move || {
+            let _ = accepted_rx.recv_timeout(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_clone.cancel();
+        });
+
+        let started = Instant::now();
+        let url = format!("http://{addr}/v1/audio/transcriptions");
+        let res = transcribe_audio_with_settings(
+            dir.path(),
+            VoiceMode::Api,
+            None,
+            Some(&url),
+            &wav,
+            Some(&key),
+            &cancel,
+        );
+        assert!(matches!(res, Err(VoiceError::Cancelled)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(server_thread);
     }
 }

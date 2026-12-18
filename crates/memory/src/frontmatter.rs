@@ -317,6 +317,21 @@ pub(crate) fn parse_yaml_string_allow_empty(val: &str, field: &str) -> Result<St
                     Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
                     Some('0') => out.push('\0'),
+                    Some('u') => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            let Some(h) = chars.next() else {
+                                return Err(format!("incomplete `\\u` escape in `{field}`"));
+                            };
+                            hex.push(h);
+                        }
+                        let code = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| format!("invalid `\\u` escape `\\u{hex}` in `{field}`"))?;
+                        let Some(decoded) = char::from_u32(code) else {
+                            return Err(format!("invalid Unicode scalar `\\u{hex}` in `{field}`"));
+                        };
+                        out.push(decoded);
+                    }
                     Some(other) => {
                         out.push('\\');
                         out.push(other);

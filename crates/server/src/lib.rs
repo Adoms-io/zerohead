@@ -617,6 +617,10 @@ impl Server {
         let _ = self.refreshing_models.await;
         let _ = self.expiring_uploads.await;
         let _ = self.expiring_captures.await;
+        self.state
+            .captures
+            .wait_drained(Duration::from_secs(5))
+            .await;
         let _ = self.chat_bridge.await;
         let bridges: Vec<_> = self
             .mcp_bridges

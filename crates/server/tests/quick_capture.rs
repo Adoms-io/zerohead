@@ -863,9 +863,23 @@ async fn graceful_shutdown_deletes_staged_audio_and_hardening_bounds_hold() {
     rhandle.abort();
 
     // Understated/omitted duration_s with a genuinely > 300s WAV header is rejected.
-    let mut long_wav = minimal_wav();
-    // byte_rate = 32000; set data chunk size to 32000 * 301 = 9_632_000 bytes (301s).
-    long_wav[40..44].copy_from_slice(&(32_000u32 * 301).to_le_bytes());
+    // Build a valid-extent 8-bit mono 100 Hz PCM WAV of 301s (30,100 data bytes + 44-byte header).
+    let data_bytes = 30_100u32;
+    let mut long_wav = Vec::with_capacity(44 + data_bytes as usize);
+    long_wav.extend_from_slice(b"RIFF");
+    long_wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+    long_wav.extend_from_slice(b"WAVE");
+    long_wav.extend_from_slice(b"fmt ");
+    long_wav.extend_from_slice(&16u32.to_le_bytes());
+    long_wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    long_wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    long_wav.extend_from_slice(&100u32.to_le_bytes()); // sample_rate
+    long_wav.extend_from_slice(&100u32.to_le_bytes()); // byte_rate
+    long_wav.extend_from_slice(&1u16.to_le_bytes()); // block_align
+    long_wav.extend_from_slice(&8u16.to_le_bytes()); // bits_per_sample
+    long_wav.extend_from_slice(b"data");
+    long_wav.extend_from_slice(&data_bytes.to_le_bytes());
+    long_wav.resize(44 + data_bytes as usize, 0);
     let s_long = client
         .ok(
             "capture.audio_start",

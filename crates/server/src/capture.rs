@@ -90,12 +90,19 @@ impl Drop for StagedCaptureFile {
 /// upload is being transcribed and cleaned up.
 pub(crate) struct CaptureSlotGuard {
     inner: Arc<StdMutex<CaptureInner>>,
+    drained: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for CaptureSlotGuard {
     fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = inner.in_flight.saturating_sub(1);
+        let is_zero = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+            inner.in_flight == 0
+        };
+        if is_zero {
+            self.drained.notify_waiters();
+        }
     }
 }
 
@@ -119,6 +126,7 @@ struct CaptureInner {
 /// Manages active chunked Quick Capture audio staging sessions for the install.
 pub(crate) struct CaptureUploadManager {
     inner: Arc<StdMutex<CaptureInner>>,
+    drained: Arc<tokio::sync::Notify>,
 }
 
 pub(crate) struct FinishedCapture {
@@ -136,6 +144,7 @@ impl CaptureUploadManager {
                 in_flight: 0,
                 closed: false,
             })),
+            drained: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -152,6 +161,32 @@ impl CaptureUploadManager {
             inner.sessions.drain().map(|(_, s)| s).collect()
         };
         drop(drained);
+    }
+
+    /// Waits up to `timeout` for all in-flight transcriptions (`in_flight == 0`) to finish and
+    /// unwind their temporary files during graceful shutdown.
+    pub(crate) async fn wait_drained(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.drained.notified();
+            // Register as a waiter before checking `in_flight` so a concurrent `notify_waiters()`
+            // cannot be missed between releasing the lock and awaiting `notified`.
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let inner = self.lock();
+                if inner.in_flight == 0 {
+                    return;
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return;
+            };
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(crate) fn begin(
@@ -304,6 +339,7 @@ impl CaptureUploadManager {
         inner.in_flight += 1;
         let slot = CaptureSlotGuard {
             inner: self.inner.clone(),
+            drained: self.drained.clone(),
         };
         Ok(FinishedCapture {
             company_id: session.company_id,
@@ -502,6 +538,9 @@ fn audio_finish(
 
     let audio_bytes = std::fs::read(staging_guard.path())
         .map_err(|_| RpcError::internal("could not read staged audio"))?;
+    // Remove the staging file immediately once read into memory so it never remains on disk
+    // while format sniffing or transcription runs.
+    drop(staging_guard);
     if sniff_audio_format(&audio_bytes).is_none() {
         return Err(RpcError::invalid(
             "unsupported audio format; send WAV, WebM, Ogg, MP4/M4A, FLAC, or MP3",
@@ -538,7 +577,6 @@ fn audio_finish(
         }
         VoiceError::Failed(msg) => RpcError::internal(msg),
     })?;
-    drop(staging_guard);
 
     if cancel.is_cancelled() {
         return Err(RpcError::conflict("voice transcription was cancelled").into());
@@ -1035,5 +1073,41 @@ mod tests {
                 .is_err()
         );
         assert!(mgr.take_finished(&s3.upload_id, Some(FP_A)).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_drained_waits_for_in_flight_slot_guard_to_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(CaptureUploadManager::new());
+        let s = mgr
+            .begin(dir.path(), None, 4, Some(1), FP_A)
+            .map_err(|f| f.0)
+            .unwrap();
+        mgr.write_chunk(&s.upload_id, 0, b"abcd", Some(FP_A))
+            .map_err(|f| f.0)
+            .unwrap();
+        let finished = mgr
+            .take_finished(&s.upload_id, Some(FP_A))
+            .map_err(|f| f.0)
+            .unwrap();
+
+        // Dropping the staging guard alone leaves the in-flight slot held.
+        let slot = finished._slot;
+        drop(finished.staging);
+
+        let mgr_wait = mgr.clone();
+        let waiter = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            mgr_wait.wait_drained(Duration::from_secs(5)).await;
+            started.elapsed()
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!waiter.is_finished());
+        drop(slot);
+
+        let elapsed = waiter.await.unwrap();
+        assert!(elapsed >= Duration::from_millis(50));
+        assert!(elapsed < Duration::from_secs(2));
     }
 }
