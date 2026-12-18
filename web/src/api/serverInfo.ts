@@ -552,3 +552,10 @@ export const QUICK_CAPTURE_API_LEVEL = 53;
 export function hasQuickCapture(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= QUICK_CAPTURE_API_LEVEL;
 }
+
+/** Chat bridge voice-to-note routing (`ChatVoiceTarget`) and the `/note` DM command. */
+export const CHAT_VOICE_NOTES_API_LEVEL = 54;
+
+export function hasChatVoiceNotes(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= CHAT_VOICE_NOTES_API_LEVEL;
+}

@@ -74,7 +74,7 @@ pub(crate) fn open_json<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&plain).map_err(|_| VaultError::CannotOpen)
 }
 
-pub(crate) use crate::voice::{open_voice_key, seal_voice_key};
+pub(crate) use crate::voice::seal_voice_key;
 
 /// Removes an optional string secret field from a raw JSON object before normal deserialization.
 pub(crate) fn take_secret_field(

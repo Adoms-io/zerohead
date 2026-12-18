@@ -588,12 +588,7 @@ fn audio_finish(
         return Err(RpcError::conflict("voice transcription was cancelled").into());
     }
     let people_matches = if let Some(cid) = company_id {
-        let (repo, _) = rpc::open_memory(state, &cid, None, Access::Read)?;
-        let people = repo.list_people_meta().map_err(rpc::memory_err(&repo))?;
-        resolve_mentions(&people, &transcript, DEFAULT_MAX_CANDIDATES)
-            .into_iter()
-            .map(to_core_resolution)
-            .collect()
+        resolve_mentions_for_company(state, &cid, &transcript)?
     } else {
         Vec::new()
     };
@@ -605,6 +600,21 @@ fn audio_finish(
     })
 }
 
+/// Extracts candidate person mentions from `text` and resolves them against `company_id`'s
+/// `people/` index using the shared 3-tier resolver.
+pub(crate) fn resolve_mentions_for_company(
+    state: &AppState,
+    company_id: &CompanyId,
+    text: &str,
+) -> Outcome<Vec<PeopleResolutionResult>> {
+    let (repo, _) = rpc::open_memory(state, company_id, None, Access::Read)?;
+    let people = repo.list_people_meta().map_err(rpc::memory_err(&repo))?;
+    Ok(resolve_mentions(&people, text, DEFAULT_MAX_CANDIDATES)
+        .into_iter()
+        .map(to_core_resolution)
+        .collect())
+}
+
 fn check_max_chars(value: &str, max: usize, field: &str) -> Outcome<()> {
     if value.chars().count() > max {
         return Err(RpcError::invalid(format!("`{field}` exceeds {max} characters")).into());
@@ -612,7 +622,10 @@ fn check_max_chars(value: &str, max: usize, field: &str) -> Outcome<()> {
     Ok(())
 }
 
-fn capture_create(state: &AppState, p: CaptureCreateParams) -> Outcome<CaptureCreateResult> {
+pub(crate) fn capture_create(
+    state: &AppState,
+    p: CaptureCreateParams,
+) -> Outcome<CaptureCreateResult> {
     if p.text.trim().is_empty() {
         return Err(RpcError::invalid("`text` cannot be empty").into());
     }

@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use zerohead_connectors::Secret;
 use zerohead_core::{
     Approval, ChatBridgeConfig, ChatBridgeStatus, ChatPairCode, ChatPairStartResult, ChatPlatform,
-    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, ChatVoiceMode, CompanyId, Event,
-    InboxItem, InboxItemId, RpcError, enum_str, now_ms,
+    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, CompanyId, Event, InboxItem,
+    InboxItemId, RpcError, VoiceMode, enum_str, now_ms,
 };
 use zerohead_store::{
     CHAT_PAIR_CODE_LIFETIME_MS, NewChatDelivery, StoredChatBridge, generate_chat_pair_code,
@@ -34,12 +34,12 @@ use crate::chat::router::{
     record_task_reply_delivery, should_mirror_inbox_item,
 };
 use crate::chat::secrets::{
-    SlackSecrets, TelegramSecrets, WhatsappSecrets, open_json, open_voice_key, seal_json,
-    seal_voice_key, take_secret_field,
+    SlackSecrets, TelegramSecrets, WhatsappSecrets, open_json, seal_json, seal_voice_key,
+    take_secret_field,
 };
 use crate::chat::slack::{SlackClient, SlackSocketEvent, parse_socket_envelope};
 use crate::chat::telegram::{InlineButton, TelegramClient};
-use crate::chat::voice::{MAX_VOICE_BYTES, VoiceError, check_voice_bounds, transcribe_audio};
+use crate::chat::voice::{MAX_VOICE_BYTES, VoiceError, check_voice_bounds};
 use crate::chat::whatsapp::{
     WhatsappClient, WhatsappInbound, is_whatsapp_webhook, parse_whatsapp_webhook,
     verify_whatsapp_signature,
@@ -1124,7 +1124,7 @@ async fn handle_telegram_update(
             {
                 deliver_reply(state, ChatPlatform::Telegram, &chat_id, reply).await;
             }
-        } else if let Some(voice_note) = msg.voice {
+        } else if let Some(voice_note) = msg.voice.or(msg.audio) {
             let reply_to = msg.reply_to_message.map(|r| r.message_id.to_string());
             handle_telegram_voice(
                 state,
@@ -1229,8 +1229,12 @@ async fn handle_telegram_voice(
     {
         return;
     }
-    // Check voice_mode BEFORE downloading up to 10 MiB from Telegram.
-    if bridge.config.voice_mode == ChatVoiceMode::Off {
+    // Load effective install-level voice config (with transparent legacy chat_bridges fallback)
+    // and check mode + declared bounds BEFORE downloading up to 10 MiB from Telegram.
+    let Ok(voice_cfg) = state.store.get_voice_config() else {
+        return;
+    };
+    if voice_cfg.mode == VoiceMode::Off {
         let _ = send_platform_message(
             state,
             &bridge,
@@ -1262,23 +1266,31 @@ async fn handle_telegram_voice(
     };
 
     let data_dir = state.store.root().to_path_buf();
-    let cfg = bridge.config.clone();
     let urls = state.chat.urls();
-    let api_key = bridge.voice_api_key_sealed.as_deref().and_then(|sealed| {
+    let api_url = state
+        .voice
+        .api_url_override()
+        .or(urls.voice_api)
+        .or(voice_cfg.api_url);
+    let api_key = voice_cfg.api_key_sealed.as_deref().and_then(|sealed| {
         state
             .connectors
             .key()
             .ok()
-            .and_then(|k| open_voice_key(&k, sealed).ok())
+            .and_then(|k| crate::voice::open_voice_key(&k, sealed).ok())
     });
+    let mode = voice_cfg.mode;
+    let whisper_path = voice_cfg.whisper_path;
+    let cancel = state.shutdown.clone();
     let transcript = match tokio::task::spawn_blocking(move || {
-        transcribe_audio(
+        crate::voice::transcribe_audio_with_settings(
             &data_dir,
-            &cfg,
+            mode,
+            whisper_path.as_deref(),
+            api_url.as_deref(),
             &bytes,
-            "ogg",
             api_key.as_ref(),
-            urls.voice_api.as_deref(),
+            &cancel,
         )
     })
     .await
@@ -1295,6 +1307,7 @@ async fn handle_telegram_voice(
     let b2 = bridge.clone();
     let msg_id_str = message_id.to_string();
     let cid_owned = chat_id.to_owned();
+    let duration_s = voice_note.duration;
     if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || {
         if let Some(reply_id) = reply_to_message_id.as_deref()
             && let Some(delivery) = st
@@ -1304,7 +1317,7 @@ async fn handle_telegram_voice(
         {
             return handle_reply_to_delivery(&st, &b2, &delivery, &transcript, &msg_id_str);
         }
-        build_voice_confirm_reply(&st, &b2, &transcript, &msg_id_str)
+        build_voice_confirm_reply(&st, &b2, &transcript, &msg_id_str, duration_s)
     })
     .await
     {

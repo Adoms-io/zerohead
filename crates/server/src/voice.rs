@@ -19,8 +19,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use zerohead_connectors::{Secret, SecretKey, VaultError, open_zeroizing, seal};
 use zerohead_core::{
-    ChatBridgeConfig, DEFAULT_VOICE_PROVIDER, RpcError, VoiceConfigureParams, VoiceMode,
-    VoiceStatus, VoiceTestResult,
+    DEFAULT_VOICE_PROVIDER, RpcError, VoiceConfigureParams, VoiceMode, VoiceStatus, VoiceTestResult,
 };
 use zerohead_store::VoiceConfigWrite;
 use zeroize::Zeroizing;
@@ -718,28 +717,6 @@ fn find_in_path(program: &str) -> bool {
         }
     }
     false
-}
-
-/// Compatibility wrapper used by Chat Bridge voice-note handlers.
-pub(crate) fn transcribe_audio(
-    data_dir: &Path,
-    config: &ChatBridgeConfig,
-    audio_bytes: &[u8],
-    _ext: &str,
-    api_key: Option<&Zeroizing<String>>,
-    api_url_override: Option<&str>,
-) -> Result<String, VoiceError> {
-    let url = api_url_override.or(config.voice_api_url.as_deref());
-    let cancel = CancellationToken::new();
-    transcribe_audio_with_settings(
-        data_dir,
-        config.voice_mode.into(),
-        config.whisper_path.as_deref(),
-        url,
-        audio_bytes,
-        api_key,
-        &cancel,
-    )
 }
 
 /// Transcribes `audio_bytes` using the given install-level voice settings.
