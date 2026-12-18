@@ -590,6 +590,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "chat.status"
                 | "standalone_chat.list"
                 | "fs.list_dirs"
+                | "instance.settings"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -613,7 +614,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 183);
+    assert_eq!(METHODS.len(), 185);
     server.stop().await;
 }
 

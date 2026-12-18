@@ -34,7 +34,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     id: "general",
     path: SETTINGS_PATHS.general,
     label: "General",
-    description: "Theme, updates and account preferences.",
+    description: "Theme, concurrency, updates and account preferences.",
     scope: "app",
   },
   {
@@ -72,6 +72,7 @@ const SECTION_SET = new Set<string>(SETTINGS_SECTIONS.map((s) => s.id));
 /** Maps every card anchor hash (without `#`) to the section that owns it. */
 export const SETTINGS_HASH_SECTIONS: Readonly<Record<string, SettingsSection>> = {
   appearance: "general",
+  concurrency: "general",
   updates: "general",
   "news-by-email": "general",
   instructions: "company",

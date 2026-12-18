@@ -38,10 +38,11 @@ pub use triggers::{OWN_ACTION_WINDOW_MS, TriggerDelivery};
 pub use update::{UPDATING, UpdateHold};
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -114,7 +115,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             tick: Duration::from_millis(2000),
-            max_runs: 2,
+            max_runs: zerohead_core::DEFAULT_MAX_RUNS as usize,
             run_timeout: Duration::from_secs(30 * 60),
             runs_per_hour: 12,
             mcp_url: None,
@@ -187,6 +188,11 @@ pub struct Engine {
 struct Inner {
     store: Arc<Store>,
     config: EngineConfig,
+    /// Effective concurrent run limit; initialized from `config.max_runs` and updated live via
+    /// [`Engine::set_max_runs`].
+    max_runs: AtomicUsize,
+    /// Wakes the scheduler loop early when `max_runs` is raised so waiting work starts right away.
+    wake_scheduler: Notify,
     events: broadcast::Sender<Published>,
     /// Memory repositories, opened lazily on first use: each company's, and the own memory of
     /// each agent that works on its own (`None` is the company's).
@@ -235,11 +241,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Engine {
     pub fn new(store: Arc<Store>, config: EngineConfig) -> Self {
+        let max_runs = AtomicUsize::new(config.max_runs);
         let (events, _) = broadcast::channel(1024);
         Self {
             inner: Arc::new(Inner {
                 store,
                 config,
+                max_runs,
+                wake_scheduler: Notify::new(),
                 events,
                 memory: Mutex::default(),
                 active: Mutex::default(),
@@ -263,6 +272,21 @@ impl Engine {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.inner.store
+    }
+
+    /// The effective limit on concurrent runs across all companies.
+    pub fn max_runs(&self) -> usize {
+        self.inner.max_runs.load(Ordering::Acquire)
+    }
+
+    /// Updates the concurrent run limit live. Lowering never cancels already-running agents;
+    /// new starts wait until active runs drop below the new limit. Raising wakes the scheduler
+    /// immediately so queued work can start without waiting for the next tick.
+    pub fn set_max_runs(&self, max_runs: usize) {
+        let previous = self.inner.max_runs.swap(max_runs, Ordering::AcqRel);
+        if max_runs > previous {
+            self.inner.wake_scheduler.notify_one();
+        }
     }
 
     /// Every event from now on.
@@ -379,6 +403,7 @@ impl Engine {
                 tokio::select! {
                     () = engine.inner.stop.cancelled() => break,
                     _ = interval.tick() => {}
+                    () = engine.inner.wake_scheduler.notified() => {}
                 }
                 if let Err(error) = engine.tick().await {
                     tracing::error!(%error, "scheduler tick failed");

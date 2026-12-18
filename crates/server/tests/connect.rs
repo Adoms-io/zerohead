@@ -1589,6 +1589,7 @@ async fn a_relay_session_may_have_four_connection_tests_running_and_is_served_me
             tick: Duration::from_millis(20),
             ..zerohead_engine::EngineConfig::default()
         },
+        max_runs_override: None,
         push: Some(Arc::new(Recorder::default())),
         connect_url: None,
         update: Default::default(),

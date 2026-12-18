@@ -361,6 +361,24 @@ pub(crate) fn dispatch(
             }
             call(raw, |p| crate::fs::create_dir(p).map_err(Into::into))
         }
+        "instance.settings" => call(raw, |_: Empty| {
+            Ok(zerohead_core::InstanceSettingsResult {
+                settings: state.instance_settings.current(&state.engine),
+            })
+        }),
+        "instance.update_settings" => {
+            if remote {
+                return Err(RpcError::conflict("Do this on the computer itself.").into());
+            }
+            call(raw, |p: zerohead_core::InstanceSettingsUpdateParams| {
+                let settings = state.instance_settings.update_max_runs(
+                    &state.store,
+                    &state.engine,
+                    p.max_runs,
+                )?;
+                Ok(zerohead_core::InstanceSettingsResult { settings })
+            })
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -2075,6 +2093,7 @@ mod tests {
             web_dir: None,
             allowed_hosts: Vec::new(),
             engine: zerohead_engine::EngineConfig::default(),
+            max_runs_override: None,
             push: None,
             connect_url: None,
             harness: crate::harness::HarnessOptions::default(),
@@ -2112,6 +2131,7 @@ mod tests {
             web_dir: None,
             allowed_hosts: Vec::new(),
             engine: zerohead_engine::EngineConfig::default(),
+            max_runs_override: None,
             push: None,
             connect_url: None,
             harness: crate::harness::HarnessOptions::default(),
@@ -2174,6 +2194,7 @@ mod tests {
             web_dir: None,
             allowed_hosts: Vec::new(),
             engine: zerohead_engine::EngineConfig::default(),
+            max_runs_override: None,
             push: None,
             connect_url: None,
             harness: crate::harness::HarnessOptions::default(),
@@ -2199,6 +2220,49 @@ mod tests {
                 "{method} message mismatch"
             );
         }
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn instance_update_settings_is_refused_for_remote_sessions_while_read_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::Server::start(crate::Config {
+            home: dir.path().to_path_buf(),
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: None,
+            allowed_hosts: Vec::new(),
+            engine: zerohead_engine::EngineConfig::default(),
+            max_runs_override: None,
+            push: None,
+            connect_url: None,
+            harness: crate::harness::HarnessOptions::default(),
+            update: crate::update::UpdateOptions::default(),
+            composio_cli: crate::ComposioCliOptions::default(),
+        })
+        .await
+        .unwrap();
+        let device = DeviceId::from("remote-device");
+
+        let read = dispatch(&server.state, &device, "instance.settings", json!({}), true)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(
+            read["settings"]["max_runs"],
+            zerohead_core::DEFAULT_MAX_RUNS
+        );
+
+        let err = dispatch(
+            &server.state,
+            &device,
+            "instance.update_settings",
+            json!({"max_runs": 4}),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
+        assert_eq!(err.0.message, "Do this on the computer itself.");
 
         server.shutdown().await;
     }

@@ -142,6 +142,7 @@ export const queryKeys = {
   harnessModels: (harness?: AdapterKind) => ["harness-models", harness ?? "all"] as const,
   openRouterModels: () => ["openrouter-models"] as const,
   updateStatus: () => ["update-status"] as const,
+  instanceSettings: () => ["instance-settings"] as const,
   composioStatus: () => ["composio-status"] as const,
   composioCli: () => ["composio-cli"] as const,
   composioToolkits: (search?: string) => ["composio-toolkits", search ?? ""] as const,

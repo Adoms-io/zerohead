@@ -16,6 +16,7 @@ use crate::harness::{
     OpenRouterModelsResult,
 };
 use crate::ids::*;
+use crate::instance::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
@@ -136,7 +137,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 183] = [
+pub const METHODS: [&str; 185] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -320,6 +321,8 @@ pub const METHODS: [&str; 183] = [
     "attachments.upload_abort",
     "attachments.list_company",
     "standalone_chat.attachments",
+    "instance.settings",
+    "instance.update_settings",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1881,6 +1884,10 @@ pub struct Methods {
     #[ts(rename = "standalone_chat.attachments")]
     pub standalone_chat_attachments:
         MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,
+    #[ts(rename = "instance.settings")]
+    pub instance_settings: MethodDef<Empty, InstanceSettingsResult>,
+    #[ts(rename = "instance.update_settings")]
+    pub instance_update_settings: MethodDef<InstanceSettingsUpdateParams, InstanceSettingsResult>,
 }
 
 #[cfg(test)]

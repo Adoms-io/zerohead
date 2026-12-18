@@ -213,7 +213,7 @@ impl Engine {
         self.run_routines(now, false);
         self.detect_spend_anomalies(now);
         let active = lock(&self.inner.active).len();
-        let mut free = self.inner.config.max_runs.saturating_sub(active);
+        let mut free = self.max_runs().saturating_sub(active);
         let mut planned = Vec::new();
         let companies = match self.inner.store.list_companies() {
             Ok(companies) => companies,

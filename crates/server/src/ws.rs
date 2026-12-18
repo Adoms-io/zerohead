@@ -232,6 +232,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut events = state.engine.subscribe();
     let mut install_events = state.connect.subscribe();
     let mut update_events = state.updates.subscribe();
+    let mut instance_settings_events = state.instance_settings.subscribe();
     let mut composio_events = state.composio.subscribe();
     let mut openrouter_events = state.openrouter.subscribe();
     let mut chat_events = state.chat.subscribe();
@@ -407,6 +408,26 @@ pub(crate) async fn serve<T: Transport>(
                 }
                 // The status is a snapshot: a connection that fell behind gets the latest one
                 // next, and is not closed for it.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
+            event = instance_settings_events.recv() => match event {
+                Ok(settings) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::InstanceSettingsChanged { settings },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                // The settings object is a snapshot: a connection that fell behind gets the
+                // latest one next, and is not closed for it.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },

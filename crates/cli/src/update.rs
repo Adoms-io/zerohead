@@ -1110,6 +1110,7 @@ mod tests {
                 search_path: false,
                 ..Default::default()
             },
+            max_runs_override: None,
         };
         rt.block_on(zerohead_server::Server::start(config)).unwrap()
     }
