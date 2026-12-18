@@ -617,10 +617,17 @@ impl Server {
         let _ = self.refreshing_models.await;
         let _ = self.expiring_uploads.await;
         let _ = self.expiring_captures.await;
-        self.state
+        if !self
+            .state
             .captures
-            .wait_drained(Duration::from_secs(5))
-            .await;
+            .wait_drained(Duration::from_secs(8))
+            .await
+        {
+            tracing::warn!(
+                remaining = self.state.captures.in_flight_count(),
+                "timed out waiting for in-flight voice transcriptions to drain"
+            );
+        }
         let _ = self.chat_bridge.await;
         let bridges: Vec<_> = self
             .mcp_bridges

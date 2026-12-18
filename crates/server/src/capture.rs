@@ -163,9 +163,15 @@ impl CaptureUploadManager {
         drop(drained);
     }
 
+    /// Returns the number of currently in-flight transcriptions holding a concurrency slot.
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.lock().in_flight
+    }
+
     /// Waits up to `timeout` for all in-flight transcriptions (`in_flight == 0`) to finish and
-    /// unwind their temporary files during graceful shutdown.
-    pub(crate) async fn wait_drained(&self, timeout: Duration) {
+    /// unwind their temporary files during graceful shutdown. Returns `true` if drained, or
+    /// `false` if `timeout` elapsed with transcriptions still in flight.
+    pub(crate) async fn wait_drained(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.drained.notified();
@@ -176,15 +182,15 @@ impl CaptureUploadManager {
             {
                 let inner = self.lock();
                 if inner.in_flight == 0 {
-                    return;
+                    return true;
                 }
             }
             let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
             else {
-                return;
+                return false;
             };
             if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                return;
+                return false;
             }
         }
     }
@@ -1098,7 +1104,7 @@ mod tests {
         let mgr_wait = mgr.clone();
         let waiter = tokio::spawn(async move {
             let started = std::time::Instant::now();
-            mgr_wait.wait_drained(Duration::from_secs(5)).await;
+            assert!(mgr_wait.wait_drained(Duration::from_secs(5)).await);
             started.elapsed()
         });
 

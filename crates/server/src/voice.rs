@@ -148,12 +148,16 @@ pub(crate) fn sniff_audio_format(bytes: &[u8]) -> Option<AudioFormat> {
 }
 
 /// Pure-Rust WAV RIFF duration check (`data_bytes / byte_rate <= MAX_VOICE_DURATION_S`).
-pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<u32, VoiceError> {
+///
+/// Returns `Ok(None)` for `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) so callers route it through
+/// `ffprobe` or bounded `ffmpeg` decoding instead of trusting the header `byte_rate`.
+pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<Option<u32>, VoiceError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(VoiceError::InvalidAudio("invalid WAV RIFF header".into()));
     }
     let mut offset = 12usize;
     let mut byte_rate: Option<u32> = None;
+    let mut is_extensible = false;
     let mut data_bytes: Option<u64> = None;
 
     while offset + 8 <= bytes.len() {
@@ -166,6 +170,9 @@ pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<u32, VoiceError> {
         ]);
         let payload_start = offset + 8;
         if id == b"fmt " {
+            if byte_rate.is_some() || is_extensible {
+                return Err(VoiceError::InvalidAudio("duplicate WAV fmt chunk".into()));
+            }
             let payload_end = payload_start
                 .checked_add(size as usize)
                 .filter(|&end| end <= bytes.len())
@@ -201,21 +208,37 @@ pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<u32, VoiceError> {
                     "invalid WAV header: zero channel, rate, or bit depth".into(),
                 ));
             }
-            if matches!(audio_format, 1 | 3) {
-                if !bits_per_sample.is_multiple_of(8) {
-                    return Err(VoiceError::InvalidAudio(
-                        "invalid WAV header: PCM bits per sample must be byte-aligned".into(),
-                    ));
+            match audio_format {
+                1 | 3 => {
+                    if !bits_per_sample.is_multiple_of(8) {
+                        return Err(VoiceError::InvalidAudio(
+                            "invalid WAV header: PCM bits per sample must be byte-aligned".into(),
+                        ));
+                    }
+                    let expected_align = channels.checked_mul(bits_per_sample / 8);
+                    let expected_rate = u32::from(block_align).checked_mul(sample_rate);
+                    if expected_align != Some(block_align) || expected_rate != Some(br) {
+                        return Err(VoiceError::InvalidAudio(
+                            "invalid WAV header: inconsistent PCM byte rate or block align".into(),
+                        ));
+                    }
+                    byte_rate = Some(br);
                 }
-                let expected_align = channels.checked_mul(bits_per_sample / 8);
-                let expected_rate = u32::from(block_align).checked_mul(sample_rate);
-                if expected_align != Some(block_align) || expected_rate != Some(br) {
-                    return Err(VoiceError::InvalidAudio(
-                        "invalid WAV header: inconsistent PCM byte rate or block align".into(),
-                    ));
+                6 | 7 => {
+                    let expected_rate = sample_rate.checked_mul(u32::from(block_align));
+                    if bits_per_sample != 8 || block_align != channels || expected_rate != Some(br)
+                    {
+                        return Err(VoiceError::InvalidAudio(
+                            "invalid WAV header: inconsistent A-law/mu-law format fields".into(),
+                        ));
+                    }
+                    byte_rate = Some(br);
                 }
+                0xFFFE => {
+                    is_extensible = true;
+                }
+                _ => unreachable!(),
             }
-            byte_rate = Some(br);
         } else if id == b"data" {
             let valid_end = payload_start
                 .checked_add(size as usize)
@@ -234,15 +257,20 @@ pub(crate) fn check_wav_duration(bytes: &[u8]) -> Result<u32, VoiceError> {
         }
     }
 
-    let br = byte_rate
-        .ok_or_else(|| VoiceError::InvalidAudio("invalid WAV header: missing fmt chunk".into()))?;
     let data = data_bytes
         .ok_or_else(|| VoiceError::InvalidAudio("invalid WAV header: missing data chunk".into()))?;
+    if is_extensible {
+        return Ok(None);
+    }
+    let br = byte_rate
+        .ok_or_else(|| VoiceError::InvalidAudio("invalid WAV header: missing fmt chunk".into()))?;
     let max_bytes = u128::from(br) * u128::from(MAX_VOICE_DURATION_S);
     if u128::from(data) > max_bytes {
         return Err(VoiceError::TooLong);
     }
-    Ok(u32::try_from(data / u64::from(br)).unwrap_or(MAX_VOICE_DURATION_S))
+    Ok(Some(
+        u32::try_from(data / u64::from(br)).unwrap_or(MAX_VOICE_DURATION_S),
+    ))
 }
 
 /// Pure-Rust FLAC `STREAMINFO` duration check (`total_samples / sample_rate <= MAX_VOICE_DURATION_S`).
@@ -375,8 +403,10 @@ fn verify_duration_and_maybe_decode_with(
 ) -> Result<Option<TempAudioFile>, VoiceError> {
     match format {
         AudioFormat::Wav => {
-            check_wav_duration(bytes)?;
-            return Ok(None);
+            if check_wav_duration(bytes)?.is_some() {
+                return Ok(None);
+            }
+            // `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`): fall through to probe / bounded decode.
         }
         AudioFormat::Flac => {
             if check_flac_duration(bytes)?.is_some() {
@@ -886,10 +916,11 @@ pub(crate) fn transcribe_audio_with_settings(
 }
 
 fn build_http_agent(timeout: Duration) -> ureq::Agent {
-    let connect_timeout = timeout.min(Duration::from_secs(10));
+    let phase_timeout = timeout.min(Duration::from_secs(3));
     let builder = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
-        .timeout_connect(Some(connect_timeout))
+        .timeout_resolve(Some(phase_timeout))
+        .timeout_connect(Some(phase_timeout))
         .http_status_as_error(false)
         .max_redirects(0);
     #[cfg(not(feature = "test-chat"))]
@@ -1042,7 +1073,11 @@ fn transcode_to_wav_with(
     }
     let wav_bytes = std::fs::read(out.path())
         .map_err(|e| VoiceError::Failed(format!("could not read converted WAV: {e}")))?;
-    check_wav_duration(&wav_bytes)?;
+    if check_wav_duration(&wav_bytes)?.is_none() {
+        return Err(VoiceError::InvalidAudio(
+            "converted WAV has unsupported extensible format".into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -1140,15 +1175,45 @@ fn kill_child_tree(child: &mut std::process::Child) {
         let pid = child.id();
         if pid > 0 {
             #[allow(unsafe_code)]
-            // SAFETY: `child` was spawned with `process_group(0)` in its own process group. This is
-            // called either before reaping `child` or while a surviving descendant still holds the
-            // open pipe (keeping that PGID active), so `-pid` targets only that process group.
+            // SAFETY: `child` was spawned with `process_group(0)` in its own process group and has
+            // not been reaped yet (exit polling uses `waitid` with `WNOWAIT`), so `-pid` cannot
+            // suffer PID reuse and targets only that process group.
             unsafe {
                 let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
         }
     }
     let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn child_has_exited_unreaped(child: &std::process::Child) -> Result<bool, std::io::Error> {
+    let pid = child.id();
+    if pid == 0 {
+        return Ok(true);
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `info` is zero-initialized `libc::siginfo_t` (valid for POSIX `waitid`), and `child`
+    // is a live child process owned by this function that has not been reaped yet.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if rc == 0 {
+            Ok(info.si_pid() != 0)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
@@ -1253,13 +1318,17 @@ fn run_command_with_deadline(
         None => None,
     };
 
-    let status = loop {
+    let reaped_status = loop {
         if cancel.is_cancelled() {
             kill_child_tree(&mut child);
             let _ = child.wait();
             return Err(CommandError::Cancelled);
         }
-        match child.try_wait() {
+        #[cfg(unix)]
+        let poll_res = child_has_exited_unreaped(&child).map(|exited| exited.then_some(None));
+        #[cfg(not(unix))]
+        let poll_res = child.try_wait().map(|opt| opt.map(Some));
+        match poll_res {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -1277,14 +1346,33 @@ fn run_command_with_deadline(
         }
     };
 
-    let stdout = match stdout_rx {
-        Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
-        None => Vec::new(),
+    let drain_result = (|| -> Result<(Vec<u8>, Vec<u8>), CommandError> {
+        let stdout = match stdout_rx {
+            Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
+            None => Vec::new(),
+        };
+        let stderr = match stderr_rx {
+            Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
+            None => Vec::new(),
+        };
+        Ok((stdout, stderr))
+    })();
+
+    // Always reap the leader after pipe draining completes (or after killing on pipe timeout/cancel)
+    // so `kill_child_tree` never targets a reaped PGID.
+    let status = match reaped_status {
+        Some(status) => status,
+        None => match child.wait() {
+            Ok(status) => status,
+            Err(e) => {
+                if let Err(err) = drain_result {
+                    return Err(err);
+                }
+                return Err(CommandError::Other(format!("{label} wait failed: {e}")));
+            }
+        },
     };
-    let stderr = match stderr_rx {
-        Some(rx) => recv_pipe_with_deadline(rx, deadline, cancel, &mut child, label)?,
-        None => Vec::new(),
-    };
+    let (stdout, stderr) = drain_result?;
     Ok(CommandOutput {
         status,
         stdout,
@@ -1669,7 +1757,7 @@ mod tests {
         // 300s exact WAV passes; 301s fails (using low sample-rate 8-bit mono so buffers stay tiny).
         assert_eq!(
             check_wav_duration(&valid_pcm_wav_8bit_mono(100, 30_000)).unwrap(),
-            300
+            Some(300)
         );
         assert!(matches!(
             check_wav_duration(&valid_pcm_wav_8bit_mono(100, 30_100)),
@@ -1695,6 +1783,34 @@ mod tests {
             check_wav_duration(&bad_rate),
             Err(VoiceError::InvalidAudio(_))
         ));
+
+        // Duplicate `fmt ` chunk rejected.
+        let base = valid_pcm_wav_8bit_mono(100, 10);
+        let mut dup_fmt = Vec::with_capacity(base.len() + 24);
+        dup_fmt.extend_from_slice(&base[..36]);
+        dup_fmt.extend_from_slice(&base[12..36]);
+        dup_fmt.extend_from_slice(&base[36..]);
+        let dup_riff_size = (dup_fmt.len() - 8) as u32;
+        dup_fmt[4..8].copy_from_slice(&dup_riff_size.to_le_bytes());
+        assert!(matches!(
+            check_wav_duration(&dup_fmt),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // A-law consistent header accepted; inconsistent A-law byte_rate rejected.
+        let mut alaw = valid_pcm_wav_8bit_mono(100, 100);
+        alaw[20..22].copy_from_slice(&6u16.to_le_bytes());
+        assert_eq!(check_wav_duration(&alaw).unwrap(), Some(1));
+        alaw[28..32].copy_from_slice(&200u32.to_le_bytes());
+        assert!(matches!(
+            check_wav_duration(&alaw),
+            Err(VoiceError::InvalidAudio(_))
+        ));
+
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE) returns Ok(None) so callers probe/decode it.
+        let mut ext = valid_pcm_wav_8bit_mono(100, 100);
+        ext[20..22].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        assert_eq!(check_wav_duration(&ext).unwrap(), None);
 
         // 300s exact FLAC passes; 301s fails; zero sample rate fails; malformed STREAMINFO fails.
         assert_eq!(

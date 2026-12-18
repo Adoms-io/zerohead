@@ -1494,7 +1494,15 @@ impl MemoryRepo {
     fn finalize_commit_locked(&self, previous_head: Option<&str>) -> Result<Change, MemoryError> {
         let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         let change = self.get_change(id.trim())?;
-        self.apply_change_to_index_locked(&change, previous_head)?;
+        // The commit has already landed in Git; try a single full rebuild if incremental indexing
+        // fails, and still return `Ok(change)` if the rebuildable SQLite index remains unusable so
+        // callers never suppress change events or retry an already-committed capture.
+        if self
+            .apply_change_to_index_locked(&change, previous_head)
+            .is_err()
+        {
+            let _ = self.reindex_locked();
+        }
         Ok(change)
     }
     fn no_change(&self, a: &Author, m: &str, path: &str) -> Result<Change, MemoryError> {

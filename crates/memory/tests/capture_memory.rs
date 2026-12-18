@@ -516,7 +516,7 @@ fn rollback_preserves_post_commit_files_and_restores_overwritten_files_on_pre_co
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
-    let err = repo.write_capture(
+    let res = repo.write_capture(
         &[(
             PersonFrontmatter {
                 name: "Committed Person".into(),
@@ -534,7 +534,10 @@ fn rollback_preserves_post_commit_files_and_restores_overwritten_files_on_pre_co
         &author(),
         "Post-commit index failure test",
     );
-    assert!(err.is_err(), "expected post-commit index failure");
+    assert!(
+        res.is_ok(),
+        "post-commit rebuildable index failure should still return Ok: {res:?}"
+    );
 
     let head_after = std::process::Command::new("git")
         .current_dir(repo.repo_path())
