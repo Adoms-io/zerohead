@@ -523,7 +523,22 @@ export function ChatBridgeCard() {
             </div>
 
             {voiceNotesEnabled ? (
-              <div className="space-y-1.5">
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2.5 text-xs text-[var(--text)]">
+                  <input
+                    type="checkbox"
+                    checked={config.voice_confirm_first}
+                    disabled={!mayChange || busy}
+                    onChange={(e) => void updateConfig({ voice_confirm_first: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>Confirm voice notes before acting</strong> — show Save note, Create
+                    task, and Cancel buttons first. Voice notes target applies when confirmation is
+                    turned off.
+                  </span>
+                </label>
+
                 <Field label="Voice notes target" htmlFor="chat-voice-target">
                   <Select
                     id="chat-voice-target"

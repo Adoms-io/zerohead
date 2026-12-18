@@ -2412,6 +2412,21 @@ impl Settings {
                     },
                 )]))
             }
+            'c' if view.api_level >= CHAT_VOICE_NOTES_API_LEVEL => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                let mut config = channel.config;
+                config.voice_confirm_first = !config.voice_confirm_first;
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatSetOptions(
+                    ChatSetOptionsParams {
+                        platform: channel.platform,
+                        config,
+                    },
+                )]))
+            }
             'v' if view.api_level >= CHAT_VOICE_NOTES_API_LEVEL => {
                 if view.remote {
                     return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
@@ -4620,9 +4635,21 @@ mod tests {
         // Hidden/ignored below CHAT_VOICE_NOTES_API_LEVEL.
         let old = view_at(CHAT_VOICE_NOTES_API_LEVEL - 1, false);
         assert_eq!(s.on_key(press(KeyCode::Char('v')), &old), None);
+        assert_eq!(s.on_key(press(KeyCode::Char('c')), &old), None);
+
+        // Toggle `voice_confirm_first` locally via `c`.
+        let local = view_at(CHAT_VOICE_NOTES_API_LEVEL, false);
+        let confirm_calls = calls_of(s.on_key(press(KeyCode::Char('c')), &local));
+        assert_eq!(confirm_calls.len(), 1);
+        assert!(matches!(
+            &confirm_calls[0],
+            SettingsCall::ChatSetOptions(p)
+                if p.platform == ChatPlatform::Telegram && !p.config.voice_confirm_first
+        ));
+        s.chat_busy = false;
+        s.latch = None;
 
         // Cycles Task -> Note -> NoteAndTask -> Task locally.
-        let local = view_at(CHAT_VOICE_NOTES_API_LEVEL, false);
         for expected in [
             ChatVoiceTarget::Note,
             ChatVoiceTarget::NoteAndTask,
@@ -4646,6 +4673,10 @@ mod tests {
         let remote = view_at(CHAT_VOICE_NOTES_API_LEVEL, true);
         assert_eq!(
             s.on_key(press(KeyCode::Char('v')), &remote),
+            Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('c')), &remote),
             Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
         );
     }

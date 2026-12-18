@@ -622,13 +622,26 @@ fn check_max_chars(value: &str, max: usize, field: &str) -> Outcome<()> {
     Ok(())
 }
 
+/// Validates that capture text is non-empty and fits within the memory page size bound.
+pub(crate) fn validate_capture_text(text: &str) -> Outcome<()> {
+    if text.trim().is_empty() {
+        return Err(RpcError::invalid("`text` cannot be empty").into());
+    }
+    if text.len() > zerohead_memory::MAX_PAGE_BYTES {
+        return Err(RpcError::invalid(format!(
+            "note text exceeds the {} KiB limit",
+            zerohead_memory::MAX_PAGE_BYTES / 1024
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_create(
     state: &AppState,
     p: CaptureCreateParams,
 ) -> Outcome<CaptureCreateResult> {
-    if p.text.trim().is_empty() {
-        return Err(RpcError::invalid("`text` cannot be empty").into());
-    }
+    validate_capture_text(&p.text)?;
     let source = p.source.trim();
     if source.is_empty() || source.contains(['\r', '\n']) || source.chars().count() > 64 {
         return Err(RpcError::invalid("`source` must be a non-empty single-line string").into());

@@ -895,6 +895,44 @@ async fn remote_connect_sessions_refuse_chat_mutations_and_allow_read_only_statu
         .unwrap();
     assert_eq!(tg_paused["config"]["enabled"], false);
 
+    // I6: Omitting `voice_target` (older < 54 client) preserves a non-default target locally
+    // and still permits remote emergency pause (`enabled: false`).
+    local
+        .ok(
+            "chat.set_options",
+            json!({"platform": "telegram", "config": {"enabled": true, "voice_target": "note"}}),
+        )
+        .await;
+    let updated_local = local
+        .ok(
+            "chat.set_options",
+            json!({"platform": "telegram", "config": {"enabled": true, "titles_only": true}}),
+        )
+        .await;
+    let tg_local = updated_local["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["platform"] == "telegram")
+        .unwrap();
+    assert_eq!(tg_local["config"]["voice_target"], "note");
+
+    let paused_old_client = remote
+        .call(
+            "chat.set_options",
+            json!({"platform": "telegram", "config": {"enabled": false, "titles_only": true}}),
+        )
+        .await
+        .unwrap();
+    let tg_paused_old = paused_old_client["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["platform"] == "telegram")
+        .unwrap();
+    assert_eq!(tg_paused_old["config"]["enabled"], false);
+    assert_eq!(tg_paused_old["config"]["voice_target"], "note");
+
     // Re-enabling remotely is still refused.
     let err = remote
         .call(
@@ -2668,6 +2706,582 @@ async fn telegram_voice_falls_back_to_legacy_chat_bridge_voice_config() {
     assert_eq!(
         voice_api.seen_auth.lock().unwrap().as_deref(),
         Some(format!("Bearer {legacy_key}").as_str())
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn telegram_voice_rejects_approvals_decisions_and_cross_platform_legacy_fallback() {
+    let token = "777:VOICE-SECURITY-TOKEN";
+    let slack_key = "sk-slack-only-voice-key";
+    let install_key = "sk-install-explicit-voice-key";
+    let standin = TelegramStandin::start(token).await;
+    standin.set_file_bytes(minimal_wav());
+    let voice_api = VoiceApiStandin::start(install_key, "APPROVE 0000").await;
+
+    let server = TestServer::start().await;
+    server.server.point_telegram_at(&standin.url, 1);
+    server.server.point_voice_api_at(&voice_api.url);
+
+    let mut client = server.client().await;
+    let acme = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let acme_id = CompanyId::from(acme["company"]["id"].as_str().unwrap());
+    let db = server.server.store().company(&acme_id).unwrap();
+    let ada = db
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: zerohead_core::AdapterKind::Process,
+            adapter_config: json!({}),
+            trust: zerohead_core::AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: true,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
+        })
+        .unwrap();
+
+    // Seed a legacy Slack bridge row with `voice_mode: api` (no `voice_config` row),
+    // while Telegram has `voice_mode: off`.
+    client
+        .ok(
+            "chat.configure",
+            json!({
+                "platform": "slack",
+                "voice_api_key": slack_key,
+                "config": {
+                    "enabled": true,
+                    "voice_mode": "api"
+                }
+            }),
+        )
+        .await;
+
+    client
+        .ok(
+            "chat.configure",
+            json!({
+                "platform": "telegram",
+                "bot_token": token,
+                "config": {
+                    "enabled": true,
+                    "default_company_id": acme_id.as_str(),
+                    "default_agent_id": ada.id.as_str(),
+                    "confirm_approvals": true,
+                    "confirm_delete_by_reply": true,
+                    "voice_mode": "off",
+                    "voice_confirm_first": true
+                }
+            }),
+        )
+        .await;
+    pair_telegram(&mut client, &standin, 1).await;
+
+    // B2: Telegram MUST refuse without downloading (must NOT use Slack's legacy voice config).
+    let sent_before = standin.sent().len();
+    standin.push_update(json!({
+        "update_id": 2,
+        "message": {
+            "message_id": 20,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "voice": { "file_id": "f-no-slack", "duration": 5, "file_size": 44 }
+        }
+    }));
+    wait_for(|| standin.sent().len() > sent_before).await;
+    assert!(
+        standin.sent()[sent_before]["text"]
+            .as_str()
+            .unwrap()
+            .contains("voice transcription is turned off")
+    );
+    assert_eq!(standin.get_file_calls(), 0);
+    assert!(voice_api.seen_auth.lock().unwrap().is_none());
+
+    // Now set an explicit install-level `voice_config` row -> overrides both Telegram and Slack.
+    client
+        .ok(
+            "voice.configure",
+            json!({ "mode": "api", "api_key": install_key }),
+        )
+        .await;
+
+    // Create a pending standard approval and a pending `delete_agent` approval.
+    db.add_wakeup(&ada.id, None, WakeReason::Manual).unwrap();
+    let wakeups = db.pending_wakeups().unwrap();
+    let run = db.claim_wakeup(&wakeups[0]).unwrap().unwrap();
+    let std_ap = db
+        .request_approval(&ApprovalRequest {
+            kind: "external_action".into(),
+            title: "Deploy release".into(),
+            details: "Push to prod".into(),
+            agent_id: ada.id.clone(),
+            task_id: None,
+            run_id: run.id.clone(),
+            actor: Actor::Agent(ada.id.clone()).to_string(),
+        })
+        .unwrap();
+    let del_ap = db
+        .request_approval(&ApprovalRequest {
+            kind: DELETE_AGENT_KIND.into(),
+            title: "Delete Ada".into(),
+            details: json!({"agent_name": "Ada"}).to_string(),
+            agent_id: ada.id.clone(),
+            task_id: None,
+            run_id: run.id.clone(),
+            actor: Actor::Agent(ada.id.clone()).to_string(),
+        })
+        .unwrap();
+
+    for item in db.list_inbox_items(false, now_ms()).unwrap().items {
+        server.server.engine().publish(
+            &acme_id,
+            Event::InboxUpdated {
+                item: Box::new(item),
+            },
+        );
+    }
+    wait_for(|| {
+        let sent = standin.sent();
+        sent.iter()
+            .any(|m| m["text"].as_str().unwrap_or("").contains("Deploy release"))
+            && sent
+                .iter()
+                .any(|m| m["text"].as_str().unwrap_or("").contains("Delete Ada"))
+    })
+    .await;
+
+    let std_mid = standin
+        .sent()
+        .into_iter()
+        .find(|m| m["text"].as_str().unwrap_or("").contains("Deploy release"))
+        .unwrap()["_message_id"]
+        .as_i64()
+        .unwrap();
+    let del_mid = standin
+        .sent()
+        .into_iter()
+        .find(|m| m["text"].as_str().unwrap_or("").contains("Delete Ada"))
+        .unwrap()["_message_id"]
+        .as_i64()
+        .unwrap();
+    let std_code: String = std_ap
+        .id
+        .as_str()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .to_ascii_uppercase();
+
+    // B1: Transcribed voice reply cannot confirm standard approval.
+    voice_api.set_transcript(&format!("APPROVE {std_code}"));
+    standin.push_update(json!({
+        "update_id": 3,
+        "message": {
+            "message_id": 30,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "reply_to_message": { "message_id": std_mid },
+            "voice": { "file_id": "f-ap-std", "duration": 2, "file_size": 44 }
+        }
+    }));
+    let std_reply = wait_for_reply_text(&standin, 30).await;
+    assert!(
+        std_reply.contains("Voice replies cannot confirm approvals"),
+        "reply: {std_reply}"
+    );
+    assert_eq!(
+        db.get_approval(&std_ap.id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(
+        voice_api.seen_auth.lock().unwrap().as_deref(),
+        Some(format!("Bearer {install_key}").as_str())
+    );
+
+    // B1: Transcribed audio reply cannot confirm `DELETE <agent>`.
+    voice_api.set_transcript("DELETE Ada");
+    standin.push_update(json!({
+        "update_id": 4,
+        "message": {
+            "message_id": 40,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "reply_to_message": { "message_id": del_mid },
+            "audio": { "file_id": "f-ap-del", "duration": 2, "file_size": 44 }
+        }
+    }));
+    let del_reply = wait_for_reply_text(&standin, 40).await;
+    assert!(
+        del_reply.contains("Voice replies cannot confirm approvals"),
+        "reply: {del_reply}"
+    );
+    assert_eq!(
+        db.get_approval(&del_ap.id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn telegram_voice_privacy_company_pinning_bare_mention_oversize_and_empty_note_slot() {
+    let token = "888:VOICE-EDGE-TOKEN";
+    let voice_key = "sk-voice-edge-key";
+    let standin = TelegramStandin::start(token).await;
+    standin.set_file_bytes(minimal_wav());
+    let voice_api =
+        VoiceApiStandin::start(voice_key, "Met with Elena Vance and Sam about payroll").await;
+
+    let server = TestServer::start().await;
+    server.server.point_telegram_at(&standin.url, 1);
+    server.server.point_voice_api_at(&voice_api.url);
+
+    let mut client = server.client().await;
+    let acme = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let acme_id = CompanyId::from(acme["company"]["id"].as_str().unwrap());
+    let beta = client.ok("companies.create", json!({"name": "Beta"})).await;
+    let beta_id = CompanyId::from(beta["company"]["id"].as_str().unwrap());
+
+    for (path, name) in [
+        ("people/elena-vance.md", "Elena Vance"),
+        ("people/sam-chen.md", "Sam Chen"),
+        ("people/sam-rivera.md", "Sam Rivera"),
+    ] {
+        client
+            .ok(
+                "memory.write",
+                json!({
+                    "company_id": acme_id.as_str(),
+                    "path": path,
+                    "content": format!("---\nname: \"{name}\"\naliases: []\nemail: \"\"\nphone: \"\"\nrole: \"\"\nhandles: {{}}\n---\n\n# {name}\n"),
+                }),
+            )
+            .await;
+    }
+
+    let db_acme = server.server.store().company(&acme_id).unwrap();
+    let db_beta = server.server.store().company(&beta_id).unwrap();
+    let ada_acme = db_acme
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: zerohead_core::AdapterKind::Process,
+            adapter_config: json!({}),
+            trust: zerohead_core::AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: true,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
+        })
+        .unwrap();
+    db_beta
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: zerohead_core::AdapterKind::Process,
+            adapter_config: json!({}),
+            trust: zerohead_core::AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+            paused: true,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            full_subagent_control: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
+        })
+        .unwrap();
+
+    client
+        .ok(
+            "voice.configure",
+            json!({ "mode": "api", "api_key": voice_key }),
+        )
+        .await;
+    client
+        .ok(
+            "chat.configure",
+            json!({
+                "platform": "telegram",
+                "bot_token": token,
+                "config": {
+                    "enabled": true,
+                    "default_company_id": acme_id.as_str(),
+                    "default_agent_id": ada_acme.id.as_str(),
+                    "max_tasks_per_hour": 30,
+                    "titles_only": true,
+                    "voice_confirm_first": true,
+                    "voice_target": "note_and_task"
+                }
+            }),
+        )
+        .await;
+    pair_telegram(&mut client, &standin, 1).await;
+
+    // I2: `titles_only = true` hides transcript excerpt and person names in confirm preview.
+    standin.push_update(json!({
+        "update_id": 2,
+        "message": {
+            "message_id": 20,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "voice": { "file_id": "f-priv", "duration": 6, "file_size": 44 }
+        }
+    }));
+    let preview = wait_for_reply_text(&standin, 20).await;
+    assert!(
+        preview.contains("Voice note received."),
+        "preview: {preview}"
+    );
+    assert!(preview.contains("1 linked"), "preview: {preview}");
+    assert!(preview.contains("1 to confirm"), "preview: {preview}");
+    assert!(!preview.contains("Elena"), "must not leak name: {preview}");
+    assert!(!preview.contains("Sam"), "must not leak name: {preview}");
+    assert!(
+        !preview.contains("payroll"),
+        "must not leak transcript: {preview}"
+    );
+
+    let preview_msg = standin
+        .sent()
+        .into_iter()
+        .find(|m| m["reply_parameters"]["message_id"].as_i64() == Some(20))
+        .unwrap();
+    let save_tok = collect_buttons(&preview_msg)[0].1.clone();
+    let preview_mid = preview_msg["_message_id"].as_i64().unwrap();
+
+    // Tap Save note -> saved reply also hides names while still linking locally.
+    let sent_before = standin.sent().len();
+    standin.push_update(json!({
+        "update_id": 3,
+        "callback_query": {
+            "id": "cbq-priv-save",
+            "from": { "id": 777, "username": "alice" },
+            "message": { "message_id": preview_mid, "chat": { "id": 4242, "type": "private" } },
+            "data": save_tok
+        }
+    }));
+    wait_for(|| standin.sent().len() > sent_before).await;
+    let saved_reply = standin.sent()[sent_before]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        saved_reply.contains("1 person linked"),
+        "reply: {saved_reply}"
+    );
+    assert!(
+        saved_reply.contains("Confirm people in web app."),
+        "reply: {saved_reply}"
+    );
+    assert!(
+        !saved_reply.contains("Elena"),
+        "must not leak name: {saved_reply}"
+    );
+    assert!(
+        !saved_reply.contains("Sam"),
+        "must not leak name: {saved_reply}"
+    );
+    let note_path = extract_note_path(&saved_reply);
+    let page = client
+        .ok(
+            "memory.read",
+            json!({ "company_id": acme_id.as_str(), "path": note_path }),
+        )
+        .await;
+    assert!(
+        page["page"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("people/elena-vance.md")
+    );
+
+    // I3: `voice_confirm` (Create task) also pins to `stored.company_id` after `/use Beta`.
+    voice_api.set_transcript("@Ada Pinned task for Acme");
+    standin.push_update(json!({
+        "update_id": 4,
+        "message": {
+            "message_id": 40,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "voice": { "file_id": "f-pin", "duration": 3, "file_size": 44 }
+        }
+    }));
+    let _ = wait_for_reply_text(&standin, 40).await;
+    let pin_msg = standin
+        .sent()
+        .into_iter()
+        .find(|m| m["reply_parameters"]["message_id"].as_i64() == Some(40))
+        .unwrap();
+    let create_task_tok = collect_buttons(&pin_msg)[1].1.clone();
+    let pin_mid = pin_msg["_message_id"].as_i64().unwrap();
+
+    standin.push_update(json!({
+        "update_id": 5,
+        "message": {
+            "message_id": 50,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "text": "/use Beta"
+        }
+    }));
+    assert!(wait_for_reply_text(&standin, 50).await.contains("Beta"));
+
+    let sent_before = standin.sent().len();
+    standin.push_update(json!({
+        "update_id": 6,
+        "callback_query": {
+            "id": "cbq-pin-task",
+            "from": { "id": 777, "username": "alice" },
+            "message": { "message_id": pin_mid, "chat": { "id": 4242, "type": "private" } },
+            "data": create_task_tok
+        }
+    }));
+    wait_for(|| standin.sent().len() > sent_before).await;
+    assert_eq!(
+        db_acme
+            .list_tasks(&zerohead_store::TaskFilter::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db_beta
+            .list_tasks(&zerohead_store::TaskFilter::default())
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // I4: Bare `@Ada` in `NoteAndTask` saves note and does NOT create a task titled `Source note: ...`.
+    // Also set `max_tasks_per_hour = 4` (2 slots used so far: priv save + pin task; bare `@Ada` uses 3rd).
+    client
+        .ok(
+            "chat.set_options",
+            json!({
+                "platform": "telegram",
+                "config": {
+                    "enabled": true,
+                    "default_company_id": acme_id.as_str(),
+                    "default_agent_id": ada_acme.id.as_str(),
+                    "max_tasks_per_hour": 4,
+                    "titles_only": false,
+                    "voice_confirm_first": false,
+                    "voice_target": "note_and_task"
+                }
+            }),
+        )
+        .await;
+    voice_api.set_transcript("@Ada");
+    standin.push_update(json!({
+        "update_id": 7,
+        "message": {
+            "message_id": 70,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "voice": { "file_id": "f-bare", "duration": 2, "file_size": 44 }
+        }
+    }));
+    let bare_reply = wait_for_reply_text(&standin, 70).await;
+    assert!(
+        bare_reply.contains("Saved note: notes/"),
+        "reply: {bare_reply}"
+    );
+    assert!(
+        bare_reply.contains("Send `@AgentName <task description>`"),
+        "reply: {bare_reply}"
+    );
+    assert_eq!(
+        db_acme
+            .list_tasks(&zerohead_store::TaskFilter::default())
+            .unwrap()
+            .len(),
+        1,
+        "bare @Ada must not create a task"
+    );
+
+    // I5 + Nit 3: Exactly 1 rate-limit slot remains (3 of 4 used).
+    // 1) Oversized transcript returns a reply and consumes 0 slots.
+    let huge = "a".repeat(zerohead_memory::MAX_PAGE_BYTES + 1);
+    voice_api.set_transcript(&huge);
+    standin.push_update(json!({
+        "update_id": 8,
+        "message": {
+            "message_id": 80,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "voice": { "file_id": "f-huge", "duration": 2, "file_size": 44 }
+        }
+    }));
+    let huge_reply = wait_for_reply_text(&standin, 80).await;
+    assert!(huge_reply.contains("exceeds"), "reply: {huge_reply}");
+
+    // 2) Empty `/note` returns usage and consumes 0 slots.
+    standin.push_update(json!({
+        "update_id": 9,
+        "message": {
+            "message_id": 90,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "text": "/note"
+        }
+    }));
+    assert_eq!(
+        wait_for_reply_text(&standin, 90).await,
+        "Send `/note <text>` to save a note."
+    );
+
+    // 3) Valid `/note` consumes the 4th and final slot and succeeds!
+    standin.push_update(json!({
+        "update_id": 10,
+        "message": {
+            "message_id": 100,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "text": "/note Final allowed note"
+        }
+    }));
+    let final_ok = wait_for_reply_text(&standin, 100).await;
+    assert!(
+        final_ok.starts_with("Saved note: notes/"),
+        "reply: {final_ok}"
+    );
+
+    // 4) Next `/note` is rate-limited (4/4 used).
+    standin.push_update(json!({
+        "update_id": 11,
+        "message": {
+            "message_id": 110,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 777, "username": "alice" },
+            "text": "/note Over limit"
+        }
+    }));
+    assert!(
+        wait_for_reply_text(&standin, 110)
+            .await
+            .contains("Hourly chat task limit reached (4/hour)")
     );
 
     server.stop().await;

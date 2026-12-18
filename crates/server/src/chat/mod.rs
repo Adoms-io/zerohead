@@ -214,11 +214,21 @@ pub(crate) async fn dispatch(
             rpc::result(status)
         }
         "chat.set_options" => {
-            let p: ChatSetOptionsParams = rpc::params(raw)?;
+            let has_voice_target = raw
+                .get("config")
+                .and_then(Value::as_object)
+                .is_some_and(|obj| obj.contains_key("voice_target"));
+            let mut p: ChatSetOptionsParams = rpc::params(raw)?;
             let store = state.store.clone();
             let status = blocking(move || {
+                let existing = store.get_chat_bridge(p.platform)?;
+                // Preserve `voice_target` when older (< 54) clients omit it so they neither reset
+                // a non-default target nor fail remote emergency pause with `Conflict`.
+                if !has_voice_target && let Some(ref row) = existing {
+                    p.config.voice_target = row.config.voice_target;
+                }
                 if remote {
-                    let Some(existing) = store.get_chat_bridge(p.platform)? else {
+                    let Some(existing) = existing else {
                         return Err(RpcError::conflict(config_allows_remote_read_only()).into());
                     };
                     let mut expected = existing.config.clone();
@@ -1229,11 +1239,20 @@ async fn handle_telegram_voice(
     {
         return;
     }
-    // Load effective install-level voice config (with transparent legacy chat_bridges fallback)
-    // and check mode + declared bounds BEFORE downloading up to 10 MiB from Telegram.
-    let Ok(voice_cfg) = state.store.get_voice_config() else {
+    // Use the explicit install-level `voice_config` row when present; otherwise fall back ONLY to
+    // the originating Telegram bridge row (never another platform's credentials or endpoint).
+    // Check mode + declared bounds BEFORE downloading up to 10 MiB from Telegram.
+    let Ok(explicit_voice) = state.store.get_explicit_voice_config() else {
         return;
     };
+    let voice_cfg = explicit_voice.unwrap_or_else(|| zerohead_store::StoredVoiceConfig {
+        mode: bridge.config.voice_mode.into(),
+        provider: zerohead_core::DEFAULT_VOICE_PROVIDER.to_owned(),
+        whisper_path: bridge.config.whisper_path.clone(),
+        api_url: bridge.config.voice_api_url.clone(),
+        api_key_sealed: bridge.voice_api_key_sealed.clone(),
+        updated_at: bridge.updated_at,
+    });
     if voice_cfg.mode == VoiceMode::Off {
         let _ = send_platform_message(
             state,
@@ -1308,20 +1327,36 @@ async fn handle_telegram_voice(
     let msg_id_str = message_id.to_string();
     let cid_owned = chat_id.to_owned();
     let duration_s = voice_note.duration;
-    if let Ok(Ok(reply)) = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         if let Some(reply_id) = reply_to_message_id.as_deref()
             && let Some(delivery) = st
                 .store
                 .find_chat_delivery_by_message(ChatPlatform::Telegram, &cid_owned, reply_id)
                 .map_err(|e| e.to_string())?
         {
-            return handle_reply_to_delivery(&st, &b2, &delivery, &transcript, &msg_id_str);
+            return handle_reply_to_delivery(&st, &b2, &delivery, &transcript, &msg_id_str, true);
         }
         build_voice_confirm_reply(&st, &b2, &transcript, &msg_id_str, duration_s)
     })
     .await
     {
-        deliver_reply(state, ChatPlatform::Telegram, chat_id, reply).await;
+        Ok(Ok(reply)) => {
+            deliver_reply(state, ChatPlatform::Telegram, chat_id, reply).await;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Telegram voice reply handling failed");
+            let msg_id = message_id.to_string();
+            let _ = send_platform_message(
+                state,
+                &bridge,
+                chat_id,
+                "Could not process voice note right now.",
+                &[],
+                Some(&msg_id),
+            )
+            .await;
+        }
+        Err(_) => {}
     }
 }
 

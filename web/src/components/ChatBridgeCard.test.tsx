@@ -183,6 +183,7 @@ describe("ChatBridgeCard", () => {
       expect(screen.getByTestId("chat-bridge-card")).toBeTruthy();
     });
     expect(screen.queryByLabelText("Voice notes target")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Confirm voice notes before acting/i })).toBeNull();
   });
 
   it("shows and updates voice notes target at CHAT_VOICE_NOTES_API_LEVEL and links to voice settings", async () => {
@@ -212,6 +213,23 @@ describe("ChatBridgeCard", () => {
     const select = (await screen.findByLabelText("Voice notes target")) as HTMLSelectElement;
     expect(select.value).toBe("task");
     expect(select.disabled).toBe(false);
+
+    const confirmToggle = screen.getByRole("checkbox", {
+      name: /Confirm voice notes before acting/i,
+    }) as HTMLInputElement;
+    expect(confirmToggle.checked).toBe(true);
+    expect(confirmToggle.disabled).toBe(false);
+
+    fireEvent.click(confirmToggle);
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "chat.set_options" &&
+            (c.params.config as { voice_confirm_first?: boolean })?.voice_confirm_first === false,
+        ),
+      ).toBe(true);
+    });
 
     const link = screen.getByRole("link", { name: /Settings → Tools & integrations → Voice/i });
     expect(link.getAttribute("href")).toBe("/settings/tools#voice");
@@ -247,5 +265,12 @@ describe("ChatBridgeCard", () => {
 
     const select = (await screen.findByLabelText("Voice notes target")) as HTMLSelectElement;
     expect(select.disabled).toBe(true);
+    expect(
+      (
+        screen.getByRole("checkbox", {
+          name: /Confirm voice notes before acting/i,
+        }) as HTMLInputElement
+      ).disabled,
+    ).toBe(true);
   });
 });
