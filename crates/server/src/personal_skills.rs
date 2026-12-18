@@ -273,17 +273,7 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
         _ => return Err(RpcError::invalid("unknown method").into()),
     }
 
-    // Initialize lazily so a missing git installation cannot prevent server startup.
-    // Serialize compound operations such as checking import conflicts and writing the batch.
-    let mut slot = state
-        .personal_skills
-        .lock()
-        .map_err(|_| RpcError::internal("Skill library unavailable."))?;
-    let repo = match slot.as_ref() {
-        Some(repo) => repo,
-        None => slot.insert(MemoryRepo::open_personal_skills(state.store.root())?),
-    };
-    match method {
+    with_repo(state, |repo| match method {
         "list" => result(list(state, repo, params(raw)?)?),
         "get" => {
             let p: PersonalSkillsGetParams = params(raw)?;
@@ -338,5 +328,22 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
             result(imported)
         }
         _ => unreachable!(),
-    }
+    })
+}
+
+pub(crate) fn with_repo<T>(
+    state: &AppState,
+    f: impl FnOnce(&MemoryRepo) -> Outcome<T>,
+) -> Outcome<T> {
+    // Initialize lazily so a missing git installation cannot prevent server startup.
+    // Serialize compound operations such as checking import conflicts and writing the batch.
+    let mut slot = state
+        .personal_skills
+        .lock()
+        .map_err(|_| RpcError::internal("Skill library unavailable."))?;
+    let repo = match slot.as_ref() {
+        Some(repo) => repo,
+        None => slot.insert(MemoryRepo::open_personal_skills(state.store.root())?),
+    };
+    f(repo)
 }

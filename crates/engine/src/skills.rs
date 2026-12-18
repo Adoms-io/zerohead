@@ -457,7 +457,7 @@ pub(crate) fn select_prompt_skills(
     out
 }
 
-fn applies_to_agent(
+pub fn applies_to_agent(
     applies_to: &SkillAppliesTo,
     agent: &Agent,
     team_ids: &HashSet<String>,

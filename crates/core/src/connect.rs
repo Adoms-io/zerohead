@@ -144,7 +144,10 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// resolution (`people.resolve`), and Connect-safe chunked Quick Capture (`capture.audio_start`,
 /// `capture.audio_chunk`, `capture.audio_finish`, `capture.audio_abort`, `capture.create`).
 /// 54: install-owned personal skills and extended skill metadata.
-pub const API_LEVEL: u32 = 54;
+/// 55: cached harness commands and the slash catalog and dispatcher.
+pub const API_LEVEL: u32 = 55;
+
+pub const SLASH_COMMANDS_API_LEVEL: u32 = 55;
 
 /// First level with the personal skill library.
 pub const PERSONAL_SKILLS_API_LEVEL: u32 = 54;
@@ -379,6 +382,8 @@ pub enum InstallEvent {
     },
     #[serde(rename = "personal_skills.changed")]
     PersonalSkillsChanged {},
+    #[serde(rename = "harness.commands_updated")]
+    HarnessCommandsUpdated { harness: crate::AdapterKind },
     /// The install-level voice transcription configuration changed (API level 53). Sent to every
     /// signed-in connection, remote ones included (secrets are never included).
     #[serde(rename = "voice.changed")]

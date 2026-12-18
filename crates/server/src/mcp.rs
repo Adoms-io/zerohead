@@ -4493,6 +4493,7 @@ fn run_summary(run: &zerohead_core::Run, adapter_config: Option<&Value>) -> Valu
 fn run_log_entry_json(entry: RunLogEntry, adapter_config: Option<&Value>) -> Value {
     let event = match entry.event {
         RunEvent::Started { pid } => json!({"type": "started", "pid": pid}),
+        RunEvent::HarnessMeta { .. } => json!({"type": "harness_meta"}),
         RunEvent::Session { id } => json!({"type": "session", "id": id}),
         RunEvent::Text { text } => {
             let scrubbed = adapter_config

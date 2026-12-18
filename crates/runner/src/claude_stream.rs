@@ -44,11 +44,17 @@ impl Parser {
         if self.saw_session {
             return Vec::new();
         }
-        let Some(id) = message["session_id"].as_str() else {
-            return Vec::new();
-        };
-        self.saw_session = true;
-        vec![RunEvent::Session { id: id.to_owned() }]
+        let mut events = Vec::new();
+        if let Some(id) = message["session_id"].as_str() {
+            self.saw_session = true;
+            events.push(RunEvent::Session { id: id.to_owned() });
+        }
+        if let Some(names) = message["slash_commands"].as_array() {
+            let slash_commands =
+                crate::commands::passive_names(names.iter().filter_map(Value::as_str));
+            events.push(RunEvent::HarnessMeta { slash_commands });
+        }
+        events
     }
 
     fn assistant(&mut self, message: &Value) -> Vec<RunEvent> {
@@ -313,6 +319,9 @@ mod tests {
                 RunEvent::Session {
                     id: "ebfa163b-7a3d-4cc4-a767-ed15ab0febda".into()
                 },
+                RunEvent::HarnessMeta {
+                    slash_commands: vec!["example-command".into()]
+                },
                 text("ok"),
                 RunEvent::UsageWindow {
                     label: "five_hour".into(),
@@ -340,6 +349,9 @@ mod tests {
             [
                 RunEvent::Session {
                     id: "dcfe83bf-d011-42c1-9ce1-97d203e2f2d5".into()
+                },
+                RunEvent::HarnessMeta {
+                    slash_commands: vec!["example-command".into()]
                 },
                 RunEvent::ToolCall {
                     name: "Bash".into(),
@@ -483,6 +495,22 @@ mod tests {
         for (name, line, expected) in cases {
             assert_eq!(Parser::default().line(line), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn init_filters_commands_without_reading_terminal_metadata() {
+        let message = serde_json::json!({
+            "type":"system","subtype":"init","slash_commands":[
+                "/check","check","plugin:format","--flag","../../path","x\nsecret","x".repeat(97),
+                "mcp","permissions","login","config","vim","terminal-setup",null],
+            "terminal_slash_commands":["interactive"]
+        });
+        assert_eq!(
+            Parser::default().line(&message.to_string()),
+            [RunEvent::HarnessMeta {
+                slash_commands: vec!["check".into(), "plugin:format".into()]
+            }]
+        );
     }
 
     #[test]
@@ -671,7 +699,11 @@ mod tests {
 
     #[test]
     fn the_web_app_reads_what_this_parser_says_of_the_fixtures() {
-        summary::check_events_json("claude-tool", &parse_fixture("tool.jsonl"));
-        summary::check_events_json("claude-text", &parse_fixture("text.jsonl"));
+        for name in ["tool", "text"] {
+            let mut events = parse_fixture(&format!("{name}.jsonl"));
+            // The engine consumes discovery metadata before publishing the log.
+            events.retain(|event| !matches!(event, RunEvent::HarnessMeta { .. }));
+            summary::check_events_json(&format!("claude-{name}"), &events);
+        }
     }
 }

@@ -2,13 +2,43 @@
 //! in one company.
 
 use rusqlite::{OptionalExtension, Row, params};
-use zerohead_core::{AdapterKind, HarnessConnection, enum_str, parse_enum};
+use zerohead_core::{AdapterKind, HarnessCommands, HarnessConnection, enum_str, parse_enum};
 
 use crate::Result;
 use crate::db::bad_value;
 use crate::instance::Store;
 
 impl Store {
+    pub fn harness_commands(&self, harness: AdapterKind) -> Result<Option<HarnessCommands>> {
+        Ok(self.conn().query_row(
+            "SELECT cli_version, commands_json, discovered_at FROM harness_commands WHERE harness = ?1",
+            [enum_str(&harness)], |row| {
+                let json: String = row.get(1)?;
+                Ok(HarnessCommands { harness, cli_version: row.get(0)?,
+                    commands: serde_json::from_str(&json).map_err(|e| bad_value("commands_json",&e.to_string()))?,
+                    discovered_at: Some(row.get(2)?),
+                })
+            }).optional()?)
+    }
+
+    pub fn upsert_harness_commands(&self, catalog: &HarnessCommands) -> Result<()> {
+        let commands = serde_json::to_string(&catalog.commands)
+            .map_err(|e| crate::StoreError::Invalid(e.to_string()))?;
+        self.conn().execute(
+            "INSERT INTO harness_commands (harness, cli_version, commands_json, discovered_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(harness) DO UPDATE SET
+             cli_version=excluded.cli_version, commands_json=excluded.commands_json,
+             discovered_at=excluded.discovered_at",
+            params![
+                enum_str(&catalog.harness),
+                catalog.cli_version,
+                commands,
+                catalog.discovered_at.unwrap_or_else(zerohead_core::now_ms)
+            ],
+        )?;
+        Ok(())
+    }
+
     /// The connection of one harness, or `None` when it is not connected.
     pub fn harness_connection(&self, harness: AdapterKind) -> Result<Option<HarnessConnection>> {
         Ok(self

@@ -15,6 +15,7 @@ pub mod managers;
 pub mod memory;
 pub mod openrouter;
 mod prompt;
+pub use prompt::SKILLS_NOTICE;
 mod routines;
 mod run_log;
 mod scheduler;
@@ -84,6 +85,8 @@ pub type McpBridgeStarter = Arc<
         + Sync,
 >;
 
+pub type HarnessCommandObserver = Arc<dyn Fn(AdapterKind, &[String]) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EngineConfig {
     /// How often the scheduler looks for work.
@@ -103,6 +106,8 @@ pub struct EngineConfig {
     /// no harness). On unless a test of the engine itself swaps in its own adapters.
     pub require_connected_harness: bool,
     pub adapters: AdapterSource,
+    /// Passive discovery metadata is consumed before the event reaches a company log.
+    pub harness_commands: Option<HarnessCommandObserver>,
     /// The install's OpenRouter key. The default has none, so an agent that needs it waits.
     pub openrouter_key: OpenRouterKeySource,
     /// The zerohead program a run is given as `ZEROHEAD_BIN`, for the zerohead CLI. `None` (the
@@ -121,6 +126,7 @@ impl Default for EngineConfig {
             mcp_bridge: None,
             require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
+            harness_commands: None,
             openrouter_key: Arc::new(|| Ok(None)),
             zerohead_bin: None,
         }

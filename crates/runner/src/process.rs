@@ -388,6 +388,9 @@ fn push_tail(tail: &mut String, line: &str, secrets: &[String]) {
 
 fn redact_event(event: &mut RunEvent, secrets: &[String]) {
     match event {
+        RunEvent::HarnessMeta { slash_commands } => {
+            slash_commands.retain(|name| redact_stored(name, secrets) == *name);
+        }
         RunEvent::Session { id } => *id = redact_stored(id, secrets),
         RunEvent::Text { text } => *text = redact_stored(text, secrets),
         RunEvent::ToolCall { name, summary } => {

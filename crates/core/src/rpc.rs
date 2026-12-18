@@ -19,6 +19,7 @@ use crate::ids::*;
 use crate::model::*;
 use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
+use crate::slash::*;
 use crate::standalone_chat::*;
 use crate::update::{UpdateDismissNotesParams, UpdateSetModeParams, UpdateStatus};
 use crate::worktrees::*;
@@ -136,7 +137,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 203] = [
+pub const METHODS: [&str; 206] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -227,6 +228,9 @@ pub const METHODS: [&str; 203] = [
     "harness.install",
     "harness.waiting",
     "harness.models",
+    "harness.commands",
+    "slash.catalog",
+    "slash.execute",
     "openrouter.models",
     "composio.status",
     "composio.set_key",
@@ -1647,6 +1651,12 @@ pub struct Methods {
     pub harness_install: MethodDef<HarnessInstallParams, HarnessResult>,
     #[ts(rename = "harness.waiting")]
     pub harness_waiting: MethodDef<HarnessWaitingParams, HarnessWaitingResult>,
+    #[ts(rename = "harness.commands")]
+    pub harness_commands: MethodDef<HarnessCommandsParams, HarnessCommandsResult>,
+    #[ts(rename = "slash.catalog")]
+    pub slash_catalog: MethodDef<SlashCatalogParams, SlashCatalogResult>,
+    #[ts(rename = "slash.execute")]
+    pub slash_execute: MethodDef<SlashExecuteParams, SlashExecuteResult>,
     #[ts(rename = "harness.models")]
     pub harness_models: MethodDef<HarnessModelsParams, HarnessModelsResult>,
     #[ts(rename = "update.status")]

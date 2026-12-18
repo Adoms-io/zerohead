@@ -642,6 +642,7 @@ fn raw_lines(app: &AppState, task: &Task, palette: &Palette) -> Vec<Line<'static
 pub(crate) fn raw_entry(entry: &RunLogEntry) -> String {
     let (kind, summary) = match &entry.event {
         RunEvent::Started { pid } => ("started", format!("pid {pid}")),
+        RunEvent::HarnessMeta { .. } => ("commands", String::new()),
         RunEvent::Session { id } => ("session", id.clone()),
         RunEvent::Text { text } => ("text", text.clone()),
         RunEvent::ToolCall { name, summary } => ("tool", format!("{name} {summary}")),

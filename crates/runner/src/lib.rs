@@ -10,6 +10,7 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
+pub mod commands;
 mod cursor;
 mod cursor_config;
 pub mod cursor_stream;

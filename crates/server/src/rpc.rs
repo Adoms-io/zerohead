@@ -244,6 +244,11 @@ pub(crate) fn dispatch(
         "connect.status" => call(raw, |_: Empty| crate::connect::status(state)),
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
+        "slash.catalog" => call(raw, |p| crate::slash::catalog(state, p)),
+        "slash.execute" => call(raw, |p| crate::slash::execute(state, p, remote)),
+        "harness.commands" => call(raw, |p| {
+            Ok(state.harnesses.commands(p, remote, &state.install_events)?)
+        }),
         "harness.list" => call(raw, |_: Empty| harnesses_list(state)),
         "harness.disconnect" => call(raw, |p| harness_disconnect(state, p)),
         "harness.install" => call(raw, |p| harness_install(state, p)),
@@ -2115,12 +2120,78 @@ mod tests {
             engine: zerohead_engine::EngineConfig::default(),
             push: None,
             connect_url: None,
-            harness: crate::harness::HarnessOptions::default(),
+            harness: crate::harness::HarnessOptions {
+                home: Some(dir.join("home")),
+                ..Default::default()
+            },
             update: crate::update::UpdateOptions::default(),
             composio_cli: crate::ComposioCliOptions::default(),
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_commands_use_only_cached_names_and_hide_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = skill_test_server(dir.path()).await;
+        let state = &server.state;
+        let device = DeviceId::from("test-device");
+        let remote = |method, params| dispatch(state, &device, method, params, true);
+        let err = remote("harness.commands", json!({"refresh":true})).unwrap_err();
+        assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
+        assert!(!err.0.message.contains(dir.path().to_str().unwrap()));
+        let harness = zerohead_core::AdapterKind::ClaudeCode;
+        let mut events = state.install_events.subscribe();
+        for _ in 0..2 {
+            state.harnesses.observe_commands(
+                harness,
+                &["check".into(), "/tmp/secret".into()],
+                &state.install_events,
+            );
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(zerohead_core::InstallEvent::HarnessCommandsUpdated { .. })
+        ));
+        assert!(events.try_recv().is_err());
+        let cached = remote("harness.commands", json!({"harness":"claude_code"}))
+            .ok()
+            .unwrap();
+        assert!(cached.to_string().contains("check"));
+        assert!(!cached.to_string().contains("secret"));
+
+        let root = dir.path().join("home/.claude/commands");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("private-file.md");
+        std::fs::write(&file, "command body").unwrap();
+        assert!(
+            dispatch(
+                state,
+                &device,
+                "harness.commands",
+                json!({"harness":"claude_code","refresh":true}),
+                false
+            )
+            .is_ok()
+        );
+        std::fs::remove_file(file).unwrap();
+        let chat = dispatch(
+            state,
+            &device,
+            "companies.create",
+            json!({"name":"Example"}),
+            false,
+        )
+        .ok()
+        .unwrap();
+        let company = &chat["company"]["id"];
+        let agent = dispatch(state,&device,"agents.create",json!({"company_id":company,"name":"Tester","title":"Tester","adapter":"claude_code","paused":true}),false).ok().unwrap();
+        let err = remote("slash.execute",json!({"surface":"tasks","company_id":company,"agent_id":agent["agent"]["id"],"input":"/claude:private-file"})).unwrap_err();
+        assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
+        assert!(!err.0.message.contains(dir.path().to_str().unwrap()));
+        assert!(!err.0.message.contains("private-file"));
+        server.shutdown().await;
     }
 
     #[tokio::test]

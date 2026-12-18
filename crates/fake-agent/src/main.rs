@@ -166,6 +166,14 @@ fn main() -> ExitCode {
     }
     match scenario.as_str() {
         "text_only" => text_only(format, &prompt),
+        "claude_commands" => {
+            emit(
+                json!({"type":"system","subtype":"init","session_id":"fake-session",
+                "slash_commands":["remote-review","local","login","../outside"]}),
+            );
+            result(false, "Done");
+            ExitCode::SUCCESS
+        }
         "complete_task" => complete_task(format, &args, &prompt),
         "introduce" => introduce(format, &args, &prompt),
         "write_memory" => write_memory(format, &args, &prompt),

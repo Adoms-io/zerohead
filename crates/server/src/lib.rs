@@ -20,6 +20,7 @@ mod personal_skills;
 mod push;
 mod rpc;
 mod skills;
+mod slash;
 mod standalone_chat;
 mod templates;
 mod triggers;
@@ -352,7 +353,17 @@ impl Server {
             })
         });
         let run_timeout = config.engine.run_timeout;
+        let (install_events, _) = broadcast::channel(1024);
+        let harnesses = Arc::new(harness::Harnesses::new(
+            store.clone(),
+            config.harness.clone(),
+        ));
         let engine_config = EngineConfig {
+            harness_commands: Some({
+                let harnesses = harnesses.clone();
+                let events = install_events.clone();
+                Arc::new(move |kind, names| harnesses.observe_commands(kind, names, &events))
+            }),
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
             mcp_bridge: Some(mcp_bridge_starter),
             openrouter_key: openrouter::key_source(store.clone(), connectors.clone()),
@@ -363,10 +374,7 @@ impl Server {
         store.recover_orphaned_standalone_chats()?;
         let events = engine.subscribe();
         let live_events = engine.subscribe();
-        let harnesses = Arc::new(harness::Harnesses::new(
-            store.clone(),
-            config.harness.clone(),
-        ));
+
         let shutdown = CancellationToken::new();
         let updates = update::Updates::new(
             store.clone(),
@@ -388,7 +396,7 @@ impl Server {
         let openrouter =
             Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
         let chat = Arc::new(chat::ChatRuntime::new());
-        let (install_events, _) = broadcast::channel(1024);
+
         let standalone_chat = Arc::new(standalone_chat::StandaloneChatRuntime::new(
             run_timeout,
             install_events.clone(),

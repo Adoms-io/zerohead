@@ -1095,12 +1095,27 @@ fn placeholder_boundary(tail: &[u8]) -> bool {
 /// Scan only the original body. Values and defaults are opaque text, even when they
 /// contain placeholders of their own. Unrelated template syntax stays intact.
 pub fn substitute_skill_arguments(body: &str, raw_args: &str, defs: &[SkillArgument]) -> String {
+    substitute_skill_arguments_until(body, raw_args, defs, usize::MAX)
+}
+
+/// Same single pass as `substitute_skill_arguments`, stopping after the first chunk past
+/// the caller's cutoff. Repeated placeholders cannot multiply a large request without bound.
+/// The caller trims the final chunk to fit its truncation marker.
+pub fn substitute_skill_arguments_until(
+    body: &str,
+    raw_args: &str,
+    defs: &[SkillArgument],
+    cutoff: usize,
+) -> String {
     let raw = raw_args.trim();
     let tokens = positional_tokens(raw);
     let mut rest = body;
     let mut out = String::with_capacity(body.len());
     let mut replaced = false;
     while let Some(i) = rest.find(['$', '{']) {
+        if out.len() > cutoff {
+            return out;
+        }
         out.push_str(&rest[..i]);
         rest = &rest[i..];
         if let Some(tail) = rest.strip_prefix("$ARGUMENTS")
