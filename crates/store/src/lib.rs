@@ -19,6 +19,7 @@ mod secret;
 mod standalone_chat;
 mod update;
 mod usage;
+mod voice;
 
 pub use attachments::{
     MediaLibraryQuery, NewStandaloneChatAttachment, StandaloneLibraryAttachment,
@@ -59,6 +60,7 @@ pub use update::{
     HelperOutcome, UpdateCheck, UpdateMode, UpdatePhase, UpdateState, copy_data, data_copy_dir,
     prune_data_copies, restore_data, write_update_outcome,
 };
+pub use voice::{StoredVoiceConfig, VoiceConfigWrite};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

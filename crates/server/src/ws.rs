@@ -235,6 +235,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut composio_events = state.composio.subscribe();
     let mut openrouter_events = state.openrouter.subscribe();
     let mut chat_events = state.chat.subscribe();
+    let mut voice_events = state.voice.subscribe();
     let mut standalone_chat_events = state.standalone_chat.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
@@ -311,6 +312,8 @@ pub(crate) async fn serve<T: Transport>(
                             | "openrouter.test_key"
                             | "chat.configure"
                             | "chat.test"
+                            | "voice.test"
+                            | "capture.audio_finish"
                             | "triggers.list"
                             | "triggers.types"
                             | "triggers.create"
@@ -474,6 +477,26 @@ pub(crate) async fn serve<T: Transport>(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },
+            event = voice_events.recv() => match event {
+                Ok(status) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::VoiceChanged {
+                            status: Box::new(status),
+                        },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
             event = standalone_chat_events.recv() => match event {
                 Ok(ev) => {
                     let Some(device) = &session.device else { continue };
@@ -607,7 +630,9 @@ async fn run_slow(
         m if m.starts_with("composio.")
             || m.starts_with("triggers.")
             || m.starts_with("openrouter.")
-            || m.starts_with("chat.") =>
+            || m.starts_with("chat.")
+            || m.starts_with("voice.")
+            || m.starts_with("capture.") =>
         {
             run_composio(state, device, request, remote, cancel).await
         }
@@ -641,6 +666,10 @@ async fn run_composio(
             crate::openrouter::dispatch(state, &method, raw, remote, cancel).await
         } else if method.starts_with("chat.") {
             crate::chat::dispatch(state, &method, raw, remote, cancel).await
+        } else if method.starts_with("voice.") {
+            crate::voice::dispatch(state, &method, raw, remote, cancel).await
+        } else if method.starts_with("capture.") {
+            crate::capture::dispatch(state, &method, raw, cancel).await
         } else {
             crate::composio::dispatch(state, &method, raw, remote, cancel).await
         }
@@ -1148,6 +1177,34 @@ async fn handle(
             })
             .await?;
             crate::attachments::dispatch(&state, &method, raw, session.remote).await
+        }
+        "voice.status" | "voice.configure" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            let cancel = state.shutdown.child_token();
+            crate::voice::dispatch(&state, &method, raw, session.remote, &cancel).await
+        }
+        "capture.audio_start"
+        | "capture.audio_chunk"
+        | "capture.audio_abort"
+        | "capture.create"
+        | "people.resolve" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            let cancel = state.shutdown.child_token();
+            crate::capture::dispatch(&state, &method, raw, &cancel).await
         }
         "composio.status" | "composio.remove_key" => {
             let checked = state.clone();

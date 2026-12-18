@@ -2,6 +2,7 @@
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
 mod attachments;
+mod capture;
 mod chat;
 mod composio;
 mod composio_cli;
@@ -22,6 +23,7 @@ mod standalone_chat;
 mod templates;
 mod triggers;
 pub mod update;
+mod voice;
 mod ws;
 
 pub use connect::STATUS_SETTING as CONNECT_STATUS_SETTING;
@@ -144,6 +146,10 @@ pub(crate) struct AppState {
     pub media_cookie_key: [u8; 32],
     /// In-progress owner photo and video uploads.
     pub uploads: Arc<attachments::AttachmentUploadManager>,
+    /// Shared install-level voice transcription runtime (`voice.changed`).
+    pub voice: Arc<voice::VoiceRuntime>,
+    /// In-progress Quick Capture chunked audio uploads.
+    pub captures: Arc<capture::CaptureUploadManager>,
 }
 
 pub(crate) struct PairingFailures {
@@ -192,6 +198,7 @@ pub struct Server {
     syncing_composio: JoinHandle<()>,
     refreshing_models: JoinHandle<()>,
     expiring_uploads: JoinHandle<()>,
+    expiring_captures: JoinHandle<()>,
     chat_bridge: JoinHandle<()>,
     mcp_bridges: Arc<tokio::sync::Mutex<HashMap<IpAddr, mcp_bridge::McpBridge>>>,
 }
@@ -416,9 +423,12 @@ impl Server {
             updates: updates.clone(),
             media_cookie_key: attachments::new_media_cookie_key(),
             uploads: Arc::new(attachments::AttachmentUploadManager::new()),
+            voice: Arc::new(voice::VoiceRuntime::new()),
+            captures: Arc::new(capture::CaptureUploadManager::new()),
         };
         let upload_store = state.store.clone();
         match tokio::task::spawn_blocking(move || {
+            voice::sweep_orphaned_tmp_files(upload_store.root());
             attachments::sweep_orphaned_uploads(&upload_store)
         })
         .await
@@ -429,6 +439,10 @@ impl Server {
         }
         let expiring_uploads = tokio::spawn(attachments::expire_uploads(
             state.uploads.clone(),
+            state.shutdown.clone(),
+        ));
+        let expiring_captures = tokio::spawn(capture::expire_captures(
+            state.captures.clone(),
             state.shutdown.clone(),
         ));
         let _ = app_state_slot.set(state.clone());
@@ -460,6 +474,7 @@ impl Server {
             syncing_composio,
             refreshing_models,
             expiring_uploads,
+            expiring_captures,
             chat_bridge,
             mcp_bridges,
         })
@@ -506,6 +521,7 @@ impl Server {
     #[cfg(feature = "test-chat")]
     pub fn point_voice_api_at(&self, base_url: &str) {
         self.state.chat.point_voice_api_at(base_url.to_owned());
+        self.state.voice.point_api_at(base_url.to_owned());
     }
 
     /// Delivers a simulated Connect-relayed WhatsApp webhook payload. Tests only.
@@ -590,6 +606,7 @@ impl Server {
     /// Stops listening, closes client connections, cancels every run and waits for all of it.
     pub async fn shutdown(self) {
         self.state.shutdown.cancel();
+        self.state.captures.shutdown();
         self.state.standalone_chat.cancel_all();
         let _ = self.serving.await;
         // Closes the relay connection and every Connect session.
@@ -599,6 +616,18 @@ impl Server {
         let _ = self.syncing_composio.await;
         let _ = self.refreshing_models.await;
         let _ = self.expiring_uploads.await;
+        let _ = self.expiring_captures.await;
+        if !self
+            .state
+            .captures
+            .wait_drained(Duration::from_secs(8))
+            .await
+        {
+            tracing::warn!(
+                remaining = self.state.captures.in_flight_count(),
+                "timed out waiting for in-flight voice transcriptions to drain"
+            );
+        }
         let _ = self.chat_bridge.await;
         let bridges: Vec<_> = self
             .mcp_bridges

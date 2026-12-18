@@ -189,7 +189,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 47] = [
+const TOOLS: [Tool; 48] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -285,7 +285,7 @@ const TOOLS: [Tool; 47] = [
     Tool {
         name: "memory_list",
         description: "List memory pages, optionally restricted to one folder.",
-        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs", "teams"]}}"#,
+        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs", "teams", "notes", "people"]}}"#,
         required: &[],
     },
     Tool {
@@ -296,11 +296,18 @@ const TOOLS: [Tool; 47] = [
     },
     Tool {
         name: "memory_write",
-        description: "Create or update a memory page under decisions/, skills/ or knowledge/, \
-                      or in teams/<team id>/ for a team you are in or above. Agents cannot write \
-                      under handoffs/.",
+        description: "Create or update a memory page under decisions/, skills/, knowledge/, \
+                      notes/, or people/, or in teams/<team id>/ for a team you are in or above. \
+                      Agents cannot write under handoffs/.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
+    },
+    Tool {
+        name: "people_resolve",
+        description: "Resolve a person's name, alias, email, or handle against people/ memory \
+                      pages using exact, trigram, and phonetic matching.",
+        properties: r#"{"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}"#,
+        required: &["query"],
     },
     Tool {
         name: "approval_request",
@@ -676,7 +683,7 @@ const FULL_SUBAGENT_TOOLS: [Tool; 11] = [
 ];
 
 /// The names of every zerohead tool, the gated ones after the fixed ones.
-const TOOL_NAMES: [&str; 58] = [
+const TOOL_NAMES: [&str; 59] = [
     "task_get",
     "task_list_mine",
     "task_list_below",
@@ -692,6 +699,7 @@ const TOOL_NAMES: [&str; 58] = [
     "memory_list",
     "memory_read",
     "memory_write",
+    "people_resolve",
     "approval_request",
     "approval_run",
     "set_my_instructions",
@@ -863,6 +871,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
         "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
         "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
+        "people_resolve" => parse(arguments).and_then(|args| caller.people_resolve(args)),
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         "hire_agent" => parse(arguments).and_then(|args| caller.hire_agent(args)),
@@ -1102,6 +1111,12 @@ struct MemorySearch {
 #[derive(Deserialize)]
 struct MemoryList {
     folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PeopleResolve {
+    query: String,
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -3743,6 +3758,29 @@ impl Caller<'_> {
         Ok(json!({"pages": pages}).to_string())
     }
 
+    fn people_resolve(&self, args: PeopleResolve) -> ToolOutcome {
+        if args.query.chars().count() > crate::capture::MAX_QUERY_CHARS {
+            return Err(format!(
+                "`query` exceeds {} characters",
+                crate::capture::MAX_QUERY_CHARS
+            ));
+        }
+        let limit = args
+            .limit
+            .map(|l| l.clamp(1, 50) as usize)
+            .unwrap_or(zerohead_memory::DEFAULT_MAX_CANDIDATES);
+        let (repo, _, _) = self.memory()?;
+        let people = repo
+            .list_people_meta()
+            .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?;
+        let res = crate::capture::to_core_resolution(zerohead_memory::resolve_person(
+            &people,
+            &args.query,
+            limit,
+        ));
+        Ok(json!(res).to_string())
+    }
+
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
         let (repo, _, agent) = self.memory()?;
         let team_memory = self.team_memory(&agent)?;
@@ -4600,10 +4638,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 47);
+        assert_eq!(names.len(), 48);
         let gated = tool_list(true);
-        assert_eq!(gated.len(), 58);
-        for tool in &gated[47..] {
+        assert_eq!(gated.len(), 59);
+        for tool in &gated[48..] {
             assert!(
                 FULL_SUBAGENT_TOOLS
                     .iter()

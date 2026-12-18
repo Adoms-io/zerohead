@@ -51,8 +51,6 @@ impl std::fmt::Debug for WhatsappSecrets {
     }
 }
 
-const VOICE_KEY_CONTEXT: [&str; 3] = ["instance", "chat_bridge", "transcription_key"];
-
 fn platform_context(platform: ChatPlatform) -> [&'static str; 4] {
     ["instance", "chat_bridge", platform.as_str(), "secrets"]
 }
@@ -76,16 +74,7 @@ pub(crate) fn open_json<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&plain).map_err(|_| VaultError::CannotOpen)
 }
 
-pub(crate) fn seal_voice_key(key: &SecretKey, api_key: &Secret) -> Result<String, VaultError> {
-    seal(key, &VOICE_KEY_CONTEXT, api_key)
-}
-
-pub(crate) fn open_voice_key(
-    key: &SecretKey,
-    sealed: &str,
-) -> Result<Zeroizing<String>, VaultError> {
-    open_zeroizing(key, &VOICE_KEY_CONTEXT, sealed)
-}
+pub(crate) use crate::voice::{open_voice_key, seal_voice_key};
 
 /// Removes an optional string secret field from a raw JSON object before normal deserialization.
 pub(crate) fn take_secret_field(
