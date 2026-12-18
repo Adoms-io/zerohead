@@ -161,6 +161,12 @@ export function TasksPage() {
 
   if (!companyId) return null;
 
+  const emptyNotice = allTasks && allTasks.length > 0 && shown.length === 0 ? (
+    <p className="home-note" role="status">
+      {hasExtra && narrowed.length === 0 ? "No task matches these filters." : EMPTY_WORDS[filter]}
+    </p>
+  ) : null;
+
   return (
     <div className="home tasks-page" data-board={board || undefined}>
       <div className="home-body">
@@ -196,7 +202,9 @@ export function TasksPage() {
                 type="button"
                 className="filter"
                 aria-pressed={!board}
-                onClick={() => search((next) => next.delete("view"))}
+                onClick={() => {
+                  if (board) search((next) => next.delete("view"));
+                }}
               >
                 <List aria-hidden="true" /> List
               </button>
@@ -204,7 +212,9 @@ export function TasksPage() {
                 type="button"
                 className="filter"
                 aria-pressed={board}
-                onClick={() => search((next) => next.set("view", "board"))}
+                onClick={() => {
+                  if (!board) search((next) => next.set("view", "board"));
+                }}
               >
                 <Columns3 aria-hidden="true" /> Board
               </button>
@@ -308,22 +318,18 @@ export function TasksPage() {
               onRetry={() => void tasksQuery.refetch()}
             />
           ) : loading || !allTasks ? null : board ? (
-            <TasksBoard
-              companyId={companyId}
-              facts={facts}
-              allTasks={allTasks}
-              shown={shown}
-              filter={filter}
-              status={extra.status}
-            />
-          ) : allTasks.length === 0 ? null : shown.length === 0 ? (
-            // With no task at all the title and the line under it say so already.
-            <p className="home-note" role="status">
-              {hasExtra && narrowed.length === 0
-                ? "No task matches these filters."
-                : EMPTY_WORDS[filter]}
-            </p>
-          ) : groups === null ? (
+            <>
+              {emptyNotice}
+              <TasksBoard
+                companyId={companyId}
+                facts={facts}
+                allTasks={allTasks}
+                shown={shown}
+                filter={filter}
+                extra={extra}
+              />
+            </>
+          ) : shown.length === 0 ? emptyNotice : groups === null ? (
             <ul className="task-list">
               {shown.map((task) => (
                 <TaskRow key={task.id} task={task} facts={facts} />

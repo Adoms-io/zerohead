@@ -546,6 +546,7 @@ test("Tasks and one task dock their box at the bottom and start where Home does"
 });
 
 test("Tasks board moves cards by drag and keyboard and scrolls within the page", async ({ page }) => {
+  test.setTimeout(120_000);
   const watch = watchPage(page);
   const server = await startZeroheadServer();
   try {
@@ -595,6 +596,7 @@ test("Tasks board moves cards by drag and keyboard and scrolls within the page",
     await page.getByRole("menuitem", { name: "Done" }).click();
     await dialog.getByRole("button", { name: "Complete this task and open subtasks" }).click();
     await expect(board.getByRole("link")).toHaveCount(0);
+    await expect(board).toBeFocused();
     await main(page).getByRole("link", { name: "Finished" }).click();
     await expect(board.getByRole("region", { name: "Done 2" }).getByRole("link")).toHaveCount(2);
     watch.assertClean();

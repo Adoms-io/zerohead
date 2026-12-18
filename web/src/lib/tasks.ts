@@ -41,11 +41,9 @@ export function isOpenTask(task: Pick<Task, "status">): boolean {
 
 /** Closed parents can still have open descendants. Traverse before counting. */
 export function taskSubtree(tasks: readonly Task[], rootId: string) {
-  const descendants = getSubtreeIds(tasks, rootId, (t) => t.parent_task_id);
-  const openSubtaskCount = tasks.filter(
-    (t) => t.id !== rootId && descendants.has(t.id) && t.kind !== "chat" && isOpenTask(t),
-  ).length;
-  return { descendants, openSubtaskCount };
+  const descendants = getSubtreeIds(tasks, rootId, (t) => t.kind === "chat" ? null : t.parent_task_id);
+  const openSubtasks = tasks.filter((t) => t.id !== rootId && descendants.has(t.id) && isOpenTask(t));
+  return { descendants, openSubtasks, openSubtaskCount: openSubtasks.length };
 }
 
 export interface WaitingFacts {

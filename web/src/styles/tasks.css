@@ -1398,6 +1398,10 @@ a.rel-row:focus-visible {
   padding: 16px 4px;
 }
 .board-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 10px;
   font-size: 14px;
   overflow-wrap: anywhere;
@@ -1441,7 +1445,7 @@ a.rel-row:focus-visible {
   gap: 8px;
   margin-top: 4px;
   min-height: 30px;
-  padding-right: 76px;
+  padding-right: 96px;
 }
 .board-move {
   position: absolute;
@@ -1455,7 +1459,11 @@ a.rel-row:focus-visible {
   border-radius: var(--rounded-control);
   cursor: pointer;
 }
-.board-move:hover,
+.board-move:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.board-move:enabled:hover,
 .board-move[data-state="open"] {
   background: var(--hover);
   color: var(--text);
