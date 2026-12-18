@@ -334,7 +334,7 @@ fn validate_content_for_adapter(adapter: AdapterKind, content: &str) -> Outcome<
 ///
 /// Unlike autonomous company agents, standalone chat must never inherit unattended shell/file
 /// write permissions (`--permission-mode bypassPermissions`, `--force --trust`, `--auto`, etc.).
-fn build_config_json(
+pub(crate) fn build_config_json(
     adapter: AdapterKind,
     model: Option<&str>,
     effort: Option<EffortLevel>,
@@ -1038,6 +1038,13 @@ async fn run_turn(
                     break;
                 };
                 match event {
+                    RunEvent::HarnessMeta { slash_commands } => {
+                        let harnesses = state.harnesses.clone();
+                        let events = state.install_events.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            harnesses.observe_commands(adapter_kind, &slash_commands, &events);
+                        }).await;
+                    }
                     RunEvent::Session { id } => {
                         let store = state.store.clone();
                         let cid = chat_id.clone();

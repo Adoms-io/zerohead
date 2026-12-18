@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::broadcast;
 use zerohead_core::harness::ModelSource;
 use zerohead_core::rpc::HarnessWaiting;
 use zerohead_core::{
@@ -17,6 +18,11 @@ use zerohead_core::{
     HarnessInstallRun, HarnessModels, HarnessModelsParams, HarnessModelsResult, HarnessState,
     InstallState, RpcError, enum_str, now_ms,
 };
+use zerohead_core::{
+    HarnessCommandEntry, HarnessCommandSource, HarnessCommands, HarnessCommandsParams,
+    HarnessCommandsResult, InstallEvent,
+};
+use zerohead_runner::commands::{self, CommandDirs};
 use zerohead_runner::harness::{self, InstallPlan};
 use zerohead_store::{CachedModelCatalog, Store};
 
@@ -36,6 +42,7 @@ pub struct HarnessOptions {
 pub struct Harnesses {
     store: Arc<Store>,
     options: HarnessOptions,
+    command_update: Mutex<()>,
     checks: Mutex<HashMap<AdapterKind, HarnessCheck>>,
     installs: Mutex<HashMap<AdapterKind, HarnessInstallRun>>,
     /// Coalesced in-flight model discovery probes, keyed by harness.
@@ -69,6 +76,7 @@ impl Harnesses {
         Self {
             store,
             options,
+            command_update: Mutex::default(),
             checks: Mutex::default(),
             installs: Mutex::default(),
             model_refreshes: Mutex::default(),
@@ -686,4 +694,155 @@ pub fn state_words(info: &HarnessInfo) -> &'static str {
 
 fn spec_label(kind: AdapterKind) -> &'static str {
     harness::spec(kind).map_or("the agent tool", |spec| spec.label)
+}
+
+// Keep shadowed passive names in storage so removing a Markdown command reveals them again.
+fn visible_commands(mut catalog: HarnessCommands) -> HarnessCommands {
+    catalog.commands.sort_by_key(|entry| match entry.source {
+        HarnessCommandSource::Disk => 0,
+        HarnessCommandSource::Builtin => 1,
+        HarnessCommandSource::Passive => 2,
+    });
+    catalog.commands.sort_by(|a, b| a.name.cmp(&b.name));
+    catalog.commands.dedup_by(|a, b| a.name == b.name);
+    catalog
+}
+
+impl Harnesses {
+    fn with_dirs<T>(&self, f: impl FnOnce(CommandDirs<'_>) -> T) -> Outcome<T> {
+        let home = self
+            .home()
+            .ok_or_else(|| RpcError::internal("Home folder unavailable."))?;
+        let cwd = std::env::current_dir().map_err(internal)?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        Ok(f(CommandDirs {
+            home: &home,
+            cwd: &cwd,
+            xdg_config_home: xdg.as_deref(),
+        }))
+    }
+
+    pub(crate) fn command_prompt(&self, kind: AdapterKind, name: &str) -> Outcome<String> {
+        self.with_dirs(|dirs| dirs.read_prompt(kind, name))?
+            .ok_or_else(|| {
+                RpcError::conflict("Command unavailable. Refresh commands on this computer.")
+            })
+    }
+
+    fn stored_commands(&self, harness: AdapterKind) -> Outcome<HarnessCommands> {
+        Ok(self
+            .store
+            .harness_commands(harness)
+            .map_err(internal)?
+            .unwrap_or_else(|| HarnessCommands {
+                harness,
+                cli_version: None,
+                discovered_at: None,
+                commands: commands::builtins(harness),
+            }))
+    }
+
+    pub(crate) fn cached_commands(&self, kind: AdapterKind) -> Outcome<HarnessCommands> {
+        Self::spec(kind)?;
+        self.stored_commands(kind).map(visible_commands)
+    }
+
+    fn replace_commands(
+        &self,
+        harness: AdapterKind,
+        source: HarnessCommandSource,
+        entries: Vec<HarnessCommandEntry>,
+        events: &broadcast::Sender<InstallEvent>,
+    ) -> Outcome<HarnessCommands> {
+        // Serialize read/merge/write, including concurrent init and local refresh.
+        let _guard = lock(&self.command_update);
+        let mut catalog = self.stored_commands(harness)?;
+        let previous = visible_commands(catalog.clone());
+        let mut next: Vec<_> = catalog
+            .commands
+            .iter()
+            .filter(|entry| entry.source != source && entry.source != HarnessCommandSource::Builtin)
+            .cloned()
+            .collect();
+        next.extend(commands::builtins(harness));
+        next.extend(entries);
+        next.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
+        });
+        let version = self
+            .store
+            .harness_connection(harness)
+            .map_err(internal)?
+            .map(|c| c.version)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            });
+        if catalog.discovered_at.is_some()
+            && next == catalog.commands
+            && version == catalog.cli_version
+        {
+            return Ok(previous);
+        }
+        catalog.commands = next;
+        catalog.cli_version = version;
+        catalog.discovered_at = Some(now_ms());
+        self.store
+            .upsert_harness_commands(&catalog)
+            .map_err(internal)?;
+        let current = visible_commands(catalog);
+        if current.commands != previous.commands || current.cli_version != previous.cli_version {
+            let _ = events.send(InstallEvent::HarnessCommandsUpdated { harness });
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn observe_commands(
+        &self,
+        kind: AdapterKind,
+        names: &[String],
+        events: &broadcast::Sender<InstallEvent>,
+    ) {
+        if kind == AdapterKind::ClaudeCode {
+            let _ = self.replace_commands(
+                kind,
+                HarnessCommandSource::Passive,
+                commands::passive_commands(names),
+                events,
+            );
+        }
+    }
+
+    pub(crate) fn commands(
+        &self,
+        p: HarnessCommandsParams,
+        remote: bool,
+        events: &broadcast::Sender<InstallEvent>,
+    ) -> Outcome<HarnessCommandsResult> {
+        let refresh = p.refresh.unwrap_or(false);
+        if refresh && remote {
+            return Err(RpcError::conflict(
+                "Refresh commands on the computer itself.",
+            ));
+        }
+        let mut catalogs = Vec::new();
+        for kind in p
+            .harness
+            .map(|k| vec![k])
+            .unwrap_or_else(|| harness::HARNESSES.to_vec())
+        {
+            Self::spec(kind)?;
+            catalogs.push(if refresh {
+                let disk = self.with_dirs(|dirs| dirs.discover(kind))?;
+                self.replace_commands(kind, HarnessCommandSource::Disk, disk, events)?
+            } else {
+                self.cached_commands(kind)?
+            });
+        }
+        Ok(HarnessCommandsResult { catalogs })
+    }
 }

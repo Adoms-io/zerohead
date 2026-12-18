@@ -170,7 +170,7 @@ async fn set_key(
 
 const OPENROUTER_CATALOG_KEY: &str = "openrouter";
 
-fn cached_openrouter_models(store: &Store) -> Outcome<OpenRouterModelsResult> {
+pub(crate) fn cached_openrouter_models(store: &Store) -> Outcome<OpenRouterModelsResult> {
     match store.model_catalog(OPENROUTER_CATALOG_KEY)? {
         Some(row) => Ok(OpenRouterModelsResult {
             source: row.source,

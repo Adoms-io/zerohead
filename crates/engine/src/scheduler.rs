@@ -1203,6 +1203,12 @@ impl Engine {
             && let Some(event) = events.blocking_recv()
         {
             match &event {
+                RunEvent::HarnessMeta { slash_commands } => {
+                    if let Some(observe) = &self.inner.config.harness_commands {
+                        observe(target.adapter, slash_commands);
+                    }
+                    continue;
+                }
                 RunEvent::Session { id } => db.set_run_session(&context.run_id, id)?,
                 RunEvent::ToolResult { ok: true, .. } => {
                     had_successful_tool = true;

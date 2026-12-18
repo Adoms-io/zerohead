@@ -579,6 +579,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "remotes.list"
                 | "harness.list"
                 | "harness.models"
+                | "harness.commands"
                 | "openrouter.models"
                 | "composio.status"
                 | "composio.remove_key"
@@ -617,7 +618,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 203);
+    assert_eq!(METHODS.len(), 206);
     server.stop().await;
 }
 

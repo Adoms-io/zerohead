@@ -13,6 +13,10 @@ pub enum RunEvent {
     Started {
         pid: u32,
     },
+    /// Consumed by the install before logging or publishing a run.
+    HarnessMeta {
+        slash_commands: Vec<String>,
+    },
     Session {
         id: String,
     },
