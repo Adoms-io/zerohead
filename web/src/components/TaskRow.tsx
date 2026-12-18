@@ -67,13 +67,9 @@ export function useTaskRowFacts(companyId: CompanyId | null) {
 
 export type TaskRowFacts = ReturnType<typeof useTaskRowFacts>;
 
-/**
- * One task as a row (Tasks, an agent's page): the agent's face, the title, what matters now or
- * the facts in a line, the state in words and what it has cost. `showAgent` is off where the
- * section already names the agent (or says nobody has it).
- */
-export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: TaskRowFacts; showAgent?: boolean }) {
-  const { companyId, state, now, agentsById, projectsById, costsByTask, runsByTask, subtasks } = facts;
+/** Keep the assignee, team and live state identical on rows and board cards. */
+export function taskPresentation(task: Task, facts: TaskRowFacts) {
+  const { state, now, agentsById, projectsById, runsByTask } = facts;
   const agent = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
   const project = task.project_id ? (projectsById.get(task.project_id) ?? null) : null;
   const runs = runsByTask.get(task.id) ?? [];
@@ -90,6 +86,17 @@ export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: 
   const teamName = task.assignee_team_id
     ? (state.teamTasks.find((w) => w.task.id === task.id)?.team.name ?? facts.teamsById.get(task.assignee_team_id)?.name)
     : undefined;
+  return { agent, teamName, project, runs, stateOf };
+}
+
+/**
+ * One task as a row (Tasks, an agent's page): the agent's face, the title, what matters now or
+ * the facts in a line, the state in words and what it has cost. `showAgent` is off where the
+ * section already names the agent (or says nobody has it).
+ */
+export function TaskRow({ task, facts, showAgent = true }: { task: Task; facts: TaskRowFacts; showAgent?: boolean }) {
+  const { companyId, state, agentsById, costsByTask, subtasks } = facts;
+  const { agent, teamName, project, runs, stateOf } = taskPresentation(task, facts);
   const cost = taskCostWords(costsByTask.get(task.id));
   const blockers = task.blocked_by.length;
   const children = subtasks.get(task.id) ?? 0;

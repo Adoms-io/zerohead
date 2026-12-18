@@ -59,11 +59,10 @@ import { asSentence, clockTime } from "../lib/agentsState";
 import { useAgentsState } from "../lib/useAgentsState";
 import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
-import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskLinks } from "../lib/taskLinks";
 import { buildTaskRelations } from "../lib/taskRelations";
-import { isOpenTask, taskCostWords, taskState } from "../lib/tasks";
+import { isOpenTask, taskCostWords, taskState, taskSubtree } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
 import { hasAgentProjects, hasIndependentAgents, hasSeenMark, hasTaskCascadeDone, hasTaskModelOverride } from "../api/serverInfo";
 import { agentMemoryBase } from "../lib/memoryScope";
@@ -352,7 +351,7 @@ export function TaskDetailPage() {
   }
 
   const companyId = activeCompanyId;
-  const descendants = getSubtreeIds(allTasks, task.id, (t) => t.parent_task_id);
+  const { descendants, openSubtaskCount } = taskSubtree(allTasks, task.id);
   const parentCandidates = allTasks.filter((t) => !descendants.has(t.id));
   const parentTask = task.parent_task_id ? (tasksById.get(task.parent_task_id) ?? null) : null;
   const subtasks = allTasks.filter((t) => t.parent_task_id === task.id);
@@ -365,9 +364,6 @@ export function TaskDetailPage() {
   const isDone = task.status === "done";
   const isCancelled = task.status === "cancelled";
   const isClosed = isDone || isCancelled;
-  const openSubtaskCount = allTasks.filter(
-    (t) => t.id !== task.id && descendants.has(t.id) && t.kind !== "chat" && isOpenTask(t),
-  ).length;
   const willReopen = isDone && liveAssignee !== null;
   const handoffPath = `handoffs/task-${task.number}.md`;
   const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);

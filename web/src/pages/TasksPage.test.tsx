@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Agent, AgentHold, Approval, Run, Task, TaskCostRow } from "../api/types";
@@ -294,7 +294,7 @@ describe("Tasks", () => {
     await waitFor(() => expect(rows()).toHaveLength(5));
 
     // Back keeps the choice before it.
-    await router.navigate(-1);
+    await act(() => router.navigate(-1));
     await waitFor(() => expect(rows()).toHaveLength(1));
     expect(router.state.location.search).toBe("?show=finished");
   });
@@ -401,5 +401,220 @@ describe("Tasks", () => {
   it("pre-selects the dock target when ?agent=<id> is in the URL", async () => {
     await tasks(FULL, `/tasks?agent=${BO.id}`);
     await waitFor(() => expect(screen.getByLabelText("Assign task to")).toHaveValue(BO.id));
+  });
+});
+
+describe("Tasks board", () => {
+  const parent = task(20, "Publish the guide", { project_id: "proj-1", priority: "high" });
+  const child = task(21, "Edit the guide", { parent_task_id: parent.id, status: "done" });
+  const grandchild = task(22, "Check the links", { parent_task_id: child.id, status: "backlog" });
+  const cancelled = task(23, "Print copies", { status: "cancelled" });
+
+  async function board(initial: Task[], search = "", handlers: RpcHandlers = {}, level = 48) {
+    let items = initial;
+    const result = await tasks(
+      {
+        ...FULL,
+        "teams.list": () => ({ teams: [] }),
+        "tasks.list": () => ({ tasks: items }),
+        "tasks.update": (params) => {
+          const updated = { ...items.find((t) => t.id === params.task_id)!, status: params.status as Task["status"] };
+          items = items.map((t) => t.id === updated.id ? updated : t);
+          return { task: updated };
+        },
+        ...handlers,
+      },
+      `/tasks?view=board${search}`,
+      level,
+    );
+    await screen.findByRole("region", { name: "Task board" });
+    return { ...result, updates: () => result.calls.filter((c) => c.method === "tasks.update").map((c) => c.params) };
+  }
+
+  function column(name: string) {
+    return screen.getByRole("region", { name });
+  }
+
+  function drop(item: Task, destination: string) {
+    const card = screen.getByRole("button", { name: `Move ${item.title}` }).closest("li")!;
+    const dataTransfer = { setData() {} };
+    fireEvent.dragStart(card, { dataTransfer });
+    fireEvent.dragOver(column(destination), { dataTransfer });
+    fireEvent.drop(column(destination), { dataTransfer });
+    fireEvent.dragEnd(card, { dataTransfer });
+  }
+
+  async function moveToDone() {
+    const user = userEvent.setup();
+    const trigger = screen.getByRole("button", { name: `Move ${parent.title}` });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("menuitem", { name: "Done" }));
+  }
+
+  it("keeps the draft, list preference and filters when switching views", async () => {
+    const user = userEvent.setup();
+    const query = `?show=all&status=todo&agent=${ADA.id}&project=proj-1`;
+    const otherAgent = task(24, "Other agent", { assignee_agent_id: BO.id, project_id: "proj-1" });
+    const otherStatus = task(25, "Other status", { status: "blocked", project_id: "proj-1" });
+    const { router } = await tasks({
+      ...FULL,
+      "tasks.list": () => ({ tasks: [parent, WAITING, otherAgent, otherStatus] }),
+    }, `/tasks${query}`);
+    const toggle = within(screen.getByRole("group", { name: "Task view" }));
+    expect(toggle.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "All together" }));
+    await user.type(screen.getByLabelText("New task"), "Keep writing");
+    await user.click(toggle.getByRole("button", { name: "Board" }));
+    expect(router.state.location.search).toBe(`${query}&view=board`);
+    expect(screen.queryByRole("group", { name: "Show the list" })).toBeNull();
+    const cards = within(column("Task board")).getAllByRole("link");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toHaveTextContent("Publish the guide");
+    expect(cards[0]).toHaveTextContent("High priority · Website");
+    expect(cards[0]).toHaveTextContent("Ada");
+    expect(screen.getByLabelText("New task")).toHaveValue("Keep writing");
+    await user.click(toggle.getByRole("button", { name: "List" }));
+    expect(router.state.location.search).toBe(query);
+    expect(screen.getByRole("button", { name: "All together" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("counts the visible cards, preserves live states and includes Cancelled with finished work", async () => {
+    const user = userEvent.setup();
+    const { router } = await board([WAITING, FAILED, RUNNING, DONE, cancelled]);
+    const headings = () => within(column("Task board")).getAllByRole("heading").map((h) => h.textContent);
+    expect(headings()).toEqual(["Backlog 0", "To do 1", "In progress 2", "In review 0", "Blocked 0", "Done 0"]);
+    expect(column("Backlog 0")).toHaveTextContent("No tasks here.");
+    expect(column("Done 0")).toHaveTextContent("Drop here to finish a task.");
+    expect(column("In progress 2")).toHaveTextContent("Running, 3 min");
+    expect(column("To do 1")).toHaveTextContent("Waiting on you");
+    const filters = within(screen.getByRole("navigation", { name: "Show tasks" }));
+    await user.click(filters.getByRole("link", { name: /^Waiting/ }));
+    expect(router.state.location.search).toBe("?view=board&show=waiting");
+    expect(within(column("Task board")).getAllByRole("link")).toHaveLength(2);
+    expect(column("In progress 1")).toHaveTextContent(FAILED.title);
+    await user.click(filters.getByRole("link", { name: "Finished" }));
+    expect(headings()).toEqual(["Done 1", "Cancelled 1"]);
+    expect(column("Done 1")).toHaveTextContent(DONE.title);
+    expect(column("Cancelled 1")).toHaveTextContent(cancelled.title);
+    await user.click(filters.getByRole("link", { name: "All" }));
+    expect(headings()).toHaveLength(7);
+    await user.click(screen.getByText("More filters"));
+    await user.selectOptions(screen.getByLabelText("Filter by status"), "cancelled");
+    expect(headings()).toEqual(["Cancelled 1"]);
+    await user.click(within(column("Cancelled 1")).getByRole("link"));
+    expect(router.state.location.pathname).toBe(`/tasks/${cancelled.id}`);
+  });
+
+  it("ignores a same-column drop and moves a card to the empty Done target under Open", async () => {
+    const { updates, router } = await board([{ ...parent, blocked_by: [child.id, cancelled.id] }, child, cancelled]);
+    drop(parent, "To do 1");
+    expect(updates()).toEqual([]);
+    drop(parent, "Done 0");
+    await waitFor(() => expect(column("To do 0")).toBeInTheDocument());
+    expect(column("Done 0")).not.toHaveTextContent(parent.title);
+    expect(updates()).toEqual([{ company_id: expect.any(String), task_id: parent.id, status: "done" }]);
+    expect(router.state.location.pathname).toBe("/tasks");
+  });
+
+  it("moves by keyboard without navigating and restores focus on the moved card", async () => {
+    const user = userEvent.setup();
+    const { updates } = await board([parent]);
+    const trigger = () => screen.getByRole("button", { name: `Move ${parent.title}` });
+    trigger().focus();
+    await user.keyboard("{Enter}");
+    await screen.findByRole("menuitem", { name: "In progress" });
+    await user.keyboard("{Home}{Enter}");
+    await waitFor(() => expect(column("In progress 1")).toHaveTextContent(parent.title));
+    expect(updates()[0]).toMatchObject({ task_id: parent.id, status: "in_progress" });
+    await waitFor(() => expect(trigger()).toHaveFocus());
+  });
+
+  it("rejects an open blocker outside the filter before prompting or updating", async () => {
+    const { updates } = await board([{ ...parent, blocked_by: [NOBODY.id] }, child, grandchild, NOBODY], "&project=proj-1");
+    drop(parent, "Done 0");
+    expect(screen.getByRole("alert")).toHaveTextContent(/blocked by #17.*December changelog/);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(updates()).toEqual([]);
+    expect(column("To do 1")).toHaveTextContent(parent.title);
+  });
+
+  it("keeps the card and enables retry if the server reports a new blocker", async () => {
+    const { updates } = await board([parent], "", {
+      "tasks.update": () => { throw new RpcFailure("conflict", "Blocked by open task #24."); },
+    });
+    await moveToDone();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Blocked by open task #24.");
+    expect(updates()).toHaveLength(1);
+    expect(within(column("To do 1")).getByRole("button", { name: /Move/ })).toBeEnabled();
+    expect(column("Done 0")).not.toHaveTextContent(parent.title);
+  });
+
+  it.each([true, false])("asks about recursive open descendants outside the filter (include_subtasks %s)", async (include) => {
+    const user = userEvent.setup();
+    const { updates } = await board([parent, child, grandchild], "&project=proj-1");
+    if (include) drop(parent, "Done 0");
+    else await moveToDone();
+    const dialog = await screen.findByRole("dialog", { name: "Mark as done?" });
+    expect(updates()).toEqual([]);
+    await user.click(within(dialog).getByRole("button", {
+      name: include ? "Complete this task and open subtasks" : "Complete this task only",
+    }));
+    await waitFor(() => expect(updates()[0]).toMatchObject({ task_id: parent.id, status: "done", include_subtasks: include }));
+  });
+
+  it("keeps a team card in place while pending and recovers from a failed drop", async () => {
+    const assigned = { ...parent, assignee_agent_id: null, assignee_team_id: "design" };
+    const { sockets } = await board([assigned], "", {
+      "teams.list": () => ({ teams: [{ id: "design", name: "Design", created_at: 1, updated_at: 1 }] }),
+      "tasks.update": () => NEVER_ANSWERED,
+    });
+    expect(column("To do 1")).toHaveTextContent("Design");
+    drop(assigned, "In review 0");
+    const button = await screen.findByRole("button", { name: /Move Publish/ });
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(button).toHaveTextContent("Moving");
+    const socket = sockets[0]!;
+    const request = socket.sent.find((frame) => frame.method === "tasks.update")!;
+    await act(async () => socket.replyError(request.id, "internal", "Could not save changes."));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not save changes.");
+    expect(button).toBeEnabled();
+    expect(column("To do 1")).toContainElement(button);
+  });
+
+  it("checks again if a blocker arrives while confirming", async () => {
+    const user = userEvent.setup();
+    const items = [parent, child, grandchild, NOBODY];
+    const { emit, updates } = await board(items);
+    drop(parent, "Done 0");
+    const dialog = await screen.findByRole("dialog");
+    items[0] = { ...parent, title: "Publish later", blocked_by: [NOBODY.id] };
+    await emit("task.updated", { task: items[0] });
+    await within(dialog).findByText("Publish later");
+    await user.click(within(dialog).getByRole("button", { name: "Complete this task and open subtasks" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("blocked by #17");
+    expect(updates()).toEqual([]);
+  });
+
+  it("leaves cascade controls and fields off an older computer", async () => {
+    const user = userEvent.setup();
+    const { updates } = await board([parent, child, grandchild], "", {}, 47);
+    drop(parent, "Done 0");
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.queryByRole("button", { name: /and open subtasks/ })).toBeNull();
+    await user.click(dialog.getByRole("button", { name: "Complete this task only" }));
+    await waitFor(() => expect(updates()).toHaveLength(1));
+    expect(updates()[0]).not.toHaveProperty("include_subtasks");
+  });
+
+  it("cancels completion without writing", async () => {
+    const user = userEvent.setup();
+    const { updates } = await board([parent, child, grandchild]);
+    await moveToDone();
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(updates()).toEqual([]);
+    expect(column("To do 1")).toHaveTextContent(parent.title);
   });
 });
