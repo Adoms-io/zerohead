@@ -139,7 +139,14 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// 52: owner photo and video uploads on a task (`attachments.upload_start`,
 /// `attachments.upload_chunk`, `attachments.upload_finish`, `attachments.upload_abort`) and the
 /// company media library (`attachments.list_company`, `MediaLibraryItem`, `MediaSourceKind`).
-pub const API_LEVEL: u32 = 52;
+/// 53: shared install-level voice service (`voice.status`, `voice.configure`, `voice.test`,
+/// `voice.changed` install event), `notes/` and `people/` memory folders with 3-tier people
+/// resolution (`people.resolve`), and Connect-safe chunked Quick Capture (`capture.audio_start`,
+/// `capture.audio_chunk`, `capture.audio_finish`, `capture.audio_abort`, `capture.create`).
+pub const API_LEVEL: u32 = 53;
+
+/// API level that introduced Quick Capture, shared voice config, and `people.resolve`.
+pub const QUICK_CAPTURE_API_LEVEL: u32 = 53;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -365,6 +372,12 @@ pub enum InstallEvent {
     StandaloneChatAttachmentDeleted {
         chat_id: StandaloneChatId,
         attachment_id: AttachmentId,
+    },
+    /// The install-level voice transcription configuration changed (API level 53). Sent to every
+    /// signed-in connection, remote ones included (secrets are never included).
+    #[serde(rename = "voice.changed")]
+    VoiceChanged {
+        status: Box<crate::capture::VoiceStatus>,
     },
 }
 

@@ -5,6 +5,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::frontmatter::split_frontmatter;
+use crate::frontmatter::{
+    leading_spaces, parse_flow_list, parse_yaml_string, parse_yaml_string_allow_empty,
+    parse_yaml_string_list, split_flow_top_level, strip_inline_comment, yaml_scalar,
+};
+
 /// Maximum length of `name` in characters.
 pub const MAX_SKILL_NAME_CHARS: usize = 80;
 /// Maximum length of `description` in characters.
@@ -195,44 +201,6 @@ pub fn skill_slug(path: &str) -> Option<String> {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-/// Splits optional YAML frontmatter (`---` ... `---`) from the Markdown body.
-///
-/// Returns:
-/// - `Ok(None)` when the document does not start with a frontmatter fence (`---`).
-/// - `Ok(Some((yaml_block, body)))` when a valid frontmatter fence is found.
-/// - `Err(msg)` when the document starts with `---` but has no closing `---`.
-pub fn split_frontmatter(content: &str) -> Result<Option<(&str, &str)>, String> {
-    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let after_open = if let Some(rest) = stripped.strip_prefix("---\r\n") {
-        rest
-    } else if let Some(rest) = stripped.strip_prefix("---\n") {
-        rest
-    } else if stripped == "---" {
-        return Err("frontmatter starts with `---` but has no closing `---`".into());
-    } else {
-        return Ok(None);
-    };
-
-    let mut offset = 0usize;
-    for line in after_open.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
-            let yaml = &after_open[..offset];
-            let body = &after_open[offset + line.len()..];
-            return Ok(Some((yaml, body)));
-        }
-        offset += line.len();
-    }
-
-    // Handle closing `---` at EOF with no trailing newline.
-    let tail = &after_open[offset..];
-    if tail.trim_end_matches(['\r', '\n']) == "---" {
-        return Ok(Some((&after_open[..offset], "")));
-    }
-
-    Err("frontmatter starts with `---` but has no closing `---`".into())
 }
 
 /// Strictly parses and validates a skill document's frontmatter when present.
@@ -515,31 +483,6 @@ fn normalize_frontmatter(fm: &SkillFrontmatter) -> SkillFrontmatter {
     }
 }
 
-fn yaml_scalar(s: &str) -> String {
-    let needs_quotes = s.is_empty()
-        || s.starts_with([
-            ' ', '\t', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'',
-            '"', '%', '@', '`',
-        ])
-        || s.ends_with([' ', '\t', ':'])
-        || s.contains(": ")
-        || s.contains(":\t")
-        || s.contains(" #")
-        || s.contains("\t#")
-        || matches!(
-            s.to_ascii_lowercase().as_str(),
-            "true" | "false" | "null" | "~" | "yes" | "no"
-        );
-    if !needs_quotes {
-        return s.to_owned();
-    }
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\t', "\\t");
-    format!("\"{escaped}\"")
-}
-
 fn first_heading(body: &str) -> Option<String> {
     body.lines().find_map(|l| {
         let trimmed = l
@@ -801,213 +744,12 @@ fn parse_applies_to(
     }
 }
 
-fn parse_yaml_string_list(
-    val: &str,
-    lines: &[&str],
-    mut i: usize,
-    parent_indent: usize,
-    field: &str,
-) -> Result<(Vec<String>, usize), String> {
-    if !val.is_empty() {
-        let items = parse_flow_list(val, field)?;
-        return Ok((items, i));
-    }
-    let mut items = Vec::new();
-    while i < lines.len() {
-        let raw = lines[i].trim_end_matches('\r');
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        let indent = leading_spaces(raw);
-        if indent <= parent_indent && !(parent_indent == 0 && trimmed.starts_with("- ")) {
-            break;
-        }
-        if !trimmed.starts_with('-') {
-            if indent <= parent_indent {
-                break;
-            }
-            return Err(format!(
-                "expected list item `- ...` under `{field}` on line {}",
-                i + 1
-            ));
-        }
-        let after_dash = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix('-'))
-            .unwrap_or("")
-            .trim();
-        let cleaned = strip_inline_comment(after_dash);
-        items.push(parse_yaml_string(cleaned, field)?);
-        i += 1;
-    }
-    Ok((items, i))
-}
-
-fn parse_flow_list(val: &str, field: &str) -> Result<Vec<String>, String> {
-    if !val.starts_with('[') || !val.ends_with(']') {
-        return Err(format!(
-            "`{field}` must be a YAML list (e.g. `[a, b]` or indented `- item` lines)"
-        ));
-    }
-    let inner = val[1..val.len() - 1].trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parts = split_flow_top_level(inner)?;
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        out.push(parse_yaml_string(part.trim(), field)?);
-    }
-    Ok(out)
-}
-
-fn split_flow_top_level(input: &str) -> Result<Vec<&str>, String> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut depth_bracket = 0usize;
-    let mut depth_brace = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '[' => depth_bracket += 1,
-            ']' => depth_bracket = depth_bracket.saturating_sub(1),
-            '{' => depth_brace += 1,
-            '}' => depth_brace = depth_brace.saturating_sub(1),
-            ',' if depth_bracket == 0 && depth_brace == 0 => {
-                out.push(input[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if in_single || in_double {
-        return Err("unterminated quoted string in frontmatter".into());
-    }
-    let tail = input[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    Ok(out)
-}
-
-fn parse_yaml_string_allow_empty(val: &str, field: &str) -> Result<String, String> {
-    if val.is_empty() {
-        return Ok(String::new());
-    }
-    if val.starts_with('"') {
-        if val.len() < 2 || !val.ends_with('"') {
-            return Err(format!("unterminated double-quoted string in `{field}`"));
-        }
-        let inner = &val[1..val.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => return Err(format!("trailing backslash in `{field}`")),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    if val.starts_with('\'') {
-        if val.len() < 2 || !val.ends_with('\'') {
-            return Err(format!("unterminated single-quoted string in `{field}`"));
-        }
-        return Ok(val[1..val.len() - 1].replace("''", "'"));
-    }
-    Ok(val.to_owned())
-}
-
-fn parse_yaml_string(val: &str, field: &str) -> Result<String, String> {
-    let parsed = parse_yaml_string_allow_empty(val, field)?;
-    if parsed.trim().is_empty() {
-        return Err(format!("frontmatter `{field}` must not be empty"));
-    }
-    Ok(parsed)
-}
-
 fn parse_yaml_string_allow_flow(val: &str) -> String {
     if let Ok(s) = parse_yaml_string(val, "applies_to") {
         s
     } else {
         val.to_owned()
     }
-}
-
-fn strip_inline_comment(val: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let bytes = val.as_bytes();
-    for (idx, ch) in val.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == '#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
-            return val[..idx].trim_end();
-        }
-    }
-    val
-}
-
-fn leading_spaces(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ').count()
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 
 pub mod assistants;
 pub mod attachments;
+pub mod capture;
 pub mod chat;
 pub mod composio;
 pub mod connect;
@@ -32,6 +33,7 @@ pub mod worktrees;
 
 pub use assistants::*;
 pub use attachments::*;
+pub use capture::*;
 pub use chat::*;
 pub use composio::*;
 pub use connect::*;

@@ -136,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 183] = [
+pub const METHODS: [&str; 192] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -320,6 +320,15 @@ pub const METHODS: [&str; 183] = [
     "attachments.upload_abort",
     "attachments.list_company",
     "standalone_chat.attachments",
+    "voice.status",
+    "voice.configure",
+    "voice.test",
+    "capture.audio_start",
+    "capture.audio_chunk",
+    "capture.audio_finish",
+    "capture.audio_abort",
+    "capture.create",
+    "people.resolve",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1881,6 +1890,33 @@ pub struct Methods {
     #[ts(rename = "standalone_chat.attachments")]
     pub standalone_chat_attachments:
         MethodDef<StandaloneChatAttachmentsParams, StandaloneChatAttachmentsResult>,
+    #[ts(rename = "voice.status")]
+    pub voice_status: MethodDef<Empty, crate::capture::VoiceStatus>,
+    #[ts(rename = "voice.configure")]
+    pub voice_configure:
+        MethodDef<crate::capture::VoiceConfigureParams, crate::capture::VoiceStatus>,
+    #[ts(rename = "voice.test")]
+    pub voice_test: MethodDef<Empty, crate::capture::VoiceTestResult>,
+    #[ts(rename = "capture.audio_start")]
+    pub capture_audio_start:
+        MethodDef<crate::capture::CaptureAudioStartParams, crate::capture::CaptureAudioStartResult>,
+    #[ts(rename = "capture.audio_chunk")]
+    pub capture_audio_chunk:
+        MethodDef<crate::capture::CaptureAudioChunkParams, crate::capture::CaptureAudioChunkResult>,
+    #[ts(rename = "capture.audio_finish")]
+    pub capture_audio_finish: MethodDef<
+        crate::capture::CaptureAudioFinishParams,
+        crate::capture::CaptureAudioFinishResult,
+    >,
+    #[ts(rename = "capture.audio_abort")]
+    pub capture_audio_abort:
+        MethodDef<crate::capture::CaptureAudioAbortParams, crate::capture::CaptureAudioAbortResult>,
+    #[ts(rename = "capture.create")]
+    pub capture_create:
+        MethodDef<crate::capture::CaptureCreateParams, crate::capture::CaptureCreateResult>,
+    #[ts(rename = "people.resolve")]
+    pub people_resolve:
+        MethodDef<crate::capture::PeopleResolveParams, crate::capture::PeopleResolveResult>,
 }
 
 #[cfg(test)]

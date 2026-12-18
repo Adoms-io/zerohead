@@ -16,12 +16,28 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod frontmatter;
+pub mod notes;
+pub mod people;
+pub mod phonetic;
 pub mod skills;
+pub mod trigram;
+
+pub use frontmatter::{slugify, split_frontmatter};
+pub use notes::{
+    NoteFrontmatter, NoteMeta, ParsedNote, derive_note_title, format_utc_date, format_utc_iso,
+    is_note_path, parse_note_document, parse_utc_iso_ms, render_note_document,
+};
+pub use people::{
+    DEFAULT_MAX_CANDIDATES, ParsedPerson, PersonFrontmatter, PersonMatch, PersonMeta,
+    PersonResolution, extract_mentions, is_person_path, parse_person_document, person_slug,
+    render_person_document, resolve_mentions, resolve_person,
+};
 pub use skills::{
     MAX_SKILL_CONNECTOR_CHARS, MAX_SKILL_CONNECTORS, MAX_SKILL_DESCRIPTION_CHARS,
     MAX_SKILL_NAME_CHARS, MAX_SKILL_TRIGGER_CHARS, MAX_SKILL_TRIGGERS, MAX_SKILL_WHEN_TO_USE_CHARS,
     ParsedSkill, SkillAppliesTo, SkillFrontmatter, SkillMeta, is_skill_path, parse_skill_document,
-    render_skill_document, skill_slug, skill_team_id, split_frontmatter, validate_frontmatter,
+    render_skill_document, skill_slug, skill_team_id, validate_frontmatter,
     validate_skill_document,
 };
 
@@ -34,9 +50,17 @@ const MAX_SNIPPET_PIECE_CHARS: usize = 2_000;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
-const INDEX_VERSION: &str = "4";
+const INDEX_VERSION: &str = "5";
 /// The top folders of a memory. `teams/<team id>/` holds each team's pages (`plan/22` §6).
-pub const TOP_FOLDERS: [&str; 5] = ["decisions", "skills", "knowledge", "handoffs", "teams"];
+pub const TOP_FOLDERS: [&str; 7] = [
+    "decisions",
+    "skills",
+    "knowledge",
+    "handoffs",
+    "teams",
+    "notes",
+    "people",
+];
 /// Base revision value meaning "this page must not exist yet".
 pub const REVISION_ABSENT: &str = "absent";
 
@@ -383,6 +407,133 @@ impl MemoryRepo {
         self.commit_paths(author, message, &paths)
     }
 
+    /// Atomically allocates unique `people/<slug>.md` paths (for `new_people`) and a unique
+    /// `notes/YYYY-MM-DD-<slug>.md` path under `MemoryRepo`'s lock, merges created people paths
+    /// into the note's frontmatter, writes all files, and commits them in a single git commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_capture(
+        &self,
+        new_people: &[(PersonFrontmatter, Option<String>)],
+        mut note_fm: NoteFrontmatter,
+        note_title: &str,
+        note_body: &str,
+        author: &Author,
+        message: &str,
+    ) -> Result<CaptureWriteResult, MemoryError> {
+        validate_author(author)?;
+        validate_message(message)?;
+        let _guard = self.lock()?;
+        self.sync_external_locked()?;
+
+        let mut planned_paths: HashSet<String> = HashSet::new();
+        let mut to_write: Vec<(String, String)> = Vec::with_capacity(new_people.len() + 1);
+        let mut created_people: Vec<String> = Vec::with_capacity(new_people.len());
+
+        for (person_fm, notes) in new_people {
+            let base_slug = slugify(&person_fm.name, 60);
+            let path =
+                allocate_unique_path(&self.repo, &format!("people/{base_slug}"), &planned_paths)?;
+            let content = render_person_document(person_fm, notes.as_deref());
+            check_size(&content)?;
+            planned_paths.insert(path.clone());
+            created_people.push(path.clone());
+            to_write.push((path, content));
+        }
+
+        for path in &created_people {
+            if !note_fm.people.iter().any(|p| p == path) {
+                note_fm.people.push(path.clone());
+            }
+        }
+
+        let date = format_utc_date(note_fm.captured_at);
+        let note_slug = slugify(note_title, 60);
+        let note_path = allocate_unique_path(
+            &self.repo,
+            &format!("notes/{date}-{note_slug}"),
+            &planned_paths,
+        )?;
+        let note_content = render_note_document(&note_fm, note_title, note_body);
+        check_size(&note_content)?;
+        let revision = revision_for(note_content.as_bytes());
+        to_write.push((note_path.clone(), note_content));
+
+        let mut paths = Vec::with_capacity(to_write.len());
+        for (path, content) in &to_write {
+            let full = self.repo.join(path);
+            ensure_page_parent_no_symlink(&self.repo, path, &full)?;
+            atomic_write_page(&self.repo, path, content.as_bytes())?;
+            paths.push(path.clone());
+        }
+        let change = self.commit_paths(author, message, &paths)?;
+        Ok(CaptureWriteResult {
+            note_path,
+            revision,
+            created_people,
+            change,
+        })
+    }
+
+    /// Reads all indexed note metadata rows directly from `memory-index.sqlite`.
+    pub fn list_notes_meta(&self) -> Result<Vec<NoteMeta>, MemoryError> {
+        let _guard = self.lock()?;
+        let conn = Connection::open(&self.index)?;
+        let mut stmt = conn.prepare(
+            "SELECT path, captured_at, source, people_json, tags_json, audio_duration_s, \
+             disambiguation_pending \
+             FROM notes_meta ORDER BY captured_at DESC, path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let people_raw: String = r.get(3)?;
+            let tags_raw: String = r.get(4)?;
+            let dur: Option<i64> = r.get(5)?;
+            let pending: i64 = r.get(6)?;
+            Ok(NoteMeta {
+                path: r.get(0)?,
+                captured_at: r.get(1)?,
+                source: r.get(2)?,
+                people: serde_json::from_str(&people_raw).unwrap_or_default(),
+                tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                audio_duration_s: dur.and_then(|d| u32::try_from(d).ok()),
+                disambiguation_pending: pending != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Reads all indexed person metadata rows directly from `memory-index.sqlite`.
+    pub fn list_people_meta(&self) -> Result<Vec<PersonMeta>, MemoryError> {
+        let _guard = self.lock()?;
+        let conn = Connection::open(&self.index)?;
+        let mut stmt = conn.prepare(
+            "SELECT path, slug, name, aliases_json, email, phone, role, handles_json \
+             FROM people_meta ORDER BY slug, path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let aliases_raw: String = r.get(3)?;
+            let handles_raw: String = r.get(7)?;
+            Ok(PersonMeta {
+                path: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                aliases: serde_json::from_str(&aliases_raw).unwrap_or_default(),
+                email: r.get(4)?,
+                phone: r.get(5)?,
+                role: r.get(6)?,
+                handles: serde_json::from_str(&handles_raw).unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Reads all indexed skill metadata rows directly from `memory-index.sqlite`.
     pub fn list_skills_meta(&self) -> Result<Vec<SkillMeta>, MemoryError> {
         let _guard = self.lock()?;
@@ -590,7 +741,7 @@ impl MemoryRepo {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_join(query, limit, " AND ", "", false)
+        self.search_with_join(query, limit, " AND ", "", false, false)
     }
 
     /// `skip`: a path prefix whose pages are left out before the limit applies ("" for none).
@@ -601,6 +752,7 @@ impl MemoryRepo {
         joiner: &str,
         skip: &str,
         exclude_skills: bool,
+        exclude_notes: bool,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         self.search_with_markers(
             query,
@@ -608,6 +760,7 @@ impl MemoryRepo {
             joiner,
             skip,
             exclude_skills,
+            exclude_notes,
             &mut random_nonce,
         )
     }
@@ -620,9 +773,10 @@ impl MemoryRepo {
         limit: usize,
         marker_source: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        self.search_with_markers(query, limit, " AND ", "", false, marker_source)
+        self.search_with_markers(query, limit, " AND ", "", false, false, marker_source)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_with_markers(
         &self,
         query: &str,
@@ -630,6 +784,7 @@ impl MemoryRepo {
         joiner: &str,
         skip: &str,
         exclude_skills: bool,
+        exclude_notes: bool,
         marker_nonce: &mut dyn FnMut() -> String,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
@@ -642,15 +797,32 @@ impl MemoryRepo {
             let nonce = marker_nonce();
             let open = format!("\u{001e}ZH_M_S_{nonce}\u{001f}");
             let close = format!("\u{001e}ZH_M_E_{nonce}\u{001f}");
-            if let Some(hits) =
-                run_search(&conn, &tokens, limit, skip, exclude_skills, &open, &close)?
-            {
+            if let Some(hits) = run_search(
+                &conn,
+                &tokens,
+                limit,
+                skip,
+                exclude_skills,
+                exclude_notes,
+                &open,
+                &close,
+            )? {
                 return Ok(hits);
             }
         }
         // Every attempt met a page holding the markers. Give up on highlighting rather than
         // retry for as long as a page likes: the text comes back as one unmarked piece.
-        Ok(run_search(&conn, &tokens, limit, skip, exclude_skills, "", "")?.unwrap_or_default())
+        Ok(run_search(
+            &conn,
+            &tokens,
+            limit,
+            skip,
+            exclude_skills,
+            exclude_notes,
+            "",
+            "",
+        )?
+        .unwrap_or_default())
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
@@ -674,7 +846,9 @@ impl MemoryRepo {
         // memory and in search, but a run's summary is for lasting facts, so they are left out
         // before the 40 best are taken. Skill pages are also left out because they are listed in
         // `## Available skills` (`plan/33` §3).
-        let hits = self.search_with_join(text, 40, " OR ", "handoffs/", true)?;
+        // Raw captured notes stay in memory and in search, but are left out of generic
+        // task-prompt summaries to protect prompt budgets while keeping `people/` available.
+        let hits = self.search_with_join(text, 40, " OR ", "handoffs/", true, true)?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();
@@ -686,7 +860,11 @@ impl MemoryRepo {
             })
             .chain(recent)
         {
-            if is_skill_path(&page.0) || !shown(&page.0) || !seen.insert(page.0.clone()) {
+            if is_skill_path(&page.0)
+                || is_note_path(&page.0)
+                || !shown(&page.0)
+                || !seen.insert(page.0.clone())
+            {
                 continue;
             }
             let entry = format!("{} ({})\n{}\n\n", page.1, page.0, page.2);
@@ -968,15 +1146,23 @@ impl MemoryRepo {
         transaction.execute("DELETE FROM pages", [])?;
         transaction.execute("DELETE FROM page_meta", [])?;
         transaction.execute("DELETE FROM skills_meta", [])?;
+        transaction.execute("DELETE FROM notes_meta", [])?;
+        transaction.execute("DELETE FROM people_meta", [])?;
+        let now_fallback = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         for p in pages {
             let content = fs::read_to_string(self.repo.join(&p.path))?;
             transaction.execute(
                 "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                 params![p.path, p.title, content],
             )?;
-            if is_skill_path(&p.path) {
-                upsert_skill_meta(&transaction, &p.path, &content)?;
-            }
+            let fallback_ts = last_changes
+                .get(&p.path)
+                .map(|(ts, _, _)| *ts)
+                .unwrap_or(now_fallback);
+            upsert_typed_meta(&transaction, &p.path, &content, fallback_ts)?;
             if let Some((changed_at, author_name, author_id)) = last_changes.get(&p.path) {
                 transaction.execute(
                     "INSERT INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
@@ -1063,6 +1249,8 @@ impl MemoryRepo {
         for touched in &change.paths {
             transaction.execute("DELETE FROM pages WHERE path = ?1", [&touched.path])?;
             transaction.execute("DELETE FROM skills_meta WHERE path = ?1", [&touched.path])?;
+            transaction.execute("DELETE FROM notes_meta WHERE path = ?1", [&touched.path])?;
+            transaction.execute("DELETE FROM people_meta WHERE path = ?1", [&touched.path])?;
             if touched.action == PathAction::Deleted || validate_path(&touched.path).is_err() {
                 transaction.execute("DELETE FROM page_meta WHERE path = ?1", [&touched.path])?;
                 continue;
@@ -1078,9 +1266,7 @@ impl MemoryRepo {
                     "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                     params![touched.path, title, content],
                 )?;
-                if is_skill_path(&touched.path) {
-                    upsert_skill_meta(&transaction, &touched.path, &content)?;
-                }
+                upsert_typed_meta(&transaction, &touched.path, &content, change.changed_at)?;
                 transaction.execute(
                     "INSERT OR REPLACE INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
                     params![
@@ -1635,9 +1821,133 @@ fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
              required_connectors_json TEXT NOT NULL, \
              body_bytes INTEGER NOT NULL, \
              frontmatter_error TEXT\
+         ); \
+         CREATE TABLE IF NOT EXISTS notes_meta(\
+             path TEXT PRIMARY KEY, \
+             captured_at INTEGER NOT NULL, \
+             source TEXT NOT NULL, \
+             people_json TEXT NOT NULL, \
+             tags_json TEXT NOT NULL, \
+             audio_duration_s INTEGER, \
+             disambiguation_pending INTEGER NOT NULL DEFAULT 0\
+         ); \
+         CREATE TABLE IF NOT EXISTS people_meta(\
+             path TEXT PRIMARY KEY, \
+             slug TEXT NOT NULL, \
+             name TEXT NOT NULL, \
+             aliases_json TEXT NOT NULL, \
+             email TEXT, \
+             phone TEXT, \
+             role TEXT, \
+             handles_json TEXT NOT NULL\
          );",
     )?;
     Ok(())
+}
+
+fn upsert_typed_meta(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    content: &str,
+    fallback_ts_ms: i64,
+) -> Result<(), MemoryError> {
+    if is_skill_path(path) {
+        upsert_skill_meta(tx, path, content)?;
+    } else if is_note_path(path) {
+        upsert_note_meta(tx, path, content, fallback_ts_ms)?;
+    } else if is_person_path(path) {
+        upsert_person_meta(tx, path, content)?;
+    }
+    Ok(())
+}
+
+fn upsert_note_meta(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    content: &str,
+    fallback_ts_ms: i64,
+) -> Result<(), MemoryError> {
+    let parsed = parse_note_document(path, content, fallback_ts_ms);
+    let m = parsed.meta;
+    let people_json = serde_json::to_string(&m.people)?;
+    let tags_json = serde_json::to_string(&m.tags)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO notes_meta(\
+            path, captured_at, source, people_json, tags_json, audio_duration_s, \
+            disambiguation_pending\
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            m.path,
+            m.captured_at,
+            m.source,
+            people_json,
+            tags_json,
+            m.audio_duration_s.map(i64::from),
+            i64::from(m.disambiguation_pending),
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_person_meta(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    content: &str,
+) -> Result<(), MemoryError> {
+    let parsed = parse_person_document(path, content);
+    let m = parsed.meta;
+    let aliases_json = serde_json::to_string(&m.aliases)?;
+    let handles_json = serde_json::to_string(&m.handles)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO people_meta(\
+            path, slug, name, aliases_json, email, phone, role, handles_json\
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            m.path,
+            m.slug,
+            m.name,
+            aliases_json,
+            m.email,
+            m.phone,
+            m.role,
+            handles_json,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Result of [`MemoryRepo::write_capture`].
+#[derive(Debug, Clone)]
+pub struct CaptureWriteResult {
+    pub note_path: String,
+    pub revision: String,
+    pub created_people: Vec<String>,
+    pub change: Change,
+}
+
+fn allocate_unique_path(
+    repo: &Path,
+    base_stem: &str,
+    planned: &HashSet<String>,
+) -> Result<String, MemoryError> {
+    for suffix in 1u32..=10_000 {
+        let candidate = if suffix == 1 {
+            format!("{base_stem}.md")
+        } else {
+            format!("{base_stem}-{suffix}.md")
+        };
+        let validated = validate_path(&candidate)?;
+        if planned.contains(&validated) {
+            continue;
+        }
+        let full = repo.join(&validated);
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(validated),
+            Err(e) => return Err(e.into()),
+            Ok(_) => continue,
+        }
+    }
+    Err(MemoryError::Conflict)
 }
 
 fn upsert_skill_meta(
@@ -1708,12 +2018,14 @@ fn random_nonce() -> String {
 
 /// One search pass with the given markers. `None` means a page's text contains a marker, so the
 /// pass cannot tell the page's text from a match. Empty markers return plain text (never `None`).
+#[allow(clippy::too_many_arguments)]
 fn run_search(
     conn: &Connection,
     tokens: &str,
     limit: usize,
     skip: &str,
     exclude_skills: bool,
+    exclude_notes: bool,
     open: &str,
     close: &str,
 ) -> Result<Option<Vec<SearchHit>>, MemoryError> {
@@ -1724,6 +2036,7 @@ fn run_search(
          WHERE pages MATCH ?1 \
            AND (?5 = '' OR substr(path, 1, length(?5)) <> ?5) \
            AND (?6 = 0 OR path NOT IN (SELECT path FROM skills_meta)) \
+           AND (?7 = 0 OR substr(path, 1, 6) <> 'notes/') \
          ORDER BY bm25(pages), path LIMIT ?2",
     )?;
     let rows = stmt.query_map(
@@ -1733,7 +2046,8 @@ fn run_search(
             open,
             close,
             skip,
-            exclude_skills as i64
+            exclude_skills as i64,
+            exclude_notes as i64
         ],
         |r| {
             Ok((

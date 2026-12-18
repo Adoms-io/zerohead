@@ -215,6 +215,7 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "memory_list",
             "memory_read",
             "memory_write",
+            "people_resolve",
             "approval_request",
             "approval_run",
             "set_my_instructions",
@@ -2967,7 +2968,7 @@ async fn full_subagent_control_is_off_by_default_and_gates_eleven_tools() {
     assert!(org.tool("Boss", "budget_list", json!({})).await.is_ok());
     assert!(org.tool("Boss", "skill_list", json!({})).await.is_ok());
     let mut on = boss_tool_names(&org).await;
-    assert_eq!(on.len(), 58, "the gate is on for Boss");
+    assert_eq!(on.len(), 59, "the gate is on for Boss");
     for gated in &gated_names {
         assert!(on.contains(&gated.to_string()), "{gated} is missing");
     }
@@ -2991,7 +2992,7 @@ async fn full_subagent_control_is_off_by_default_and_gates_eleven_tools() {
     on.retain(|name| !gated_names.contains(&name.as_str()));
     assert_eq!(on, off, "only the eleven gated tools differ");
     on = off;
-    assert_eq!(on.len(), 47);
+    assert_eq!(on.len(), 48);
 
     // The per-agent override beats the company setting both ways, and an agent's own false
     // stays false when the company flips off: only null follows the company.
