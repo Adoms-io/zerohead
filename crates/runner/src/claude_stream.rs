@@ -20,8 +20,9 @@ pub struct Parser {
     result_text: Option<String>,
     /// The `result` line reported an error.
     is_error: bool,
-    /// `system`/`init` is emitted once, even though `session_id` is on later lines too.
+    /// Repeated init lines can supply these fields independently.
     saw_session: bool,
+    saw_commands: bool,
 }
 
 impl Parser {
@@ -41,15 +42,17 @@ impl Parser {
     }
 
     fn session(&mut self, message: &Value) -> Vec<RunEvent> {
-        if self.saw_session {
-            return Vec::new();
-        }
         let mut events = Vec::new();
-        if let Some(id) = message["session_id"].as_str() {
+        if !self.saw_session
+            && let Some(id) = message["session_id"].as_str()
+        {
             self.saw_session = true;
             events.push(RunEvent::Session { id: id.to_owned() });
         }
-        if let Some(names) = message["slash_commands"].as_array() {
+        if !self.saw_commands
+            && let Some(names) = message["slash_commands"].as_array()
+        {
+            self.saw_commands = true;
             let slash_commands =
                 crate::commands::passive_names(names.iter().filter_map(Value::as_str));
             events.push(RunEvent::HarnessMeta { slash_commands });
@@ -511,6 +514,26 @@ mod tests {
                 slash_commands: vec!["check".into(), "plugin:format".into()]
             }]
         );
+    }
+
+    #[test]
+    fn split_init_reports_commands_and_session_once_in_either_order() {
+        let session = r#"{"type":"system","subtype":"init","session_id":"s-1"}"#;
+        let commands = r#"{"type":"system","subtype":"init","slash_commands":["check"]}"#;
+        for lines in [[session, commands], [commands, session]] {
+            let mut parser = Parser::default();
+            for line in lines {
+                let expected = if line == session {
+                    RunEvent::Session { id: "s-1".into() }
+                } else {
+                    RunEvent::HarnessMeta {
+                        slash_commands: vec!["check".into()],
+                    }
+                };
+                assert_eq!(parser.line(line), [expected]);
+                assert!(parser.line(line).is_empty());
+            }
+        }
     }
 
     #[test]

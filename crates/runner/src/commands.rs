@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use zerohead_core::{AdapterKind, HarnessCommandEntry, HarnessCommandSource, SlashExecutionMode};
 
 const MAX_FILES: usize = 200;
+const MAX_VISITED: usize = 1000;
 const MAX_BYTES: u64 = 256 * 1024;
 
 pub fn tty_only(name: &str) -> bool {
@@ -177,13 +178,14 @@ impl CommandDirs<'_> {
 
     pub fn discover(&self, kind: AdapterKind) -> Vec<HarnessCommandEntry> {
         let mut commands = BTreeMap::new();
-        let mut visited = std::collections::HashSet::new();
+        let mut seen_roots = std::collections::HashSet::new();
         for source in self.sources(kind) {
-            if !visited.insert(source.root.clone()) {
+            if !seen_roots.insert(source.root.clone()) {
                 continue;
             }
             let mut count = 0;
-            source.visit(&source.root, &mut count, &mut |name| {
+            let mut visited = 0;
+            source.visit(&source.root, &mut count, &mut visited, &mut |name| {
                 commands
                     .entry(name.clone())
                     .or_insert_with(|| HarnessCommandEntry {
@@ -258,9 +260,23 @@ impl Source {
         (body.len() <= MAX_BYTES as usize && !body.contains('\0')).then_some(body)
     }
 
-    fn visit(&self, dir: &Path, count: &mut usize, found: &mut impl FnMut(String)) {
+    fn visit(
+        &self,
+        dir: &Path,
+        count: &mut usize,
+        visited: &mut usize,
+        found: &mut impl FnMut(String),
+    ) {
+        if *count >= MAX_FILES || *visited >= MAX_VISITED {
+            return;
+        }
         let Ok(items) = fs::read_dir(dir) else { return };
-        let mut items: Vec<_> = items.flatten().collect();
+        // Charge the whole batch before sorting or descending, including unreadable entries.
+        let mut items: Vec<_> = items
+            .take(MAX_VISITED - *visited)
+            .inspect(|_| *visited += 1)
+            .flatten()
+            .collect();
         items.sort_by_key(|e| e.file_name());
         for entry in items {
             if *count >= MAX_FILES {
@@ -285,7 +301,7 @@ impl Source {
                         .is_ok_and(|rel| rel.as_os_str().len() < 96)
                         && self.contained(&path).is_some()
                     {
-                        self.visit(&path, count, found);
+                        self.visit(&path, count, visited, found);
                     }
                     continue;
                 }
@@ -402,6 +418,36 @@ mod tests {
             fs::write(root.join(format!("item{n}.md")), "safe").unwrap();
         }
         assert_eq!(dirs.discover(ClaudeCode).len(), 200);
+    }
+
+    #[test]
+    fn rejected_entries_exhaust_the_shared_nested_visit_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source {
+            root: dir.path().canonicalize().unwrap(),
+            layout: Layout::Nested,
+            private: None,
+        };
+        let nested = source.root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("valid.md"), "safe").unwrap();
+        for n in 0..MAX_VISITED {
+            match n % 3 {
+                0 => fs::create_dir(source.root.join(format!("empty{n}"))).unwrap(),
+                1 => fs::write(source.root.join(format!(".hidden{n}.md")), "hidden").unwrap(),
+                _ => fs::write(source.root.join(format!("binary{n}.md")), b"\0").unwrap(),
+            }
+        }
+        let (mut count, mut visited) = (0, 0);
+        source.visit(&source.root, &mut count, &mut visited, &mut |name| {
+            panic!("unexpected command {name}")
+        });
+        assert_eq!(visited, MAX_VISITED);
+        assert_eq!(count, 0);
+        assert_eq!(
+            source.read(&nested.join("valid.md")).as_deref(),
+            Some("safe")
+        );
     }
 
     #[cfg(unix)]

@@ -2,7 +2,7 @@ mod common;
 use common::{Client, TestServer, fake_agent};
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
-use zerohead_core::ErrorCode;
+use zerohead_core::{AdapterKind, AgentId, CompanyId, ErrorCode, HarnessConnection};
 
 async fn run(client: &mut Client, ctx: &Value, input: &str) -> Value {
     let mut p = ctx.clone();
@@ -22,6 +22,33 @@ async fn refused(client: &mut Client, ctx: &Value, input: &str) {
 
 async fn company(client: &mut Client, name: &str) -> Value {
     client.ok("companies.create", json!({"name":name})).await["company"]["id"].clone()
+}
+
+#[tokio::test]
+async fn refresh_omits_empty_cli_versions() {
+    let server = TestServer::start_unconnected().await;
+    server
+        .server
+        .store()
+        .set_harness_connection(&HarnessConnection {
+            harness: AdapterKind::Codex,
+            path: "codex".into(),
+            version: String::new(),
+            connected_at: 1,
+            settings_file: None,
+        })
+        .unwrap();
+    let mut client = server.client().await;
+    let result = client
+        .ok(
+            "harness.commands",
+            json!({"harness":"codex","refresh":true}),
+        )
+        .await;
+    let catalog = &result["catalogs"][0];
+    assert_eq!(catalog["harness"], "codex");
+    assert!(catalog.get("cli_version").is_none());
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -124,6 +151,10 @@ async fn chat_allows_reasoning_blocks_native_writes_and_keeps_literal_slashes() 
     assert_eq!(
         run(&mut client, &ctx, "/mode auto").await["kind"],
         "control_notice"
+    );
+    assert_eq!(
+        run(&mut client, &ctx, "/company OFF").await["kind"],
+        "dispatch_ready"
     );
     let id = company(&mut client, "Other").await;
     refused(
@@ -296,6 +327,48 @@ async fn qualified_commands_preserve_scope_and_recheck_membership_and_frontmatte
         "/review",
     )
     .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn model_change_accepts_legacy_agent_secrets_without_exposing_them() {
+    let server = TestServer::start_unconnected().await;
+    let mut client = server.client().await;
+    let id = company(&mut client, "Example").await;
+    let created = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id":id, "name":"Tester", "title":"Tester", "adapter":"claude_code",
+                "paused":true, "adapter_config":{"model":"opus"}
+            }),
+        )
+        .await;
+    let agent = &created["agent"]["id"];
+    let db = server
+        .server
+        .store()
+        .company(&CompanyId::from(id.as_str().unwrap()))
+        .unwrap();
+    let mut stored = db
+        .get_agent(&AgentId::from(agent.as_str().unwrap()))
+        .unwrap();
+    stored.adapter_config["secrets"] = json!(["legacy-test-value"]);
+    db.save_agent(&stored).unwrap();
+
+    let ctx = json!({"surface":"assistants","company_id":id,"agent_id":agent});
+    let outcome = run(&mut client, &ctx, "/model sonnet").await;
+    assert_eq!(outcome["kind"], "confirm_required");
+    assert!(!outcome.to_string().contains("legacy-test-value"));
+    let confirmed = client
+        .ok("slash.execute", outcome["action_payload"].clone())
+        .await;
+    assert_eq!(confirmed["outcome"]["kind"], "dispatch_ready");
+    assert!(!confirmed.to_string().contains("legacy-test-value"));
+    assert_eq!(
+        db.get_agent(&stored.id).unwrap().adapter_config,
+        stored.adapter_config
+    );
     server.stop().await;
 }
 

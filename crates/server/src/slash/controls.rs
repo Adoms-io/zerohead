@@ -193,7 +193,7 @@ pub(super) fn resolve(
     }
     if cmd == "company"
         && !args.is_empty()
-        && args != "off"
+        && !args.eq_ignore_ascii_case("off")
         && state
             .store
             .list_companies()?
@@ -266,8 +266,13 @@ pub(super) fn resolve(
         config = agent.adapter_config.clone();
     }
     config[key] = json!(value);
+    // Older saved configs can contain this server-only key.
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("secrets");
+    }
     agent_config::check_strings(&config).map_err(RpcError::invalid)?;
-    let config = agent_config::prepare(adapter, None, &config).map_err(RpcError::invalid)?;
+    let existing = ctx.agent.as_ref().map(|a| &a.adapter_config);
+    let config = agent_config::prepare(adapter, existing, &config).map_err(RpcError::invalid)?;
     if cmd != "mode" {
         validate_model(state, adapter, &config, cmd)?;
     }

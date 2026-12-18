@@ -777,7 +777,8 @@ impl Harnesses {
             .map_err(internal)?
             .map(|c| c.version)
             .filter(|s| {
-                s.len() <= 64
+                !s.is_empty()
+                    && s.len() <= 64
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
             });

@@ -5,10 +5,10 @@ mod controls;
 use std::collections::HashSet;
 use std::path::Path;
 use zerohead_core::{
-    AdapterKind, Agent, CompanyId, Connector, HarnessCommandSource, RpcError, SkillScope,
-    SkillSource, SlashCatalogParams, SlashCatalogResult, SlashEntry, SlashExecuteParams,
-    SlashExecuteResult, SlashExecutionMode, SlashInvocation, SlashKind, SlashOutcome, SlashSurface,
-    StandaloneChat, Task, TaskId, TeamId, enum_str,
+    AdapterKind, Agent, CompanyId, Connector, HarnessCommandEntry, HarnessCommandSource, RpcError,
+    SkillScope, SkillSource, SlashCatalogParams, SlashCatalogResult, SlashEntry,
+    SlashExecuteParams, SlashExecuteResult, SlashExecutionMode, SlashInvocation, SlashKind,
+    SlashOutcome, SlashSurface, StandaloneChat, Task, TaskId, TeamId, enum_str,
 };
 use zerohead_engine::memory::{MemoryScope, TeamMemory};
 use zerohead_engine::skills::{
@@ -275,7 +275,10 @@ impl Context {
                     let linked = wanted
                         .filter(|name| name.split(':').any(|part| part == entry.name))
                         .map(|_| Box::new(file.parsed));
-                    out.push(Candidate { entry, linked });
+                    out.push(Candidate {
+                        linked,
+                        ..Candidate::new(entry)
+                    });
                 }
             }
         }
@@ -299,7 +302,10 @@ impl Context {
                 entry.qualified_name = format!("{ns}:{}", cmd.name);
                 entry.description = line(&cmd.description);
                 entry.harness = Some(adapter);
-                all.push(Candidate::new(entry));
+                all.push(Candidate {
+                    harness_source: Some(cmd.source),
+                    ..Candidate::new(entry)
+                });
             }
         }
         qualify(
@@ -343,13 +349,31 @@ impl Context {
 struct Candidate {
     entry: SlashEntry,
     linked: Option<Box<ParsedSkill>>,
+    harness_source: Option<HarnessCommandSource>,
 }
 impl Candidate {
     fn new(entry: SlashEntry) -> Self {
         Self {
             entry,
             linked: None,
+            harness_source: None,
         }
+    }
+
+    fn recheck_harness(
+        &self,
+        commands: Vec<HarnessCommandEntry>,
+        surface: SlashSurface,
+    ) -> Result<HarnessCommandEntry, RpcError> {
+        commands
+            .into_iter()
+            .find(|c| {
+                c.name == self.entry.name
+                    && c.execution_mode == self.entry.execution_mode
+                    && Some(c.source) == self.harness_source
+                    && (surface != SlashSurface::Chat || c.chat_safe)
+            })
+            .ok_or_else(|| RpcError::conflict("Command unavailable. Refresh the command list."))
     }
 }
 
@@ -583,19 +607,8 @@ pub(crate) fn execute(
             let adapter = e
                 .harness
                 .ok_or_else(|| RpcError::invalid("Choose a harness."))?;
-            let cmd = state
-                .harnesses
-                .cached_commands(adapter)?
-                .commands
-                .into_iter()
-                .find(|c| {
-                    c.name == e.name
-                        && c.execution_mode == e.execution_mode
-                        && (ctx.surface != SlashSurface::Chat || c.chat_safe)
-                })
-                .ok_or_else(|| {
-                    RpcError::conflict("Command unavailable. Refresh the command list.")
-                })?;
+            let commands = state.harnesses.cached_commands(adapter)?.commands;
+            let cmd = candidate.recheck_harness(commands, ctx.surface)?;
             Some(match cmd.source {
                 HarnessCommandSource::Disk => {
                     let raw = state.harnesses.command_prompt(adapter, &cmd.name)?;
@@ -627,4 +640,24 @@ pub(crate) fn execute(
             expanded_prompt_preview: preview,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refreshed_builtin_cannot_replace_selected_disk_command() {
+        let mut candidate = Candidate::new(basic(
+            "review",
+            SlashKind::HarnessCommand,
+            SlashExecutionMode::SkillExpansion,
+        ));
+        candidate.harness_source = Some(HarnessCommandSource::Disk);
+        let refreshed = zerohead_runner::commands::builtins(AdapterKind::Codex);
+        let error = candidate
+            .recheck_harness(refreshed, SlashSurface::Chat)
+            .unwrap_err();
+        assert_eq!(error.code, zerohead_core::ErrorCode::Conflict);
+    }
 }
