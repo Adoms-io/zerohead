@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
+import { Columns3, List } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { useCreateTask, useTaskTeams, useTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasAgentProjects } from "../api/serverInfo";
 import type { Task, TaskStatus, Team } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
+import { TasksBoard } from "../components/task/TasksBoard";
 import { TaskRow, useTaskRowFacts } from "../components/TaskRow";
 import { TaskCreateSheet } from "../components/TaskCreateForm";
 import { TaskDockComposer } from "../components/TaskDockComposer";
@@ -39,15 +41,12 @@ const EMPTY_WORDS: Record<TaskFilter, string> = {
   all: "There are no tasks.",
 };
 
-/**
- * The Tasks list: one sentence that says the state of the list, the filter words (kept in the
- * address), and rows divided by hairlines: the agent's face, the title, the state in words and
- * what the task has cost. The box at the bottom writes a task.
- */
+/** The list and board share the same filters, live facts and new task draft. */
 export function TasksPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
   const canAttachProjects = hasAgentProjects(connection.server);
   const [params, setParams] = useSearchParams();
+  const board = params.get("view") === "board";
   const filter = parseTaskFilter(params.get("show"));
   const statusParam = params.get("status") ?? "";
   const extra: ExtraFilters = {
@@ -98,7 +97,7 @@ export function TasksPage() {
   const teams = useTeams(companyId).data;
   const taskTeams = useTaskTeams(companyId);
   const groups = useMemo<TaskGroup[] | null>(() => {
-    if (grouping === "flat") return null;
+    if (board || grouping === "flat") return null;
     const sections = agentsByTeam(state.agents, teams ?? []);
     const order = sections.flatMap((section) => section.agents.map((a) => a.id));
     const teamOf =
@@ -110,7 +109,7 @@ export function TasksPage() {
           )
         : undefined;
     return groupTasks(shown, waiting, order, Boolean(extra.agent), teamOf);
-  }, [grouping, shown, waiting, state.agents, teams, extra.agent]);
+  }, [board, grouping, shown, waiting, state.agents, teams, extra.agent]);
 
   const offline = allTasks === undefined && !tasksQuery.isError && connection.state !== "connected";
   const loading = allTasks === undefined && !tasksQuery.isError && !offline;
@@ -162,8 +161,14 @@ export function TasksPage() {
 
   if (!companyId) return null;
 
+  const emptyNotice = allTasks && allTasks.length > 0 && shown.length === 0 ? (
+    <p className="home-note" role="status">
+      {hasExtra && narrowed.length === 0 ? "No task matches these filters." : EMPTY_WORDS[filter]}
+    </p>
+  ) : null;
+
   return (
-    <div className="home tasks-page">
+    <div className="home tasks-page" data-board={board || undefined}>
       <div className="home-body">
         <div className="col">
           <header>
@@ -171,45 +176,71 @@ export function TasksPage() {
             {sub ? <p className="sub">{sub}</p> : null}
           </header>
 
-          <nav className="filters" aria-label="Show tasks">
-            {TASK_FILTERS.map(({ key, label }) => {
-              const count = key === "open" ? counts.open : key === "waiting" ? counts.waiting : null;
-              return (
-                <Link
-                  key={key}
-                  to={{ search: filterSearch(key) }}
-                  className="filter"
-                  aria-current={filter === key ? "true" : undefined}
-                >
-                  {label}
-                  {count !== null && allTasks ? (
-                    <span className="filter-count" data-you={key === "waiting" && count > 0 ? "true" : undefined}>
-                      {count}
-                    </span>
-                  ) : null}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <div className="grouping" role="group" aria-label="Show the list">
-            {(
-              [
-                ["agent", "By agent"],
-                ["flat", "All together"],
-              ] as const
-            ).map(([value, label]) => (
+          <div className="tasks-toolbar">
+            <nav className="filters" aria-label="Show tasks">
+              {TASK_FILTERS.map(({ key, label }) => {
+                const count = key === "open" ? counts.open : key === "waiting" ? counts.waiting : null;
+                return (
+                  <Link
+                    key={key}
+                    to={{ search: filterSearch(key) }}
+                    className="filter"
+                    aria-current={filter === key ? "true" : undefined}
+                  >
+                    {label}
+                    {count !== null && allTasks ? (
+                      <span className="filter-count" data-you={key === "waiting" && count > 0 ? "true" : undefined}>
+                        {count}
+                      </span>
+                    ) : null}
+                  </Link>
+                );
+              })}
+            </nav>
+            <div role="group" aria-label="Task view" className="task-views">
               <button
-                key={value}
                 type="button"
                 className="filter"
-                aria-pressed={grouping === value}
-                onClick={() => chooseGrouping(value)}
+                aria-pressed={!board}
+                onClick={() => {
+                  if (board) search((next) => next.delete("view"));
+                }}
               >
-                {label}
+                <List aria-hidden="true" /> List
               </button>
-            ))}
+              <button
+                type="button"
+                className="filter"
+                aria-pressed={board}
+                onClick={() => {
+                  if (!board) search((next) => next.set("view", "board"));
+                }}
+              >
+                <Columns3 aria-hidden="true" /> Board
+              </button>
+            </div>
           </div>
+
+          {!board ? (
+            <div className="grouping" role="group" aria-label="Show the list">
+              {(
+                [
+                  ["agent", "By agent"],
+                  ["flat", "All together"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className="filter"
+                  aria-pressed={grouping === value}
+                  onClick={() => chooseGrouping(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
 
           <details className="more-filters" open={hasExtra || undefined}>
             <summary>More filters{hasExtra ? " (on)" : ""}</summary>
@@ -286,14 +317,19 @@ export function TasksPage() {
               message={formatErrorMessage(tasksQuery.error, "Could not load tasks.")}
               onRetry={() => void tasksQuery.refetch()}
             />
-          ) : loading || (allTasks?.length ?? 0) === 0 ? null : shown.length === 0 ? (
-            // With no task at all the title and the line under it say so already.
-            <p className="home-note" role="status">
-              {hasExtra && narrowed.length === 0 && (allTasks?.length ?? 0) > 0
-                ? "No task matches these filters."
-                : EMPTY_WORDS[filter]}
-            </p>
-          ) : groups === null ? (
+          ) : loading || !allTasks ? null : board ? (
+            <>
+              {emptyNotice}
+              <TasksBoard
+                companyId={companyId}
+                facts={facts}
+                allTasks={allTasks}
+                shown={shown}
+                filter={filter}
+                extra={extra}
+              />
+            </>
+          ) : shown.length === 0 ? emptyNotice : groups === null ? (
             <ul className="task-list">
               {shown.map((task) => (
                 <TaskRow key={task.id} task={task} facts={facts} />

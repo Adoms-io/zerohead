@@ -199,14 +199,16 @@ for (const size of SIZES) {
       // Under its agent's heading a row does not name the agent again.
       await expect(row(page, "Write the December changelog")).not.toContainText("Nobody yet");
 
-      // Keyboard: the filters, More filters, then each section's rows, an agent's name before its
+      // Keyboard: the filters, view, grouping, More filters, then each section's rows, an agent before its
       // rows, in order, each with a focus ring.
       await main(page).getByRole("link", { name: /^Open/ }).focus();
-      const walk = await tabThrough(page, 11);
+      const walk = await tabThrough(page, 13);
       expect(walk.map((o) => o.name.replace(/\s*\d+$/, ""))).toEqual([
         "Waiting on you",
         "Finished",
         "All",
+        "List",
+        "Board",
         "By agent",
         "All together",
         "More filters",
@@ -540,5 +542,66 @@ test("Tasks and one task dock their box at the bottom and start where Home does"
     await context.close();
     await server?.stop();
     server?.cleanup();
+  }
+});
+
+test("Tasks board moves cards by drag and keyboard and scrolls within the page", async ({ page }) => {
+  test.setTimeout(120_000);
+  const watch = watchPage(page);
+  const server = await startZeroheadServer();
+  try {
+    ensureScreenshotDirs();
+    watch.setAllowedHost(new URL(server.baseUrl).host);
+    await pairAndCreateCompany(page, server, "Acme Robotics");
+    const { companies } = await rpc<{ companies: { id: string }[] }>(page, "companies.list");
+    const company_id = companies[0]!.id;
+    const { task } = await rpc<{ task: { id: string } }>(page, "tasks.create", {
+      company_id, title: "Publish the guide", priority: "high",
+    });
+    await rpc(page, "tasks.create", {
+      company_id, title: "Check the links", parent_task_id: task.id, status: "backlog",
+    });
+    await openSection(page, false, "Tasks");
+    await main(page).getByRole("button", { name: "Board", exact: true }).click();
+    await expect(page).toHaveURL(/view=board/);
+    const board = main(page).getByRole("region", { name: "Task board" });
+    const parent = board.getByRole("link", { name: /Publish the guide/ });
+    const move = board.getByRole("button", { name: "Move Publish the guide" });
+    await parent.dragTo(board.getByRole("region", { name: "In progress 0" }));
+    await expect(board.getByRole("region", { name: "In progress 1" })).toContainText("Publish the guide");
+
+    for (const design of ["classic", "alpine"]) {
+      await page.evaluate((value) => localStorage.setItem("zerohead.design", value), design);
+      for (const size of SIZES) {
+        await page.setViewportSize({ width: size.width, height: size.height });
+        await page.reload();
+        await expect(parent).toBeVisible();
+        for (const colorScheme of ["light", "dark"] as const) {
+          await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+          const name = `tasks-board-${design}-${size.name}-${colorScheme}`;
+          await assertScreenLayout(page, name, size);
+          await saveScreenshot(page, `${name}.png`);
+        }
+      }
+    }
+    await move.focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("d");
+    await expect(page.getByRole("menuitem", { name: "Done" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Mark as done?" });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(move).toBeFocused();
+    await move.click();
+    await page.getByRole("menuitem", { name: "Done" }).click();
+    await dialog.getByRole("button", { name: "Complete this task and open subtasks" }).click();
+    await expect(board.getByRole("link")).toHaveCount(0);
+    await expect(board).toBeFocused();
+    await main(page).getByRole("link", { name: "Finished" }).click();
+    await expect(board.getByRole("region", { name: "Done 2" }).getByRole("link")).toHaveCount(2);
+    watch.assertClean();
+  } finally {
+    await server.stop();
+    server.cleanup();
   }
 });

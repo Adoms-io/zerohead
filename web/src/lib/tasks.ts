@@ -9,6 +9,7 @@ import {
   shortDuration,
   type FaceRing,
 } from "./agentsState";
+import { getSubtreeIds } from "./format";
 import { formatMoneyE7 } from "./money";
 
 /**
@@ -36,6 +37,13 @@ export function parseTaskFilter(value: string | null | undefined): TaskFilter {
 /** Open: not done and not cancelled. */
 export function isOpenTask(task: Pick<Task, "status">): boolean {
   return task.status !== "done" && task.status !== "cancelled";
+}
+
+/** Closed parents can still have open descendants. Traverse before counting. */
+export function taskSubtree(tasks: readonly Task[], rootId: string) {
+  const descendants = getSubtreeIds(tasks, rootId, (t) => t.kind === "chat" ? null : t.parent_task_id);
+  const openSubtasks = tasks.filter((t) => t.id !== rootId && descendants.has(t.id) && isOpenTask(t));
+  return { descendants, openSubtasks, openSubtaskCount: openSubtasks.length };
 }
 
 export interface WaitingFacts {
