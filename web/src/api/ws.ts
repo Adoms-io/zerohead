@@ -751,6 +751,10 @@ export class ZeroheadClient {
         ? { id, method }
         : { id, method, params: params as JsonValue };
     const weight = this.weigh(method, params);
+    // Local transcription can run for two minutes before the server times out.
+    const requestTimeout = method === "capture.audio_finish"
+      ? Math.max(this.requestTimeoutMs, 130_000)
+      : this.requestTimeoutMs;
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -760,7 +764,7 @@ export class ZeroheadClient {
         if (isMutatingMethod(method)) this.notifyOutcomeUnknown();
         reject(buildTimeoutError(method));
         this.flushQueue();
-      }, timeoutMs ?? this.requestTimeoutMs);
+      }, timeoutMs ?? requestTimeout);
 
       this.pending.set(id, { resolve, reject, timer, method, weight });
       try {

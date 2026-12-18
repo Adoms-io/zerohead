@@ -1370,3 +1370,8 @@
     opacity: 0;
   }
 }
+
+@media (max-width: 520px) {
+  .workspace-bar .btn-plain span { display: none; }
+  .workspace-bar .btn-plain { padding-inline: 8px; min-height: 44px; }
+}

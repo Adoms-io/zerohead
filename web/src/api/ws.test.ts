@@ -72,6 +72,32 @@ describe("ZeroheadClient", () => {
     await expect(listPromise).resolves.toEqual({ companies: [] });
   });
 
+  it("allows local transcription to finish within its two-minute deadline", async () => {
+    const client = createClient();
+    client.connect("tok-123");
+    const ws = sockets[0]!;
+    await openAndAuth(ws);
+    const finish = client.rpc("capture.audio_finish", { upload_id: "u" });
+    vi.advanceTimersByTime(120_000);
+    ws.replyOk("2", { transcript: "Done", people_matches: [] });
+    await expect(finish).resolves.toMatchObject({ transcript: "Done" });
+  });
+
+  it("times out an unanswered capture.audio_finish at 130 seconds", async () => {
+    const client = createClient();
+    client.connect("tok-123");
+    await openAndAuth(sockets[0]!);
+    const rejected = vi.fn();
+    const finish = client.rpc("capture.audio_finish", { upload_id: "u" }).catch(rejected);
+    await vi.advanceTimersByTimeAsync(129_999);
+    expect(rejected).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await finish;
+    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining("capture.audio_finish timed out"),
+    }));
+  });
+
   it("matches out-of-order responses to requests by id and surfaces RpcError", async () => {
     const client = createClient();
     client.connect("tok-123");

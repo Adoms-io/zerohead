@@ -545,3 +545,10 @@ export const MEDIA_LIBRARY_API_LEVEL = 52;
 export function hasMediaLibrary(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= MEDIA_LIBRARY_API_LEVEL;
 }
+
+/** Quick Capture, voice settings and people resolution. */
+export const QUICK_CAPTURE_API_LEVEL = 53;
+
+export function hasQuickCapture(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= QUICK_CAPTURE_API_LEVEL;
+}

@@ -30,6 +30,7 @@ import {
   hasInbox,
   hasModelCatalog,
   hasOpenRouter,
+  hasQuickCapture,
   hasOwnInstructions,
   hasRoutines,
   hasSkills,
@@ -49,6 +50,9 @@ import type {
   Attachment,
   AttachmentsDeleteParams,
   AttachmentsDeleteResult,
+  CaptureCreateParams,
+  PeopleResolveParams,
+  VoiceConfigureParams,
   Routine,
   RoutineParams,
   RoutineRunNowResult,
@@ -3334,6 +3338,57 @@ export function useDeleteAttachment() {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.standaloneChatAttachments(params.chat_id),
         });
+      }
+    },
+  });
+}
+
+export function useVoiceStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: queryKeys.voiceStatus(),
+    queryFn: () => client.rpc("voice.status"),
+    enabled: connected && hasQuickCapture(connection.server),
+  });
+}
+
+export function useConfigureVoice() {
+  const { client } = useApi();
+  const cache = useQueryClient();
+  return useMutation({
+    gcTime: 0,
+    mutationFn: (params: VoiceConfigureParams) => client.rpc("voice.configure", params),
+    onSuccess: (status) => {
+      cache.setQueryData(queryKeys.voiceStatus(), status);
+    },
+  });
+}
+
+export function useTestVoice() {
+  const { client } = useApi();
+  return useMutation({ mutationFn: () => client.rpc("voice.test") });
+}
+
+export function useResolvePeople() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (params: PeopleResolveParams) => client.rpc("people.resolve", params),
+  });
+}
+
+export function useCreateCapture() {
+  const { client } = useApi();
+  const cache = useQueryClient();
+  return useMutation({
+    mutationFn: (params: CaptureCreateParams) => client.rpc("capture.create", params),
+    onSuccess: (result, { company_id }) => {
+      void cache.invalidateQueries({ queryKey: queryKeys.memoryPagesAll(company_id) });
+      void cache.invalidateQueries({ queryKey: queryKeys.memoryChangesAll(company_id) });
+      void cache.invalidateQueries({ queryKey: queryKeys.memorySearchAll(company_id) });
+      if (result.task_id) {
+        void cache.invalidateQueries({ queryKey: queryKeys.tasksAll(company_id) });
+        void cache.invalidateQueries({ queryKey: queryKeys.assistantThreadsAll(company_id) });
       }
     },
   });

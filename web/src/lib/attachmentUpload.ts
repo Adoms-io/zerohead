@@ -32,14 +32,17 @@ export function classifyUploadFile(file: File): Classification {
 }
 
 // FileReader also works in browsers and test environments without Blob.arrayBuffer().
-async function base64(slice: Blob): Promise<string> {
-  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+export function readBlob(slice: Blob): Promise<ArrayBuffer> {
+  return new Promise<ArrayBuffer>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as ArrayBuffer);
     reader.onerror = () => reject(reader.error);
     reader.readAsArrayBuffer(slice);
   });
-  const bytes = new Uint8Array(buffer);
+}
+
+export async function base64(slice: Blob): Promise<string> {
+  const bytes = new Uint8Array(await readBlob(slice));
   let binary = "";
   for (let i = 0; i < bytes.length; i += 8192) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));

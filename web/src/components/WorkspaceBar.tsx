@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Plus, Search } from "lucide-react";
+import { ChevronRight, NotebookPen, Plus, Search } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useCreateTask, useProjects, useTaskTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAgentProjects, hasAssistants, hasSkills, hasStandaloneChat } from "../api/serverInfo";
+import { hasAgentProjects, hasAssistants, hasQuickCapture, hasSkills, hasStandaloneChat } from "../api/serverInfo";
 import type { Agent, CompanyId, Task } from "../api/types";
 import { SETTINGS_SECTIONS } from "../lib/settings";
 import { visibleMoreItems } from "./MoreMenu";
+import { QuickCaptureSheet } from "./capture/QuickCaptureSheet";
 import { Sheet } from "./Sheet";
 import { TaskCreateSheet } from "./TaskCreateForm";
 
@@ -27,9 +28,10 @@ interface WorkspaceBarProps {
 export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks }: WorkspaceBarProps) {
   const { connection } = useApi();
   const { pathname } = useLocation();
-  const [dialog, setDialog] = useState<"search" | "task" | null>(null);
+  const [dialog, setDialog] = useState<"search" | "task" | "capture" | null>(null);
   const [query, setQuery] = useState("");
   const server = connection.server;
+  const canCapture = !!companyId && hasQuickCapture(server);
   const destinations = [
     ...(companyId ? navigation : []),
     ...(hasStandaloneChat(server) ? [{ to: "/chat", label: "Chat" }] : []),
@@ -42,7 +44,7 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
   );
   // These sheets can open from a keyboard shortcut as well as a button.
   const opener = useRef<HTMLElement | null>(null);
-  function open(mode: "search" | "task") {
+  function open(mode: "search" | "task" | "capture") {
     const active = document.activeElement;
     opener.current = active instanceof HTMLElement ? active : null;
     setQuery("");
@@ -63,18 +65,26 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
-      if (
-        event.defaultPrevented ||
-        document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')
-      )
-        return;
+      const modifier = event.ctrlKey || event.metaKey;
+      const search = modifier && event.key.toLowerCase() === "k";
+      const capture = canCapture && !event.altKey && !event.shiftKey &&
+        (modifier ? event.key === "." : event.key.toLowerCase() === "c");
+      if ((!search && !capture) || event.defaultPrevented || event.repeat || event.isComposing) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      if (capture && document.querySelector('[role="listbox"], [role="combobox"]:not([aria-expanded="false"])')) return;
+      if (capture && !modifier) {
+        const active = document.activeElement;
+        if (
+          active?.closest("input, textarea, select, [contenteditable]") ||
+          (active instanceof HTMLElement && active.isContentEditable)
+        ) return;
+      }
       event.preventDefault();
-      open("search");
+      open(search ? "search" : "capture");
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, []);
+  }, [canCapture]);
 
   function results() {
     const term = query.trim().toLowerCase();
@@ -154,12 +164,22 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
         <Search className="icon" aria-hidden="true" />
         <span>Search</span>
       </button>
+      {canCapture && (
+        <button type="button" className="btn btn-plain" aria-label="Capture"
+          aria-keyshortcuts="Control+. Meta+. c" onClick={() => open("capture")}>
+          <NotebookPen className="icon" aria-hidden="true" />
+          <span>Capture</span>
+        </button>
+      )}
       {companyId ? (
         <button type="button" className="btn workspace-create" onClick={() => open("task")}>
           <Plus className="icon" aria-hidden="true" />
           New task
         </button>
       ) : null}
+      {dialog === "capture" && canCapture && companyId && (
+        <QuickCaptureSheet key={companyId} companyId={companyId} agents={agents} close={close} />
+      )}
       {dialog === "search" ? (
         <Sheet open title="Search workspace" onOpenChange={() => close()}>
           <div className="workspace-results">
