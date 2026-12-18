@@ -239,6 +239,75 @@ fn reserved_names_do_not_disable_legacy_skills() {
 }
 
 #[test]
+fn only_complete_dollar_placeholders_consume_the_request() {
+    use zerohead_memory::substitute_skill_arguments as sub;
+    let body = "Cost is $10, $25, or $100. $1_foo $6bar $ARGUMENTS_COUNT $ARGUMENTS2";
+    assert_eq!(
+        sub(body, " main ", &[]),
+        format!("{body}\n\n## User request\n\nmain")
+    );
+    assert_eq!(sub(body, "", &[]), body);
+    assert_eq!(
+        sub("$1/$2 $1. $1$2 $ARGUMENTS. $10 $2$6", "a b c d e f", &[]),
+        "a/b a. ab a b c d e f. $10 bf"
+    );
+}
+
+#[test]
+fn model_and_effort_metadata_are_bounded_and_validated() {
+    use zerohead_memory::{parse_skill_document, validate_skill_document};
+    let model = "é".repeat(120);
+    let valid = format!("---\ndefault_model: {model}\ndefault_effort: xhigh\n---\nBody");
+    let fm = validate_skill_document(&valid).unwrap().unwrap();
+    assert_eq!(fm.default_model.as_deref(), Some(model.as_str()));
+    assert_eq!(fm.default_effort.as_deref(), Some("xhigh"));
+    for (field, value, reason) in [
+        ("default_model", format!("{model}x"), "120"),
+        ("default_effort", "x".repeat(33), "32"),
+        ("default_effort", "unknown".into(), "default_effort"),
+        ("default_effort", "med".into(), "default_effort"),
+    ] {
+        let doc = format!("---\n{field}: {value}\n---\nBody");
+        assert!(validate_skill_document(&doc).unwrap_err().contains(reason));
+        let meta = parse_skill_document("skills/x.md", &doc).meta;
+        assert!(meta.frontmatter_error.is_some());
+        assert!(meta.default_model.is_none() && meta.default_effort.is_none());
+    }
+}
+
+#[test]
+fn empty_advisory_fields_are_omitted_on_parse_and_render() {
+    use zerohead_memory::validate_skill_document;
+    let doc = "---\nargument_hint:\ndefault_model: '   '\ndefault_effort: \"\"\n---\nBody";
+    assert_eq!(
+        validate_skill_document(doc).unwrap().unwrap(),
+        SkillFrontmatter::default()
+    );
+    let fm = SkillFrontmatter {
+        argument_hint: Some("  ".into()),
+        default_model: Some(String::new()),
+        default_effort: Some(" ".into()),
+        ..Default::default()
+    };
+    assert_eq!(render_skill_document(&fm, "Body").unwrap(), "Body");
+}
+
+#[test]
+fn duplicate_arguments_and_surfaces_are_invalid() {
+    for yaml in [
+        "arguments: [{name: branch}, {name: branch}]",
+        "surfaces: [chat, tasks, chat]",
+    ] {
+        let doc = format!("---\n{yaml}\n---\nBody");
+        assert!(
+            zerohead_memory::validate_skill_document(&doc)
+                .unwrap_err()
+                .contains("duplicate")
+        );
+    }
+}
+
+#[test]
 fn arguments_are_substituted_once_as_text() {
     use zerohead_memory::{SkillArgument, substitute_skill_arguments as sub};
     let defs = [

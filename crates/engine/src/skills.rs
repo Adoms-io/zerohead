@@ -170,26 +170,34 @@ pub fn is_safe_external_md(canonical_root: &Path, canon: &Path) -> bool {
 /// - Symlinks pointing outside `root`, to non-`.md` files, or into hidden paths are rejected.
 /// - Capped at [`MAX_EXTERNAL_SKILLS_PER_SOURCE`] skills and [`MAX_EXTERNAL_SKILL_BYTES`] per file.
 pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, String> {
-    scan_folder(root, false)
+    scan_folder(root, false, std::env::home_dir().as_deref())
 }
 
 /// A linked folder stored by canonical path may not be redirected to another
 /// directory by replacing it (or a parent) with a symlink after registration.
 pub fn scan_registered_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, String> {
-    scan_folder(root, true)
+    scan_folder(root, true, std::env::home_dir().as_deref())
 }
 
-fn scan_folder(root: &Path, registered: bool) -> Result<Vec<ExternalSkillFile>, String> {
+fn scan_folder(
+    root: &Path,
+    registered: bool,
+    home: Option<&Path>,
+) -> Result<Vec<ExternalSkillFile>, String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| format!("could not open folder `{}`: {e}", root.display()))?;
     if registered && canonical_root != root {
         return Err("The linked folder has moved. Link it again on this computer.".into());
     }
-    if std::env::home_dir()
-        .and_then(|home| home.canonicalize().ok())
-        .is_some_and(|home| canonical_root.starts_with(home.join(".pi")))
-    {
-        return Err("This private folder cannot be scanned for skills.".into());
+    if let Some(home) = home {
+        let private = home.canonicalize().as_deref().unwrap_or(home).join(".pi");
+        if canonical_root.starts_with(&private)
+            || private
+                .canonicalize()
+                .is_ok_and(|target| canonical_root.starts_with(target))
+        {
+            return Err("This private folder cannot be scanned for skills.".into());
+        }
     }
     if !canonical_root.is_dir() {
         return Err(format!("`{}` is not a directory", root.display()));
@@ -609,6 +617,38 @@ mod tests {
         assert!(!line.contains('\n'));
         assert!(!line.contains('\r'));
         assert!(!line.contains('\x07'));
+    }
+
+    #[test]
+    fn skill_efforts_match_the_canonical_wire_names() {
+        use zerohead_core::EffortLevel;
+        assert_eq!(
+            zerohead_memory::skills::SKILL_EFFORT_LEVELS,
+            EffortLevel::ALL.map(EffortLevel::as_str)
+        );
+        for effort in EffortLevel::ALL {
+            let doc = format!("---\ndefault_effort: {}\n---\nBody", effort.as_str());
+            zerohead_memory::validate_skill_document(&doc).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_private_folder_and_its_target_are_excluded_from_scans() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let linked = home.path().join(".pi");
+        std::os::unix::fs::symlink(target.path(), &linked).unwrap();
+        let nested = target.path().join("skills");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("private.md"), "Private").unwrap();
+        for root in [linked, target.path().to_owned(), nested] {
+            assert!(scan_folder(&root, false, Some(home.path())).is_err());
+            assert!(scan_folder(&root.canonicalize().unwrap(), true, Some(home.path())).is_err());
+        }
+        let other = home.path().join(".pi-other");
+        fs::create_dir(&other).unwrap();
+        assert!(scan_folder(&other, false, Some(home.path())).is_ok());
     }
 
     #[cfg(unix)]

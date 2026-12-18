@@ -25,6 +25,11 @@ pub const MAX_SKILL_TRIGGER_CHARS: usize = 60;
 pub const MAX_SKILL_CONNECTORS: usize = 12;
 /// Maximum length of each connector name in characters.
 pub const MAX_SKILL_CONNECTOR_CHARS: usize = 60;
+/// Canonical wire names. The engine checks these against EffortLevel::ALL so memory
+/// can validate documents independently of the client protocol crate.
+pub const SKILL_EFFORT_LEVELS: &[&str] = &[
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 /// Fallback length when extracting `when_to_use` from the first sentence of the body.
 const FALLBACK_WHEN_TO_USE_CHARS: usize = 160;
 
@@ -309,16 +314,14 @@ fn validate_identifier(value: &str, field: &str, max: usize) -> Result<(), Strin
     Ok(())
 }
 
-fn single_line(value: &str, field: &str, limit: Option<usize>) -> Result<(), String> {
+fn single_line(value: &str, field: &str, max: usize) -> Result<(), String> {
     if value
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
         return Err(format!("frontmatter `{field}` must be one line"));
     }
-    if let Some(max) = limit
-        && value.chars().count() > max
-    {
+    if value.chars().count() > max {
         return Err(format!("frontmatter `{field}` is at most {max} characters"));
     }
     Ok(())
@@ -330,20 +333,26 @@ pub fn validate_frontmatter(fm: &SkillFrontmatter) -> Result<(), String> {
         validate_identifier(slash, "slash", 48)?;
     }
     if let Some(hint) = &fm.argument_hint {
-        single_line(hint, "argument_hint", Some(80))?;
+        single_line(hint, "argument_hint", 80)?;
     }
     if fm.arguments.len() > 6 {
         return Err("frontmatter arguments may contain at most 6 entries".into());
     }
-    for arg in &fm.arguments {
+    for (i, arg) in fm.arguments.iter().enumerate() {
         validate_identifier(&arg.name, "arguments.name", 32)?;
-        single_line(&arg.description, "arguments.description", Some(120))?;
+        if fm.arguments[..i].iter().any(|prev| prev.name == arg.name) {
+            return Err(format!("duplicate skill argument name {:?}", arg.name));
+        }
+        single_line(&arg.description, "arguments.description", 120)?;
         if let Some(value) = &arg.default {
-            single_line(value, "arguments.default", Some(120))?;
+            single_line(value, "arguments.default", 120)?;
         }
     }
     if fm.surfaces != ["all"] {
-        for surface in &fm.surfaces {
+        for (i, surface) in fm.surfaces.iter().enumerate() {
+            if fm.surfaces[..i].contains(surface) {
+                return Err(format!("duplicate skill surface {surface:?}"));
+            }
             if !matches!(surface.as_str(), "chat" | "assistants" | "tasks" | "bridge") {
                 return Err(format!(
                     "invalid skill surface {surface:?}, expected chat, assistants, tasks, bridge or all alone"
@@ -352,10 +361,16 @@ pub fn validate_frontmatter(fm: &SkillFrontmatter) -> Result<(), String> {
         }
     }
     if let Some(model) = &fm.default_model {
-        single_line(model, "default_model", None)?;
+        single_line(model, "default_model", 120)?;
     }
     if let Some(effort) = &fm.default_effort {
-        single_line(effort, "default_effort", None)?;
+        single_line(effort, "default_effort", 32)?;
+        if !SKILL_EFFORT_LEVELS.contains(&effort.as_str()) {
+            return Err(format!(
+                "invalid default_effort, expected one of {}",
+                SKILL_EFFORT_LEVELS.join(", ")
+            ));
+        }
     }
     if let Some(name) = &fm.name {
         let t = name.trim();
@@ -648,6 +663,9 @@ fn normalize_frontmatter(fm: &SkillFrontmatter) -> SkillFrontmatter {
         name: norm_opt(&fm.name),
         description: norm_opt(&fm.description),
         when_to_use: norm_opt(&fm.when_to_use),
+        argument_hint: norm_opt(&fm.argument_hint),
+        default_model: norm_opt(&fm.default_model),
+        default_effort: norm_opt(&fm.default_effort),
         triggers: fm
             .triggers
             .iter()
@@ -821,6 +839,11 @@ fn parse_arguments(val: &str, lines: &[&str], i: &mut usize) -> Result<Vec<Skill
     Ok(args)
 }
 
+fn optional_text(val: &str, key: &str) -> Result<Option<String>, String> {
+    let s = parse_yaml_string_allow_empty(val, key)?;
+    Ok((!s.trim().is_empty()).then_some(s))
+}
+
 fn parse_yaml_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
     let mut fm = SkillFrontmatter::default();
     let lines: Vec<&str> = yaml.lines().collect();
@@ -852,30 +875,16 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<SkillFrontmatter, String> {
         match key {
             "slash" => fm.slash = Some(parse_yaml_string(val, key)?),
             "user_invocable" => fm.user_invocable = parse_bool(val, key)?,
-            "argument_hint" => fm.argument_hint = Some(parse_yaml_string_allow_empty(val, key)?),
+            "argument_hint" => fm.argument_hint = optional_text(val, key)?,
             "arguments" => fm.arguments = parse_arguments(val, &lines, &mut i)?,
             "surfaces" => (fm.surfaces, i) = parse_yaml_string_list(val, &lines, i, 0, key)?,
-            "default_model" => fm.default_model = Some(parse_yaml_string_allow_empty(val, key)?),
-            "default_effort" => fm.default_effort = Some(parse_yaml_string_allow_empty(val, key)?),
+            "default_model" => fm.default_model = optional_text(val, key)?,
+            "default_effort" => fm.default_effort = optional_text(val, key)?,
             "name" => {
                 fm.name = Some(parse_yaml_string(val, "name")?);
             }
-            "description" => {
-                if val.is_empty() {
-                    fm.description = None;
-                } else {
-                    let s = parse_yaml_string_allow_empty(val, "description")?;
-                    fm.description = if s.trim().is_empty() { None } else { Some(s) };
-                }
-            }
-            "when_to_use" => {
-                if val.is_empty() {
-                    fm.when_to_use = None;
-                } else {
-                    let s = parse_yaml_string_allow_empty(val, "when_to_use")?;
-                    fm.when_to_use = if s.trim().is_empty() { None } else { Some(s) };
-                }
-            }
+            "description" => fm.description = optional_text(val, key)?,
+            "when_to_use" => fm.when_to_use = optional_text(val, key)?,
             "triggers" => {
                 let (items, next_i) = parse_yaml_string_list(val, &lines, i, 0, "triggers")?;
                 fm.triggers = items;
@@ -1078,6 +1087,11 @@ fn positional_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
+fn placeholder_boundary(tail: &[u8]) -> bool {
+    tail.first()
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+}
+
 /// Scan only the original body. Values and defaults are opaque text, even when they
 /// contain placeholders of their own. Unrelated template syntax stays intact.
 pub fn substitute_skill_arguments(body: &str, raw_args: &str, defs: &[SkillArgument]) -> String {
@@ -1089,10 +1103,14 @@ pub fn substitute_skill_arguments(body: &str, raw_args: &str, defs: &[SkillArgum
     while let Some(i) = rest.find(['$', '{']) {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        if let Some(tail) = rest.strip_prefix("$ARGUMENTS") {
+        if let Some(tail) = rest.strip_prefix("$ARGUMENTS")
+            && placeholder_boundary(tail.as_bytes())
+        {
             out.push_str(raw);
             rest = tail;
-        } else if let [b'$', n @ b'1'..=b'6', ..] = rest.as_bytes() {
+        } else if let [b'$', n @ b'1'..=b'6', tail @ ..] = rest.as_bytes()
+            && placeholder_boundary(tail)
+        {
             if let Some(value) = tokens.get((n - b'1') as usize) {
                 out.push_str(value);
             }

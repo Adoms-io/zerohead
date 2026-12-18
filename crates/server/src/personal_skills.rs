@@ -94,7 +94,7 @@ fn list(
     Ok(SkillsListResult { skills })
 }
 
-fn detail(state: &AppState, repo: &MemoryRepo, path: &str) -> Outcome<SkillDetail> {
+fn detail(state: &AppState, repo: &MemoryRepo, path: &str, remote: bool) -> Outcome<SkillDetail> {
     let stats = state.store.personal_skill_stats_map()?;
     if let Some(virtual_path) = path.strip_prefix("personal-") {
         let (source_slug, slug) = parse_external_skill_path(virtual_path)
@@ -105,7 +105,14 @@ fn detail(state: &AppState, repo: &MemoryRepo, path: &str) -> Outcome<SkillDetai
             .personal_skill_source_by_slug(source_slug)?
             .ok_or_else(missing)?;
         let file = scan_registered_folder(Path::new(&source.path))
-            .map_err(RpcError::invalid)?
+            .map_err(|error| {
+                if remote {
+                    tracing::warn!(%error, source_id = %source.id, "linked skill source is unavailable");
+                    RpcError::invalid("Linked skill source is unavailable.")
+                } else {
+                    RpcError::invalid(error)
+                }
+            })?
             .into_iter()
             .find(|file| file.slug == slug)
             .ok_or_else(missing)?;
@@ -161,6 +168,7 @@ fn save(
     state: &AppState,
     repo: &MemoryRepo,
     p: PersonalSkillsSaveParams,
+    remote: bool,
 ) -> Outcome<SkillsSaveResult> {
     check_path(&p.path)?;
     let raw = render_skill_document(&to_mem_frontmatter(&p.frontmatter), &p.body)
@@ -181,7 +189,7 @@ fn save(
     Ok(SkillsSaveResult {
         change: to_core_change(written.change),
         revision: written.revision,
-        skill: detail(state, repo, &p.path)?,
+        skill: detail(state, repo, &p.path, remote)?,
     })
 }
 
@@ -280,10 +288,10 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
         "get" => {
             let p: PersonalSkillsGetParams = params(raw)?;
             result(SkillsGetResult {
-                skill: detail(state, repo, &p.path)?,
+                skill: detail(state, repo, &p.path, remote)?,
             })
         }
-        "save" => result(save(state, repo, params(raw)?)?),
+        "save" => result(save(state, repo, params(raw)?, remote)?),
         "delete" => {
             let p: PersonalSkillsDeleteParams = params(raw)?;
             check_path(&p.path)?;
@@ -293,7 +301,9 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
                 &format!("Delete skill {}", p.path),
                 p.base_revision.as_deref(),
             )?;
-            changed(state);
+            if change.changed {
+                changed(state);
+            }
             result(MemoryChangeResult {
                 change: to_core_change(change),
             })
@@ -301,7 +311,9 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
         "undo" => {
             let p: PersonalSkillsUndoParams = params(raw)?;
             let change = repo.undo(&p.commit, &author_for_user())?;
-            changed(state);
+            if change.changed {
+                changed(state);
+            }
             result(MemoryChangeResult {
                 change: to_core_change(change),
             })
@@ -316,7 +328,11 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value, remote: bool)
             repo.sync_external()?;
             let imported =
                 import_into(repo, &folder(&p.source_path)?, None, &p.slugs, p.overwrite)?;
-            if !imported.imported.is_empty() {
+            if imported
+                .change
+                .as_ref()
+                .is_some_and(|change| change.changed)
+            {
                 changed(state);
             }
             result(imported)

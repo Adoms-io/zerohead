@@ -71,6 +71,8 @@ no company migration, memory index 6, 203 RPCs) adds extended metadata, single-p
 substitution and `personal_skills.*`. The install owns the Git repo at `<data dir>/skills/` with
 pages under `skills/`. Linked folders are read-only. Scan, import and source changes are local-only.
 Personal skills stay out of company prompts. Slash execution and the dedicated UI are pending.
+Memory validates `default_effort` without depending on core. Keep `SKILL_EFFORT_LEVELS` in sync
+with `EffortLevel::ALL`. An engine test checks that their wire names match.
 
 ## Repo layout
 
