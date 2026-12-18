@@ -2798,6 +2798,7 @@ impl AppState {
             | InstallEvent::StandaloneChatDeleted { .. }
             | InstallEvent::StandaloneChatAttachmentCreated { .. }
             | InstallEvent::StandaloneChatAttachmentDeleted { .. }
+            | InstallEvent::PersonalSkillsChanged { .. }
             | InstallEvent::VoiceChanged { .. } => false,
         }
     }
@@ -5013,7 +5014,7 @@ impl AppState {
             InstallEvent::ChatChanged { status } => {
                 self.settings.note_chat_status(status);
             }
-            InstallEvent::VoiceChanged { .. } => {}
+            InstallEvent::PersonalSkillsChanged { .. } | InstallEvent::VoiceChanged { .. } => {}
             InstallEvent::StandaloneChatUpdated { .. }
             | InstallEvent::StandaloneChatDelta { .. }
             | InstallEvent::StandaloneChatDeleted { .. } => {

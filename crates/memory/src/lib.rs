@@ -36,9 +36,10 @@ pub use people::{
 pub use skills::{
     MAX_SKILL_CONNECTOR_CHARS, MAX_SKILL_CONNECTORS, MAX_SKILL_DESCRIPTION_CHARS,
     MAX_SKILL_NAME_CHARS, MAX_SKILL_TRIGGER_CHARS, MAX_SKILL_TRIGGERS, MAX_SKILL_WHEN_TO_USE_CHARS,
-    ParsedSkill, SkillAppliesTo, SkillFrontmatter, SkillMeta, is_skill_path, parse_skill_document,
-    render_skill_document, skill_slug, skill_team_id, validate_frontmatter,
-    validate_skill_document,
+    ParsedSkill, SkillAppliesTo, SkillArgument, SkillFrontmatter, SkillMeta,
+    is_personal_skill_path, is_reserved_bridge_command, is_reserved_slash_command, is_skill_path,
+    parse_skill_document, render_skill_document, skill_slug, skill_team_id,
+    substitute_skill_arguments, validate_frontmatter, validate_skill_document,
 };
 
 const MAX_PAGE_BYTES: usize = 256 * 1024;
@@ -50,7 +51,7 @@ const MAX_SNIPPET_PIECE_CHARS: usize = 2_000;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
-const INDEX_VERSION: &str = "5";
+const INDEX_VERSION: &str = "6";
 /// The top folders of a memory. `teams/<team id>/` holds each team's pages (`plan/22` §6).
 pub const TOP_FOLDERS: [&str; 7] = [
     "decisions",
@@ -189,6 +190,7 @@ pub struct MemoryRepo {
     pending: PathBuf,
     git_program: PathBuf,
     gate: Mutex<()>,
+    folders: &'static [&'static str],
 }
 
 impl MemoryRepo {
@@ -202,17 +204,29 @@ impl MemoryRepo {
         company_dir: &Path,
         git_program: impl Into<PathBuf>,
     ) -> Result<Self, MemoryError> {
-        let git_program = git_program.into();
-        let company_dir = company_dir.to_path_buf();
-        fs::create_dir_all(&company_dir)?;
-        let repo = company_dir.join("memory");
-        let index = company_dir.join("memory-index.sqlite");
-        let pending = company_dir.join("memory-pending");
+        Self::open_named(company_dir, "memory", &TOP_FOLDERS, git_program.into())
+    }
+
+    /// Install-owned git repository with its rebuildable index outside the working tree.
+    pub fn open_personal_skills(data_dir: &Path) -> Result<Self, MemoryError> {
+        Self::open_named(data_dir, "skills", &["skills"], "git".into())
+    }
+
+    fn open_named(
+        parent: &Path,
+        name: &str,
+        folders: &'static [&'static str],
+        git_program: PathBuf,
+    ) -> Result<Self, MemoryError> {
+        fs::create_dir_all(parent)?;
+        let repo = parent.join(name);
+        let index = parent.join(format!("{name}-index.sqlite"));
+        let pending = parent.join(format!("{name}-pending"));
         fs::create_dir_all(&pending)?;
         if fs::symlink_metadata(&pending)?.file_type().is_symlink() {
-            return Err(MemoryError::Unavailable(
-                "memory-pending is a symlink".into(),
-            ));
+            return Err(MemoryError::Unavailable(format!(
+                "{name}-pending is a symlink"
+            )));
         }
         fs::create_dir_all(&repo)?;
         ensure_repo_root(&repo)?;
@@ -223,7 +237,7 @@ impl MemoryRepo {
                 "memory .git directory is not a real directory".into(),
             ));
         }
-        for folder in TOP_FOLDERS {
+        for folder in folders {
             fs::create_dir_all(repo.join(folder))?;
         }
         if !repo.join(".git").exists() {
@@ -258,6 +272,7 @@ impl MemoryRepo {
             pending,
             git_program,
             gate: Mutex::new(()),
+            folders,
         };
         result.init_index()?;
         result.sync_external()?;
@@ -302,12 +317,12 @@ impl MemoryRepo {
         let folders: Vec<PathBuf> = match folder {
             Some(f) => {
                 let f = f.trim_end_matches('/');
-                if !TOP_FOLDERS.contains(&f) {
+                if !self.folders.contains(&f) {
                     return Err(MemoryError::InvalidPath(f.into()));
                 }
                 vec![self.repo.join(f)]
             }
-            None => TOP_FOLDERS.iter().map(|f| self.repo.join(f)).collect(),
+            None => self.folders.iter().map(|f| self.repo.join(f)).collect(),
         };
         for root in folders {
             collect_pages(&self.repo, &root, &mut pages)?;
@@ -527,13 +542,24 @@ impl MemoryRepo {
         Ok(out)
     }
 
+    /// Indexed timestamps for catalog views without loading any page bodies.
+    pub fn page_change_times(&self) -> Result<HashMap<String, i64>, MemoryError> {
+        let _guard = self.lock()?;
+        let conn = Connection::open(&self.index)?;
+        let mut stmt = conn.prepare("SELECT path, changed_at FROM page_meta")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Reads all indexed skill metadata rows directly from `memory-index.sqlite`.
     pub fn list_skills_meta(&self) -> Result<Vec<SkillMeta>, MemoryError> {
         let _guard = self.lock()?;
         let conn = Connection::open(&self.index)?;
         let mut stmt = conn.prepare(
             "SELECT path, slug, name, description, when_to_use, triggers_json, \
-             applies_to_json, required_connectors_json, body_bytes, frontmatter_error \
+             applies_to_json, required_connectors_json, body_bytes, frontmatter_error, \
+             slash, user_invocable, argument_hint, arguments_json, surfaces_json, default_model, default_effort \
              FROM skills_meta ORDER BY path",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -551,6 +577,13 @@ impl MemoryRepo {
                 required_connectors: serde_json::from_str(&connectors_raw).unwrap_or_default(),
                 body_bytes: r.get(8)?,
                 frontmatter_error: r.get(9)?,
+                slash: r.get(10)?,
+                user_invocable: r.get(11)?,
+                argument_hint: r.get(12)?,
+                arguments: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
+                surfaces: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
+                default_model: r.get(15)?,
+                default_effort: r.get(16)?,
             })
         })?;
         let mut out = Vec::new();
@@ -708,6 +741,15 @@ impl MemoryRepo {
             return Err(MemoryError::CannotUndo);
         }
         let original = self.get_change(change_id)?;
+        if self.folders == ["skills"]
+            && (original.paths.is_empty()
+                || original
+                    .paths
+                    .iter()
+                    .any(|p| !is_personal_skill_path(&p.path)))
+        {
+            return Err(MemoryError::CannotUndo);
+        }
         let revert = git_output(
             &self.repo,
             &self.git_program,
@@ -1035,12 +1077,11 @@ impl MemoryRepo {
         self.sync_external_locked()
     }
     fn sync_external_locked(&self) -> Result<Option<Change>, MemoryError> {
-        let out = git_output(
-            &self.repo,
-            &self.git_program,
-            &["status", "--porcelain", "--untracked-files=all"],
-            None,
-        )?;
+        let mut status = vec!["status", "--porcelain", "--untracked-files=all"];
+        if self.folders == ["skills"] {
+            status.extend(["--", "skills/"]);
+        }
+        let out = git_output(&self.repo, &self.git_program, &status, None)?;
         if out.stdout.is_empty() {
             return Ok(None);
         }
@@ -1128,7 +1169,7 @@ impl MemoryRepo {
         let mut conn = Connection::open(&self.index)?;
         init_index_conn(&conn)?;
         let mut pages = Vec::new();
-        for folder in TOP_FOLDERS {
+        for folder in self.folders {
             collect_pages(&self.repo, &self.repo.join(folder), &mut pages)?;
         }
         let live_paths: HashSet<String> = pages.iter().map(|p| p.path.clone()).collect();
@@ -1138,7 +1179,10 @@ impl MemoryRepo {
         let transaction = conn.transaction()?;
         transaction.execute("DELETE FROM pages", [])?;
         transaction.execute("DELETE FROM page_meta", [])?;
-        transaction.execute("DELETE FROM skills_meta", [])?;
+        // Recreate the derived schema and its contents in the same transaction, including
+        // when an older installation has a skills_meta table without the new columns.
+        transaction.execute_batch("DROP TABLE IF EXISTS skills_meta")?;
+        transaction.execute_batch(SKILLS_META_DDL)?;
         transaction.execute("DELETE FROM notes_meta", [])?;
         transaction.execute("DELETE FROM people_meta", [])?;
         let now_fallback = SystemTime::now()
@@ -1409,6 +1453,53 @@ impl MemoryRepo {
         }
     }
     fn commit_all(&self, author: &Author, message: &str) -> Result<Change, MemoryError> {
+        if self.folders == ["skills"] {
+            // A revert may already have staged the last deletion. Only stage paths
+            // with worktree changes, and keep unrelated files out of the commit.
+            let status = git_output(
+                &self.repo,
+                &self.git_program,
+                &[
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--no-renames",
+                    "--untracked-files=all",
+                    "--",
+                    "skills/",
+                ],
+                None,
+            )?;
+            let mut touched = Vec::new();
+            let mut unstaged = Vec::new();
+            for entry in status.stdout.split(|&b| b == 0) {
+                let Some(path) = entry
+                    .get(3..)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                else {
+                    continue;
+                };
+                if !is_personal_skill_path(path) {
+                    continue;
+                }
+                if entry[1] != b' ' {
+                    unstaged.push(path.to_owned());
+                }
+                touched.push(path.to_owned());
+            }
+            if touched.is_empty() {
+                return self.no_change(author, message, "");
+            }
+            if !unstaged.is_empty() {
+                self.stage_paths(&unstaged)?;
+            }
+            return match self.stage_and_commit_selected(author, message, &touched)? {
+                CommitOutcome::NoChange(change) => Ok(change),
+                CommitOutcome::Committed { previous_head } => {
+                    self.finalize_commit_locked(previous_head.as_deref())
+                }
+            };
+        }
         let status = git_output(
             &self.repo,
             &self.git_program,
@@ -1984,12 +2075,7 @@ fn title_for(path: &str, content: &str) -> String {
                 .to_string()
         })
 }
-fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
-    conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(path,title,body, tokenize='unicode61'); \
-         CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); \
-         CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL); \
-         CREATE TABLE IF NOT EXISTS skills_meta(\
+const SKILLS_META_DDL: &str = "CREATE TABLE IF NOT EXISTS skills_meta(\
              path TEXT PRIMARY KEY, \
              slug TEXT NOT NULL, \
              name TEXT NOT NULL, \
@@ -1999,8 +2085,21 @@ fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
              applies_to_json TEXT NOT NULL, \
              required_connectors_json TEXT NOT NULL, \
              body_bytes INTEGER NOT NULL, \
-             frontmatter_error TEXT\
-         ); \
+             frontmatter_error TEXT, \
+             slash TEXT NOT NULL, \
+             user_invocable INTEGER NOT NULL DEFAULT 1, \
+             argument_hint TEXT, \
+             arguments_json TEXT NOT NULL DEFAULT '[]', \
+             surfaces_json TEXT NOT NULL DEFAULT '[\"all\"]', \
+             default_model TEXT, \
+             default_effort TEXT\
+         );";
+
+fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(path,title,body, tokenize='unicode61'); \
+         CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); \
+         CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL); \
          CREATE TABLE IF NOT EXISTS notes_meta(\
              path TEXT PRIMARY KEY, \
              captured_at INTEGER NOT NULL, \
@@ -2021,6 +2120,7 @@ fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
              handles_json TEXT NOT NULL\
          );",
     )?;
+    conn.execute_batch(SKILLS_META_DDL)?;
     Ok(())
 }
 
@@ -2142,8 +2242,9 @@ fn upsert_skill_meta(
     tx.execute(
         "INSERT OR REPLACE INTO skills_meta(\
             path, slug, name, description, when_to_use, triggers_json, \
-            applies_to_json, required_connectors_json, body_bytes, frontmatter_error\
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            applies_to_json, required_connectors_json, body_bytes, frontmatter_error, \
+            slash, user_invocable, argument_hint, arguments_json, surfaces_json, default_model, default_effort\
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             m.path,
             m.slug,
@@ -2155,6 +2256,13 @@ fn upsert_skill_meta(
             required_connectors_json,
             m.body_bytes,
             m.frontmatter_error,
+            m.slash,
+            m.user_invocable,
+            m.argument_hint,
+            serde_json::to_string(&m.arguments)?,
+            serde_json::to_string(&m.surfaces)?,
+            m.default_model,
+            m.default_effort,
         ],
     )?;
     Ok(())

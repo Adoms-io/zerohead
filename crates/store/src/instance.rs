@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/instance/0019_standalone_chat.sql"),
     include_str!("../migrations/instance/0020_standalone_chat_attachments.sql"),
     include_str!("../migrations/instance/0021_voice_config.sql"),
+    include_str!("../migrations/instance/0022_personal_skills_and_slash.sql"),
 ];
 
 /// All of zerohead's data under one data directory.
@@ -400,6 +401,29 @@ pub(crate) fn device_from_row(row: &Row<'_>) -> rusqlite::Result<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_skills_migration_preserves_existing_chats() {
+        use zerohead_core::StandaloneChatId;
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("instance.sqlite"), &MIGRATIONS[..21]).unwrap();
+        db.execute_batch("INSERT INTO standalone_chats(id, title, adapter, created_at, updated_at, last_message_at)
+            VALUES ('chat', 'Existing', 'codex', 1, 1, 1);
+            INSERT INTO standalone_chat_messages(id, chat_id, role, content, status, created_at)
+            VALUES ('msg', 'chat', 'user', 'Hello', 'complete', 1);").unwrap();
+        drop(db);
+        let store = Store::open(dir.path()).unwrap();
+        let (chat, messages, _) = store
+            .get_standalone_chat_with_messages(&StandaloneChatId::from("chat"), 10, None)
+            .unwrap();
+        assert_eq!(chat.title, "Existing");
+        assert_eq!(messages[0].content, "Hello");
+        let count: i64 = store.conn().query_row("SELECT COUNT(*) FROM standalone_chats c JOIN standalone_chat_messages m ON m.chat_id = c.id
+            WHERE c.compaction_summary IS NULL AND c.compacted_up_to_message_id IS NULL
+            AND c.context_reset_before_message_id IS NULL AND m.invocation_json IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert!(store.list_personal_skill_sources().unwrap().is_empty());
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();

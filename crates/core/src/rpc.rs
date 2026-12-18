@@ -136,7 +136,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 192] = [
+pub const METHODS: [&str; 203] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -272,6 +272,17 @@ pub const METHODS: [&str; 192] = [
     "assistants.promote_to_task",
     "fallback.cooldowns",
     "fallback.clear_cooldown",
+    "personal_skills.list",
+    "personal_skills.get",
+    "personal_skills.save",
+    "personal_skills.delete",
+    "personal_skills.undo",
+    "personal_skills.scan",
+    "personal_skills.import",
+    "personal_skills.sources.list",
+    "personal_skills.sources.add",
+    "personal_skills.sources.remove",
+    "personal_skills.sources.sync",
     "skills.list",
     "skills.get",
     "skills.save",
@@ -1776,6 +1787,39 @@ pub struct Methods {
         crate::fallback::FallbackClearCooldownParams,
         crate::fallback::FallbackCooldownsResult,
     >,
+    #[ts(rename = "personal_skills.list")]
+    pub personal_skills_list:
+        MethodDef<crate::skills::PersonalSkillsListParams, crate::skills::SkillsListResult>,
+    #[ts(rename = "personal_skills.get")]
+    pub personal_skills_get:
+        MethodDef<crate::skills::PersonalSkillsGetParams, crate::skills::SkillsGetResult>,
+    #[ts(rename = "personal_skills.save")]
+    pub personal_skills_save:
+        MethodDef<crate::skills::PersonalSkillsSaveParams, crate::skills::SkillsSaveResult>,
+    #[ts(rename = "personal_skills.delete")]
+    pub personal_skills_delete:
+        MethodDef<crate::skills::PersonalSkillsDeleteParams, MemoryChangeResult>,
+    #[ts(rename = "personal_skills.undo")]
+    pub personal_skills_undo:
+        MethodDef<crate::skills::PersonalSkillsUndoParams, MemoryChangeResult>,
+    #[ts(rename = "personal_skills.scan")]
+    pub personal_skills_scan:
+        MethodDef<crate::skills::PersonalSkillsScanParams, crate::skills::SkillsScanResult>,
+    #[ts(rename = "personal_skills.import")]
+    pub personal_skills_import:
+        MethodDef<crate::skills::PersonalSkillsImportParams, crate::skills::SkillsImportResult>,
+    #[ts(rename = "personal_skills.sources.list")]
+    pub personal_skills_sources_list: MethodDef<Empty, crate::skills::SkillSourcesListResult>,
+    #[ts(rename = "personal_skills.sources.add")]
+    pub personal_skills_sources_add: MethodDef<
+        crate::skills::PersonalSkillsSourcesAddParams,
+        crate::skills::SkillSourcesAddResult,
+    >,
+    #[ts(rename = "personal_skills.sources.remove")]
+    pub personal_skills_sources_remove: MethodDef<crate::skills::PersonalSkillsSourceParams, Empty>,
+    #[ts(rename = "personal_skills.sources.sync")]
+    pub personal_skills_sources_sync:
+        MethodDef<crate::skills::PersonalSkillsSourceParams, crate::skills::SkillSourcesSyncResult>,
     #[ts(rename = "skills.list")]
     pub skills_list: MethodDef<crate::skills::SkillsListParams, crate::skills::SkillsListResult>,
     #[ts(rename = "skills.get")]

@@ -277,6 +277,9 @@ pub(crate) fn dispatch(
             }
             call(raw, |p| fallback_clear_cooldown(state, p))
         }
+        name if name.starts_with("personal_skills.") => {
+            crate::personal_skills::dispatch(state, &name["personal_skills.".len()..], raw, remote)
+        }
         "skills.list" => call(raw, |p| crate::skills::skills_list(state, p)),
         "skills.get" => call(raw, |p| crate::skills::skills_get(state, p)),
         "skills.save" => call(raw, |p| crate::skills::skills_save(state, p)),
@@ -2102,11 +2105,9 @@ mod tests {
         server.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn host_filesystem_skill_rpcs_are_refused_for_remote_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = crate::Server::start(crate::Config {
-            home: dir.path().to_path_buf(),
+    async fn skill_test_server(dir: &Path) -> crate::Server {
+        crate::Server::start(crate::Config {
+            home: dir.to_path_buf(),
             bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
             web_dir: None,
@@ -2119,11 +2120,103 @@ mod tests {
             composio_cli: crate::ComposioCliOptions::default(),
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_personal_source_hides_local_errors_from_remote_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = skill_test_server(dir.path()).await;
+        let root = dir.path().join("private-folder");
+        let device = DeviceId::from("test-device");
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            dispatch(
+                &server.state,
+                &device,
+                "personal_skills.sources.add",
+                json!({"name":"Example", "path":root}),
+                false
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir(&root).unwrap();
+
+        let get_error = |remote| {
+            dispatch(
+                &server.state,
+                &device,
+                "personal_skills.get",
+                json!({"path":"personal-external/example/check.md"}),
+                remote,
+            )
+            .unwrap_err()
+            .0
+        };
+        let remote = get_error(true);
+        assert_eq!(remote.code, zerohead_core::ErrorCode::Invalid);
+        assert_eq!(remote.message, "Linked skill source is unavailable.");
+        assert!(get_error(false).message.contains("private-folder"));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn personal_skill_events_require_a_real_change() {
+        use zerohead_core::InstallEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let server = skill_test_server(dir.path()).await;
+        let device = DeviceId::from("test-device");
+        let mut events = server.state.install_events.subscribe();
+        let call = |method, params| {
+            dispatch(&server.state, &device, method, params, false)
+                .unwrap_or_else(|err| panic!("{method}: {:?}", err.0))
+        };
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("check.md"), "Check").unwrap();
+        let import = json!({"source_path":source.path(), "slugs":["check"], "overwrite":true});
+        let copied = call("personal_skills.import", import.clone());
+        assert_eq!(copied["change"]["changed"], true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(InstallEvent::PersonalSkillsChanged {})
+        ));
+
+        let repeated = call("personal_skills.import", import);
+        assert_eq!(repeated["change"]["changed"], false);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let deleted = call("personal_skills.delete", json!({"path":"skills/check.md"}));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(InstallEvent::PersonalSkillsChanged {})
+        ));
+        call(
+            "personal_skills.undo",
+            json!({"commit":deleted["change"]["id"]}),
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(InstallEvent::PersonalSkillsChanged {})
+        ));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn host_filesystem_skill_rpcs_are_refused_for_remote_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = skill_test_server(dir.path()).await;
         let company = server.state.store.create_company("Acme").unwrap();
         let device = DeviceId::from("remote-device");
 
         for (method, params) in [
+            ("personal_skills.scan", json!({})),
+            ("personal_skills.import", json!({})),
+            ("personal_skills.sources.add", json!({})),
+            ("personal_skills.sources.remove", json!({})),
+            ("personal_skills.sources.sync", json!({})),
             ("skills.scan", json!({"path": "/tmp"})),
             (
                 "skills.import",

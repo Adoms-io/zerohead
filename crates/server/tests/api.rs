@@ -590,6 +590,8 @@ async fn every_method_in_the_design_is_implemented() {
                 | "chat.status"
                 | "standalone_chat.list"
                 | "fs.list_dirs"
+                | "personal_skills.list"
+                | "personal_skills.sources.list"
                 | "voice.status"
                 | "voice.test"
         );
@@ -615,7 +617,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 192);
+    assert_eq!(METHODS.len(), 203);
     server.stop().await;
 }
 

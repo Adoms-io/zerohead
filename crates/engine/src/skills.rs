@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use zerohead_core::{Agent, SkillSource};
@@ -142,8 +143,10 @@ fn sanitize_external_slug(raw: &str, seen: &mut HashSet<String>) -> String {
 
 /// Checks that a canonicalized external skill target stays inside `canonical_root`, is a regular
 /// `.md` file, and has no hidden (`.`-prefixed) path components under `canonical_root`.
-fn is_safe_external_md(canonical_root: &Path, canon: &Path) -> bool {
-    if !canon.starts_with(canonical_root) || !canon.is_file() {
+pub fn is_safe_external_md(canonical_root: &Path, canon: &Path) -> bool {
+    if !canon.starts_with(canonical_root)
+        || !fs::metadata(canon).is_ok_and(|m| m.is_file() && m.len() <= MAX_EXTERNAL_SKILL_BYTES)
+    {
         return false;
     }
     if !canon
@@ -167,8 +170,35 @@ fn is_safe_external_md(canonical_root: &Path, canon: &Path) -> bool {
 /// - Symlinks pointing outside `root`, to non-`.md` files, or into hidden paths are rejected.
 /// - Capped at [`MAX_EXTERNAL_SKILLS_PER_SOURCE`] skills and [`MAX_EXTERNAL_SKILL_BYTES`] per file.
 pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, String> {
+    scan_folder(root, false, std::env::home_dir().as_deref())
+}
+
+/// A linked folder stored by canonical path may not be redirected to another
+/// directory by replacing it (or a parent) with a symlink after registration.
+pub fn scan_registered_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, String> {
+    scan_folder(root, true, std::env::home_dir().as_deref())
+}
+
+fn scan_folder(
+    root: &Path,
+    registered: bool,
+    home: Option<&Path>,
+) -> Result<Vec<ExternalSkillFile>, String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| format!("could not open folder `{}`: {e}", root.display()))?;
+    if registered && canonical_root != root {
+        return Err("The linked folder has moved. Link it again on this computer.".into());
+    }
+    if let Some(home) = home {
+        let private = home.canonicalize().as_deref().unwrap_or(home).join(".pi");
+        if canonical_root.starts_with(&private)
+            || private
+                .canonicalize()
+                .is_ok_and(|target| canonical_root.starts_with(target))
+        {
+            return Err("This private folder cannot be scanned for skills.".into());
+        }
+    }
     if !canonical_root.is_dir() {
         return Err(format!("`{}` is not a directory", root.display()));
     }
@@ -242,16 +272,23 @@ pub fn scan_external_folder(root: &Path) -> Result<Vec<ExternalSkillFile>, Strin
         let Some((raw_slug, relative_path, full_path)) = candidate else {
             continue;
         };
-        let slug = sanitize_external_slug(&raw_slug, &mut seen_slugs);
-        let Ok(file_meta) = fs::metadata(&full_path) else {
+        let Ok(file) = fs::File::open(&full_path) else {
             continue;
         };
-        if !file_meta.is_file() || file_meta.len() > MAX_EXTERNAL_SKILL_BYTES {
+        let Ok(file_meta) = file.metadata() else {
+            continue;
+        };
+        let mut raw = String::new();
+        if !file_meta.is_file()
+            || file
+                .take(MAX_EXTERNAL_SKILL_BYTES + 1)
+                .read_to_string(&mut raw)
+                .is_err()
+            || raw.len() as u64 > MAX_EXTERNAL_SKILL_BYTES
+        {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&full_path) else {
-            continue;
-        };
+        let slug = sanitize_external_slug(&raw_slug, &mut seen_slugs);
         let virtual_path = format!("skills/{slug}.md");
         let parsed = parse_skill_document(&virtual_path, &raw);
         let modified_at = file_meta
@@ -489,6 +526,13 @@ mod tests {
             meta: SkillMeta {
                 path: path.into(),
                 slug: "s".into(),
+                slash: "s".into(),
+                user_invocable: true,
+                arguments: vec![],
+                argument_hint: None,
+                surfaces: vec!["all".into()],
+                default_model: None,
+                default_effort: None,
                 name: name.into(),
                 description: String::new(),
                 when_to_use: format!("Use for {name}"),
@@ -575,6 +619,38 @@ mod tests {
         assert!(!line.contains('\x07'));
     }
 
+    #[test]
+    fn skill_efforts_match_the_canonical_wire_names() {
+        use zerohead_core::EffortLevel;
+        assert_eq!(
+            zerohead_memory::skills::SKILL_EFFORT_LEVELS,
+            EffortLevel::ALL.map(EffortLevel::as_str)
+        );
+        for effort in EffortLevel::ALL {
+            let doc = format!("---\ndefault_effort: {}\n---\nBody", effort.as_str());
+            zerohead_memory::validate_skill_document(&doc).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_private_folder_and_its_target_are_excluded_from_scans() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let linked = home.path().join(".pi");
+        std::os::unix::fs::symlink(target.path(), &linked).unwrap();
+        let nested = target.path().join("skills");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("private.md"), "Private").unwrap();
+        for root in [linked, target.path().to_owned(), nested] {
+            assert!(scan_folder(&root, false, Some(home.path())).is_err());
+            assert!(scan_folder(&root.canonicalize().unwrap(), true, Some(home.path())).is_err());
+        }
+        let other = home.path().join(".pi-other");
+        fs::create_dir(&other).unwrap();
+        assert!(scan_folder(&other, false, Some(home.path())).is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn scan_external_folder_ignores_non_md_and_escaping_symlinks() {
@@ -613,6 +689,22 @@ mod tests {
         let files = scan_external_folder(dir.path()).unwrap();
         let slugs: Vec<&str> = files.iter().map(|f| f.slug.as_str()).collect();
         assert_eq!(slugs, vec!["deploy", "review"]);
+    }
+
+    #[test]
+    fn external_scan_caps_results_and_accepts_the_exact_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("first.md"),
+            vec![b'x'; MAX_EXTERNAL_SKILL_BYTES as usize],
+        )
+        .unwrap();
+        for i in 0..MAX_EXTERNAL_SKILLS_PER_SOURCE {
+            fs::write(dir.path().join(format!("skill-{i:03}.md")), "# Example").unwrap();
+        }
+        let files = scan_external_folder(dir.path()).unwrap();
+        assert_eq!(files.len(), MAX_EXTERNAL_SKILLS_PER_SOURCE);
+        assert_eq!(files[0].slug, "first");
     }
 
     #[test]

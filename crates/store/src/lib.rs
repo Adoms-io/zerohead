@@ -14,6 +14,7 @@ mod harness;
 mod instance;
 mod models;
 mod openrouter;
+mod personal_skills;
 mod push;
 mod secret;
 mod standalone_chat;

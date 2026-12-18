@@ -3,4 +3,4 @@
 /**
  * Where a skill lives.
  */
-export type SkillScope = "company" | "team" | "agent" | "external";
+export type SkillScope = "company" | "team" | "agent" | "external" | "personal" | "personal_external";

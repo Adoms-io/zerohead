@@ -221,7 +221,10 @@ fn render_skills_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &P
             zerohead_core::SkillScope::Company => "Company",
             zerohead_core::SkillScope::Team => "Team",
             zerohead_core::SkillScope::Agent => "Own",
-            zerohead_core::SkillScope::External => "Linked",
+            zerohead_core::SkillScope::Personal => "Personal",
+            zerohead_core::SkillScope::PersonalExternal | zerohead_core::SkillScope::External => {
+                "Linked"
+            }
         };
         let stats = if skill.stats.runs_used == 0
             && skill.stats.thumbs_up == 0
