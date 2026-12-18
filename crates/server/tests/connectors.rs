@@ -47,6 +47,7 @@ fn config_with(dir: &tempfile::TempDir, run_timeout: Duration) -> Config {
             run_timeout,
             ..EngineConfig::default()
         },
+        max_runs_override: None,
         push: Some(Arc::new(NoPush)),
         connect_url: None,
         update: Default::default(),

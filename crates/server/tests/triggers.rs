@@ -70,6 +70,7 @@ fn config(home: &std::path::Path) -> Config {
             max_runs: 4,
             ..EngineConfig::default()
         },
+        max_runs_override: None,
         push: Some(Arc::new(NoPush)),
         connect_url: None,
         update: Default::default(),

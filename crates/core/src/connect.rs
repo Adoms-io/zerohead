@@ -139,7 +139,10 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// 52: owner photo and video uploads on a task (`attachments.upload_start`,
 /// `attachments.upload_chunk`, `attachments.upload_finish`, `attachments.upload_abort`) and the
 /// company media library (`attachments.list_company`, `MediaLibraryItem`, `MediaSourceKind`).
-pub const API_LEVEL: u32 = 52;
+/// 53: install-wide settings (`instance.settings`, `instance.update_settings`, and the
+/// `instance.settings_changed` install event), exposing `max_runs` and its source
+/// (`MaxRunsSource`).
+pub const API_LEVEL: u32 = 53;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -365,6 +368,12 @@ pub enum InstallEvent {
     StandaloneChatAttachmentDeleted {
         chat_id: StandaloneChatId,
         attachment_id: AttachmentId,
+    },
+    /// Install-wide settings changed (API level 53). Sent to every signed-in connection, remote
+    /// ones included (they may see the settings, not change them).
+    #[serde(rename = "instance.settings_changed")]
+    InstanceSettingsChanged {
+        settings: crate::instance::InstanceSettings,
     },
 }
 

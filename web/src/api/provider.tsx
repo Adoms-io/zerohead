@@ -424,6 +424,9 @@ export function ApiProvider({
       if (frame.event === "update.changed") {
         queryClient.setQueryData(queryKeys.updateStatus(), frame.data.status);
       }
+      if (frame.event === "instance.settings_changed") {
+        queryClient.setQueryData(queryKeys.instanceSettings(), frame.data.settings);
+      }
       if (frame.event === "composio.changed") {
         queryClient.setQueryData(queryKeys.composioStatus(), frame.data.status);
       }

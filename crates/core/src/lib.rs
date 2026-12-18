@@ -17,6 +17,7 @@ pub mod governance;
 pub mod harness;
 pub mod ids;
 pub mod inbox;
+pub mod instance;
 pub mod model;
 pub mod openrouter;
 pub mod routines;
@@ -50,6 +51,7 @@ pub use harness::{
 };
 pub use ids::*;
 pub use inbox::*;
+pub use instance::*;
 pub use model::*;
 pub use openrouter::*;
 pub use routines::*;

@@ -3084,3 +3084,98 @@ async fn cascade_done_emits_task_updated_for_every_transitioned_task_and_handles
     assert!(updated_ids.contains(&child_pending.id), "{updated_ids:?}");
     assert!(!updated_ids.contains(&child_done.id), "{updated_ids:?}");
 }
+
+#[tokio::test]
+async fn lowering_max_runs_keeps_active_runs_and_holds_new_starts() {
+    let h = harness_with(Mode::Hold, |c| c.max_runs = 3);
+    let a1 = h.agent("A1");
+    let a2 = h.agent("A2");
+    let a3 = h.agent("A3");
+    let a4 = h.agent("A4");
+    h.task("T1", Some(&a1));
+    h.task("T2", Some(&a2));
+    h.task("T3", Some(&a3));
+    h.task("T4", Some(&a4));
+
+    h.engine.tick().await.unwrap();
+    let started: Vec<RunId> = h.runs().into_iter().map(|r| r.id).collect();
+    assert_eq!(started.len(), 3);
+    assert_eq!(h.pending().len(), 1);
+
+    // Lowering below the active count does not cancel or stop running agents.
+    h.engine.set_max_runs(1);
+    assert_eq!(h.engine.max_runs(), 1);
+    h.engine.tick().await.unwrap();
+    let active_after_lower = h
+        .runs()
+        .into_iter()
+        .filter(|r| matches!(r.status, RunStatus::Queued | RunStatus::Running))
+        .count();
+    assert_eq!(active_after_lower, 3);
+    assert_eq!(h.runs().len(), 3);
+    assert_eq!(h.pending().len(), 1);
+
+    let wait_cancelled = |run_id: RunId, db: Arc<CompanyDb>| async move {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if db.get_run(&run_id).unwrap().status == RunStatus::Cancelled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "run {run_id} never cancelled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    // Wait until active drops strictly below 1 before starting the queued 4th run.
+    h.engine.cancel_run(&h.company.id, &started[0]).unwrap();
+    wait_cancelled(started[0].clone(), h.db.clone()).await;
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.runs().len(), 3, "2 active is still above limit 1");
+
+    h.engine.cancel_run(&h.company.id, &started[1]).unwrap();
+    wait_cancelled(started[1].clone(), h.db.clone()).await;
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.runs().len(), 3, "1 active is still at limit 1");
+
+    h.engine.cancel_run(&h.company.id, &started[2]).unwrap();
+    wait_cancelled(started[2].clone(), h.db.clone()).await;
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.runs().len(), 4, "0 active allows the 4th run to start");
+    assert!(h.pending().is_empty());
+
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn raising_max_runs_wakes_scheduler_immediately() {
+    let h = harness_with(Mode::Hold, |c| {
+        c.max_runs = 1;
+        // Long interval so the second run can only start quickly via the notify wake.
+        c.tick = Duration::from_secs(60);
+    });
+    let a1 = h.agent("A1");
+    let a2 = h.agent("A2");
+    h.task("T1", Some(&a1));
+    h.task("T2", Some(&a2));
+
+    h.engine.start();
+    let deadline = Instant::now() + PATIENCE;
+    while h.runs().is_empty() {
+        assert!(Instant::now() < deadline, "first run never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.pending().len(), 1);
+
+    let raised_at = Instant::now();
+    h.engine.set_max_runs(2);
+    while h.runs().len() < 2 {
+        assert!(
+            raised_at.elapsed() < Duration::from_secs(5),
+            "second run waited for the 60s tick instead of waking immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(h.pending().is_empty());
+
+    h.engine.shutdown().await;
+}

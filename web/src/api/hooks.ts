@@ -28,6 +28,7 @@ import {
   hasFolderPicker,
   hasHarnesses,
   hasInbox,
+  hasInstanceSettings,
   hasModelCatalog,
   hasOpenRouter,
   hasOwnInstructions,
@@ -49,6 +50,8 @@ import type {
   Attachment,
   AttachmentsDeleteParams,
   AttachmentsDeleteResult,
+  InstanceSettings,
+  InstanceSettingsUpdateParams,
   Routine,
   RoutineParams,
   RoutineRunNowResult,
@@ -1845,6 +1848,35 @@ export function useSetUpdateMode() {
 export function useDismissUpdateNotes() {
   const { client } = useApi();
   return useUpdateCall<string>((version) => client.rpc("update.dismiss_notes", { version }));
+}
+
+// Instance settings (API level 53)
+
+/**
+ * Install-wide settings (`instance.settings`), asked only of a computer that supports API level 53.
+ * The `instance.settings_changed` install event keeps it current across open sessions.
+ */
+export function useInstanceSettings() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<InstanceSettings>({
+    queryKey: queryKeys.instanceSettings(),
+    queryFn: async () => (await client.rpc("instance.settings")).settings,
+    enabled: connected && hasInstanceSettings(connection.server),
+  });
+}
+
+/** Updates install-wide settings (`instance.update_settings`) and writes the answer to the cache. */
+export function useUpdateInstanceSettings() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: InstanceSettingsUpdateParams) =>
+      (await client.rpc("instance.update_settings", params)).settings,
+    onSuccess: (settings) => {
+      queryClient.setQueryData(queryKeys.instanceSettings(), settings);
+    },
+  });
 }
 
 // Connectors

@@ -16,6 +16,7 @@ import {
   hasFallbackModels,
   hasHarnesses,
   hasHireWithoutApproval,
+  hasInstanceSettings,
   hasOpenRouter,
   hasOwnInstructions,
   hasSkills,
@@ -26,6 +27,7 @@ import {
 import { ChatBridgeCard } from "../components/ChatBridgeCard";
 import { CompanySkillsApprovalCard } from "../components/CompanySkillsApprovalCard";
 import { ComposioCard } from "../components/ComposioCard";
+import { ConcurrencyCard } from "../components/ConcurrencyCard";
 import { ConnectorsForAgentsCard } from "../components/ConnectorsForAgentsCard";
 import { DefaultFallbackCard } from "../components/DefaultFallbackCard";
 import { ExportCompanyCard } from "../components/ExportCompanyCard";
@@ -182,6 +184,7 @@ export function SettingsPage({ section: propSection }: SettingsPageProps = {}) {
             {activeSection === "general" ? (
               <div className="settings-cards">
                 <ThemeCard />
+                {hasInstanceSettings(server) ? <ConcurrencyCard /> : null}
                 <UpdatesCard />
                 {/* The account's own choice, at the service: a device paired with a code has no account. */}
                 {NewsByEmailCard && hosted?.account ? (

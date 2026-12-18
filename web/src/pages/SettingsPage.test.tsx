@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
 import {
+  INSTANCE_SETTINGS_API_LEVEL,
   STANDALONE_CHAT_API_LEVEL,
   SUBAGENT_CONTROL_API_LEVEL,
 } from "../api/serverInfo";
@@ -79,6 +80,15 @@ const FULL_HANDLERS: RpcHandlers = {
     phase: { state: "idle" },
     runs_going: 0,
     can_update: true,
+  }),
+  "instance.settings": () => ({
+    settings: {
+      max_runs: 2,
+      default_max_runs: 2,
+      min_max_runs: 1,
+      max_max_runs: 64,
+      max_runs_source: "default",
+    },
   }),
   "chat.status": () => ({ channels: [] }),
 };
@@ -186,6 +196,7 @@ describe("settings path helpers", () => {
     expect(sectionForSettingsHash("#chat-bridge")).toBe("notifications");
     expect(sectionForSettingsHash("#connectors")).toBe("company");
     expect(sectionForSettingsHash("#appearance")).toBe("general");
+    expect(sectionForSettingsHash("#concurrency")).toBe("general");
     expect(sectionForSettingsHash("#unknown")).toBeNull();
     expect(sectionForSettingsHash("")).toBeNull();
   });
@@ -212,6 +223,7 @@ describe("SettingsPage sections (plan/45)", () => {
     expect(await within(nav).findByText("Acme Labs")).toBeInTheDocument();
     expect(screen.getByLabelText("Theme")).toBeInTheDocument();
     expect(await screen.findByTestId("updates-card")).toBeInTheDocument();
+    expect(screen.queryByTestId("concurrency-card")).toBeNull();
     expect(screen.queryByTestId("hiring-card")).toBeNull();
     expect(screen.queryByTestId("remote-access")).toBeNull();
 
@@ -325,5 +337,18 @@ describe("SettingsPage sections (plan/45)", () => {
       handlers: FULL_HANDLERS,
     });
     expect(await screen.findByTestId("settings-tools-unsupported")).toBeInTheDocument();
+  });
+
+  it("shows ConcurrencyCard in General at INSTANCE_SETTINGS_API_LEVEL and supports #concurrency", async () => {
+    const { router } = await renderInShell({
+      entry: "/settings#concurrency",
+      routes: ROUTES,
+      serverApiLevel: INSTANCE_SETTINGS_API_LEVEL,
+      handlers: FULL_HANDLERS,
+    });
+    await waitFor(() => expect(router.state.location.pathname).toBe(SETTINGS_PATHS.general));
+    expect(router.state.location.hash).toBe("#concurrency");
+    expect(await screen.findByTestId("concurrency-card")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Maximum concurrent runs")).toHaveValue(2);
   });
 });

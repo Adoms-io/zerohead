@@ -24,7 +24,7 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use etcetera::base_strategy::{BaseStrategy, choose_native_strategy};
 use zerohead_engine::EngineConfig;
-use zerohead_server::{Config, PAIRING_CODE_LIFETIME, Server};
+use zerohead_server::{Config, MaxRunsOverride, PAIRING_CODE_LIFETIME, Server};
 use zerohead_store::Store;
 
 #[derive(Parser)]
@@ -58,9 +58,10 @@ enum Command {
         /// How often the scheduler looks for work, in milliseconds.
         #[arg(long, env = "ZEROHEAD_TICK_MS", default_value_t = 2000)]
         tick_ms: u64,
-        /// How many agent runs may be active at once.
-        #[arg(long, env = "ZEROHEAD_MAX_RUNS", default_value_t = 2)]
-        max_runs: usize,
+        /// How many agent runs may be active at once (defaults to the saved setting, or 2).
+        /// Overrides the saved setting in `instance.sqlite` for this process.
+        #[arg(long, env = "ZEROHEAD_MAX_RUNS")]
+        max_runs: Option<usize>,
         /// Maximum run starts per agent in a rolling hour.
         #[arg(long, env = "ZEROHEAD_RUNS_PER_HOUR", default_value_t = 12)]
         runs_per_hour: u32,
@@ -380,6 +381,10 @@ fn main() -> Result<()> {
                 zerohead_runner::platform::service::write_output_to(&service.log_file(&home))
                     .context("could not open the service's log")?;
             }
+            let max_runs_source = matches
+                .subcommand_matches("serve")
+                .and_then(|sub| sub.value_source("max_runs"));
+            let max_runs_override = resolve_max_runs_override(max_runs, max_runs_source);
             let config = Config {
                 home,
                 bind: cli.bind,
@@ -390,11 +395,11 @@ fn main() -> Result<()> {
                 allowed_hosts,
                 engine: EngineConfig {
                     tick: Duration::from_millis(tick_ms.max(1)),
-                    max_runs,
                     runs_per_hour,
                     run_timeout: Duration::from_secs(run_timeout_s.max(1)),
                     ..EngineConfig::default()
                 },
+                max_runs_override,
                 push: None,
                 connect_url,
                 update: update::server_options(cfg!(feature = "updater"), service),
@@ -718,6 +723,17 @@ fn update_line(store: Option<&Store>) -> Result<String> {
     ))
 }
 
+/// Turns an explicit `--max-runs` flag or `ZEROHEAD_MAX_RUNS` variable into a process override.
+fn resolve_max_runs_override(
+    value: Option<usize>,
+    source: Option<ValueSource>,
+) -> Option<MaxRunsOverride> {
+    value.map(|value| match source {
+        Some(ValueSource::EnvVariable) => MaxRunsOverride::Env(value),
+        _ => MaxRunsOverride::Flag(value),
+    })
+}
+
 /// A server bound to every interface is reached through loopback.
 fn local_address(bind: IpAddr, port: u16) -> SocketAddr {
     let ip = match bind {
@@ -862,6 +878,35 @@ mod tests {
             default_data_parent(false, local, native).unwrap(),
             PathBuf::from("roaming"),
             "only Windows"
+        );
+    }
+
+    #[test]
+    fn resolve_max_runs_override_distinguishes_flag_env_and_omitted() {
+        assert_eq!(resolve_max_runs_override(None, None), None);
+        assert_eq!(
+            resolve_max_runs_override(Some(5), Some(ValueSource::CommandLine)),
+            Some(MaxRunsOverride::Flag(5))
+        );
+        assert_eq!(
+            resolve_max_runs_override(Some(6), Some(ValueSource::EnvVariable)),
+            Some(MaxRunsOverride::Env(6))
+        );
+
+        let matches = Cli::command()
+            .try_get_matches_from(["zerohead", "serve", "--max-runs", "7"])
+            .unwrap();
+        let source = matches
+            .subcommand_matches("serve")
+            .and_then(|sub| sub.value_source("max_runs"));
+        assert_eq!(source, Some(ValueSource::CommandLine));
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Serve { max_runs, .. } = cli.command else {
+            panic!("not serve");
+        };
+        assert_eq!(
+            resolve_max_runs_override(max_runs, source),
+            Some(MaxRunsOverride::Flag(7))
         );
     }
 }
