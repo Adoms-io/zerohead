@@ -22,7 +22,8 @@ export function mentionQueries(text: string): string[] {
   const queries = new Map<string, string>();
   const words = text.split(/\s+/);
   const clean = (word: string) => word.replace(/^[,.;:!?()[\]"']+|[,.;:!?()[\]"']+$/g, "");
-  const name = (word: string) => /^\p{Lu}[\p{L}'-]+$/u.test(word) && !skip.has(word.toLowerCase());
+  const name = (word: string) =>
+    /^\p{Lu}[\p{L}'-]+$/u.test(word) && /\p{Ll}/u.test(word) && !skip.has(word.toLowerCase());
   for (let i = 0; i < words.length && queries.size < MAX_RESOLVE_QUERIES; i++) {
     let query = clean(words[i]!);
     if (name(query)) {
@@ -40,6 +41,11 @@ export function mentionQueries(text: string): string[] {
 
 type Choice = PersonMatchCandidate | CaptureCreatePerson | "text";
 
+function containsMention(text: string, query: string) {
+  const literal = query.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
+  return new RegExp("(^|[^\\p{L}\\p{N}])" + literal + "($|[^\\p{L}\\p{N}])", "iu").test(text);
+}
+
 export function useCapturePeople(companyId: CompanyId, text: string) {
   const { mutateAsync: resolve } = useResolvePeople();
   const [voice, setVoice] = useState<PeopleResolutionResult[]>([]);
@@ -47,6 +53,7 @@ export function useCapturePeople(companyId: CompanyId, text: string) {
   const [failed, setFailed] = useState(false);
   const [choices, setChoices] = useState(new Map<string, Choice>());
   const queries = useMemo(() => mentionQueries(text), [text]);
+  const queryKey = queries.join("\0");
 
   useEffect(() => {
     let current = true;
@@ -67,16 +74,15 @@ export function useCapturePeople(companyId: CompanyId, text: string) {
       current = false;
       window.clearTimeout(timer);
     };
-  }, [companyId, queries, resolve]);
+  }, [companyId, queryKey, resolve]);
 
   const matches = new Map<string, PeopleResolutionResult>();
   for (const match of typed) {
     if (queries.includes(match.query)) matches.set(match.query.toLowerCase(), match);
   }
   // A transcript can contain names the browser's heuristic didn't extract.
-  const lower = text.toLowerCase();
   for (const match of voice) {
-    if (lower.includes(match.query.toLowerCase())) matches.set(match.query.toLowerCase(), match);
+    if (containsMention(text, match.query)) matches.set(match.query.toLowerCase(), match);
   }
   const linked = new Map<string, PersonMatchCandidate>();
   const pending: PeopleResolutionResult[] = [];
@@ -133,7 +139,7 @@ export function PeopleDisambiguation({ people, onNavigate }: { people: People; o
             ))}
             <Button size="sm" variant="ghost" onClick={() => choose(query, "text")}>Keep as text</Button>
             <Button size="sm" disabled={creating.length >= MAX_NEW_PEOPLE}
-              onClick={() => choose(query, { name: query.slice(0, 120) })}>+ New person</Button>
+              onClick={() => choose(query, { name: [...query].slice(0, 120).join("") })}>+ New person</Button>
           </div>
         </div>
       ))}

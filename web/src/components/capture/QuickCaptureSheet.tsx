@@ -33,9 +33,9 @@ export function QuickCaptureSheet({ companyId, agents, close }: Props) {
   const people = useCapturePeople(companyId, create.isSuccess ? "" : text);
   const recorder = useVoiceRecorder(companyId, mode, (result, seconds) => {
     setText((current) => [current.trimEnd(), result.transcript.trim()].filter(Boolean).join("\n\n"));
-    setDuration((previous) => (previous ?? 0) + seconds);
+    setDuration((previous) => Math.min(300, (previous ?? 0) + seconds));
     people.addVoice(result.people_matches);
-  }, 300 - (duration ?? 0));
+  }, Math.max(0, 300 - (duration ?? 0)));
   const recording = recorder.phase === "recording";
   const processing = recorder.phase === "processing";
   const active = agents.filter((a) => a.status === "active" && !a.archived_at && !a.deleted_at);
@@ -98,7 +98,7 @@ export function QuickCaptureSheet({ companyId, agents, close }: Props) {
                   <span className="capture-pill">{mode === "local" ? "Local" : "API"} transcription</span>
                 )}
               <Button className="capture-record" onClick={recording ? recorder.stop : recorder.start}
-                disabled={mode === "off" || processing || duration === 300}
+                disabled={mode === "off" || processing || (duration ?? 0) >= 300}
                 title={mode === "off" ? "Enable voice in Settings to record" : processing ? recorder.label : undefined}>
                 {recording ? <Square aria-hidden="true" size={16} /> : <Mic aria-hidden="true" size={16} />}
                 {recording ? "Stop" : "Record"}
@@ -119,7 +119,7 @@ export function QuickCaptureSheet({ companyId, agents, close }: Props) {
                 <Button variant="ghost" onClick={recorder.cancel}>{recording ? "Discard" : "Cancel"}</Button>
               </div>
             )}
-            {duration === 300 && <p>Five-minute recording limit reached.</p>}
+            {(duration ?? 0) >= 300 && <p>Five-minute recording limit reached.</p>}
             {recorder.error && <p role="alert">{recorder.error}</p>}
             <Textarea aria-label="Note" autoFocus required placeholder="Write a note or record your thoughts…"
               rows={Math.min(12, Math.max(4, text.split("\n").length))}

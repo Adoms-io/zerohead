@@ -7,6 +7,7 @@ import { mentionQueries } from "./PeopleDisambiguation";
 const assistant = { ...ADA, name: "Lee", id: "assistant", independent: true };
 const saved = { note_path: "notes/idea.md", revision: "abc", created_people: [] };
 const unverified = "could not verify audio duration; install ffprobe or ffmpeg, or send WAV/FLAC with known duration";
+const tooLong = "voice audio is too long (limit is 5 minutes)";
 const match = (query: string, uncertain = false): PeopleResolutionResult => ({
   query, requires_disambiguation: uncertain,
   candidates: (uncertain ? [query + " Lin", query + " Ali"] : [query]).map((name) => ({
@@ -44,6 +45,7 @@ const write = (value: string) => fireEvent.change(note(), { target: { value } })
 const mediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
 afterEach(() => {
   window.localStorage.clear();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   if (mediaDevices) Object.defineProperty(navigator, "mediaDevices", mediaDevices);
@@ -84,6 +86,8 @@ describe("workspace capture", () => {
     for (const role of ["dialog", "alertdialog", "menu", "listbox", "combobox"]) {
       outside.setAttribute("role", role);
       fireEvent.keyDown(window, { key: "c" });
+      fireEvent.keyDown(window, { key: ".", ctrlKey: true });
+      fireEvent.keyDown(window, { key: ".", metaKey: true });
     }
     outside.removeAttribute("role");
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -141,7 +145,32 @@ describe("people", () => {
       "Alex Bell", "@sam", "alex@example.test",
     ]);
     expect(mentionQueries("@" + "x".repeat(256))).toEqual([]);
+    expect(mentionQueries("Ask the CEO about the API and PR with Lena")).toEqual(["Lena"]);
     expect(mentionQueries(Array.from({ length: 90 }, (_, i) => "@p" + i).join(" "))).toHaveLength(64);
+  });
+
+  it("does not repeat a lookup when editing unrelated text", async () => {
+    const resolve = vi.fn().mockReturnValue({ results: [match("Lena")] });
+    await open({ "people.resolve": resolve });
+    vi.useFakeTimers();
+    write("Call Lena");
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(resolve).toHaveBeenCalledOnce();
+    write("Call Lena about the API");
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it("caps new people at 32 and preserves whole code points in suggested names", async () => {
+    const longName = "@" + "a".repeat(118) + "𐐀b";
+    const names = [longName, ...Array.from({ length: 32 }, (_, i) => "@person" + i)];
+    await open({ "people.resolve": () => ({ results: names.map((name) => match(name, true)) }) });
+    write(names.join(" "));
+    const buttons = await sheet().findAllByText("+ New person");
+    expect(buttons).toHaveLength(33);
+    act(() => { for (const add of buttons.slice(0, 32)) fireEvent.click(add); });
+    expect(sheet().getAllByLabelText("Name")[0]).toHaveValue(longName.slice(0, -1));
+    expect(sheet().getByText("+ New person")).toBeDisabled();
   });
 
   it("links confident matches, accepts choices or new people and leaves uncertainty pending", async () => {
@@ -187,6 +216,7 @@ describe("people", () => {
 function mockAudio() {
   const stop = vi.fn();
   const close = vi.fn();
+  const recorded = vi.fn(() => new Blob(["opus"]));
   const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop }] });
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
   vi.stubGlobal("MediaRecorder", class {
@@ -201,7 +231,7 @@ function mockAudio() {
     start() { this.state = "recording"; }
     stop() {
       this.state = "inactive";
-      this.ondataavailable?.({ data: new Blob(["opus"]) });
+      this.ondataavailable?.({ data: recorded() });
       queueMicrotask(() => this.onstop?.());
     }
   });
@@ -212,7 +242,7 @@ function mockAudio() {
     close = close;
     decodeAudioData = decode;
   });
-  return { getUserMedia, stop, close, decode };
+  return { getUserMedia, stop, close, decode, recorded };
 }
 
 const transcript = { transcript: "Call Lena", duration_s: 3, people_matches: [match("Lena")] };
@@ -236,14 +266,35 @@ async function voice(mode: VoiceMode, overrides: RpcHandlers = {}) {
   return { ...view, ...media, starts };
 }
 
-async function record() {
+async function record(elapsed = "00:00") {
   fireEvent.click(button("Record"));
   await sheet().findByText("Stop");
-  expect(sheet().getByRole("timer")).toHaveTextContent("00:00 / 05:00");
+  expect(sheet().getByRole("timer")).toHaveTextContent(elapsed + " / 05:00");
   await act(async () => { fireEvent.click(button("Stop")); });
 }
 
 describe("voice capture", () => {
+  it("reports an empty local recording before trying to decode it", async () => {
+    const { recorded, decode, starts } = await voice("local");
+    recorded.mockReturnValue(new Blob());
+    await record();
+    expect(await sheet().findByRole("alert")).toHaveTextContent("The recording was empty. Try recording again.");
+    expect(decode).not.toHaveBeenCalled();
+    expect(starts()).toEqual([]);
+  });
+
+  it("retains a voice match only while its name is a separate word", async () => {
+    await voice("api", {
+      "capture.audio_finish": () => ({ transcript: "Call Al", people_matches: [match("Al")] }),
+    });
+    await record();
+    await sheet().findByRole("link", { name: "Al" });
+    write("Also ask Éal and Al2");
+    expect(sheet().queryByRole("link", { name: "Al" })).toBeNull();
+    write("Also ask (Al).");
+    expect(sheet().getByRole("link", { name: "Al" })).toBeInTheDocument();
+  });
+
   it("sends local WAV in chunks, releases the microphone and appends the transcript and its people", async () => {
     const { calls, starts, stop, close } = await voice("local");
     write("Already typed");
@@ -299,6 +350,27 @@ describe("voice capture", () => {
     expect(calls.find((c) => c.method === "capture.audio_start")?.params.duration_s).toBe(300);
   });
 
+  it("trims an overlong API retry to the remaining second and caps the combined duration", async () => {
+    const finish = vi.fn().mockReturnValueOnce({ ...transcript, duration_s: 299 })
+      .mockImplementationOnce(() => { throw new RpcFailure("invalid", tooLong); })
+      .mockReturnValue(transcript);
+    const { calls, decode, starts } = await voice("api", {
+      "capture.audio_start": () => ({ upload_id: "upload", chunk_size: 512 * 1024 }),
+      "capture.audio_finish": finish,
+    });
+    decode.mockResolvedValue({ sampleRate: 16_000, numberOfChannels: 1, getChannelData: () => new Float32Array(24_000) });
+    await record();
+    await screen.findByDisplayValue("Call Lena");
+    await record("04:59");
+    await sheet().findByText("Five-minute recording limit reached.");
+    expect(button("Record")).toBeDisabled();
+    expect(starts()).toEqual(["audio/webm;codecs=opus", "audio/webm;codecs=opus", "audio/wav"]);
+    expect(calls.find((c) => c.params.mime_type === "audio/wav")?.params.total_bytes).toBe(32_044);
+    fireEvent.click(button("Save"));
+    await screen.findByText("Note saved");
+    expect(calls.find((c) => c.method === "capture.create")?.params.audio_duration_s).toBe(300);
+  });
+
   it("retries an unverifiable API recording once as WAV", async () => {
     const finish = vi.fn().mockImplementationOnce(() => { throw new RpcFailure("invalid", unverified); })
       .mockReturnValue(transcript);
@@ -310,9 +382,9 @@ describe("voice capture", () => {
     expect(finish).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["unsupported", "decode error", "repeat refusal", "other failure"])(
+  it.each(["unsupported", "decode error", "repeat refusal", "too long", "other failure"])(
     "surfaces the refusal without looping (%s)", async (reason) => {
-      const message = reason === "other failure" ? "No speech detected" : unverified;
+      const message = reason === "other failure" ? "No speech detected" : reason === "too long" ? tooLong : unverified;
       const { starts, decode } = await voice("api", {
         "capture.audio_finish": () => { throw new RpcFailure("internal", message); },
       });
@@ -320,7 +392,7 @@ describe("voice capture", () => {
       if (reason === "decode error") decode.mockRejectedValue(new Error("bad codec"));
       await record();
       expect(await sheet().findByRole("alert")).toHaveTextContent(message);
-      expect(starts()).toHaveLength(reason === "repeat refusal" ? 2 : 1);
+      expect(starts()).toHaveLength(reason === "repeat refusal" || reason === "too long" ? 2 : 1);
     },
   );
 

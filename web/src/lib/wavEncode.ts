@@ -33,7 +33,10 @@ export function encodeWav16kMono(channels: readonly Float32Array[], sampleRate: 
 
   function mono(index: number) {
     let sum = 0;
-    for (const channel of channels) sum += channel[index]!;
+    for (const channel of channels) {
+      const sample = channel[index]!;
+      sum += Number.isNaN(sample) ? 0 : sample;
+    }
     return sum / channels.length;
   }
   for (let i = 0; i < count; i++) {
@@ -57,14 +60,14 @@ export function encodeWav16kMono(channels: readonly Float32Array[], sampleRate: 
   return buffer;
 }
 
-export async function decodeBlobToWav16kMono(blob: Blob): Promise<Blob> {
+export async function decodeBlobToWav16kMono(blob: Blob, maxSeconds = 300): Promise<Blob> {
   if (typeof AudioContext === "undefined") throw new Error("This browser cannot convert recordings to WAV.");
   const context = new AudioContext();
   try {
     const audio = await context.decodeAudioData(await readBlob(blob));
     // Stop timers can run late and compressed recordings can include codec padding.
     const channels = Array.from({ length: audio.numberOfChannels }, (_, i) =>
-      audio.getChannelData(i).subarray(0, audio.sampleRate * 300),
+      audio.getChannelData(i).subarray(0, audio.sampleRate * maxSeconds),
     );
     return new Blob([encodeWav16kMono(channels, audio.sampleRate)], { type: "audio/wav" });
   } finally {

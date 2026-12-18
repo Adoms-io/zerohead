@@ -31,6 +31,23 @@ describe("16 kHz mono WAV", () => {
     expect(() => encodeWav16kMono([new Float32Array()], 16000)).toThrow(/no usable audio/);
   });
 
+  it("treats NaN as silence without losing adjacent samples", () => {
+    const pcm = new DataView(encodeWav16kMono([Float32Array.of(1, NaN, -1)], 16_000));
+    expect([44, 46, 48].map((at) => pcm.getInt16(at, true))).toEqual([32767, 0, -32768]);
+  });
+
+  it.each([undefined, 2])("trims decoded audio to the available seconds (%s)", async (maxSeconds) => {
+    vi.stubGlobal("AudioContext", class {
+      close = vi.fn();
+      decodeAudioData = vi.fn().mockResolvedValue({
+        sampleRate: 16_000, numberOfChannels: 1,
+        getChannelData: () => new Float32Array(16_000 * (maxSeconds ?? 300) + 8000),
+      });
+    });
+    const wav = await decodeBlobToWav16kMono(new Blob(["audio"]), maxSeconds);
+    expect(wav.size).toBe(44 + 32_000 * (maxSeconds ?? 300));
+  });
+
   it("closes the audio context on decoder failure", async () => {
     const close = vi.fn();
     vi.stubGlobal("AudioContext", class {

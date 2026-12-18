@@ -55,6 +55,21 @@ describe("Voice settings", () => {
     expect(screen.getByText(/Audio is sent to your configured HTTPS endpoint/)).toBeInTheDocument();
   });
 
+  it("enables testing again after reverting edits to the saved settings", async () => {
+    const path = "/bin/whisper-cli";
+    await mount({ "voice.status": () => ({ ...local, whisper_path: path }) });
+    const input = await screen.findByLabelText("Binary path");
+    const test = screen.getByRole("button", { name: "Test setup" });
+    fireEvent.change(input, { target: { value: "/other" } });
+    expect(test).toBeDisabled();
+    fireEvent.change(input, { target: { value: " " + path + " " } });
+    expect(test).toBeEnabled();
+    fireEvent.click(screen.getByLabelText("Off"));
+    expect(test).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/Local \(whisper-cli\)/));
+    expect(test).toBeEnabled();
+  });
+
   it("omits unchanged keys, accepts a write-only replacement and explicitly clears it", async () => {
     const { calls } = await mount({
       "voice.status": () => api,

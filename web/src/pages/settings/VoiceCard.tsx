@@ -49,7 +49,10 @@ function VoiceForm({ status }: { status: VoiceStatus }) {
   const mode = draft.mode ?? status.mode;
   const path = draft.whisper_path ?? status.whisper_path ?? "";
   const url = draft.api_url ?? status.api_url ?? "";
-  const dirty = Object.keys(draft).length > 0 || !!key.trim();
+  const dirty = mode !== status.mode ||
+    path.trim() !== (status.whisper_path ?? "") ||
+    url.trim() !== (status.api_url ?? "") ||
+    !!key.trim();
 
   function resetFeedback() {
     setNotice("");
@@ -116,7 +119,7 @@ function VoiceForm({ status }: { status: VoiceStatus }) {
                 onChange={(e) => setDraft({ ...draft, whisper_path: e.target.value })} />
             </Field>
             <span className="inline-block rounded-full border border-[var(--line)] px-2 py-1 text-xs">
-              {path !== (status.whisper_path ?? "") ? "Save to check this path"
+              {path.trim() !== (status.whisper_path ?? "") ? "Save to check this path"
                 : status.whisper_detected ? "whisper-cli detected" : "whisper-cli not detected"}
             </span>
             <p>Audio stays on this computer and is deleted right after transcription.</p>

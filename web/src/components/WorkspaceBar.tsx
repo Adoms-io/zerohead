@@ -71,12 +71,12 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
         (modifier ? event.key === "." : event.key.toLowerCase() === "c");
       if ((!search && !capture) || event.defaultPrevented || event.repeat || event.isComposing) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      if (capture && document.querySelector('[role="listbox"], [role="combobox"]:not([aria-expanded="false"])')) return;
       if (capture && !modifier) {
         const active = document.activeElement;
         if (
           active?.closest("input, textarea, select, [contenteditable]") ||
-          (active instanceof HTMLElement && active.isContentEditable) ||
-          document.querySelector('[role="listbox"], [role="combobox"]:not([aria-expanded="false"])')
+          (active instanceof HTMLElement && active.isContentEditable)
         ) return;
       }
       event.preventDefault();
@@ -178,7 +178,7 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
         </button>
       ) : null}
       {dialog === "capture" && canCapture && companyId && (
-        <QuickCaptureSheet companyId={companyId} agents={agents} close={close} />
+        <QuickCaptureSheet key={companyId} companyId={companyId} agents={agents} close={close} />
       )}
       {dialog === "search" ? (
         <Sheet open title="Search workspace" onOpenChange={() => close()}>

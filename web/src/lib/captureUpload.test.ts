@@ -26,6 +26,22 @@ describe("audio uploads", () => {
     expect(onProgress.mock.calls).toEqual([[size, size + 1], [size + 1, size + 1]]);
   });
 
+  it("finishes an exact multiple of the chunk size without sending an empty chunk", async () => {
+    const rpc = vi.fn().mockResolvedValueOnce(start)
+      .mockResolvedValueOnce({ received_bytes: 2 }).mockResolvedValueOnce({ received_bytes: 4 })
+      .mockResolvedValueOnce(finished);
+    await expect(uploadCaptureAudio({ ...base, client: { rpc }, audio: new Blob(["abcd"]) })).resolves.toBe(finished);
+    expect(rpc.mock.calls.map(([method]) => method)).toEqual([
+      "capture.audio_start", "capture.audio_chunk", "capture.audio_chunk", "capture.audio_finish",
+    ]);
+  });
+
+  it("rejects empty audio before starting", async () => {
+    const rpc = vi.fn();
+    await expect(uploadCaptureAudio({ ...base, client: { rpc }, audio: new Blob() })).rejects.toThrow(/empty/);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
   it("rejects oversized audio before starting", async () => {
     const rpc = vi.fn();
     const audio = new Blob([new Uint8Array(MAX_CAPTURE_BYTES + 1)]);

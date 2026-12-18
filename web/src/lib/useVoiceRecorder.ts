@@ -6,6 +6,7 @@ import { formatErrorMessage } from "./errors";
 import { decodeBlobToWav16kMono } from "./wavEncode";
 
 const UNVERIFIED = "could not verify audio duration; install ffprobe or ffmpeg, or send WAV/FLAC with known duration";
+const TOO_LONG = "voice audio is too long (limit is 5 minutes)";
 const FORMATS = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
 
 type Phase = "idle" | "recording" | "processing";
@@ -71,6 +72,7 @@ export function useVoiceRecorder(
     }
 
     async function transcribe(blob: Blob, duration: number) {
+      if (!blob.size) throw new Error("The recording was empty. Try recording again.");
       let finishing = false;
       const upload = (audio: Blob) => {
         signal.throwIfAborted();
@@ -87,18 +89,19 @@ export function useVoiceRecorder(
         });
       };
       if (mode === "local") {
-        const wav = await decodeBlobToWav16kMono(blob).catch(() => null);
+        const wav = await decodeBlobToWav16kMono(blob, remaining).catch(() => null);
         if (!wav) throw new Error("This browser couldn’t convert the recording to WAV. Try a different browser.");
         return upload(wav);
       }
       try {
         return await upload(blob);
       } catch (err) {
-        if (signal.aborted || !finishing || !(err instanceof Error) || err.message !== UNVERIFIED) throw err;
+        if (signal.aborted || !finishing || !(err instanceof Error)) throw err;
+        if (err.message !== UNVERIFIED && err.message !== TOO_LONG) throw err;
         // Only retry a rejected duration check. Never repeat an ambiguous transcription request.
         setLabel("Converting to WAV…");
-        const wav = await decodeBlobToWav16kMono(blob).catch(() => null);
-        if (!wav || wav.size > MAX_CAPTURE_BYTES) throw err;
+        const wav = await decodeBlobToWav16kMono(blob, remaining).catch(() => null);
+        if (signal.aborted || !wav || wav.size > MAX_CAPTURE_BYTES) throw err;
         return upload(wav);
       }
     }

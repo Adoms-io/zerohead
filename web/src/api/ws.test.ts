@@ -83,6 +83,21 @@ describe("ZeroheadClient", () => {
     await expect(finish).resolves.toMatchObject({ transcript: "Done" });
   });
 
+  it("times out an unanswered capture.audio_finish at 130 seconds", async () => {
+    const client = createClient();
+    client.connect("tok-123");
+    await openAndAuth(sockets[0]!);
+    const rejected = vi.fn();
+    const finish = client.rpc("capture.audio_finish", { upload_id: "u" }).catch(rejected);
+    await vi.advanceTimersByTimeAsync(129_999);
+    expect(rejected).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await finish;
+    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining("capture.audio_finish timed out"),
+    }));
+  });
+
   it("matches out-of-order responses to requests by id and surfaces RpcError", async () => {
     const client = createClient();
     client.connect("tok-123");
