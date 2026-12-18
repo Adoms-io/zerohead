@@ -30,9 +30,9 @@ use zerohead_core::rpc::{
 use zerohead_core::update::{UpdateMode, UpdateStatus};
 use zerohead_core::{
     AdapterKind, ChatBridgeStatus, ChatPairCode, ChatPairStartResult, ChatPlatform,
-    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, CompaniesExportParams,
-    CompaniesExportResult, CompanyId, ComposioStatus, Device, DeviceId, OpenRouterStatus,
-    RemoteComputer, RemoteId,
+    ChatPlatformParams, ChatSetOptionsParams, ChatTestResult, ChatVoiceTarget,
+    CompaniesExportParams, CompaniesExportResult, CompanyId, ComposioStatus, Device, DeviceId,
+    OpenRouterStatus, RemoteComputer, RemoteId,
 };
 
 use crate::client::RpcClient;
@@ -57,6 +57,9 @@ pub const MARKETING_API_LEVEL: u32 = 15;
 /// From this level the computer supports the chat-app bridge (`chat.*` RPCs and `chat.changed`;
 /// `plan/35`). Below it Settings hides Chat bridge and makes no `chat.*` calls.
 pub const CHAT_BRIDGE_API_LEVEL: u32 = 40;
+/// From this level the computer supports chat bridge voice-to-note routing (`voice_target`) and
+/// the `/note` DM command.
+pub const CHAT_VOICE_NOTES_API_LEVEL: u32 = zerohead_core::CHAT_VOICE_NOTES_API_LEVEL;
 
 /// What the server says for a remote session that asks to pair (`plan/08` §4.4).
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
@@ -2409,6 +2412,40 @@ impl Settings {
                     },
                 )]))
             }
+            'c' if view.api_level >= CHAT_VOICE_NOTES_API_LEVEL => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                let mut config = channel.config;
+                config.voice_confirm_first = !config.voice_confirm_first;
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatSetOptions(
+                    ChatSetOptionsParams {
+                        platform: channel.platform,
+                        config,
+                    },
+                )]))
+            }
+            'v' if view.api_level >= CHAT_VOICE_NOTES_API_LEVEL => {
+                if view.remote {
+                    return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+                }
+                let mut config = channel.config;
+                config.voice_target = match config.voice_target {
+                    ChatVoiceTarget::Task => ChatVoiceTarget::Note,
+                    ChatVoiceTarget::Note => ChatVoiceTarget::NoteAndTask,
+                    ChatVoiceTarget::NoteAndTask => ChatVoiceTarget::Task,
+                };
+                self.chat_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ChatSetOptions(
+                    ChatSetOptionsParams {
+                        platform: channel.platform,
+                        config,
+                    },
+                )]))
+            }
             'p' => {
                 if view.remote {
                     return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
@@ -4560,6 +4597,87 @@ mod tests {
         assert_eq!(
             confirm_calls,
             vec![SettingsCall::ChatUnpair(ChatPlatform::Telegram)]
+        );
+    }
+
+    #[test]
+    fn chat_bridge_cycles_voice_target_locally_and_refuses_remotely() {
+        use zerohead_core::{ChatBridgeConfig, ChatChannelStatus, ChatConnectionState};
+
+        let make_status = |voice_target: ChatVoiceTarget| ChatBridgeStatus {
+            channels: vec![ChatChannelStatus {
+                platform: ChatPlatform::Telegram,
+                state: ChatConnectionState::Connected,
+                token_set: true,
+                bot_label: Some("@zerohead_bot".into()),
+                paired: true,
+                paired_label: Some("@alice".into()),
+                config: ChatBridgeConfig {
+                    voice_target,
+                    ..ChatBridgeConfig::default()
+                },
+                last_connected_at: Some(1_000),
+                last_error: None,
+                pairing_expires_at: None,
+                hook_url: None,
+                voice_api_key_set: false,
+            }],
+        };
+
+        let mut s = Settings {
+            section: Section::ChatBridge,
+            ..Settings::default()
+        };
+        s.apply(SettingsResult::ChatStatus(Ok(Box::new(make_status(
+            ChatVoiceTarget::Task,
+        )))));
+
+        // Hidden/ignored below CHAT_VOICE_NOTES_API_LEVEL.
+        let old = view_at(CHAT_VOICE_NOTES_API_LEVEL - 1, false);
+        assert_eq!(s.on_key(press(KeyCode::Char('v')), &old), None);
+        assert_eq!(s.on_key(press(KeyCode::Char('c')), &old), None);
+
+        // Toggle `voice_confirm_first` locally via `c`.
+        let local = view_at(CHAT_VOICE_NOTES_API_LEVEL, false);
+        let confirm_calls = calls_of(s.on_key(press(KeyCode::Char('c')), &local));
+        assert_eq!(confirm_calls.len(), 1);
+        assert!(matches!(
+            &confirm_calls[0],
+            SettingsCall::ChatSetOptions(p)
+                if p.platform == ChatPlatform::Telegram && !p.config.voice_confirm_first
+        ));
+        s.chat_busy = false;
+        s.latch = None;
+
+        // Cycles Task -> Note -> NoteAndTask -> Task locally.
+        for expected in [
+            ChatVoiceTarget::Note,
+            ChatVoiceTarget::NoteAndTask,
+            ChatVoiceTarget::Task,
+        ] {
+            let calls = calls_of(s.on_key(press(KeyCode::Char('v')), &local));
+            assert_eq!(calls.len(), 1);
+            assert!(matches!(
+                &calls[0],
+                SettingsCall::ChatSetOptions(p)
+                    if p.platform == ChatPlatform::Telegram && p.config.voice_target == expected
+            ));
+            s.chat_busy = false;
+            s.latch = None;
+            s.apply(SettingsResult::ChatStatus(Ok(Box::new(make_status(
+                expected,
+            )))));
+        }
+
+        // Refused remotely with ON_THE_COMPUTER notice.
+        let remote = view_at(CHAT_VOICE_NOTES_API_LEVEL, true);
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('v')), &remote),
+            Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('c')), &remote),
+            Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
         );
     }
 

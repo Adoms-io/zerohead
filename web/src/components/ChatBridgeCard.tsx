@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router";
 import { MessageSquare } from "lucide-react";
 import {
   useAgents,
@@ -13,8 +14,14 @@ import {
   useUnpairChatBridge,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasChatBridge } from "../api/serverInfo";
-import type { ChatBridgeConfig, ChatChannelStatus, ChatPairCode, ChatPlatform } from "../api/types";
+import { hasChatBridge, hasChatVoiceNotes } from "../api/serverInfo";
+import type {
+  ChatBridgeConfig,
+  ChatChannelStatus,
+  ChatPairCode,
+  ChatPlatform,
+  ChatVoiceTarget,
+} from "../api/types";
 import { canChangeComposioKey } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
@@ -35,6 +42,7 @@ const DEFAULT_CONFIG: ChatBridgeConfig = {
   max_tasks_per_hour: 10,
   voice_mode: "off",
   voice_confirm_first: true,
+  voice_target: "task",
 };
 
 function stateLabel(channel: ChatChannelStatus | undefined): string {
@@ -81,6 +89,7 @@ export function ChatBridgeCard() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const shown = hasChatBridge(connection.server);
+  const voiceNotesEnabled = hasChatVoiceNotes(connection.server);
   const channel = statusQuery.data?.channels.find((c) => c.platform === tab);
   const config: ChatBridgeConfig = channel?.config ?? DEFAULT_CONFIG;
   const companies = companiesQuery.data ?? [];
@@ -512,6 +521,47 @@ export function ChatBridgeCard() {
                 </Select>
               </Field>
             </div>
+
+            {voiceNotesEnabled ? (
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2.5 text-xs text-[var(--text)]">
+                  <input
+                    type="checkbox"
+                    checked={config.voice_confirm_first}
+                    disabled={!mayChange || busy}
+                    onChange={(e) => void updateConfig({ voice_confirm_first: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>Confirm voice notes before acting</strong> — show Save note, Create
+                    task, and Cancel buttons first. Voice notes target applies when confirmation is
+                    turned off.
+                  </span>
+                </label>
+
+                <Field label="Voice notes target" htmlFor="chat-voice-target">
+                  <Select
+                    id="chat-voice-target"
+                    value={config.voice_target ?? "task"}
+                    disabled={!mayChange || busy}
+                    onChange={(e) =>
+                      void updateConfig({ voice_target: e.target.value as ChatVoiceTarget })
+                    }
+                  >
+                    <option value="task">Task</option>
+                    <option value="note">Note</option>
+                    <option value="note_and_task">Note + task</option>
+                  </Select>
+                </Field>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Voice transcription mode and API key are configured in{" "}
+                  <Link to="/settings/tools#voice" className="text-[var(--text)] underline">
+                    Settings → Tools &amp; integrations → Voice
+                  </Link>
+                  .
+                </p>
+              </div>
+            ) : null}
           </div>
 
           {/* Actions */}

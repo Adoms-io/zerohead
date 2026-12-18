@@ -143,10 +143,16 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `voice.changed` install event), `notes/` and `people/` memory folders with 3-tier people
 /// resolution (`people.resolve`), and Connect-safe chunked Quick Capture (`capture.audio_start`,
 /// `capture.audio_chunk`, `capture.audio_finish`, `capture.audio_abort`, `capture.create`).
-pub const API_LEVEL: u32 = 53;
+/// 54: chat bridge voice-to-note routing (`ChatVoiceTarget`, `ChatBridgeConfig.voice_target`),
+/// shared install-level voice transcription in chat bridge, `voice_save_note` confirm callback,
+/// and the `/note` DM command.
+pub const API_LEVEL: u32 = 54;
 
 /// API level that introduced Quick Capture, shared voice config, and `people.resolve`.
 pub const QUICK_CAPTURE_API_LEVEL: u32 = 53;
+
+/// API level that introduced chat bridge voice-to-note routing and the `/note` DM command.
+pub const CHAT_VOICE_NOTES_API_LEVEL: u32 = 54;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

@@ -788,8 +788,8 @@ impl Store {
             return Ok(ConsumeCallbackOutcome::AlreadyConsumed);
         }
         // Atomically invalidate sibling callback tokens for the same action group (e.g.
-        // approve/reject, voice_confirm/voice_cancel, team_pick options, decision options)
-        // so tapping one button prevents double-execution on any sibling button.
+        // approve/reject, voice_confirm/voice_save_note/voice_cancel, team_pick options,
+        // decision options) so tapping one button prevents double-execution on any sibling button.
         tx.execute(
             "UPDATE chat_callbacks
              SET consumed_at = ?2
@@ -800,7 +800,7 @@ impl Store {
                AND (
                  action_kind = ?5
                  OR (?5 IN ('approve', 'reject') AND action_kind IN ('approve', 'reject'))
-                 OR (?5 IN ('voice_confirm', 'voice_cancel') AND action_kind IN ('voice_confirm', 'voice_cancel'))
+                 OR (?5 IN ('voice_confirm', 'voice_save_note', 'voice_cancel') AND action_kind IN ('voice_confirm', 'voice_save_note', 'voice_cancel'))
                )",
             params![
                 platform.as_str(),
@@ -1022,12 +1022,15 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let now = now_ms();
 
-        // voice_cancel invalidates voice_confirm for the same voice prompt, not a different one.
+        // voice_save_note invalidates voice_confirm and voice_cancel for the same prompt,
+        // not a different one.
         let confirm = generate_callback_token();
+        let save_note = generate_callback_token();
         let cancel = generate_callback_token();
         let other_confirm = generate_callback_token();
         for (tok, kind, target) in [
             (&confirm, "voice_confirm", "voice:msg1"),
+            (&save_note, "voice_save_note", "voice:msg1"),
             (&cancel, "voice_cancel", "voice:msg1"),
             (&other_confirm, "voice_confirm", "voice:msg2"),
         ] {
@@ -1045,13 +1048,19 @@ mod tests {
         }
         assert!(matches!(
             store
-                .consume_chat_callback(ChatPlatform::Telegram, &cancel, now)
+                .consume_chat_callback(ChatPlatform::Telegram, &save_note, now)
                 .unwrap(),
             ConsumeCallbackOutcome::Consumed(_)
         ));
         assert_eq!(
             store
                 .consume_chat_callback(ChatPlatform::Telegram, &confirm, now)
+                .unwrap(),
+            ConsumeCallbackOutcome::AlreadyConsumed
+        );
+        assert_eq!(
+            store
+                .consume_chat_callback(ChatPlatform::Telegram, &cancel, now)
                 .unwrap(),
             ConsumeCallbackOutcome::AlreadyConsumed
         );

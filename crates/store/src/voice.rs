@@ -85,32 +85,38 @@ impl std::fmt::Debug for VoiceConfigWrite {
 }
 
 impl Store {
+    /// Returns the explicit install-level `voice_config` row (`id = 1`), if one has been saved,
+    /// without falling back to legacy `chat_bridges` rows.
+    pub fn get_explicit_voice_config(&self) -> Result<Option<StoredVoiceConfig>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT mode, provider, whisper_path, api_url, api_key_sealed, updated_at
+             FROM voice_config WHERE id = 1",
+            [],
+            |row| {
+                let mode_raw: String = row.get(0)?;
+                let mode = VoiceMode::from_str_name(&mode_raw).unwrap_or(VoiceMode::Off);
+                Ok(StoredVoiceConfig {
+                    mode,
+                    provider: row.get(1)?,
+                    whisper_path: row.get(2)?,
+                    api_url: row.get(3)?,
+                    api_key_sealed: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Returns the install-level voice configuration, falling back to `chat_bridges` when
     /// `voice_config` has no row yet.
     pub fn get_voice_config(&self) -> Result<StoredVoiceConfig> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                "SELECT mode, provider, whisper_path, api_url, api_key_sealed, updated_at
-                 FROM voice_config WHERE id = 1",
-                [],
-                |row| {
-                    let mode_raw: String = row.get(0)?;
-                    let mode = VoiceMode::from_str_name(&mode_raw).unwrap_or(VoiceMode::Off);
-                    Ok(StoredVoiceConfig {
-                        mode,
-                        provider: row.get(1)?,
-                        whisper_path: row.get(2)?,
-                        api_url: row.get(3)?,
-                        api_key_sealed: row.get(4)?,
-                        updated_at: row.get(5)?,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(cfg) = row {
+        if let Some(cfg) = self.get_explicit_voice_config()? {
             return Ok(cfg);
         }
+        let conn = self.conn();
 
         // Legacy fallback: inspect `chat_bridges` for any configured voice setting using a
         // deterministic order independent of routine polling updates to `updated_at`.
@@ -228,6 +234,7 @@ mod tests {
             Some("/usr/local/bin/whisper-cli")
         );
         assert_eq!(fallback.api_key_sealed.as_deref(), Some("v1.legacy-key"));
+        assert!(store.get_explicit_voice_config().unwrap().is_none());
 
         // Explicit write overrides fallback (including turning voice off).
         store

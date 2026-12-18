@@ -195,10 +195,10 @@ async fn voice_configure_test_legacy_fallback_and_orphan_sweep() {
     assert!(keep_other.exists());
 
     let mut client = server.client().await;
-    // API level is 53.
+    // API level is at least 53 (Quick Capture).
     let info = client.ok("connect.status", json!({})).await;
     assert!(info.is_object());
-    assert_eq!(API_LEVEL, 53);
+    const { assert!(API_LEVEL >= zerohead_core::QUICK_CAPTURE_API_LEVEL) };
 
     // Legacy fallback surfaces through voice.status.
     let st = client.ok("voice.status", json!({})).await;

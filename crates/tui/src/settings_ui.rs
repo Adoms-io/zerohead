@@ -20,8 +20,8 @@ use crate::memory_ui::{
     text_style, wrap_plain,
 };
 use crate::settings::{
-    AddKind, FieldKind, Form, Load, ON_THE_COMPUTER, Overlay, Section, Settings, SettingsView,
-    overview_rows,
+    AddKind, CHAT_VOICE_NOTES_API_LEVEL, FieldKind, Form, Load, ON_THE_COMPUTER, Overlay, Section,
+    Settings, SettingsView, overview_rows,
 };
 use crate::state::{AppState, ConnectionStatus, ago_words};
 use crate::theme::Palette;
@@ -180,6 +180,10 @@ pub fn keybar(app: &AppState) -> String {
         Section::Export => "e Export bundle  s Strict secret check  r Reload  Esc Back".into(),
         Section::ChatBridge if app.computers.is_remote() => {
             "j/k Pick  e Pause  u Unpair  r Reload  Esc Back".into()
+        }
+        Section::ChatBridge if app.api_level >= CHAT_VOICE_NOTES_API_LEVEL => {
+            "j/k Pick  e On/Off  t Titles only  c Confirm voice  v Voice target  p Pair code  u Unpair  m Test  r Reload  Esc Back"
+                .into()
         }
         Section::ChatBridge => {
             "j/k Pick  e On/Off  t Titles only  p Pair code  u Unpair  m Test  r Reload  Esc Back"
@@ -1228,6 +1232,35 @@ fn chat_bridge(
                 fit(&format!("    {}", clean(err)), width),
                 amber_style(palette),
             )));
+        }
+    }
+    if view.api_level >= CHAT_VOICE_NOTES_API_LEVEL {
+        lines.push(Line::raw(""));
+        if let Some(ch) = status.channels.get(s.index) {
+            let confirm = if ch.config.voice_confirm_first {
+                "On"
+            } else {
+                "Off"
+            };
+            let target = match ch.config.voice_target {
+                zerohead_core::ChatVoiceTarget::Task => "Task",
+                zerohead_core::ChatVoiceTarget::Note => "Note",
+                zerohead_core::ChatVoiceTarget::NoteAndTask => "Note + task",
+            };
+            lines.push(text_line(
+                fit(&format!("Confirm voice notes: {confirm}"), width),
+                palette,
+            ));
+            lines.push(text_line(
+                fit(&format!("Voice notes target: {target}"), width),
+                palette,
+            ));
+        }
+        for part in wrap_plain(
+            "Voice notes target applies when confirmation is off. Voice transcription mode and API key are configured in Settings → Tools & integrations → Voice.",
+            width.max(1),
+        ) {
+            lines.push(muted_line(part, palette));
         }
     }
     if let Some((platform, pair)) = s.chat_pair_code.as_ref() {

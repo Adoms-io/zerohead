@@ -41,7 +41,8 @@ pub use skills::{
     validate_skill_document,
 };
 
-const MAX_PAGE_BYTES: usize = 256 * 1024;
+/// Maximum rendered byte length of a single company memory Markdown page (256 KiB).
+pub const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 /// How often a search picks fresh snippet markers before it gives up on highlighting.

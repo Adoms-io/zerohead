@@ -72,6 +72,17 @@ pub enum ChatVoiceMode {
     Api,
 }
 
+/// Destination for transcribed chat voice notes when `voice_confirm_first` is off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ChatVoiceTarget {
+    #[default]
+    Task,
+    Note,
+    NoteAndTask,
+}
+
 /// A short-lived one-time pairing code shown to the owner once so they can send `/pair <CODE>`
 /// in a private DM with their bot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -113,9 +124,12 @@ pub struct ChatBridgeConfig {
     /// Optional voice-note transcription mode (off by default).
     #[serde(default)]
     pub voice_mode: ChatVoiceMode,
-    /// When true (default), voice notes echo their transcript with Create task / Cancel buttons.
+    /// When true (default), voice notes echo their transcript with Save note / Create task / Cancel buttons.
     #[serde(default = "default_true")]
     pub voice_confirm_first: bool,
+    /// Destination for transcribed voice notes when `voice_confirm_first` is off.
+    #[serde(default)]
+    pub voice_target: ChatVoiceTarget,
     /// Local `whisper-cli` / `faster-whisper` binary path when `voice_mode == local`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whisper_path: Option<String>,
@@ -148,6 +162,7 @@ impl Default for ChatBridgeConfig {
             max_tasks_per_hour: 10,
             voice_mode: ChatVoiceMode::Off,
             voice_confirm_first: true,
+            voice_target: ChatVoiceTarget::Task,
             whisper_path: None,
             voice_api_url: None,
             whatsapp_template_name: None,
@@ -334,5 +349,22 @@ mod tests {
         cfg.max_tasks_per_hour = 0;
         cfg.clamp();
         assert_eq!(cfg.max_tasks_per_hour, 1);
+    }
+
+    #[test]
+    fn voice_target_serde_and_missing_field_default() {
+        for (variant, expected) in [
+            (ChatVoiceTarget::Task, "\"task\""),
+            (ChatVoiceTarget::Note, "\"note\""),
+            (ChatVoiceTarget::NoteAndTask, "\"note_and_task\""),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<ChatVoiceTarget>(expected).unwrap(),
+                variant
+            );
+        }
+        let cfg: ChatBridgeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.voice_target, ChatVoiceTarget::Task);
     }
 }

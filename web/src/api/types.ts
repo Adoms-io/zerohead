@@ -52,6 +52,7 @@ export type { ChatPlatformParams } from "./generated/ChatPlatformParams";
 export type { ChatSetOptionsParams } from "./generated/ChatSetOptionsParams";
 export type { ChatTestResult } from "./generated/ChatTestResult";
 export type { ChatVoiceMode } from "./generated/ChatVoiceMode";
+export type { ChatVoiceTarget } from "./generated/ChatVoiceTarget";
 export type { CommentId } from "./generated/CommentId";
 export type { CommentResult } from "./generated/CommentResult";
 export type { CompaniesCreateParams } from "./generated/CompaniesCreateParams";

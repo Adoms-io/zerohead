@@ -83,6 +83,8 @@ pub(crate) struct TelegramMessage {
     pub reply_to_message: Option<TelegramReplyRef>,
     #[serde(default)]
     pub voice: Option<TelegramVoice>,
+    #[serde(default)]
+    pub audio: Option<TelegramVoice>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
