@@ -112,11 +112,12 @@ impl Store {
             return Ok(cfg);
         }
 
-        // Legacy fallback: inspect `chat_bridges` for any configured voice setting.
+        // Legacy fallback: inspect `chat_bridges` for any configured voice setting using a
+        // deterministic order independent of routine polling updates to `updated_at`.
         let mut stmt = conn.prepare(
             "SELECT config_json, voice_api_key_sealed, updated_at
              FROM chat_bridges
-             ORDER BY updated_at DESC",
+             ORDER BY enabled DESC, platform ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -241,5 +242,66 @@ mod tests {
         let overridden = store.get_voice_config().unwrap();
         assert_eq!(overridden.mode, VoiceMode::Off);
         assert_eq!(overridden.api_key_sealed, None);
+    }
+
+    #[test]
+    fn legacy_fallback_ordering_is_deterministic_and_independent_of_updated_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let slack_cfg = ChatBridgeConfig {
+            voice_mode: ChatVoiceMode::Local,
+            whisper_path: Some("/slack/whisper".into()),
+            ..Default::default()
+        };
+        let tg_cfg = ChatBridgeConfig {
+            voice_mode: ChatVoiceMode::Local,
+            whisper_path: Some("/tg/whisper".into()),
+            ..Default::default()
+        };
+        // Insert Slack first, then Telegram (Telegram gets a newer updated_at).
+        store
+            .upsert_chat_bridge_credentials(
+                ChatPlatform::Slack,
+                None,
+                None,
+                None,
+                None,
+                Some(&slack_cfg),
+            )
+            .unwrap();
+        store
+            .upsert_chat_bridge_credentials(
+                ChatPlatform::Telegram,
+                None,
+                None,
+                None,
+                None,
+                Some(&tg_cfg),
+            )
+            .unwrap();
+        let picked = store.get_voice_config().unwrap();
+        assert_eq!(picked.whisper_path.as_deref(), Some("/slack/whisper"));
+
+        // Touch Telegram updated_at to be strictly greater; Slack still wins deterministically.
+        store
+            .conn()
+            .execute(
+                "UPDATE chat_bridges SET updated_at = 9999999999999 WHERE platform = 'telegram'",
+                [],
+            )
+            .unwrap();
+        let picked2 = store.get_voice_config().unwrap();
+        assert_eq!(picked2.whisper_path.as_deref(), Some("/slack/whisper"));
+
+        // Disable Slack; enabled Telegram now wins.
+        store
+            .conn()
+            .execute(
+                "UPDATE chat_bridges SET enabled = 0 WHERE platform = 'slack'",
+                [],
+            )
+            .unwrap();
+        let picked3 = store.get_voice_config().unwrap();
+        assert_eq!(picked3.whisper_path.as_deref(), Some("/tg/whisper"));
     }
 }

@@ -669,7 +669,7 @@ async fn run_composio(
         } else if method.starts_with("voice.") {
             crate::voice::dispatch(state, &method, raw, remote, cancel).await
         } else if method.starts_with("capture.") {
-            crate::capture::dispatch(state, &method, raw).await
+            crate::capture::dispatch(state, &method, raw, cancel).await
         } else {
             crate::composio::dispatch(state, &method, raw, remote, cancel).await
         }
@@ -1203,7 +1203,8 @@ async fn handle(
                 Ok(())
             })
             .await?;
-            crate::capture::dispatch(&state, &method, raw).await
+            let cancel = state.shutdown.child_token();
+            crate::capture::dispatch(&state, &method, raw, &cancel).await
         }
         "composio.status" | "composio.remove_key" => {
             let checked = state.clone();

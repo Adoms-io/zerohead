@@ -4,4 +4,8 @@ import type { TaskId } from "./TaskId";
 /**
  * `capture.create` result.
  */
-export type CaptureCreateResult = { note_path: string, revision: string, created_people: Array<string>, task_id?: TaskId, };
+export type CaptureCreateResult = { note_path: string, revision: string, created_people: Array<string>, task_id?: TaskId, 
+/**
+ * Populated if the note committed to memory but a post-commit handoff failed unexpectedly.
+ */
+handoff_error?: string, };

@@ -23,7 +23,7 @@ pub mod phonetic;
 pub mod skills;
 pub mod trigram;
 
-pub use frontmatter::{slugify, split_frontmatter};
+pub use frontmatter::{slugify, split_frontmatter, validate_handle_key};
 pub use notes::{
     NoteFrontmatter, NoteMeta, ParsedNote, derive_note_title, format_utc_date, format_utc_iso,
     is_note_path, parse_note_document, parse_utc_iso_ms, render_note_document,
@@ -397,14 +397,7 @@ impl MemoryRepo {
         }
         let _guard = self.lock()?;
         self.sync_external_locked()?;
-        let mut paths = Vec::with_capacity(validated.len());
-        for (path, content) in validated {
-            let full = self.repo.join(&path);
-            ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
-            atomic_write_page(&self.repo, &path, content.as_bytes())?;
-            paths.push(path);
-        }
-        self.commit_paths(author, message, &paths)
+        self.write_and_commit_batch_locked(&validated, author, message)
     }
 
     /// Atomically allocates unique `people/<slug>.md` paths (for `new_people`) and a unique
@@ -430,6 +423,9 @@ impl MemoryRepo {
         let mut created_people: Vec<String> = Vec::with_capacity(new_people.len());
 
         for (person_fm, notes) in new_people {
+            for key in person_fm.handles.keys() {
+                validate_handle_key(key.trim()).map_err(MemoryError::InvalidInput)?;
+            }
             let base_slug = slugify(&person_fm.name, 60);
             let path =
                 allocate_unique_path(&self.repo, &format!("people/{base_slug}"), &planned_paths)?;
@@ -458,14 +454,11 @@ impl MemoryRepo {
         let revision = revision_for(note_content.as_bytes());
         to_write.push((note_path.clone(), note_content));
 
-        let mut paths = Vec::with_capacity(to_write.len());
-        for (path, content) in &to_write {
-            let full = self.repo.join(path);
-            ensure_page_parent_no_symlink(&self.repo, path, &full)?;
-            atomic_write_page(&self.repo, path, content.as_bytes())?;
-            paths.push(path.clone());
-        }
-        let change = self.commit_paths(author, message, &paths)?;
+        let batch: Vec<(String, &str)> = to_write
+            .iter()
+            .map(|(path, content)| (path.clone(), content.as_str()))
+            .collect();
+        let change = self.write_and_commit_batch_locked(&batch, author, message)?;
         Ok(CaptureWriteResult {
             note_path,
             revision,
@@ -1287,6 +1280,72 @@ impl MemoryRepo {
         transaction.commit()?;
         Ok(())
     }
+    /// Writes `files` and commits them as a single git commit. Must be called with `self.lock()`
+    /// held and `sync_external_locked()` already run.
+    ///
+    /// On any write, staging, or commit failure, restores overwritten files, removes newly created
+    /// files and any newly created empty parent directories, and unstages all touched paths so
+    /// subsequent `sync_external_locked()` calls never commit partial writes.
+    fn write_and_commit_batch_locked(
+        &self,
+        files: &[(String, &str)],
+        author: &Author,
+        message: &str,
+    ) -> Result<Change, MemoryError> {
+        // Preflight every destination before mutating disk.
+        let mut backups: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
+        let mut seen_paths: HashSet<&str> = HashSet::with_capacity(files.len());
+        for (path, _) in files {
+            let full = self.repo.join(path);
+            ensure_page_parent_no_symlink(&self.repo, path, &full)?;
+            if !seen_paths.insert(path.as_str()) {
+                // Duplicate path in the same batch; keep the earlier pre-batch backup.
+                backups.push(None);
+                continue;
+            }
+            match fs::symlink_metadata(&full) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => backups.push(None),
+                Err(e) => return Err(e.into()),
+                Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                    return Err(MemoryError::InvalidPath(path.clone()));
+                }
+                Ok(_) => backups.push(Some(fs::read(&full)?)),
+            }
+        }
+
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        let mut created_dir_set: HashSet<PathBuf> = HashSet::new();
+        let mut written: Vec<(&str, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
+        let mut paths: Vec<String> = Vec::with_capacity(files.len());
+
+        let result = (|| {
+            for ((path, content), backup) in files.iter().zip(backups) {
+                if let Some(rel_parent) = Path::new(path).parent() {
+                    let mut cur = self.repo.clone();
+                    for comp in rel_parent.components() {
+                        cur.push(comp.as_os_str());
+                        if !created_dir_set.contains(&cur)
+                            && fs::symlink_metadata(&cur)
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            created_dir_set.insert(cur.clone());
+                            created_dirs.push(cur.clone());
+                        }
+                    }
+                }
+                atomic_write_page(&self.repo, path, content.as_bytes())?;
+                written.push((path.as_str(), backup));
+                paths.push(path.clone());
+            }
+            self.commit_paths(author, message, &paths)
+        })();
+
+        if result.is_err() && (!written.is_empty() || !created_dirs.is_empty()) {
+            rollback_batch(&self.repo, &self.git_program, &written, &created_dirs);
+        }
+        result
+    }
+
     fn commit_paths(
         &self,
         author: &Author,
@@ -1645,6 +1704,43 @@ fn ensure_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryE
     }
     Ok(())
 }
+fn rollback_batch(
+    repo: &Path,
+    git_program: &Path,
+    written: &[(&str, Option<Vec<u8>>)],
+    created_dirs: &[PathBuf],
+) {
+    if !written.is_empty() {
+        let mut unique: Vec<&str> = Vec::with_capacity(written.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(written.len());
+        for (path, _) in written {
+            if seen.insert(*path) {
+                unique.push(*path);
+            }
+        }
+        let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
+        reset_args.extend(unique.iter().copied());
+        if git_run(repo, git_program, &reset_args, None).is_err() {
+            let mut rm_args = vec!["rm", "--cached", "-f", "--ignore-unmatch", "--"];
+            rm_args.extend(unique.iter().copied());
+            let _ = git_run(repo, git_program, &rm_args, None);
+        }
+        for (path, backup) in written.iter().rev() {
+            match backup {
+                Some(prev) => {
+                    let _ = atomic_write_page(repo, path, prev);
+                }
+                None => {
+                    let _ = fs::remove_file(repo.join(path));
+                }
+            }
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 fn ensure_page_parent_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryError> {
     ensure_repo_root(repo)?;
     let relative = full

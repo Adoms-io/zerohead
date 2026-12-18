@@ -3759,6 +3759,12 @@ impl Caller<'_> {
     }
 
     fn people_resolve(&self, args: PeopleResolve) -> ToolOutcome {
+        if args.query.chars().count() > crate::capture::MAX_QUERY_CHARS {
+            return Err(format!(
+                "`query` exceeds {} characters",
+                crate::capture::MAX_QUERY_CHARS
+            ));
+        }
         let limit = args
             .limit
             .map(|l| l.clamp(1, 50) as usize)

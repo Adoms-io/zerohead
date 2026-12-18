@@ -299,3 +299,139 @@ fn note_and_person_frontmatter_indexing_collisions_and_summary_exclusion() {
         "people must remain in summary: {summary}"
     );
 }
+
+#[test]
+fn resolver_keeps_distinct_nested_people_with_same_stem() {
+    let people = vec![
+        PersonMeta {
+            path: "people/sales/alex.md".into(),
+            slug: "alex".into(),
+            name: "Alexander Wright".into(),
+            aliases: vec![],
+            email: None,
+            phone: None,
+            role: Some("Sales".into()),
+            handles: BTreeMap::new(),
+        },
+        PersonMeta {
+            path: "people/design/alex.md".into(),
+            slug: "alex".into(),
+            name: "Alexander Stone".into(),
+            aliases: vec![],
+            email: None,
+            phone: None,
+            role: Some("Design".into()),
+            handles: BTreeMap::new(),
+        },
+    ];
+    let res = resolve_person(&people, "Alexander", DEFAULT_MAX_CANDIDATES);
+    assert_eq!(res.candidates.len(), 2);
+    // Deterministically sorted by confidence desc, slug asc, path asc.
+    assert_eq!(res.candidates[0].path, "people/design/alex.md");
+    assert_eq!(res.candidates[1].path, "people/sales/alex.md");
+    assert!(res.requires_disambiguation);
+}
+
+#[test]
+fn frontmatter_roundtrips_multiline_delimiters_colons_and_validates_handle_keys() {
+    let mut handles = BTreeMap::new();
+    handles.insert("slack".into(), "@alex".into());
+    let pfm = PersonFrontmatter {
+        name: "Alex Chen".into(),
+        aliases: vec!["line1\n---\nline2".into(), "role: lead".into()],
+        email: Some("alex@example.com".into()),
+        phone: None,
+        role: Some("Design:\nPrincipal".into()),
+        handles,
+    };
+    let rendered = render_person_document(&pfm, Some("Body text."));
+    let parsed = parse_person_document("people/alex-chen.md", &rendered);
+    assert_eq!(parsed.meta.aliases, vec!["line1\n---\nline2", "role: lead"]);
+    assert_eq!(parsed.meta.role.as_deref(), Some("Design:\nPrincipal"));
+
+    assert!(zerohead_memory::validate_handle_key("slack").is_ok());
+    assert!(zerohead_memory::validate_handle_key("x_handle").is_ok());
+    assert!(zerohead_memory::validate_handle_key("").is_err());
+    assert!(zerohead_memory::validate_handle_key("bad:key").is_err());
+    assert!(zerohead_memory::validate_handle_key("bad key").is_err());
+    assert!(zerohead_memory::validate_handle_key("bad\nkey").is_err());
+}
+
+#[test]
+fn timestamp_parser_rejects_invalid_calendar_dates_and_out_of_range_years() {
+    assert!(parse_utc_iso_ms("2026-02-30T10:00:00Z").is_none());
+    assert!(parse_utc_iso_ms("2025-02-29T10:00:00Z").is_none());
+    assert!(parse_utc_iso_ms("2024-02-29T10:00:00Z").is_some());
+    assert!(parse_utc_iso_ms("2026-04-31T00:00:00Z").is_none());
+    assert!(parse_utc_iso_ms("1969-12-31T23:59:59Z").is_none());
+    assert!(parse_utc_iso_ms("10000-01-01T00:00:00Z").is_none());
+    assert!(parse_utc_iso_ms("2026-01-01T24:00:00Z").is_none());
+    assert!(parse_utc_iso_ms("2026-01-01T00:60:00Z").is_none());
+}
+
+#[test]
+fn multi_page_write_rolls_back_on_later_write_failure_and_git_commit_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = MemoryRepo::open(dir.path()).unwrap();
+
+    // 1. Later file write failure (destination is an existing directory) -> first file not left behind.
+    std::fs::create_dir_all(repo.repo_path().join("knowledge/blocker.md")).unwrap();
+    let err = repo.write_many(
+        &[
+            ("knowledge/new-sub/first.md".into(), "# First\n".into()),
+            ("knowledge/blocker.md".into(), "# Blocker\n".into()),
+        ],
+        &author(),
+        "Should fail in preflight",
+    );
+    assert!(err.is_err());
+    assert!(!repo.repo_path().join("knowledge/new-sub/first.md").exists());
+    assert!(!repo.repo_path().join("knowledge/new-sub").exists());
+    std::fs::remove_dir(repo.repo_path().join("knowledge/blocker.md")).unwrap();
+
+    // 2. Git staging/commit failure (`.git/index.lock` blocks `git add` after files are written).
+    let index_lock = repo.repo_path().join(".git/index.lock");
+    std::fs::write(&index_lock, b"locked").unwrap();
+    let pfm = PersonFrontmatter {
+        name: "Rollback Person".into(),
+        ..Default::default()
+    };
+    let nfm = NoteFrontmatter {
+        captured_at: parse_utc_iso_ms("2026-12-17T10:15:00Z").unwrap(),
+        source: "web_text".into(),
+        ..Default::default()
+    };
+    let err = repo.write_capture(
+        &[(pfm, None)],
+        nfm,
+        "Rollback Note",
+        "Must be removed on git failure.",
+        &author(),
+        "Should roll back",
+    );
+    assert!(err.is_err());
+    std::fs::remove_file(&index_lock).unwrap();
+
+    assert!(
+        !repo.repo_path().join("people/rollback-person.md").exists(),
+        "created person file must be removed on rollback"
+    );
+    assert!(
+        !repo
+            .repo_path()
+            .join("notes/2026-12-17-rollback-note.md")
+            .exists(),
+        "created note file must be removed on rollback"
+    );
+
+    let status = std::process::Command::new("git")
+        .current_dir(repo.repo_path())
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "git status/index must be clean after rollback: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}

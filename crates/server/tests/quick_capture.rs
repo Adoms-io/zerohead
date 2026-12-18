@@ -209,7 +209,10 @@ async fn voice_configure_test_legacy_fallback_and_orphan_sweep() {
 
     // Unsupported provider rejected.
     let err = client
-        .call("voice.configure", json!({"provider": "deepgram"}))
+        .call(
+            "voice.configure",
+            json!({"provider": "unsupported_provider"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Invalid);
@@ -743,5 +746,301 @@ async fn capture_audio_chunked_flow_create_handoffs_and_people_resolve() {
     assert_eq!(chat2["task_id"].as_str().unwrap(), thread_id);
 
     standin.handle.abort();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn graceful_shutdown_deletes_staged_audio_and_hardening_bounds_hold() {
+    // Part 1: Graceful shutdown deletes partially uploaded staging file before stop() returns.
+    let stage_path = {
+        let server = TestServer::start().await;
+        let mut client = server.client().await;
+        client.ok("voice.configure", json!({"mode": "local"})).await;
+        let started = client
+            .ok("capture.audio_start", json!({"total_bytes": 100}))
+            .await;
+        let uid = started["upload_id"].as_str().unwrap().to_owned();
+        client
+            .ok(
+                "capture.audio_chunk",
+                json!({
+                    "upload_id": uid,
+                    "offset": 0,
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\x00\x00\x00WAVE")
+                }),
+            )
+            .await;
+        let p = server
+            .dir
+            .path()
+            .join("data/tmp")
+            .join(format!("capture-stage-{uid}.tmp"));
+        assert!(p.exists());
+        // Keep data_dir alive while checking right after stop().
+        let tmp_keep = server.dir.path().to_path_buf();
+        server.server.shutdown().await;
+        assert!(
+            !p.exists(),
+            "staged file must be deleted before shutdown returns"
+        );
+        let _ = tmp_keep;
+        p
+    };
+    assert!(!stage_path.exists());
+
+    // Part 2: Duration enforcement (omitted/understated), bounds, archived handoff, redirects,
+    // mismatched company_id, and URL credential rejection.
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let c1 = client
+        .ok("companies.create", json!({"name": "Alpha"}))
+        .await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2 = client.ok("companies.create", json!({"name": "Beta"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // URL with embedded credentials rejected.
+    let err = client
+        .call(
+            "voice.configure",
+            json!({"api_url": "https://user:pass@api.example.com/v1/audio/transcriptions"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Redirecting voice API stand-in is never followed.
+    let redirect_app = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(|| async {
+            (
+                axum::http::StatusCode::FOUND,
+                [("location", "https://example.com/evil")],
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raddr = listener.local_addr().unwrap();
+    let rhandle = tokio::spawn(async move {
+        let _ = axum::serve(listener, redirect_app).await;
+    });
+    client
+        .ok(
+            "voice.configure",
+            json!({
+                "mode": "api",
+                "api_url": format!("http://{raddr}/v1/audio/transcriptions"),
+                "api_key": "sk-test"
+            }),
+        )
+        .await;
+
+    let wav = minimal_wav();
+    let s = client
+        .ok("capture.audio_start", json!({"total_bytes": wav.len()}))
+        .await;
+    let uid = s["upload_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "capture.audio_chunk",
+            json!({
+                "upload_id": uid,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&wav)
+            }),
+        )
+        .await;
+    let err = client
+        .call("capture.audio_finish", json!({"upload_id": uid}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(err.message.contains("302"), "{err:?}");
+    rhandle.abort();
+
+    // Understated/omitted duration_s with a genuinely > 300s WAV header is rejected.
+    let mut long_wav = minimal_wav();
+    // byte_rate = 32000; set data chunk size to 32000 * 301 = 9_632_000 bytes (301s).
+    long_wav[40..44].copy_from_slice(&(32_000u32 * 301).to_le_bytes());
+    let s_long = client
+        .ok(
+            "capture.audio_start",
+            json!({"total_bytes": long_wav.len(), "duration_s": 5}),
+        )
+        .await;
+    let uid_long = s_long["upload_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "capture.audio_chunk",
+            json!({
+                "upload_id": uid_long,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&long_wav)
+            }),
+        )
+        .await;
+    let err = client
+        .call("capture.audio_finish", json!({"upload_id": uid_long}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+    assert!(err.message.contains("5 minutes"), "{err:?}");
+
+    // Omitted duration_s with > 300s WAV is also rejected.
+    let s_long2 = client
+        .ok(
+            "capture.audio_start",
+            json!({"total_bytes": long_wav.len()}),
+        )
+        .await;
+    let uid_long2 = s_long2["upload_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "capture.audio_chunk",
+            json!({
+                "upload_id": uid_long2,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&long_wav)
+            }),
+        )
+        .await;
+    let err = client
+        .call("capture.audio_finish", json!({"upload_id": uid_long2}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Mismatched company_id between audio_start and audio_finish is rejected.
+    let s_cid = client
+        .ok(
+            "capture.audio_start",
+            json!({"company_id": c1, "total_bytes": wav.len()}),
+        )
+        .await;
+    let uid_cid = s_cid["upload_id"].as_str().unwrap().to_owned();
+    client
+        .ok(
+            "capture.audio_chunk",
+            json!({
+                "upload_id": uid_cid,
+                "offset": 0,
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(&wav)
+            }),
+        )
+        .await;
+    let err = client
+        .call(
+            "capture.audio_finish",
+            json!({"upload_id": uid_cid, "company_id": c2}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Over-limit base64 rejected before decode.
+    let err = client
+        .call(
+            "capture.audio_chunk",
+            json!({
+                "upload_id": "nonexistent",
+                "offset": 0,
+                "data_base64": "A".repeat(699_053)
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Over-limit people.resolve queries rejected.
+    let many_queries: Vec<String> = (0..65).map(|i| format!("q{i}")).collect();
+    let err = client
+        .call(
+            "people.resolve",
+            json!({"company_id": c1, "queries": many_queries}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Over-limit create_people rejected.
+    let many_people: Vec<Value> = (0..33)
+        .map(|i| json!({"name": format!("Person {i}")}))
+        .collect();
+    let err = client
+        .call(
+            "capture.create",
+            json!({"company_id": c1, "text": "hi", "source": "web_text", "create_people": many_people}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Invalid handle key rejected.
+    let err = client
+        .call(
+            "capture.create",
+            json!({
+                "company_id": c1,
+                "text": "hi",
+                "source": "web_text",
+                "create_people": [{"name": "Alice", "handles": {"bad:key": "@alice"}}]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Archived handoff_agent_id fails before writing memory (no note/person created).
+    let agent_id = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": c1,
+                "name": "Temp",
+                "title": "Worker",
+                "adapter": "claude_code",
+                "paused": true
+            }),
+        )
+        .await["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok(
+            "agents.archive",
+            json!({"company_id": c1, "agent_id": agent_id}),
+        )
+        .await;
+    let err = client
+        .call(
+            "capture.create",
+            json!({
+                "company_id": c1,
+                "text": "Should not be written.",
+                "source": "web_text",
+                "create_people": [{"name": "Ghost"}],
+                "handoff_agent_id": agent_id
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.code, ErrorCode::Conflict | ErrorCode::NotFound),
+        "{err:?}"
+    );
+    let pages = client.ok("memory.list", json!({"company_id": c1})).await["pages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        pages.is_empty(),
+        "memory must not be touched on archived agent: {pages:?}"
+    );
+
     server.stop().await;
 }

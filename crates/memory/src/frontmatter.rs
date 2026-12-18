@@ -67,6 +67,22 @@ pub fn slugify(input: &str, max_len: usize) -> String {
     }
 }
 
+/// Validates a frontmatter `handles` mapping key (non-empty, no colons, whitespace, or control chars).
+pub fn validate_handle_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("handle key must not be empty".into());
+    }
+    if key
+        .chars()
+        .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "handle key `{key}` must not contain colons, whitespace, or control characters"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn yaml_scalar(s: &str) -> String {
     let needs_quotes = s.is_empty()
         || s.starts_with([
@@ -78,6 +94,8 @@ pub(crate) fn yaml_scalar(s: &str) -> String {
         || s.contains(":\t")
         || s.contains(" #")
         || s.contains("\t#")
+        || s.chars()
+            .any(|c| matches!(c, '\n' | '\r' | '\0') || c.is_control())
         || matches!(
             s.to_ascii_lowercase().as_str(),
             "true" | "false" | "null" | "~" | "yes" | "no"
@@ -85,12 +103,22 @@ pub(crate) fn yaml_scalar(s: &str) -> String {
     if !needs_quotes {
         return s.to_owned();
     }
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
+    let mut escaped = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\0' => escaped.push_str("\\0"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
     format!("\"{escaped}\"")
 }
 
@@ -288,6 +316,7 @@ pub(crate) fn parse_yaml_string_allow_empty(val: &str, field: &str) -> Result<St
                     Some('n') => out.push('\n'),
                     Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
+                    Some('0') => out.push('\0'),
                     Some(other) => {
                         out.push('\\');
                         out.push(other);

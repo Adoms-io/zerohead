@@ -17,10 +17,10 @@ pub const DEFAULT_MAX_CANDIDATES: usize = 5;
 
 /// Minimum trigram Dice similarity for Tier 2 matches.
 const TRIGRAM_THRESHOLD: f64 = 0.60;
-/// Top confidence below this triggers disambiguation.
-const CONFIDENCE_DISAMBIGUATION_FLOOR: f64 = 0.85;
-/// Gap between the top two candidates below this triggers disambiguation.
-const CLOSE_CANDIDATE_GAP: f64 = 0.08;
+/// Top confidence below this (in hundredths, `0.85`) triggers disambiguation.
+const CONFIDENCE_DISAMBIGUATION_FLOOR_HUNDREDTHS: i32 = 85;
+/// Gap between the top two candidates below this (in hundredths, `0.08`) triggers disambiguation.
+const CLOSE_CANDIDATE_GAP_HUNDREDTHS: i32 = 8;
 /// Maximum number of extracted mentions evaluated per transcript.
 const MAX_EXTRACTED_MENTIONS: usize = 20;
 
@@ -291,7 +291,7 @@ pub fn resolve_person(
         }
     }
     if !exact.is_empty() {
-        exact.sort_by(|a, b| a.slug.cmp(&b.slug));
+        exact.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.path.cmp(&b.path)));
         let requires_disambiguation = exact.len() > 1;
         exact.truncate(max_candidates);
         return PersonResolution {
@@ -301,8 +301,8 @@ pub fn resolve_person(
         };
     }
 
-    // Tier 2 (trigram) and Tier 3 (Double Metaphone): keep best match per person.
-    let mut best_by_slug: HashMap<&str, PersonMatch> = HashMap::new();
+    // Tier 2 (trigram) and Tier 3 (Double Metaphone): keep best match per unique full path.
+    let mut best_by_path: HashMap<&str, PersonMatch> = HashMap::new();
     let q_tokens = query_tokens(trimmed);
 
     for person in people {
@@ -322,26 +322,24 @@ pub fn resolve_person(
             (None, None) => None,
         };
         if let Some(cand) = chosen {
-            best_by_slug.insert(person.slug.as_str(), cand);
+            match best_by_path.get(person.path.as_str()) {
+                Some(prev) if prev.confidence >= cand.confidence => {}
+                _ => {
+                    best_by_path.insert(person.path.as_str(), cand);
+                }
+            }
         }
     }
 
-    let mut candidates: Vec<PersonMatch> = best_by_slug.into_values().collect();
+    let mut candidates: Vec<PersonMatch> = best_by_path.into_values().collect();
     candidates.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
             .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.path.cmp(&b.path))
     });
 
-    let requires_disambiguation = match candidates.first() {
-        None => false,
-        Some(top) => {
-            top.confidence < CONFIDENCE_DISAMBIGUATION_FLOOR
-                || candidates
-                    .get(1)
-                    .is_some_and(|second| top.confidence - second.confidence < CLOSE_CANDIDATE_GAP)
-        }
-    };
+    let requires_disambiguation = needs_disambiguation(&candidates);
 
     candidates.truncate(max_candidates);
     PersonResolution {
@@ -720,4 +718,58 @@ fn is_stopword(word: &str) -> bool {
             | "idea"
             | "quick"
     )
+}
+
+fn confidence_hundredths(c: f64) -> i32 {
+    (c * 100.0).round() as i32
+}
+
+fn needs_disambiguation(candidates: &[PersonMatch]) -> bool {
+    let Some(top) = candidates.first() else {
+        return false;
+    };
+    let top_h = confidence_hundredths(top.confidence);
+    if top_h < CONFIDENCE_DISAMBIGUATION_FLOOR_HUNDREDTHS {
+        return true;
+    }
+    candidates.get(1).is_some_and(|second| {
+        let second_h = confidence_hundredths(second.confidence);
+        top_h - second_h < CLOSE_CANDIDATE_GAP_HUNDREDTHS
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_match(slug: &str, confidence: f64) -> PersonMatch {
+        PersonMatch {
+            path: format!("people/{slug}.md"),
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            email: None,
+            role: None,
+            confidence,
+            tier: "trigram",
+            matched_field: "name".to_owned(),
+            matched_value: slug.to_owned(),
+        }
+    }
+
+    #[test]
+    fn disambiguation_gap_uses_integer_hundredths() {
+        // In IEEE-754 f64, `1.00 - 0.92 == 0.07999999999999996 < 0.08`.
+        // Comparing integer hundredths ensures an exact 0.08 gap does not falsely disambiguate.
+        let exact_gap = vec![stub_match("a", 1.00), stub_match("b", 0.92)];
+        assert!(!needs_disambiguation(&exact_gap));
+
+        let narrow_gap = vec![stub_match("a", 1.00), stub_match("b", 0.93)];
+        assert!(needs_disambiguation(&narrow_gap));
+
+        let exact_floor = vec![stub_match("a", 0.85)];
+        assert!(!needs_disambiguation(&exact_floor));
+
+        let below_floor = vec![stub_match("a", 0.84)];
+        assert!(needs_disambiguation(&below_floor));
+    }
 }

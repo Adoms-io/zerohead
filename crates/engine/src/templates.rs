@@ -26,7 +26,7 @@ use zerohead_core::{
     RoutineNotify, RoutineSchedule, SecretWarning, TaskKind, TaskPriority, TaskStatus, TeamId,
     TeamPlace, TemplateSummary, enum_str, now_ms,
 };
-use zerohead_memory::{Author, MemoryRepo, TOP_FOLDERS, validate_path as validate_memory_path};
+use zerohead_memory::{Author, MemoryRepo, validate_path as validate_memory_path};
 use zerohead_runner::harness;
 use zerohead_store::{CompanyDb, NewAgent, NewRoutine, NewTask, Store};
 
@@ -1350,8 +1350,13 @@ fn read_memory_folder_for_export(
         return Ok(Vec::new());
     }
 
+    // Explicit allowlist so private `notes/` captures and `people/` contacts are never
+    // silently included in exported company templates.
+    const EXPORTABLE_MEMORY_FOLDERS: &[&str] =
+        &["decisions", "skills", "knowledge", "handoffs", "teams"];
+
     let mut out = Vec::new();
-    for folder in TOP_FOLDERS {
+    for &folder in EXPORTABLE_MEMORY_FOLDERS {
         let dir = mem_root.join(folder);
         let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
             continue;
@@ -3434,5 +3439,35 @@ instructions = "Hi"
         assert_eq!(ada.target_model, None);
         assert!(ada.remapped);
         assert!(ada.connected);
+    }
+
+    #[test]
+    fn template_export_excludes_notes_and_people_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory");
+        fs::create_dir_all(mem.join("decisions")).unwrap();
+        fs::create_dir_all(mem.join("knowledge")).unwrap();
+        fs::create_dir_all(mem.join("notes")).unwrap();
+        fs::create_dir_all(mem.join("people")).unwrap();
+        fs::write(mem.join("decisions/stack.md"), "# Stack\nRust\n").unwrap();
+        fs::write(mem.join("knowledge/guide.md"), "# Guide\nInfo\n").unwrap();
+        fs::write(
+            mem.join("notes/2026-12-17-private.md"),
+            "# Private\nSecret note\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("people/sarah.md"),
+            "---\nname: Sarah\nemail: sarah@example.com\n---\n",
+        )
+        .unwrap();
+
+        let mut stripped = ExportStrippedCounts::default();
+        let exported = read_memory_folder_for_export(dir.path(), true, &mut stripped).unwrap();
+        let paths: Vec<&str> = exported.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"decisions/stack.md"));
+        assert!(paths.contains(&"knowledge/guide.md"));
+        assert!(!paths.iter().any(|p| p.starts_with("notes/")));
+        assert!(!paths.iter().any(|p| p.starts_with("people/")));
     }
 }

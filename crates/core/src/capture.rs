@@ -304,6 +304,9 @@ pub struct CaptureCreateResult {
     pub created_people: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
+    /// Populated if the note committed to memory but a post-commit handoff failed unexpectedly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_error: Option<String>,
 }
 
 /// `people.resolve` params.
