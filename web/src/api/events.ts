@@ -151,6 +151,7 @@ export const queryKeys = {
   composioToolkitTools: (companyId: CompanyId, connectorId: string, search?: string) =>
     ["composio-toolkit-tools", companyId, connectorId, search ?? ""] as const,
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
+  voiceStatus: () => ["voice-status"] as const,
   openRouterStatus: () => ["openrouter-status"] as const,
   chatBridgeStatus: () => ["chat-bridge-status"] as const,
   standaloneChatsAll: () => ["standalone-chats"] as const,

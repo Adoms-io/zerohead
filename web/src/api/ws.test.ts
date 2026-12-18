@@ -72,6 +72,17 @@ describe("ZeroheadClient", () => {
     await expect(listPromise).resolves.toEqual({ companies: [] });
   });
 
+  it("allows local transcription to finish within its two-minute deadline", async () => {
+    const client = createClient();
+    client.connect("tok-123");
+    const ws = sockets[0]!;
+    await openAndAuth(ws);
+    const finish = client.rpc("capture.audio_finish", { upload_id: "u" });
+    vi.advanceTimersByTime(120_000);
+    ws.replyOk("2", { transcript: "Done", people_matches: [] });
+    await expect(finish).resolves.toMatchObject({ transcript: "Done" });
+  });
+
   it("matches out-of-order responses to requests by id and surfaces RpcError", async () => {
     const client = createClient();
     client.connect("tok-123");

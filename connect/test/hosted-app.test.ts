@@ -86,6 +86,9 @@ describe("the hosted app", () => {
       expect(response.headers.get("x-content-type-options"), path).toBe("nosniff");
       expect(response.headers.get("referrer-policy"), path).toBe("no-referrer");
       expect(response.headers.get("x-frame-options"), path).toBe("DENY");
+      expect(response.headers.get("permissions-policy"), path).toBe(
+        "camera=(), microphone=(self), geolocation=(), payment=(), usb=()",
+      );
       expect(csp, path).toContain("frame-ancestors 'none'");
     }
   });
@@ -116,6 +119,8 @@ describe("the hosted app", () => {
     expect(directives["img-src"]).toEqual(["'self'", "blob:"]);
     expect(directives["media-src"]).toEqual(["'self'", "blob:"]);
     expect(directives["connect-src"]).toEqual(["'self'", "wss://connect.example"]);
+    expect(directives["form-action"]).toEqual(["'self'"]);
+    expect(directives["object-src"]).toEqual(["'none'"]);
     expect(directives["base-uri"]).toEqual(["'none'"]);
     expect(directives["frame-ancestors"]).toEqual(["'none'"]);
     expect(csp).not.toContain("unsafe-inline");

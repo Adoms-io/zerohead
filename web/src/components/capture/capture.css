@@ -1,0 +1,87 @@
+.capture-sheet,
+.capture-fields,
+.capture-new {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.capture-sheet a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.capture-sheet textarea {
+  field-sizing: content;
+  min-height: 8rem;
+  max-height: 35dvh;
+  resize: vertical;
+}
+.capture-row,
+.capture-people {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.capture-row { justify-content: space-between; }
+.capture-pill,
+.capture-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: var(--hover);
+  font-size: 13px;
+  padding: 5px 12px;
+  max-width: 100%;
+}
+.capture-chip { padding: 0 0 0 12px; }
+.capture-chip button {
+  width: 36px;
+  height: 36px;
+  cursor: pointer;
+  font-size: 18px;
+}
+.capture-record { min-width: 44px; min-height: 44px; }
+.capture-sheet progress {
+  display: block;
+  margin-top: 4px;
+  height: 6px;
+  accent-color: var(--water);
+}
+.capture-timer { font: 14px var(--font-code); }
+.capture-timer::before {
+  content: "";
+  display: inline-block;
+  background: var(--water);
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  animation: capture-pulse 1.6s ease-in-out infinite alternate;
+}
+@keyframes capture-pulse { to { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) {
+  .capture-timer::before { animation: none; }
+}
+.capture-question,
+.capture-new {
+  width: 100%;
+  padding: 8px 12px;
+  border-inline-start: 2px solid var(--line);
+}
+.capture-question { border-color: var(--light); }
+.capture-question .capture-row {
+  margin-top: 8px;
+  justify-content: start;
+}
+.capture-footer {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}

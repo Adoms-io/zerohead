@@ -128,6 +128,12 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "attachments.upload_chunk",
   "attachments.upload_finish",
   "attachments.upload_abort",
+  "voice.configure",
+  "capture.audio_start",
+  "capture.audio_chunk",
+  "capture.audio_finish",
+  "capture.audio_abort",
+  "capture.create",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -207,6 +213,9 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "tasks.worktree_diff",
   "tasks.worktree_file_diff",
   "environments.check",
+  "voice.status",
+  "voice.test",
+  "people.resolve",
   "chat.status",
   "standalone_chat.list",
   "standalone_chat.get",

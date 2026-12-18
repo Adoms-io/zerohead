@@ -4,7 +4,7 @@ import { Link, useNavigate } from "react-router";
 import { ArrowLeft, Eye, Pencil, Save } from "lucide-react";
 import { useTeams, useWriteMemoryPage } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasTeamMemory } from "../api/serverInfo";
+import { hasQuickCapture, hasTeamMemory } from "../api/serverInfo";
 import { isApiError } from "../api/types";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
@@ -131,7 +131,9 @@ export function MemoryNewPage() {
                 }}
                 disabled={writePage.isPending}
               >
-                {WRITABLE_MEMORY_FOLDERS.map((item) => (
+                {WRITABLE_MEMORY_FOLDERS.filter(
+                  ({ id }) => (id !== "notes" && id !== "people") || hasQuickCapture(connection.server),
+                ).map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.label} — {item.title}
                   </option>

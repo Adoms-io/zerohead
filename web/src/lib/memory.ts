@@ -28,6 +28,18 @@ export const MEMORY_FOLDERS = [
     description: "Facts about each codebase, customer, system and document.",
   },
   {
+    id: "notes",
+    label: "notes/",
+    title: "Notes",
+    description: "Ideas and transcripts saved with Quick Capture.",
+  },
+  {
+    id: "people",
+    label: "people/",
+    title: "People",
+    description: "Names, contact details and roles linked from notes.",
+  },
+  {
     id: "handoffs",
     label: "handoffs/",
     title: "Handoffs",

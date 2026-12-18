@@ -3,10 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { MemoryChange, MemoryPage } from "../api/types";
 import { ADA, NEVER_ANSWERED, RpcFailure, renderInShell } from "../test/harness";
+import { MemoryNewPage } from "./MemoryNewPage";
 import { MemoryPageViewPage } from "./MemoryPageViewPage";
 import { MemoryPagesPage } from "./MemoryPagesPage";
 
 const ROUTES = [
+  { path: "memory/new", element: <MemoryNewPage /> },
   { path: "memory", element: <MemoryPagesPage /> },
   { path: "memory/proposals", element: <div>Proposals</div> },
   { path: "memory/page/*", element: <MemoryPageViewPage /> },
@@ -32,6 +34,14 @@ const change = (id: string, message: string, action: "added" | "modified"): Memo
 });
 
 describe("Memory", () => {
+  it.each([52, 53])("offers Notes and People starting at level 53 (server %i)", async (level) => {
+    await renderInShell({ entry: "/memory/new", routes: ROUTES, handlers: {}, serverApiLevel: level });
+    const folder = within(await main().findByLabelText("Folder"));
+    for (const name of ["notes/ — Notes", "people/ — People"]) {
+      expect(Boolean(folder.queryByRole("option", { name }))).toBe(level >= 53);
+    }
+  });
+
   it("is empty: says so and what to do", async () => {
     await renderInShell({ entry: "/memory", routes: ROUTES, handlers: {} });
     expect(await screen.findByRole("heading", { level: 1, name: "Memory is empty." })).toBeInTheDocument();
