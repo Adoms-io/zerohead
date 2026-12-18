@@ -277,6 +277,9 @@ pub(crate) fn dispatch(
             }
             call(raw, |p| fallback_clear_cooldown(state, p))
         }
+        name if name.starts_with("personal_skills.") => {
+            crate::personal_skills::dispatch(state, &name["personal_skills.".len()..], raw, remote)
+        }
         "skills.list" => call(raw, |p| crate::skills::skills_list(state, p)),
         "skills.get" => call(raw, |p| crate::skills::skills_get(state, p)),
         "skills.save" => call(raw, |p| crate::skills::skills_save(state, p)),
@@ -2124,6 +2127,11 @@ mod tests {
         let device = DeviceId::from("remote-device");
 
         for (method, params) in [
+            ("personal_skills.scan", json!({})),
+            ("personal_skills.import", json!({})),
+            ("personal_skills.sources.add", json!({})),
+            ("personal_skills.sources.remove", json!({})),
+            ("personal_skills.sources.sync", json!({})),
             ("skills.scan", json!({"path": "/tmp"})),
             (
                 "skills.import",

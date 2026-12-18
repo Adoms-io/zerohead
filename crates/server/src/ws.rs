@@ -230,13 +230,13 @@ pub(crate) async fn serve<T: Transport>(
     // When the device was last found in the database, for the event branches.
     let mut checked_at: Option<tokio::time::Instant> = None;
     let mut events = state.engine.subscribe();
-    let mut install_events = state.connect.subscribe();
+    let mut connect_events = state.connect.subscribe();
     let mut update_events = state.updates.subscribe();
     let mut composio_events = state.composio.subscribe();
     let mut openrouter_events = state.openrouter.subscribe();
     let mut chat_events = state.chat.subscribe();
     let mut voice_events = state.voice.subscribe();
-    let mut standalone_chat_events = state.standalone_chat.subscribe();
+    let mut install_events = state.install_events.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -391,7 +391,7 @@ pub(crate) async fn serve<T: Transport>(
                 // reconnect and load fresh state.
                 Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return Stop::Ended(Ended::Lagged),
             },
-            event = install_events.recv() => match event {
+            event = connect_events.recv() => match event {
                 Ok(status) => {
                     let Some(device) = &session.device else { continue };
                     if !still_there(state, device, &mut checked_at).await {
@@ -497,7 +497,7 @@ pub(crate) async fn serve<T: Transport>(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },
-            event = standalone_chat_events.recv() => match event {
+            event = install_events.recv() => match event {
                 Ok(ev) => {
                     let Some(device) = &session.device else { continue };
                     if !still_there(state, device, &mut checked_at).await {

@@ -52,7 +52,7 @@ fn to_mem_applies_to(applies: &SkillAppliesTo) -> MemAppliesTo {
     }
 }
 
-fn to_core_frontmatter(fm: &MemFrontmatter) -> SkillFrontmatter {
+pub(crate) fn to_core_frontmatter(fm: &MemFrontmatter) -> SkillFrontmatter {
     SkillFrontmatter {
         name: fm.name.clone(),
         description: fm.description.clone(),
@@ -60,10 +60,26 @@ fn to_core_frontmatter(fm: &MemFrontmatter) -> SkillFrontmatter {
         triggers: fm.triggers.clone(),
         applies_to: to_core_applies_to(&fm.applies_to),
         required_connectors: fm.required_connectors.clone(),
+        slash: fm.slash.clone(),
+        user_invocable: fm.user_invocable,
+        argument_hint: fm.argument_hint.clone(),
+        arguments: fm
+            .arguments
+            .iter()
+            .map(|a| zerohead_core::SkillArgument {
+                name: a.name.clone(),
+                description: a.description.clone(),
+                required: a.required,
+                default: a.default.clone(),
+            })
+            .collect(),
+        surfaces: fm.surfaces.clone(),
+        default_model: fm.default_model.clone(),
+        default_effort: fm.default_effort.clone(),
     }
 }
 
-fn to_mem_frontmatter(fm: &SkillFrontmatter) -> MemFrontmatter {
+pub(crate) fn to_mem_frontmatter(fm: &SkillFrontmatter) -> MemFrontmatter {
     MemFrontmatter {
         name: fm.name.clone(),
         description: fm.description.clone(),
@@ -71,6 +87,22 @@ fn to_mem_frontmatter(fm: &SkillFrontmatter) -> MemFrontmatter {
         triggers: fm.triggers.clone(),
         applies_to: to_mem_applies_to(&fm.applies_to),
         required_connectors: fm.required_connectors.clone(),
+        slash: fm.slash.clone(),
+        user_invocable: fm.user_invocable,
+        argument_hint: fm.argument_hint.clone(),
+        arguments: fm
+            .arguments
+            .iter()
+            .map(|a| zerohead_memory::SkillArgument {
+                name: a.name.clone(),
+                description: a.description.clone(),
+                required: a.required,
+                default: a.default.clone(),
+            })
+            .collect(),
+        surfaces: fm.surfaces.clone(),
+        default_model: fm.default_model.clone(),
+        default_effort: fm.default_effort.clone(),
     }
 }
 
@@ -112,6 +144,68 @@ pub(crate) fn connector_statuses(
         .collect()
 }
 
+/// Both libraries expose the same indexed metadata. Personal skills have no company
+/// connector context, and linked paths are always virtual.
+pub(crate) fn skill_summary(
+    meta: zerohead_memory::SkillMeta,
+    scope: SkillScope,
+    source: Option<&SkillSource>,
+    stats: &HashMap<String, SkillStats>,
+    connectors: Option<&[Connector]>,
+    changed_at: Option<i64>,
+    read_only: bool,
+) -> SkillSummary {
+    let path = if let Some(source) = source {
+        let prefix = if scope == SkillScope::PersonalExternal {
+            "personal-external"
+        } else {
+            "external"
+        };
+        format!("{prefix}/{}/{}.md", source.slug, meta.slug)
+    } else {
+        meta.path
+    };
+    SkillSummary {
+        stats: stats.get(&path).cloned().unwrap_or_default(),
+        team_id: source
+            .and_then(|s| s.team_id.clone())
+            .or_else(|| skill_team_id(&path).map(TeamId::from)),
+        source_id: source.map(|s| s.id.clone()),
+        source_name: source.map(|s| s.name.clone()),
+        path,
+        scope,
+        slug: meta.slug,
+        name: meta.name,
+        description: meta.description,
+        when_to_use: meta.when_to_use,
+        triggers: meta.triggers,
+        applies_to: to_core_applies_to(&meta.applies_to),
+        connector_statuses: connectors
+            .map(|c| connector_statuses(&meta.required_connectors, c))
+            .unwrap_or_default(),
+        required_connectors: meta.required_connectors,
+        slash: meta.slash,
+        user_invocable: meta.user_invocable,
+        argument_hint: meta.argument_hint,
+        arguments: meta
+            .arguments
+            .into_iter()
+            .map(|a| zerohead_core::SkillArgument {
+                name: a.name,
+                description: a.description,
+                required: a.required,
+                default: a.default,
+            })
+            .collect(),
+        surfaces: meta.surfaces,
+        default_model: meta.default_model,
+        default_effort: meta.default_effort,
+        read_only,
+        frontmatter_error: meta.frontmatter_error,
+        changed_at,
+    }
+}
+
 pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<SkillsListResult> {
     let db = state.store.company(&p.company_id)?;
     let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
@@ -121,12 +215,7 @@ pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<Skil
     };
     let connectors = db.list_connectors()?;
     let stats_map = db.skill_stats_map(p.agent_id.as_ref())?;
-    let page_times: HashMap<String, Option<i64>> = repo
-        .list(None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|info| (info.path, info.changed_at))
-        .collect();
+    let page_times = repo.page_change_times()?;
 
     let mut skills = Vec::new();
     for meta in repo.list_skills_meta().map_err(memory_err(&repo))? {
@@ -141,28 +230,16 @@ pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<Skil
             MemoryScope::Company if team_id.is_some() => SkillScope::Team,
             MemoryScope::Company => SkillScope::Company,
         };
-        let stats = stats_map.get(&meta.path).cloned().unwrap_or_default();
-        let statuses = connector_statuses(&meta.required_connectors, &connectors);
-        let changed_at = page_times.get(&meta.path).copied().flatten();
-        skills.push(SkillSummary {
-            path: meta.path,
-            slug: meta.slug,
-            scope: skill_scope,
-            team_id,
-            source_id: None,
-            source_name: None,
-            name: meta.name,
-            description: meta.description,
-            when_to_use: meta.when_to_use,
-            triggers: meta.triggers,
-            applies_to: to_core_applies_to(&meta.applies_to),
-            required_connectors: meta.required_connectors,
-            connector_statuses: statuses,
-            stats,
-            read_only: read_only_agent,
-            frontmatter_error: meta.frontmatter_error,
+        let changed_at = page_times.get(&meta.path).copied();
+        skills.push(skill_summary(
+            meta,
+            skill_scope,
+            None,
+            &stats_map,
+            Some(&connectors),
             changed_at,
-        });
+            read_only_agent,
+        ));
     }
 
     if scope == MemoryScope::Company && p.include_external.unwrap_or(true) {
@@ -174,29 +251,15 @@ pub(crate) fn skills_list(state: &AppState, p: SkillsListParams) -> Outcome<Skil
             }
             if let Ok(files) = scan_external_folder(Path::new(&source.path)) {
                 for file in files {
-                    let ext_path = format!("external/{}/{}.md", source.slug, file.slug);
-                    let meta = file.parsed.meta;
-                    let stats = stats_map.get(&ext_path).cloned().unwrap_or_default();
-                    let statuses = connector_statuses(&meta.required_connectors, &connectors);
-                    skills.push(SkillSummary {
-                        path: ext_path,
-                        slug: file.slug,
-                        scope: SkillScope::External,
-                        team_id: source.team_id.clone(),
-                        source_id: Some(source.id.clone()),
-                        source_name: Some(source.name.clone()),
-                        name: meta.name,
-                        description: meta.description,
-                        when_to_use: meta.when_to_use,
-                        triggers: meta.triggers,
-                        applies_to: to_core_applies_to(&meta.applies_to),
-                        required_connectors: meta.required_connectors,
-                        connector_statuses: statuses,
-                        stats,
-                        read_only: true,
-                        frontmatter_error: meta.frontmatter_error,
-                        changed_at: file.modified_at,
-                    });
+                    skills.push(skill_summary(
+                        file.parsed.meta,
+                        SkillScope::External,
+                        Some(&source),
+                        &stats_map,
+                        Some(&connectors),
+                        file.modified_at,
+                        true,
+                    ));
                 }
             }
         }
@@ -224,28 +287,15 @@ pub(crate) fn skills_get(state: &AppState, p: SkillsGetParams) -> Outcome<Skills
             .map_err(RpcError::invalid)?
             .ok_or_else(|| RpcError::not_found(format!("skill not found: {}", p.path)))?;
         let (source, file) = found;
-        let meta = file.parsed.meta;
-        let stats = stats_map.get(&p.path).cloned().unwrap_or_default();
-        let statuses = connector_statuses(&meta.required_connectors, &connectors);
-        let summary = SkillSummary {
-            path: p.path.clone(),
-            slug: file.slug,
-            scope: SkillScope::External,
-            team_id: source.team_id.clone(),
-            source_id: Some(source.id.clone()),
-            source_name: Some(source.name.clone()),
-            name: meta.name,
-            description: meta.description,
-            when_to_use: meta.when_to_use,
-            triggers: meta.triggers,
-            applies_to: to_core_applies_to(&meta.applies_to),
-            required_connectors: meta.required_connectors,
-            connector_statuses: statuses,
-            stats,
-            read_only: true,
-            frontmatter_error: meta.frontmatter_error,
-            changed_at: file.modified_at,
-        };
+        let summary = skill_summary(
+            file.parsed.meta,
+            SkillScope::External,
+            Some(&source),
+            &stats_map,
+            Some(&connectors),
+            file.modified_at,
+            true,
+        );
         let revision = revision_for(file.raw.as_bytes());
         let recent_uses = db.list_skill_uses_for_path(&p.path, None, 20)?;
         let recent_feedback = db.list_feedback_for_skill(&p.path, None, 20)?;
@@ -296,27 +346,15 @@ fn build_repo_skill_detail(
         MemoryScope::Company if team_id.is_some() => (SkillScope::Team, None, false),
         MemoryScope::Company => (SkillScope::Company, None, false),
     };
-    let stats = stats_map.get(&page.path).cloned().unwrap_or_default();
-    let statuses = connector_statuses(&meta.required_connectors, connectors);
-    let summary = SkillSummary {
-        path: page.path.clone(),
-        slug: meta.slug,
-        scope: skill_scope,
-        team_id,
-        source_id: None,
-        source_name: None,
-        name: meta.name,
-        description: meta.description,
-        when_to_use: meta.when_to_use,
-        triggers: meta.triggers,
-        applies_to: to_core_applies_to(&meta.applies_to),
-        required_connectors: meta.required_connectors,
-        connector_statuses: statuses,
-        stats,
+    let summary = skill_summary(
+        meta,
+        skill_scope,
+        None,
+        stats_map,
+        Some(connectors),
+        page.changed_at,
         read_only,
-        frontmatter_error: meta.frontmatter_error,
-        changed_at: page.changed_at,
-    };
+    );
     let recent_changes = repo
         .changes_for_path(20, None, Some(&page.path))
         .map_err(memory_err(repo))?
@@ -441,9 +479,16 @@ pub(crate) fn skills_scan(state: &AppState, p: SkillsScanParams) -> Outcome<Skil
         db.get_team(team_id)?;
     }
     let (repo, _) = open_memory(state, &p.company_id, None, Access::Read)?;
+    scan_into(&repo, source_path, p.target_team_id.as_ref())
+}
+
+pub(crate) fn scan_into(
+    repo: &zerohead_memory::MemoryRepo,
+    source_path: &Path,
+    team: Option<&TeamId>,
+) -> Outcome<SkillsScanResult> {
     let existing: HashSet<String> = repo
-        .list_skills_meta()
-        .unwrap_or_default()
+        .list_skills_meta()?
         .into_iter()
         .map(|m| m.path)
         .collect();
@@ -451,7 +496,7 @@ pub(crate) fn skills_scan(state: &AppState, p: SkillsScanParams) -> Outcome<Skil
     let entries = files
         .into_iter()
         .map(|f| {
-            let dest = target_skill_path(&f.slug, p.target_team_id.as_ref());
+            let dest = target_skill_path(&f.slug, team);
             SkillScanEntry {
                 slug: f.slug,
                 name: f.parsed.meta.name,
@@ -477,15 +522,46 @@ pub(crate) fn skills_import(
         db.get_team(team_id)?;
     }
     let (repo, scope) = open_memory(state, &p.company_id, None, Access::Write)?;
+    let result = import_into(
+        &repo,
+        source_path,
+        p.target_team_id.as_ref(),
+        &p.slugs,
+        p.overwrite,
+    )?;
+    if let Some(change) = &result.change
+        && change.changed
+    {
+        log_memory_activity(
+            &db,
+            &Actor::User,
+            "skills.imported",
+            "memory",
+            &source_path.display().to_string(),
+            memory_details(&change.id, &scope),
+        );
+        state
+            .engine
+            .publish(&p.company_id, scope.changed(change.clone()));
+    }
+    Ok(result)
+}
+
+pub(crate) fn import_into(
+    repo: &zerohead_memory::MemoryRepo,
+    source_path: &Path,
+    team: Option<&TeamId>,
+    slugs: &[String],
+    overwrite: bool,
+) -> Outcome<SkillsImportResult> {
     let existing: HashSet<String> = repo
-        .list_skills_meta()
-        .unwrap_or_default()
+        .list_skills_meta()?
         .into_iter()
         .map(|m| m.path)
         .collect();
 
     let files = scan_external_folder(source_path).map_err(RpcError::invalid)?;
-    let wanted: HashSet<&str> = p.slugs.iter().map(String::as_str).collect();
+    let wanted: HashSet<&str> = slugs.iter().map(String::as_str).collect();
     let mut to_write: Vec<(String, String)> = Vec::new();
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
@@ -494,8 +570,8 @@ pub(crate) fn skills_import(
         if !wanted.contains(file.slug.as_str()) {
             continue;
         }
-        let dest = target_skill_path(&file.slug, p.target_team_id.as_ref());
-        if existing.contains(&dest) && !p.overwrite {
+        let dest = target_skill_path(&file.slug, team);
+        if existing.contains(&dest) && !overwrite {
             skipped.push(file.slug);
             continue;
         }
@@ -519,21 +595,8 @@ pub(crate) fn skills_import(
     );
     let change = to_core_change(
         repo.write_many(&to_write, &author_for_user(), &message)
-            .map_err(memory_err(&repo))?,
+            .map_err(memory_err(repo))?,
     );
-    if change.changed {
-        log_memory_activity(
-            &db,
-            &Actor::User,
-            "skills.imported",
-            "memory",
-            &source_path.display().to_string(),
-            memory_details(&change.id, &scope),
-        );
-        state
-            .engine
-            .publish(&p.company_id, scope.changed(change.clone()));
-    }
     Ok(SkillsImportResult {
         imported,
         skipped,

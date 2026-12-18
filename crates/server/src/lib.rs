@@ -16,6 +16,7 @@ mod live;
 mod mcp;
 pub mod mcp_bridge;
 mod openrouter;
+mod personal_skills;
 mod push;
 mod rpc;
 mod skills;
@@ -132,6 +133,8 @@ pub(crate) struct AppState {
     pub chat: Arc<chat::ChatRuntime>,
     /// Standalone continuous chat (`plan/42`, API level 42).
     pub standalone_chat: Arc<standalone_chat::StandaloneChatRuntime>,
+    pub install_events: broadcast::Sender<zerohead_core::InstallEvent>,
+    pub personal_skills: Arc<StdMutex<Option<zerohead_memory::MemoryRepo>>>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -385,7 +388,11 @@ impl Server {
         let openrouter =
             Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
         let chat = Arc::new(chat::ChatRuntime::new());
-        let standalone_chat = Arc::new(standalone_chat::StandaloneChatRuntime::new(run_timeout));
+        let (install_events, _) = broadcast::channel(1024);
+        let standalone_chat = Arc::new(standalone_chat::StandaloneChatRuntime::new(
+            run_timeout,
+            install_events.clone(),
+        ));
         let connect_store = store.clone();
         let state = AppState {
             store,
@@ -398,6 +405,8 @@ impl Server {
             openrouter,
             chat,
             standalone_chat,
+            install_events,
+            personal_skills: Arc::new(StdMutex::new(None)),
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(

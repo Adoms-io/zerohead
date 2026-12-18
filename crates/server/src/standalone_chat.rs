@@ -50,7 +50,6 @@ const MAX_TRANSCRIPT_CHARS: usize = 24_000;
 const MAX_COMPANY_CONTEXT_CHARS: usize = 6_000;
 const MAX_COMPANY_ROSTER_ENTRIES: usize = 40;
 const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(60);
-const STANDALONE_CHAT_BROADCAST_CAPACITY: usize = 1024;
 const DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CLAUDE_CHAT_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit,MultiEdit,Read,Glob,Grep";
@@ -140,17 +139,13 @@ pub(crate) struct StandaloneChatRuntime {
 }
 
 impl StandaloneChatRuntime {
-    pub(crate) fn new(run_timeout: Duration) -> Self {
+    pub(crate) fn new(run_timeout: Duration, events: broadcast::Sender<InstallEvent>) -> Self {
         Self {
-            events: broadcast::channel(STANDALONE_CHAT_BROADCAST_CAPACITY).0,
+            events,
             active: StdMutex::new(HashMap::new()),
             tasks: AsyncMutex::new(JoinSet::new()),
             run_timeout,
         }
-    }
-
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<InstallEvent> {
-        self.events.subscribe()
     }
 
     pub(crate) fn emit(&self, event: InstallEvent) {

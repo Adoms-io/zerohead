@@ -19,6 +19,8 @@ pub enum SkillScope {
     Team,
     Agent,
     External,
+    Personal,
+    PersonalExternal,
 }
 
 /// Optional narrowing filter in a skill's frontmatter. When both lists are empty, the skill applies
@@ -38,8 +40,29 @@ impl SkillAppliesTo {
     }
 }
 
-/// Structured YAML frontmatter of a skill page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct SkillArgument {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[ts(as = "Option<String>")]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Structured YAML frontmatter of a skill page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields)]
 pub struct SkillFrontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +77,43 @@ pub struct SkillFrontmatter {
     pub applies_to: SkillAppliesTo,
     #[serde(default)]
     pub required_connectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    #[ts(as = "Option<bool>")]
+    pub user_invocable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<SkillArgument>>")]
+    pub arguments: Vec<SkillArgument>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>")]
+    pub surfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+impl Default for SkillFrontmatter {
+    fn default() -> Self {
+        Self {
+            name: None,
+            description: None,
+            when_to_use: None,
+            triggers: Vec::new(),
+            applies_to: SkillAppliesTo::default(),
+            required_connectors: Vec::new(),
+            slash: None,
+            user_invocable: true,
+            argument_hint: None,
+            arguments: Vec::new(),
+            surfaces: Vec::new(),
+            default_model: None,
+            default_effort: None,
+        }
+    }
 }
 
 /// Advisory readiness status of one connector listed in `required_connectors`.
@@ -100,6 +160,20 @@ pub struct SkillSummary {
     pub applies_to: SkillAppliesTo,
     #[serde(default)]
     pub required_connectors: Vec<String>,
+    #[serde(default)]
+    pub slash: String,
+    #[serde(default = "default_true")]
+    pub user_invocable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(default)]
+    pub arguments: Vec<SkillArgument>,
+    #[serde(default)]
+    pub surfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     #[serde(default)]
     pub connector_statuses: Vec<SkillConnectorStatus>,
     pub stats: SkillStats,
@@ -374,4 +448,75 @@ pub struct SkillSourcesSyncParams {
 #[ts(export)]
 pub struct SkillSourcesSyncResult {
     pub sources: Vec<SkillSource>,
+}
+
+// Install-owned skills share result types with company skills.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct PersonalSkillsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_external: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalSkillsGetParams {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct PersonalSkillsSaveParams {
+    pub path: String,
+    pub frontmatter: SkillFrontmatter,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct PersonalSkillsDeleteParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalSkillsUndoParams {
+    pub commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalSkillsScanParams {
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalSkillsImportParams {
+    pub source_path: String,
+    pub slugs: Vec<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct PersonalSkillsSourcesAddParams {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalSkillsSourceParams {
+    pub id: SkillSourceId,
 }

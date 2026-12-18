@@ -143,7 +143,11 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `voice.changed` install event), `notes/` and `people/` memory folders with 3-tier people
 /// resolution (`people.resolve`), and Connect-safe chunked Quick Capture (`capture.audio_start`,
 /// `capture.audio_chunk`, `capture.audio_finish`, `capture.audio_abort`, `capture.create`).
-pub const API_LEVEL: u32 = 53;
+/// 54: install-owned personal skills and extended skill metadata.
+pub const API_LEVEL: u32 = 54;
+
+/// First level with the personal skill library.
+pub const PERSONAL_SKILLS_API_LEVEL: u32 = 54;
 
 /// API level that introduced Quick Capture, shared voice config, and `people.resolve`.
 pub const QUICK_CAPTURE_API_LEVEL: u32 = 53;
@@ -373,6 +377,8 @@ pub enum InstallEvent {
         chat_id: StandaloneChatId,
         attachment_id: AttachmentId,
     },
+    #[serde(rename = "personal_skills.changed")]
+    PersonalSkillsChanged {},
     /// The install-level voice transcription configuration changed (API level 53). Sent to every
     /// signed-in connection, remote ones included (secrets are never included).
     #[serde(rename = "voice.changed")]
