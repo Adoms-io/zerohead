@@ -28,6 +28,9 @@ pub mod screens;
 mod session;
 pub mod settings;
 pub mod settings_ui;
+pub mod skills;
+pub mod skills_ui;
+pub mod slash;
 pub mod spending;
 pub mod spending_ui;
 pub mod standalone_chat;
@@ -426,6 +429,8 @@ async fn event_loop(
                             app.activity = crate::activity::ActivityState::default();
                             app.inbox = crate::inbox::InboxState::default();
                             app.assistants = crate::assistants::AssistantsState::default();
+                            app.skills.reset_company();
+                            app.slash.invalidate();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -882,6 +887,22 @@ pub(crate) fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::standalone_chat::execute(&c, call).await;
                 let _ = tx.send(ActionResult::StandaloneChat(Box::new(result)));
+            });
+        }
+        Call::Skills(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::skills::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Skills(Box::new(result)));
+            });
+        }
+        Call::Slash(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::slash::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Slash(Box::new(result)));
             });
         }
         Call::LoadRunLog { company_id, run_id } => {

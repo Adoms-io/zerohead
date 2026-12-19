@@ -205,10 +205,11 @@ pub enum Screen {
     Inbox,
     Assistants,
     StandaloneChat,
+    Skills,
 }
 
 impl Screen {
-    pub const MORE: [Screen; 10] = [
+    pub const MORE: [Screen; 11] = [
         Screen::Runs,
         Screen::Projects,
         Screen::Spending,
@@ -219,6 +220,7 @@ impl Screen {
         Screen::Inbox,
         Screen::Assistants,
         Screen::StandaloneChat,
+        Screen::Skills,
     ];
 
     pub fn label(self) -> &'static str {
@@ -237,6 +239,7 @@ impl Screen {
             Screen::Inbox => "Inbox",
             Screen::Assistants => "Assistants",
             Screen::StandaloneChat => "Chat",
+            Screen::Skills => "Skills",
         }
     }
 
@@ -256,6 +259,7 @@ impl Screen {
             Screen::Inbox => "I",
             Screen::Assistants => "A",
             Screen::StandaloneChat => "H",
+            Screen::Skills => "S",
         }
     }
 
@@ -449,6 +453,8 @@ pub struct AppState {
     pub inbox: crate::inbox::InboxState,
     pub assistants: crate::assistants::AssistantsState,
     pub standalone_chat: crate::standalone_chat::StandaloneChatState,
+    pub skills: crate::skills::SkillsState,
+    pub slash: crate::slash::SlashState,
     pub settings: crate::settings::Settings,
     pub computers: crate::computers::Computers,
     /// This terminal's own device on the computer on show (to mark it in the devices list).
@@ -641,6 +647,8 @@ pub enum ActionResult {
         result: crate::assistants::AssistantsResult,
     },
     StandaloneChat(Box<crate::standalone_chat::StandaloneChatResult>),
+    Skills(Box<crate::skills::SkillsResult>),
+    Slash(Box<crate::slash::SlashResult>),
     Settings(Box<crate::settings::SettingsResult>),
     Computers(Box<crate::settings::ComputersResult>),
 }
@@ -714,6 +722,8 @@ impl Default for AppState {
             inbox: crate::inbox::InboxState::default(),
             assistants: crate::assistants::AssistantsState::default(),
             standalone_chat: crate::standalone_chat::StandaloneChatState::default(),
+            skills: crate::skills::SkillsState::default(),
+            slash: crate::slash::SlashState::default(),
             settings: crate::settings::Settings::default(),
             computers: crate::computers::Computers::default(),
             device_id: None,
@@ -1927,6 +1937,7 @@ impl AppState {
         matches!(self.connection, ConnectionStatus::Connected)
             && self.companies.is_empty()
             && self.screen != Screen::StandaloneChat
+            && self.screen != Screen::Skills
     }
 
     pub fn apply_action_result(&mut self, result: ActionResult) -> ActionPostEffect {
@@ -1945,6 +1956,8 @@ impl AppState {
                 self.follow = follow::Follow::default();
                 self.team = crate::team::Team::default();
                 self.memory = crate::memory::Memory::default();
+                self.skills.reset_company();
+                self.slash.invalidate();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -1974,6 +1987,8 @@ impl AppState {
                 self.follow = follow::Follow::default();
                 self.team = crate::team::Team::default();
                 self.memory = crate::memory::Memory::default();
+                self.skills.reset_company();
+                self.slash.invalidate();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -2677,6 +2692,17 @@ impl AppState {
                     )
                 }
             }
+            ActionResult::Skills(result) => {
+                let follow_up =
+                    self.skills
+                        .apply(*result, self.active_company_id.as_ref(), self.api_level);
+                if follow_up.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(follow_up.into_iter().map(Call::Skills).collect())
+                }
+            }
+            ActionResult::Slash(result) => self.apply_slash_result(*result),
             ActionResult::Settings(result) => {
                 if let crate::settings::SettingsResult::Models {
                     result: Ok(catalogs),
@@ -2989,7 +3015,8 @@ impl AppState {
             return self.blocked_key(key);
         }
 
-        // First company screen owns all input until a company exists (except `Ctrl+H` for Standalone Chat).
+        // First company screen owns all input until a company exists (except `Ctrl+H` for
+        // Standalone Chat and `Ctrl+K`/`Ctrl+S` for Dedicated Skills).
         if self.is_first_company() {
             if matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2998,6 +3025,18 @@ impl AppState {
                 self.screen = Screen::StandaloneChat;
                 let calls = self.standalone_chat.ensure_loaded(self.api_level);
                 return calls_action(calls.into_iter().map(Call::StandaloneChat).collect());
+            }
+            if matches!(
+                key.code,
+                KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Char('s') | KeyCode::Char('S')
+            ) && key.modifiers.contains(KeyModifiers::CONTROL)
+                && self.api_level >= crate::skills::PERSONAL_SKILLS_API_LEVEL
+            {
+                self.screen = Screen::Skills;
+                let calls = self
+                    .skills
+                    .ensure_loaded(self.api_level, self.active_company_id.as_ref());
+                return calls_action(calls.into_iter().map(Call::Skills).collect());
             }
             // Esc leaves a computer that has no company to this one, or opens the switcher.
             if key.code == KeyCode::Esc && self.computers.switcher_visible() {
@@ -3028,6 +3067,14 @@ impl AppState {
                 FirstCompanyOutcome::CreateBlank(params) => KeyAction::CreateCompany(params),
                 FirstCompanyOutcome::ImportTemplate(params) => KeyAction::ImportCompany(params),
                 FirstCompanyOutcome::None => KeyAction::None,
+            };
+        }
+
+        // Pending slash default-change confirmation owns input until confirmed or cancelled.
+        if let Some(maybe_call) = self.slash.on_confirm_key(key) {
+            return match maybe_call {
+                Some(call) => KeyAction::Calls(vec![Call::Slash(call)]),
+                None => KeyAction::None,
             };
         }
 
@@ -3215,6 +3262,11 @@ impl AppState {
         }
         if self.screen == Screen::StandaloneChat
             && let Some(action) = self.standalone_chat_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Skills
+            && let Some(action) = self.skills_key(key)
         {
             return action;
         }
@@ -3589,6 +3641,68 @@ impl AppState {
                 None => KeyAction::None,
             });
         }
+        if self.browse.comment_armed
+            && !self.browse.comment_submitting
+            && let Some(open_id) = self.browse.open_id.clone()
+            && let Some(task) = self
+                .company_data
+                .tasks
+                .iter()
+                .find(|t| t.id.as_str() == open_id)
+                .cloned()
+        {
+            let assignee = task
+                .assignee_agent_id
+                .as_ref()
+                .and_then(|id| self.company_data.agents.iter().find(|a| &a.id == id));
+            let active_model = task.model_override.as_deref().or_else(|| {
+                assignee.and_then(|a| {
+                    a.adapter_config
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                })
+            });
+            let picker_ctx = crate::slash::PickerContext {
+                adapter: assignee.map(|a| a.adapter),
+                active_model,
+                model_catalogs: &self.model_catalogs,
+                harnesses: self.harnesses.as_deref().unwrap_or(&[]),
+                companies: &self.companies,
+            };
+            match self.slash.on_composer_key(
+                key,
+                &self.browse.comment_draft,
+                &picker_ctx,
+                self.api_level,
+            ) {
+                crate::slash::SlashKeyResult::Consumed => return Some(KeyAction::None),
+                crate::slash::SlashKeyResult::UpdateBuffer(next) => {
+                    self.browse.comment_draft = next;
+                    return Some(KeyAction::None);
+                }
+                crate::slash::SlashKeyResult::ExecuteNow(cmd) => {
+                    self.browse.comment_draft = cmd.clone();
+                    return Some(self.dispatch_task_comment_slash(&company_id, &task, cmd));
+                }
+                crate::slash::SlashKeyResult::PassThrough => {
+                    if key.code == KeyCode::Enter {
+                        let trimmed = self.browse.comment_draft.trim().to_owned();
+                        if crate::slash::should_execute_slash(&trimmed, self.api_level) {
+                            return Some(self.dispatch_task_comment_slash(
+                                &company_id,
+                                &task,
+                                trimmed,
+                            ));
+                        }
+                    } else if key.code == KeyCode::Esc {
+                        self.slash.reset_overlay();
+                    } else {
+                        self.slash.on_buffer_edited();
+                    }
+                }
+            }
+        }
+        let comment_armed_before = self.browse.comment_armed;
         if self.browse.overlay.is_none()
             && !self.browse.comment_armed
             && !self.worktrees.is_open()
@@ -3656,13 +3770,42 @@ impl AppState {
             self.scroll_rows.set(0);
             self.tail_follow = self.task_has_running_run();
         }
+        let mut catalog_calls = Vec::new();
+        if !comment_armed_before
+            && self.browse.comment_armed
+            && let Some(open_id) = self.browse.open_id.as_deref()
+            && let Some(task) = self
+                .company_data
+                .tasks
+                .iter()
+                .find(|t| t.id.as_str() == open_id)
+        {
+            let adapter = task
+                .assignee_agent_id
+                .as_ref()
+                .and_then(|id| self.company_data.agents.iter().find(|a| &a.id == id))
+                .map(|a| a.adapter);
+            if let Some(call) = self.slash.ensure_catalog(
+                crate::slash::CatalogKey {
+                    surface: zerohead_core::SlashSurface::Tasks,
+                    company_id: Some(company_id.clone()),
+                    agent_id: task.assignee_agent_id.clone(),
+                    chat_id: None,
+                    adapter,
+                },
+                self.api_level,
+            ) {
+                catalog_calls.push(Call::Slash(call));
+            }
+        }
         Some(match effect {
-            browse::Effect::Handled => KeyAction::None,
+            browse::Effect::Handled => calls_action(catalog_calls),
             browse::Effect::ClearNotice => {
                 self.status_notice = None;
-                KeyAction::None
+                calls_action(catalog_calls)
             }
-            browse::Effect::Calls(calls) => {
+            browse::Effect::Calls(mut calls) => {
+                calls.extend(catalog_calls);
                 if calls.is_empty() {
                     KeyAction::None
                 } else {
@@ -3971,8 +4114,18 @@ impl AppState {
         {
             self.team.close_overlay();
         }
+        if screen == Screen::Skills
+            && !crate::skills::SkillsState::is_supported(
+                self.api_level,
+                self.active_company_id.is_some(),
+            )
+        {
+            return KeyAction::None;
+        }
         if self.screen != screen {
             self.status_notice = None;
+            self.slash.reset_overlay();
+            self.slash.clear_confirm();
         }
         self.screen = screen;
         self.scroll = 0;
@@ -4340,20 +4493,123 @@ impl AppState {
                 .toggle(self.assistants.attachments.len());
             return Some(KeyAction::None);
         }
+        if !self.assistants.busy
+            && let Some(mode) = self.assistants.compose.clone()
+            && matches!(
+                mode,
+                crate::assistants::ComposeMode::NewChat { .. }
+                    | crate::assistants::ComposeMode::Reply { .. }
+            )
+        {
+            let active_agent = match &mode {
+                crate::assistants::ComposeMode::NewChat { agent_id, .. } => self
+                    .company_data
+                    .agents
+                    .iter()
+                    .find(|a| &a.id == agent_id)
+                    .or_else(|| self.assistants.active_agent(&self.company_data.agents)),
+                _ => self.assistants.active_agent(&self.company_data.agents),
+            };
+            let active_model = active_agent.and_then(|a| {
+                a.adapter_config
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+            });
+            let picker_ctx = crate::slash::PickerContext {
+                adapter: active_agent.map(|a| a.adapter),
+                active_model,
+                model_catalogs: &self.model_catalogs,
+                harnesses: self.harnesses.as_deref().unwrap_or(&[]),
+                companies: &self.companies,
+            };
+            let draft_text = match &mode {
+                crate::assistants::ComposeMode::NewChat { draft, .. }
+                | crate::assistants::ComposeMode::Reply { draft, .. } => draft.as_str(),
+                crate::assistants::ComposeMode::Promote { .. } => "",
+            };
+            match self
+                .slash
+                .on_composer_key(key, draft_text, &picker_ctx, self.api_level)
+            {
+                crate::slash::SlashKeyResult::Consumed => return Some(KeyAction::None),
+                crate::slash::SlashKeyResult::UpdateBuffer(next) => {
+                    if let Some(
+                        crate::assistants::ComposeMode::NewChat { draft, .. }
+                        | crate::assistants::ComposeMode::Reply { draft, .. },
+                    ) = self.assistants.compose.as_mut()
+                    {
+                        *draft = next;
+                    }
+                    return Some(KeyAction::None);
+                }
+                crate::slash::SlashKeyResult::ExecuteNow(cmd) => {
+                    if let Some(
+                        crate::assistants::ComposeMode::NewChat { draft, .. }
+                        | crate::assistants::ComposeMode::Reply { draft, .. },
+                    ) = self.assistants.compose.as_mut()
+                    {
+                        *draft = cmd.clone();
+                    }
+                    let agent_id = active_agent.map(|a| a.id.clone());
+                    return Some(self.dispatch_assistant_slash(&company_id, &mode, agent_id, cmd));
+                }
+                crate::slash::SlashKeyResult::PassThrough => {
+                    if key.code == KeyCode::Enter {
+                        let trimmed = draft_text.trim().to_owned();
+                        if crate::slash::should_execute_slash(&trimmed, self.api_level) {
+                            let agent_id = active_agent.map(|a| a.id.clone());
+                            return Some(self.dispatch_assistant_slash(
+                                &company_id,
+                                &mode,
+                                agent_id,
+                                trimmed,
+                            ));
+                        }
+                    } else if key.code == KeyCode::Esc {
+                        self.slash.reset_overlay();
+                    } else {
+                        self.slash.on_buffer_edited();
+                    }
+                }
+            }
+        }
+        let was_composing = self.assistants.compose.is_some();
         let effect =
             self.assistants
                 .on_key(key, &company_id, &self.company_data.agents, self.api_level)?;
+        let mut extra_calls = Vec::new();
+        if !was_composing
+            && let Some(
+                crate::assistants::ComposeMode::NewChat { .. }
+                | crate::assistants::ComposeMode::Reply { .. },
+            ) = &self.assistants.compose
+            && let Some(agent) = self.assistants.active_agent(&self.company_data.agents)
+            && let Some(call) = self.slash.ensure_catalog(
+                crate::slash::CatalogKey {
+                    surface: zerohead_core::SlashSurface::Assistants,
+                    company_id: Some(company_id.clone()),
+                    agent_id: Some(agent.id.clone()),
+                    chat_id: None,
+                    adapter: Some(agent.adapter),
+                },
+                self.api_level,
+            )
+        {
+            extra_calls.push(Call::Slash(call));
+        }
         Some(match effect {
-            crate::assistants::AssistantsEffect::Handled => KeyAction::None,
-            crate::assistants::AssistantsEffect::Calls(calls) => calls_action(
-                calls
+            crate::assistants::AssistantsEffect::Handled => calls_action(extra_calls),
+            crate::assistants::AssistantsEffect::Calls(calls) => {
+                let mut mapped: Vec<Call> = calls
                     .into_iter()
                     .map(|call| Call::Assistants {
                         company_id: company_id.clone(),
                         call,
                     })
-                    .collect(),
-            ),
+                    .collect();
+                mapped.extend(extra_calls);
+                calls_action(mapped)
+            }
         })
     }
 
@@ -4386,9 +4642,15 @@ impl AppState {
         Screen::MORE
             .iter()
             .copied()
-            .filter(|screen| {
-                *screen != Screen::StandaloneChat
-                    || self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+            .filter(|screen| match screen {
+                Screen::StandaloneChat => {
+                    self.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL
+                }
+                Screen::Skills => crate::skills::SkillsState::is_supported(
+                    self.api_level,
+                    self.active_company_id.is_some(),
+                ),
+                _ => true,
             })
             .collect()
     }
@@ -4404,6 +4666,63 @@ impl AppState {
                 .toggle(self.standalone_chat.attachments.len());
             return Some(KeyAction::None);
         }
+        if let crate::standalone_chat::StandaloneChatView::Compose {
+            chat_id,
+            adapter,
+            buffer,
+        } = self.standalone_chat.view.clone()
+        {
+            let active_model = self
+                .standalone_chat
+                .active_chat
+                .as_ref()
+                .and_then(|c| c.model.as_deref());
+            let picker_ctx = crate::slash::PickerContext {
+                adapter: Some(adapter),
+                active_model,
+                model_catalogs: &self.model_catalogs,
+                harnesses: self.harnesses.as_deref().unwrap_or(&[]),
+                companies: &self.companies,
+            };
+            match self
+                .slash
+                .on_composer_key(key, &buffer, &picker_ctx, self.api_level)
+            {
+                crate::slash::SlashKeyResult::Consumed => return Some(KeyAction::None),
+                crate::slash::SlashKeyResult::UpdateBuffer(next) => {
+                    self.standalone_chat.view =
+                        crate::standalone_chat::StandaloneChatView::Compose {
+                            chat_id,
+                            adapter,
+                            buffer: next,
+                        };
+                    return Some(KeyAction::None);
+                }
+                crate::slash::SlashKeyResult::ExecuteNow(cmd) => {
+                    return Some(self.dispatch_standalone_chat_slash(chat_id, adapter, cmd));
+                }
+                crate::slash::SlashKeyResult::PassThrough => {
+                    if key.code == KeyCode::Enter {
+                        let trimmed = buffer.trim().to_owned();
+                        if !trimmed.is_empty()
+                            && crate::slash::should_execute_slash(&trimmed, self.api_level)
+                        {
+                            return Some(
+                                self.dispatch_standalone_chat_slash(chat_id, adapter, trimmed),
+                            );
+                        }
+                    } else if key.code == KeyCode::Esc {
+                        self.slash.reset_overlay();
+                    } else {
+                        self.slash.on_buffer_edited();
+                    }
+                }
+            }
+        }
+        let was_compose = matches!(
+            self.standalone_chat.view,
+            crate::standalone_chat::StandaloneChatView::Compose { .. }
+        );
         let connected = crate::standalone_chat::connected_chat_adapters(self);
         let effect = self.standalone_chat.on_key(
             key,
@@ -4412,12 +4731,357 @@ impl AppState {
             &self.model_catalogs,
             self.api_level,
         )?;
+        let mut extra_calls = Vec::new();
+        if !was_compose
+            && let crate::standalone_chat::StandaloneChatView::Compose {
+                chat_id, adapter, ..
+            } = &self.standalone_chat.view
+            && let Some(call) = self.slash.ensure_catalog(
+                crate::slash::CatalogKey {
+                    surface: zerohead_core::SlashSurface::Chat,
+                    company_id: self
+                        .standalone_chat
+                        .active_chat
+                        .as_ref()
+                        .and_then(|c| c.company_id.clone()),
+                    agent_id: None,
+                    chat_id: chat_id.clone(),
+                    adapter: Some(*adapter),
+                },
+                self.api_level,
+            )
+        {
+            extra_calls.push(Call::Slash(call));
+        }
         Some(match effect {
-            crate::standalone_chat::StandaloneChatEffect::Handled => KeyAction::None,
+            crate::standalone_chat::StandaloneChatEffect::Handled => calls_action(extra_calls),
             crate::standalone_chat::StandaloneChatEffect::Calls(calls) => {
-                calls_action(calls.into_iter().map(Call::StandaloneChat).collect())
+                let mut mapped: Vec<Call> = calls.into_iter().map(Call::StandaloneChat).collect();
+                mapped.extend(extra_calls);
+                calls_action(mapped)
             }
         })
+    }
+
+    fn skills_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let ctx = crate::skills::SkillsViewCtx {
+            api_level: self.api_level,
+            is_remote: self.computers.is_remote(),
+            company_id: self.active_company_id.as_ref(),
+            teams: &self.company_data.teams,
+            harnesses: self.harnesses.as_deref().unwrap_or(&[]),
+        };
+        let effect = self.skills.on_key(key, &ctx)?;
+        Some(match effect {
+            crate::skills::SkillsEffect::Handled => KeyAction::None,
+            crate::skills::SkillsEffect::Calls(calls) => {
+                calls_action(calls.into_iter().map(Call::Skills).collect())
+            }
+        })
+    }
+
+    fn dispatch_standalone_chat_slash(
+        &mut self,
+        chat_id: Option<zerohead_core::StandaloneChatId>,
+        adapter: AdapterKind,
+        input: String,
+    ) -> KeyAction {
+        let company_id = self
+            .standalone_chat
+            .active_chat
+            .as_ref()
+            .and_then(|c| c.company_id.clone());
+        let params = zerohead_core::SlashExecuteParams {
+            surface: zerohead_core::SlashSurface::Chat,
+            input,
+            company_id,
+            agent_id: None,
+            task_id: None,
+            chat_id: chat_id.clone(),
+            confirm_agent_update: None,
+        };
+        self.slash.busy = true;
+        KeyAction::Calls(vec![Call::Slash(crate::slash::SlashCall::Execute {
+            target: crate::slash::SlashTarget::StandaloneChat { chat_id, adapter },
+            params,
+        })])
+    }
+
+    fn dispatch_assistant_slash(
+        &mut self,
+        company_id: &CompanyId,
+        mode: &crate::assistants::ComposeMode,
+        fallback_agent_id: Option<AgentId>,
+        input: String,
+    ) -> KeyAction {
+        let (target, agent_id, task_id) = match mode {
+            crate::assistants::ComposeMode::NewChat { agent_id, .. } => (
+                crate::slash::SlashTarget::AssistantNewChat {
+                    company_id: company_id.clone(),
+                    agent_id: agent_id.clone(),
+                },
+                Some(agent_id.clone()),
+                None,
+            ),
+            crate::assistants::ComposeMode::Reply { thread_id, .. } => {
+                let Some(aid) = fallback_agent_id else {
+                    return KeyAction::None;
+                };
+                (
+                    crate::slash::SlashTarget::AssistantReply {
+                        company_id: company_id.clone(),
+                        agent_id: aid.clone(),
+                        thread_id: thread_id.clone(),
+                    },
+                    Some(aid),
+                    Some(thread_id.clone()),
+                )
+            }
+            crate::assistants::ComposeMode::Promote { .. } => return KeyAction::None,
+        };
+        let params = zerohead_core::SlashExecuteParams {
+            surface: zerohead_core::SlashSurface::Assistants,
+            input,
+            company_id: Some(company_id.clone()),
+            agent_id,
+            task_id,
+            chat_id: None,
+            confirm_agent_update: None,
+        };
+        self.assistants.busy = true;
+        self.slash.busy = true;
+        KeyAction::Calls(vec![Call::Slash(crate::slash::SlashCall::Execute {
+            target,
+            params,
+        })])
+    }
+
+    fn dispatch_task_comment_slash(
+        &mut self,
+        company_id: &CompanyId,
+        task: &Task,
+        input: String,
+    ) -> KeyAction {
+        let has_live_assignee = task.assignee_agent_id.as_ref().is_some_and(|id| {
+            self.company_data.agents.iter().any(|agent| {
+                &agent.id == id && agent.archived_at.is_none() && agent.deleted_at.is_none()
+            })
+        });
+        let reopen = task.status == zerohead_core::TaskStatus::Done && has_live_assignee;
+        let params = zerohead_core::SlashExecuteParams {
+            surface: zerohead_core::SlashSurface::Tasks,
+            input,
+            company_id: Some(company_id.clone()),
+            agent_id: task.assignee_agent_id.clone(),
+            task_id: Some(task.id.clone()),
+            chat_id: None,
+            confirm_agent_update: None,
+        };
+        self.browse.comment_error = None;
+        self.browse.comment_submitting = true;
+        self.browse.comment_held = true;
+        self.slash.busy = true;
+        KeyAction::Calls(vec![Call::Slash(crate::slash::SlashCall::Execute {
+            target: crate::slash::SlashTarget::TaskComment {
+                company_id: company_id.clone(),
+                task_id: task.id.clone(),
+                reopen,
+            },
+            params,
+        })])
+    }
+
+    fn apply_slash_result(&mut self, result: crate::slash::SlashResult) -> ActionPostEffect {
+        match result {
+            crate::slash::SlashResult::CatalogLoaded { key, result } => {
+                self.slash.apply_catalog(&key, result);
+                ActionPostEffect::None
+            }
+            crate::slash::SlashResult::Executed {
+                target,
+                original_input,
+                result,
+            } => {
+                self.slash.busy = false;
+                match result {
+                    Err(err) => {
+                        if let Some(confirm) = self.slash.pending_confirm.as_mut() {
+                            confirm.fail(&err);
+                        } else {
+                            match &target {
+                                crate::slash::SlashTarget::StandaloneChat { .. } => {
+                                    self.standalone_chat.error = Some(err);
+                                }
+                                crate::slash::SlashTarget::AssistantNewChat { .. }
+                                | crate::slash::SlashTarget::AssistantReply { .. } => {
+                                    self.assistants.busy = false;
+                                    self.assistants.error = Some(err);
+                                }
+                                crate::slash::SlashTarget::TaskComment { .. } => {
+                                    self.browse.comment_submitting = false;
+                                    self.browse.comment_error = Some(err);
+                                }
+                            }
+                        }
+                        ActionPostEffect::None
+                    }
+                    Ok(zerohead_core::SlashOutcome::ConfirmRequired {
+                        summary,
+                        action_payload,
+                    }) => {
+                        match &target {
+                            crate::slash::SlashTarget::AssistantNewChat { .. }
+                            | crate::slash::SlashTarget::AssistantReply { .. } => {
+                                self.assistants.busy = false;
+                            }
+                            crate::slash::SlashTarget::TaskComment { .. } => {
+                                self.browse.comment_submitting = false;
+                            }
+                            crate::slash::SlashTarget::StandaloneChat { .. } => {}
+                        }
+                        self.slash.open_confirm(target, summary, action_payload);
+                        ActionPostEffect::None
+                    }
+                    Ok(zerohead_core::SlashOutcome::DispatchReady { .. }) => {
+                        self.slash.clear_confirm();
+                        self.slash.reset_overlay();
+                        // Always send the original raw input through the normal turn/comment RPC,
+                        // never any expanded skill Markdown preview.
+                        match target {
+                            crate::slash::SlashTarget::StandaloneChat { chat_id, adapter } => {
+                                let call = match chat_id.clone() {
+                                    Some(id) => crate::standalone_chat::StandaloneChatCall::Send(
+                                        zerohead_core::StandaloneChatSendParams {
+                                            chat_id: id,
+                                            content: original_input,
+                                        },
+                                    ),
+                                    None => crate::standalone_chat::StandaloneChatCall::Create(
+                                        zerohead_core::StandaloneChatCreateParams {
+                                            title: None,
+                                            adapter,
+                                            model: None,
+                                            effort: None,
+                                            company_id: None,
+                                            initial_message: Some(original_input),
+                                        },
+                                    ),
+                                };
+                                self.standalone_chat.view = match chat_id {
+                                    Some(id) => crate::standalone_chat::StandaloneChatView::Chat {
+                                        chat_id: id,
+                                        scroll: 0,
+                                        follow_tail: true,
+                                    },
+                                    None => crate::standalone_chat::StandaloneChatView::List,
+                                };
+                                ActionPostEffect::Calls(vec![Call::StandaloneChat(call)])
+                            }
+                            crate::slash::SlashTarget::AssistantNewChat {
+                                company_id,
+                                agent_id,
+                            } => ActionPostEffect::Calls(vec![Call::Assistants {
+                                company_id: company_id.clone(),
+                                call: crate::assistants::AssistantsCall::CreateThread {
+                                    company_id,
+                                    agent_id,
+                                    message: original_input,
+                                },
+                            }]),
+                            crate::slash::SlashTarget::AssistantReply {
+                                company_id,
+                                thread_id,
+                                ..
+                            } => ActionPostEffect::Calls(vec![Call::Assistants {
+                                company_id: company_id.clone(),
+                                call: crate::assistants::AssistantsCall::SendMessage {
+                                    company_id,
+                                    thread_id,
+                                    body: original_input,
+                                },
+                            }]),
+                            crate::slash::SlashTarget::TaskComment {
+                                company_id,
+                                task_id,
+                                reopen,
+                            } => ActionPostEffect::Calls(vec![Call::Comment {
+                                params: zerohead_core::rpc::TasksCommentParams {
+                                    staged_upload_ids: None,
+                                    company_id,
+                                    task_id,
+                                    body: original_input,
+                                },
+                                reopen,
+                            }]),
+                        }
+                    }
+                    Ok(zerohead_core::SlashOutcome::ControlNotice {
+                        notice,
+                        updated_chat,
+                        message,
+                        created_thread_id,
+                    }) => {
+                        self.slash.clear_confirm();
+                        self.slash.reset_overlay();
+                        let open_skills = crate::slash::is_bare_skills_command(&original_input)
+                            && crate::skills::SkillsState::is_supported(
+                                self.api_level,
+                                self.active_company_id.is_some(),
+                            );
+                        let mut follow_up: Vec<Call> = Vec::new();
+                        match target {
+                            crate::slash::SlashTarget::StandaloneChat { .. } => {
+                                self.standalone_chat.apply_slash_notice(
+                                    updated_chat.map(|b| *b),
+                                    message.map(|b| *b),
+                                    notice,
+                                );
+                            }
+                            crate::slash::SlashTarget::AssistantNewChat { company_id, .. }
+                            | crate::slash::SlashTarget::AssistantReply { company_id, .. } => {
+                                if let Some(tid) = created_thread_id {
+                                    let calls = self.assistants.open_thread_from_slash(
+                                        &company_id,
+                                        tid,
+                                        notice,
+                                    );
+                                    follow_up.extend(calls.into_iter().map(|call| {
+                                        Call::Assistants {
+                                            company_id: company_id.clone(),
+                                            call,
+                                        }
+                                    }));
+                                } else {
+                                    self.assistants.busy = false;
+                                    self.assistants.compose = None;
+                                    self.assistants.error = None;
+                                    self.assistants.slash_notice = Some(notice);
+                                }
+                            }
+                            crate::slash::SlashTarget::TaskComment { .. } => {
+                                self.browse.comment_submitting = false;
+                                self.browse.comment_armed = false;
+                                self.browse.comment_draft.clear();
+                                self.browse.comment_error = None;
+                                self.browse.slash_notice = Some(notice);
+                            }
+                        }
+                        if open_skills {
+                            self.screen = Screen::Skills;
+                            let calls = self
+                                .skills
+                                .ensure_loaded(self.api_level, self.active_company_id.as_ref());
+                            follow_up.extend(calls.into_iter().map(Call::Skills));
+                        }
+                        if follow_up.is_empty() {
+                            ActionPostEffect::None
+                        } else {
+                            ActionPostEffect::Calls(follow_up)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn sync_export_company_with(&mut self, company_id: &CompanyId, name: &str) {
@@ -4464,6 +5128,12 @@ impl AppState {
         if screen == Screen::StandaloneChat {
             let calls = self.standalone_chat.ensure_loaded(self.api_level);
             return calls_action(calls.into_iter().map(Call::StandaloneChat).collect());
+        }
+        if screen == Screen::Skills {
+            let calls = self
+                .skills
+                .ensure_loaded(self.api_level, self.active_company_id.as_ref());
+            return calls_action(calls.into_iter().map(Call::Skills).collect());
         }
         let Some(company_id) = self.active_company_id.clone() else {
             return KeyAction::None;
@@ -5017,8 +5687,16 @@ impl AppState {
                 self.settings.note_chat_status(status);
             }
             InstallEvent::HarnessCommandsUpdated { .. }
-            | InstallEvent::PersonalSkillsChanged { .. }
-            | InstallEvent::VoiceChanged { .. } => {}
+            | InstallEvent::PersonalSkillsChanged { .. } => {
+                self.slash.invalidate();
+                if self.screen == Screen::Skills {
+                    let calls = self
+                        .skills
+                        .reload_calls(self.api_level, self.active_company_id.as_ref());
+                    return calls.into_iter().map(Call::Skills).collect();
+                }
+            }
+            InstallEvent::VoiceChanged { .. } => {}
             InstallEvent::StandaloneChatUpdated { .. }
             | InstallEvent::StandaloneChatDelta { .. }
             | InstallEvent::StandaloneChatDeleted { .. } => {
@@ -5071,6 +5749,7 @@ fn screen_for_shortcut(code: KeyCode, api_level: u32) -> Option<Screen> {
         KeyCode::Char('H') if api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL => {
             Some(Screen::StandaloneChat)
         }
+        KeyCode::Char('S') if api_level >= crate::memory::SKILLS_API_LEVEL => Some(Screen::Skills),
         _ => None,
     }
 }
@@ -8832,5 +9511,316 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
         assert_eq!(app.screen, Screen::StandaloneChat);
+    }
+
+    #[test]
+    fn zero_company_skills_screen_opens_at_api_54_and_degrades_below() {
+        // Below API level 54: Ctrl+K does NOT leave first-company screen.
+        let mut old = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: 53,
+            ..Default::default()
+        };
+        assert!(old.is_first_company());
+        assert!(!old.visible_more_screens().contains(&Screen::Skills));
+        let act = old.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(act, KeyAction::None);
+        assert_eq!(old.screen, Screen::Home);
+
+        // At API level 54: Ctrl+K opens Screen::Skills with zero companies and loads personal skills.
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::skills::PERSONAL_SKILLS_API_LEVEL,
+            ..Default::default()
+        };
+        assert!(app.is_first_company());
+        assert!(app.visible_more_screens().contains(&Screen::Skills));
+        let act = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.screen, Screen::Skills);
+        assert!(!app.is_first_company());
+        let KeyAction::Calls(calls) = act else {
+            panic!("expected personal skills load calls, got {act:?}");
+        };
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, Call::Skills(crate::skills::SkillsCall::ListPersonal)))
+        );
+        assert!(!calls.iter().any(|c| matches!(
+            c,
+            Call::Skills(crate::skills::SkillsCall::LoadHarnessCommands { .. })
+        )));
+    }
+
+    #[test]
+    fn slash_execute_handles_confirm_gate_new_thread_compact_skills_and_literal_paths() {
+        use zerohead_core::{
+            Actor, AgentTrust, SlashExecutionMode, SlashInvocation, SlashKind, SlashOutcome,
+            SlashSurface, StandaloneChatId, StandaloneChatMessage, StandaloneChatMessageId,
+            StandaloneChatMessageKind, StandaloneChatMessageStatus, StandaloneChatRole,
+            StandaloneChatSummary, TaskKind, TaskPriority, TaskStatus,
+        };
+
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: crate::slash::SLASH_DISPATCH_API_LEVEL,
+            ..Default::default()
+        };
+        let cid = CompanyId::from("co-1");
+        let aid = AgentId::from("ag-1");
+        let tid = TaskId::from("t-1");
+        app.companies.push(Company {
+            id: cid.clone(),
+            name: "Acme".into(),
+            created_at: 0,
+            updated_at: 0,
+        });
+        app.active_company_id = Some(cid.clone());
+        app.company_data.loaded = true;
+        app.company_data.agents.push(Agent {
+            id: aid.clone(),
+            name: "Ada".into(),
+            title: "Assistant".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: serde_json::json!({}),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: Vec::new(),
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            independent: true,
+            can_edit_own_instructions: None,
+            use_all_connectors: None,
+            team_id: None,
+            archived_at: None,
+            deleted_at: None,
+            fallback_chain: Vec::new(),
+            fallback_mode: None,
+            workspace_mode: None,
+            project_ids: Vec::new(),
+            default_project_id: None,
+            full_subagent_control: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+        app.company_data.tasks.push(Task {
+            id: tid.clone(),
+            number: 1,
+            title: "Check logs".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            priority: TaskPriority::Medium,
+            kind: TaskKind::Work,
+            assignee_agent_id: Some(aid.clone()),
+            assignee_team_id: None,
+            asked_agent_id: None,
+            project_id: None,
+            parent_task_id: None,
+            blocked_by: Vec::new(),
+            created_by: Actor::User,
+            checkout_run_id: None,
+            status_version: 1,
+            last_message_at: None,
+            promoted_from_task_id: None,
+            workspace_mode: None,
+            model_override: None,
+            effort_override: None,
+            model_override_set_by: None,
+            worktree: None,
+            invoked_skill_path: None,
+            invocation: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+
+        // 1. Literal `/` path in Task comments bypasses slash.execute and sends raw Call::Comment.
+        app.screen = Screen::Tasks;
+        app.browse.open_id = Some(tid.as_str().into());
+        app.browse.comment_armed = true;
+        app.browse.comment_draft = "/usr/local/bin/foo".into();
+        let act = press(&mut app, KeyCode::Enter);
+        let KeyAction::Calls(calls) = act else {
+            panic!("expected Call::Comment for literal path, got {act:?}");
+        };
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            Call::Comment { params, .. } if params.body == "/usr/local/bin/foo"
+        )));
+        assert!(!calls.iter().any(|c| matches!(c, Call::Slash(_))));
+
+        // 2. `/model claude-sonnet-4-6` in Task comments emits slash.execute and handles ConfirmRequired.
+        app.browse.comment_submitting = false;
+        app.browse.comment_held = false;
+        app.browse.comment_armed = true;
+        app.browse.comment_draft = "/model claude-sonnet-4-6".into();
+        let act = press(&mut app, KeyCode::Enter);
+        let KeyAction::Calls(calls) = act else {
+            panic!("expected slash.execute call, got {act:?}");
+        };
+        let Some(Call::Slash(crate::slash::SlashCall::Execute { target, params })) =
+            calls.into_iter().next()
+        else {
+            panic!("expected SlashCall::Execute");
+        };
+        assert_eq!(params.confirm_agent_update, None);
+
+        // Server asks for confirmation; default focus is "Go back", so immediate Enter cancels cleanly.
+        let _ = app.apply_action_result(ActionResult::Slash(Box::new(
+            crate::slash::SlashResult::Executed {
+                target: target.clone(),
+                original_input: params.input.clone(),
+                result: Ok(SlashOutcome::ConfirmRequired {
+                    summary: "Change Ada's default model to claude-sonnet-4-6?".into(),
+                    action_payload: params.clone(),
+                }),
+            },
+        )));
+        assert!(app.slash.pending_confirm.is_some());
+        assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+        assert!(app.slash.pending_confirm.is_none());
+
+        // Re-open confirmation, Tab to Confirm, press Enter -> emits confirm_agent_update: Some(true).
+        let _ = app.apply_action_result(ActionResult::Slash(Box::new(
+            crate::slash::SlashResult::Executed {
+                target,
+                original_input: params.input.clone(),
+                result: Ok(SlashOutcome::ConfirmRequired {
+                    summary: "Change Ada's default model to claude-sonnet-4-6?".into(),
+                    action_payload: params.clone(),
+                }),
+            },
+        )));
+        assert_eq!(press(&mut app, KeyCode::Tab), KeyAction::None);
+        let act = press(&mut app, KeyCode::Enter);
+        let KeyAction::Calls(calls) = act else {
+            panic!("expected confirmed SlashCall::Execute, got {act:?}");
+        };
+        let Some(Call::Slash(crate::slash::SlashCall::Execute { params: retry, .. })) =
+            calls.into_iter().next()
+        else {
+            panic!("expected SlashCall::Execute");
+        };
+        assert_eq!(retry.confirm_agent_update, Some(true));
+
+        // 3. `/new` in Assistants navigates to created_thread_id and loads the new thread.
+        app.screen = Screen::Assistants;
+        let new_tid = TaskId::from("t-new");
+        let post = app.apply_action_result(ActionResult::Slash(Box::new(
+            crate::slash::SlashResult::Executed {
+                target: crate::slash::SlashTarget::AssistantReply {
+                    company_id: cid.clone(),
+                    agent_id: aid.clone(),
+                    thread_id: tid.clone(),
+                },
+                original_input: "/new".into(),
+                result: Ok(SlashOutcome::ControlNotice {
+                    notice: "Started a new assistant thread.".into(),
+                    updated_chat: None,
+                    message: None,
+                    created_thread_id: Some(new_tid.clone()),
+                }),
+            },
+        )));
+        assert_eq!(
+            app.assistants.view,
+            crate::assistants::AssistantsView::Chat {
+                thread_id: new_tid.clone()
+            }
+        );
+        assert!(matches!(post, ActionPostEffect::Calls(ref calls) if calls.len() == 2));
+
+        // 4. `/compact` in Standalone Chat merges the command_notice message cleanly.
+        app.screen = Screen::StandaloneChat;
+        let chat_id = StandaloneChatId::from("sc-1");
+        let summary = StandaloneChatSummary {
+            id: chat_id.clone(),
+            title: "Quick chat".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            effort: None,
+            company_id: None,
+            archived_at: None,
+            created_at: 0,
+            updated_at: 0,
+            last_message_at: 10,
+            last_preview: Some("Compacting…".into()),
+            is_running: true,
+            company_name: None,
+        };
+        let notice_msg = StandaloneChatMessage {
+            id: StandaloneChatMessageId::from("m-compact"),
+            chat_id: chat_id.clone(),
+            role: StandaloneChatRole::Assistant,
+            content: "Compacting 4 earlier messages…".into(),
+            status: StandaloneChatMessageStatus::Running,
+            error: None,
+            adapter: Some(AdapterKind::ClaudeCode),
+            model: None,
+            effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            message_kind: Some(StandaloneChatMessageKind::CommandNotice),
+            invocation: Some(SlashInvocation {
+                kind: SlashKind::SessionCommand,
+                execution_mode: SlashExecutionMode::ControlPlane,
+                command: "/compact".into(),
+                label: "compact".into(),
+                surface: Some(SlashSurface::Chat),
+                args: None,
+                skill_path: None,
+                skill_scope: None,
+                scope_agent_id: None,
+                harness: None,
+            }),
+            created_at: 10,
+            finished_at: None,
+        };
+        let _ = app.apply_action_result(ActionResult::Slash(Box::new(
+            crate::slash::SlashResult::Executed {
+                target: crate::slash::SlashTarget::StandaloneChat {
+                    chat_id: Some(chat_id.clone()),
+                    adapter: AdapterKind::ClaudeCode,
+                },
+                original_input: "/compact".into(),
+                result: Ok(SlashOutcome::ControlNotice {
+                    notice: "Compacting 4 earlier messages…".into(),
+                    updated_chat: Some(Box::new(summary)),
+                    message: Some(Box::new(notice_msg)),
+                    created_thread_id: None,
+                }),
+            },
+        )));
+        assert_eq!(app.standalone_chat.messages.len(), 1);
+        assert_eq!(
+            app.standalone_chat.messages[0].message_kind,
+            Some(StandaloneChatMessageKind::CommandNotice)
+        );
+
+        // 5. Bare `/skills` routes to Screen::Skills.
+        let post = app.apply_action_result(ActionResult::Slash(Box::new(
+            crate::slash::SlashResult::Executed {
+                target: crate::slash::SlashTarget::StandaloneChat {
+                    chat_id: Some(chat_id),
+                    adapter: AdapterKind::ClaudeCode,
+                },
+                original_input: "/skills".into(),
+                result: Ok(SlashOutcome::ControlNotice {
+                    notice: "No skills available.".into(),
+                    updated_chat: None,
+                    message: None,
+                    created_thread_id: None,
+                }),
+            },
+        )));
+        assert_eq!(app.screen, Screen::Skills);
+        assert!(matches!(post, ActionPostEffect::Calls(_)));
     }
 }

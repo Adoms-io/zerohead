@@ -581,6 +581,45 @@ impl StandaloneChatState {
         }
     }
 
+    /// Applies a `slash.execute` control notice result (updating chat summary, merging the
+    /// persisted `command_notice` message, and returning to the chat view).
+    pub fn apply_slash_notice(
+        &mut self,
+        updated_chat: Option<StandaloneChatSummary>,
+        message: Option<StandaloneChatMessage>,
+        fallback_notice: String,
+    ) {
+        self.error = None;
+        if let Some(chat) = updated_chat {
+            let chat_id = chat.id.clone();
+            self.upsert_chat(chat.clone());
+            self.active_chat = Some(chat);
+            if let Some(msg) = message {
+                self.merge_message(msg);
+                self.notice = None;
+            } else {
+                self.notice = Some(fallback_notice);
+            }
+            self.view = StandaloneChatView::Chat {
+                chat_id,
+                scroll: 0,
+                follow_tail: true,
+            };
+        } else if let Some(msg) = message {
+            self.merge_message(msg);
+            self.notice = None;
+            if let Some(chat) = self.active_chat.as_ref() {
+                self.view = StandaloneChatView::Chat {
+                    chat_id: chat.id.clone(),
+                    scroll: 0,
+                    follow_tail: true,
+                };
+            }
+        } else {
+            self.notice = Some(fallback_notice);
+        }
+    }
+
     fn upsert_chat(&mut self, chat: StandaloneChatSummary) {
         if !self.include_archived && chat.archived_at.is_some() {
             self.chats.retain(|c| c.id != chat.id);
@@ -1273,6 +1312,50 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
                 )));
             } else {
                 for msg in &state.messages {
+                    let is_command_notice = msg.message_kind
+                        == Some(zerohead_core::StandaloneChatMessageKind::CommandNotice)
+                        || (msg.role == StandaloneChatRole::Assistant && msg.invocation.is_some());
+                    if is_command_notice {
+                        let prefix = msg
+                            .invocation
+                            .as_ref()
+                            .map(|inv| format!("· {} — ", clean(&inv.command)))
+                            .unwrap_or_else(|| "· ".to_owned());
+                        let safe_content = sanitize_notes_text(&msg.content);
+                        let mut first = true;
+                        for text_line in safe_content.lines() {
+                            let line_str = if first {
+                                first = false;
+                                format!("{prefix}{text_line}")
+                            } else {
+                                format!("  {text_line}")
+                            };
+                            lines.push(Line::from(Span::styled(
+                                line_str,
+                                Style::default().fg(palette.text_muted),
+                            )));
+                        }
+                        if first {
+                            lines.push(Line::from(Span::styled(
+                                prefix.trim_end().to_owned(),
+                                Style::default().fg(palette.text_muted),
+                            )));
+                        }
+                        if msg.status == StandaloneChatMessageStatus::Running {
+                            let label = clean(state.activity.as_deref().unwrap_or("Compacting…"));
+                            lines.push(Line::from(Span::styled(
+                                format!("● {label}"),
+                                Style::default().fg(palette.water),
+                            )));
+                        } else if let Some(err) = &msg.error {
+                            lines.push(Line::from(Span::styled(
+                                format!("! {}", clean(err)),
+                                Style::default().fg(palette.light),
+                            )));
+                        }
+                        lines.push(Line::from(""));
+                        continue;
+                    }
                     let speaker = match msg.role {
                         StandaloneChatRole::User => "You",
                         StandaloneChatRole::Assistant => "Assistant",
@@ -1286,12 +1369,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
                             .add_modifier(Modifier::BOLD),
                     };
                     lines.push(Line::from(Span::styled(speaker.to_owned(), style)));
-                    let safe_content = sanitize_notes_text(&msg.content);
-                    for text_line in safe_content.lines() {
-                        lines.push(Line::from(Span::styled(
-                            text_line.to_owned(),
-                            Style::default().fg(palette.text),
-                        )));
+                    if msg.role == StandaloneChatRole::User
+                        && let Some(inv) = msg.invocation.as_ref()
+                    {
+                        let (badge, args) = crate::slash::format_invocation_user_text(inv);
+                        let mut spans = vec![Span::styled(
+                            badge,
+                            Style::default()
+                                .fg(palette.text)
+                                .add_modifier(Modifier::BOLD),
+                        )];
+                        if let Some(args) = args {
+                            spans.push(Span::styled(
+                                format!(" {args}"),
+                                Style::default().fg(palette.text),
+                            ));
+                        }
+                        lines.push(Line::from(spans));
+                    } else {
+                        let safe_content = sanitize_notes_text(&msg.content);
+                        for text_line in safe_content.lines() {
+                            lines.push(Line::from(Span::styled(
+                                text_line.to_owned(),
+                                Style::default().fg(palette.text),
+                            )));
+                        }
                     }
                     for att in state
                         .attachments
@@ -1335,15 +1437,34 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
             frame.render_widget(body.scroll((effective_scroll, 0)), chunks[1]);
             return;
         }
-        StandaloneChatView::Compose { buffer, .. } => {
+        StandaloneChatView::Compose {
+            buffer, adapter, ..
+        } => {
             let block = Block::default()
                 .borders(Borders::ALL)
-                .title("Message (Enter to send, Esc to cancel)");
+                .title("Message (Enter to send, / for commands, Esc to cancel)");
             let p = Paragraph::new(sanitize_notes_text(buffer))
                 .block(block)
                 .style(Style::default().fg(palette.text))
                 .wrap(Wrap { trim: false });
             frame.render_widget(p, chunks[1]);
+            let active_model = state.active_chat.as_ref().and_then(|c| c.model.as_deref());
+            let picker_ctx = crate::slash::PickerContext {
+                adapter: Some(*adapter),
+                active_model,
+                model_catalogs: &app.model_catalogs,
+                harnesses: app.harnesses.as_deref().unwrap_or(&[]),
+                companies: &app.companies,
+            };
+            crate::slash::render_overlay(
+                frame,
+                area,
+                &app.slash,
+                buffer,
+                &picker_ctx,
+                app.api_level,
+                palette,
+            );
             return;
         }
         StandaloneChatView::PickCompany { selected, .. } => {

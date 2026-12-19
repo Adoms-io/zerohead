@@ -1,0 +1,1065 @@
+//! Rendering and keybar for the dedicated Skills screen (`Screen::Skills`).
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use zerohead_core::{HarnessState, SkillScope, SkillSummary, Team};
+
+use crate::memory_ui::{
+    bold, clean, fit, into_view, muted_line, muted_style, paint, secondary_style, text_line,
+    text_style,
+};
+use crate::skills::{
+    EditorField, FolderForm, FolderFormFocus, PERSONAL_SKILLS_API_LEVEL, SkillEditor, SkillsState,
+    SkillsTab, SkillsView, StorageTarget, effective_alias,
+};
+use crate::state::AppState;
+use crate::theme::Palette;
+
+pub fn keybar(app: &AppState) -> String {
+    if app.skills.confirm.is_some() {
+        return "←→ Choose  Enter Confirm  Esc Cancel".into();
+    }
+    match &app.skills.view {
+        SkillsView::Editor(_) => {
+            "Tab Next field  Shift-Tab Prev  Space Toggle  Ctrl-S Save  Esc Cancel".into()
+        }
+        SkillsView::ImportLink(_) => {
+            "Tab Field  Ctrl-F Scan  Ctrl-I Import  Ctrl-L Link  Esc Cancel".into()
+        }
+        SkillsView::Detail { .. } => {
+            let read_only = app.skills.detail.as_ref().is_some_and(|d| {
+                d.summary.read_only
+                    || matches!(
+                        d.summary.scope,
+                        SkillScope::External | SkillScope::PersonalExternal
+                    )
+            });
+            if read_only {
+                let mut parts = vec!["j/k Scroll"];
+                if app.api_level >= PERSONAL_SKILLS_API_LEVEL {
+                    parts.push("p Copy to Personal");
+                }
+                if app.active_company_id.is_some() {
+                    parts.push("c Copy to Company");
+                }
+                parts.push("Esc Back");
+                parts.join("  ")
+            } else {
+                "j/k Scroll  e Edit  d Delete  [/] History  u Undo  Esc Back".into()
+            }
+        }
+        SkillsView::List => {
+            if app.skills.search_editing {
+                return "Type filter  Enter Apply  Esc Clear".into();
+            }
+            let remote = app.computers.is_remote();
+            match app.skills.tab {
+                SkillsTab::Commands => {
+                    if remote {
+                        "Tab Switch tab  / Filter  r Reload".into()
+                    } else {
+                        "Tab Switch tab  / Filter  R Refresh (0 tokens)  r Reload".into()
+                    }
+                }
+                SkillsTab::Linked => {
+                    if remote {
+                        "Tab Switch tab  j/k Move  Enter Open  / Filter  r Reload".into()
+                    } else {
+                        "Tab Switch tab  j/k Move  Enter Open  i Import/Link  y Sync  x Remove  / Filter".into()
+                    }
+                }
+                _ => {
+                    if remote {
+                        "Tab Switch tab  j/k Move  Enter Open  n New  / Filter  r Reload".into()
+                    } else {
+                        "Tab Switch tab  j/k Move  Enter Open  n New  i Import/Link  / Filter  r Reload"
+                            .into()
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palette: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let has_company = app.active_company_id.is_some();
+    if !SkillsState::is_supported(app.api_level, has_company) {
+        let lines = vec![
+            bold("Skills", palette),
+            Line::default(),
+            muted_line(
+                "Update zerohead on this computer to manage dedicated personal and company skills.",
+                palette,
+            ),
+        ];
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+
+    match &app.skills.view {
+        SkillsView::List => render_list(frame, area, app, palette),
+        SkillsView::Detail {
+            scroll,
+            history_index,
+            ..
+        } => render_detail(frame, area, app, *scroll, *history_index, palette),
+        SkillsView::Editor(ed) => render_editor(frame, area, app, ed, palette),
+        SkillsView::ImportLink(form) => render_folder_form(frame, area, app, form, palette),
+    }
+
+    if let Some(confirm) = &app.skills.confirm {
+        crate::confirm::render(frame, confirm, palette);
+    }
+}
+
+fn scope_badge(skill: &SkillSummary, teams: &[Team]) -> String {
+    match skill.scope {
+        SkillScope::Personal => "Personal".into(),
+        SkillScope::PersonalExternal => {
+            format!(
+                "Linked · {}",
+                clean(skill.source_name.as_deref().unwrap_or("personal"))
+            )
+        }
+        SkillScope::External => {
+            format!(
+                "Linked · {}",
+                clean(skill.source_name.as_deref().unwrap_or("external"))
+            )
+        }
+        SkillScope::Company => "Company".into(),
+        SkillScope::Agent => "Own".into(),
+        SkillScope::Team => skill
+            .team_id
+            .as_ref()
+            .and_then(|id| teams.iter().find(|t| &t.id == id))
+            .map(|t| clean(&t.name))
+            .unwrap_or_else(|| "Team".into()),
+    }
+}
+
+fn render_tabs(app: &AppState, palette: &Palette) -> Line<'static> {
+    let tabs = app
+        .skills
+        .visible_tabs(app.api_level, app.active_company_id.is_some());
+    let mut spans = Vec::new();
+    for (idx, tab) in tabs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", muted_style(palette)));
+        }
+        let active = *tab == app.skills.tab;
+        let style = if active {
+            text_style(palette).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            secondary_style(palette)
+        };
+        spans.push(Span::styled(tab.label().to_owned(), style));
+    }
+    Line::from(spans)
+}
+
+fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let width = usize::from(area.width.saturating_sub(2));
+    lines.push(bold("Skills", palette));
+    lines.push(muted_line(
+        "Reusable instructions you can run with a `/` slash command.",
+        palette,
+    ));
+    lines.push(Line::default());
+    lines.push(render_tabs(app, palette));
+
+    if app.skills.search_editing || !app.skills.search.is_empty() {
+        let cursor = if app.skills.search_editing { "▌" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled("Filter: ", muted_style(palette)),
+            Span::styled(
+                format!("{}{cursor}", clean(&app.skills.search)),
+                text_style(palette),
+            ),
+        ]));
+    }
+
+    if let Some(err) = &app.skills.error {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(err)),
+            Style::default().fg(palette.light),
+        )));
+    }
+    if let Some(note) = &app.skills.notice {
+        lines.push(muted_line(clean(note), palette));
+    }
+    lines.push(Line::default());
+
+    if app.skills.tab == SkillsTab::Commands {
+        render_commands_tab(&mut lines, app, palette);
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+
+    if app.skills.tab == SkillsTab::Linked {
+        let sources = app.skills.all_linked_sources();
+        if app.computers.is_remote() {
+            lines.push(muted_line(
+                "Linked folder management (scan, import, link, sync, remove) is local-only on that computer.",
+                palette,
+            ));
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(
+            format!("Linked folders ({})", sources.len()),
+            text_style(palette).add_modifier(Modifier::BOLD),
+        )));
+        if sources.is_empty() {
+            lines.push(muted_line(
+                if app.computers.is_remote() {
+                    "No linked folders."
+                } else {
+                    "No linked folders yet. Press `i` to import or link a local folder."
+                },
+                palette,
+            ));
+        } else {
+            for (idx, (target, src)) in sources.iter().enumerate() {
+                let marker = if idx == app.skills.source_selected {
+                    "▸ "
+                } else {
+                    "  "
+                };
+                let kind = match target {
+                    StorageTarget::Personal => "Personal",
+                    StorageTarget::Company => "Company",
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{}", clean(&src.name)),
+                        text_style(palette).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  [{kind}] · {} skill{}",
+                            src.skill_count,
+                            if src.skill_count == 1 { "" } else { "s" }
+                        ),
+                        muted_style(palette),
+                    ),
+                ]));
+                lines.push(muted_line(format!("    {}", clean(&src.path)), palette));
+                if let Some(err) = &src.last_error {
+                    lines.push(Line::from(Span::styled(
+                        format!("    ! {}", clean(err)),
+                        Style::default().fg(palette.light),
+                    )));
+                }
+            }
+        }
+        lines.push(Line::default());
+    }
+
+    let filtered = app.skills.filtered_skills(&app.company_data.teams);
+    if filtered.is_empty() {
+        let empty_msg = if app.skills.loading {
+            "Loading skills…"
+        } else if !app.skills.search.is_empty() {
+            "No skills match this filter."
+        } else {
+            "No skills here yet. Press `n` to create one."
+        };
+        lines.push(muted_line(empty_msg, palette));
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+
+    let header_rows = lines.len();
+    let selected = app.skills.selected.min(filtered.len() - 1);
+    for (idx, (skill, qualified)) in filtered.iter().enumerate() {
+        let is_selected = idx == selected;
+        let marker = if is_selected { "▸ " } else { "  " };
+        let row_bg = if is_selected && !palette.is_plain {
+            palette.current_bg
+        } else {
+            palette.page_bg
+        };
+        let alias = format!("/{}", clean(effective_alias(skill)));
+        let mut row1 = vec![Span::styled(
+            format!("{marker}{alias}"),
+            if is_selected {
+                Style::default()
+                    .fg(palette.text)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.text).bg(row_bg)
+            },
+        )];
+        if let Some(q) = qualified {
+            row1.push(Span::styled(
+                format!(" (/{})", clean(q)),
+                Style::default().fg(palette.text_muted).bg(row_bg),
+            ));
+        }
+        if let Some(hint) = skill
+            .argument_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            row1.push(Span::styled(
+                format!(" {}", clean(hint)),
+                Style::default().fg(palette.text_muted).bg(row_bg),
+            ));
+        }
+        row1.push(Span::styled(
+            format!("  {}", clean(&skill.name)),
+            Style::default()
+                .fg(palette.text)
+                .bg(row_bg)
+                .add_modifier(if is_selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+        row1.push(Span::styled(
+            format!("  [{}]", scope_badge(skill, &app.company_data.teams)),
+            Style::default().fg(palette.text_secondary).bg(row_bg),
+        ));
+        if skill.frontmatter_error.is_some() {
+            row1.push(Span::styled(
+                "  ! frontmatter",
+                Style::default().fg(palette.light).bg(row_bg),
+            ));
+        }
+        for c in &skill.connector_statuses {
+            if c.ready && !c.expired {
+                row1.push(Span::styled(
+                    format!("  [{}]", clean(&c.name)),
+                    Style::default().fg(palette.text_muted).bg(row_bg),
+                ));
+            } else {
+                // Attention/amber styling ONLY when a required connector is missing or expired.
+                let suffix = if c.expired { " expired" } else { " missing" };
+                row1.push(Span::styled(
+                    format!("  [! {}{suffix}]", clean(&c.name)),
+                    Style::default().fg(palette.light).bg(row_bg),
+                ));
+            }
+        }
+        lines.push(Line::from(row1));
+
+        let summary = if !skill.when_to_use.trim().is_empty() {
+            skill.when_to_use.as_str()
+        } else {
+            skill.description.as_str()
+        };
+        if !summary.trim().is_empty() {
+            lines.push(muted_line(
+                format!("    {}", fit(&clean(summary), width.saturating_sub(4))),
+                palette,
+            ));
+        }
+    }
+
+    let focus_row = header_rows + selected.saturating_mul(2);
+    let scroll = into_view(focus_row, area.height, lines.len());
+    paint(frame, area, lines, scroll, palette);
+}
+
+fn render_commands_tab(lines: &mut Vec<Line<'static>>, app: &AppState, palette: &Palette) {
+    let remote = app.computers.is_remote();
+    lines.push(muted_line(
+        if remote {
+            "Zero-token command catalog on that computer. Manual refresh is local-only."
+        } else {
+            "Zero-token command catalog on this computer. Press `R` to refresh (uses 0 tokens)."
+        },
+        palette,
+    ));
+    lines.push(Line::default());
+
+    let needle = app.skills.search.trim().to_ascii_lowercase();
+
+    // 1. Zerohead control-plane commands
+    let controls: Vec<_> = app
+        .skills
+        .control_commands
+        .iter()
+        .filter(|e| {
+            needle.is_empty()
+                || format!("/{} {}", e.name, e.description)
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        })
+        .collect();
+    if !controls.is_empty() {
+        lines.push(bold("Model & session (zerohead)", palette));
+        for entry in controls {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  /{}", clean(&entry.name)), text_style(palette)),
+                Span::styled(
+                    format!("  {}", clean(&entry.description)),
+                    secondary_style(palette),
+                ),
+            ]));
+        }
+        lines.push(Line::default());
+    }
+
+    // 2. Discovered harness commands (zero-token)
+    let connected_harnesses = app.harnesses.as_deref().unwrap_or(&[]);
+    for catalog in &app.skills.harness_commands {
+        let label = connected_harnesses
+            .iter()
+            .find(|h| h.harness == catalog.harness)
+            .map(|h| h.label.clone())
+            .unwrap_or_else(|| zerohead_core::enum_str(&catalog.harness).replace('_', " "));
+        let is_connected = connected_harnesses.is_empty()
+            || connected_harnesses
+                .iter()
+                .any(|h| h.harness == catalog.harness && h.state == HarnessState::Connected);
+        if !is_connected {
+            continue;
+        }
+        let matching: Vec<_> = catalog
+            .commands
+            .iter()
+            .filter(|c| {
+                needle.is_empty()
+                    || format!("/{} {}", c.name, c.description)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        lines.push(bold(&format!("{label} commands"), palette));
+        for cmd in matching {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  /{}", clean(&cmd.name)), text_style(palette)),
+                Span::styled(
+                    format!("  {}", clean(&cmd.description)),
+                    secondary_style(palette),
+                ),
+            ]));
+        }
+        lines.push(Line::default());
+    }
+}
+
+fn render_detail(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    scroll: usize,
+    history_index: usize,
+    palette: &Palette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.skills.detail_loading || app.skills.detail.is_none() {
+        lines.push(bold("Skill", palette));
+        lines.push(Line::default());
+        lines.push(muted_line(
+            if app.skills.detail_loading {
+                "Loading skill…"
+            } else {
+                "Skill not loaded."
+            },
+            palette,
+        ));
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+    let detail = app.skills.detail.as_ref().unwrap();
+    let s = &detail.summary;
+    lines.push(bold(&clean(&s.name), palette));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("/{}", clean(effective_alias(s))),
+            text_style(palette).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  [{}]  {}",
+                scope_badge(s, &app.company_data.teams),
+                clean(&s.path)
+            ),
+            muted_style(palette),
+        ),
+    ]));
+    if s.read_only || matches!(s.scope, SkillScope::External | SkillScope::PersonalExternal) {
+        lines.push(muted_line(
+            "Read-only linked skill. Press `p` to Copy to Personal or `c` to Copy to Company.",
+            palette,
+        ));
+    }
+    if let Some(err) = &s.frontmatter_error {
+        lines.push(Line::from(Span::styled(
+            format!("▲ Frontmatter issue: {}", clean(err)),
+            Style::default().fg(palette.light),
+        )));
+    }
+    if let Some(err) = &app.skills.error {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(err)),
+            Style::default().fg(palette.light),
+        )));
+    }
+    if let Some(note) = &app.skills.notice {
+        lines.push(muted_line(clean(note), palette));
+    }
+    lines.push(Line::default());
+
+    if let Some(hint) = &detail.frontmatter.argument_hint {
+        lines.push(text_line(
+            format!("Argument hint: {}", clean(hint)),
+            palette,
+        ));
+    }
+    lines.push(muted_line(
+        format!(
+            "Show in / menu: {} · Surfaces: {}",
+            if detail.frontmatter.user_invocable {
+                "Yes"
+            } else {
+                "No"
+            },
+            if detail.frontmatter.surfaces.is_empty() {
+                "all".into()
+            } else {
+                detail.frontmatter.surfaces.join(", ")
+            }
+        ),
+        palette,
+    ));
+    if !s.when_to_use.is_empty() {
+        lines.push(text_line(
+            format!("When to use: {}", clean(&s.when_to_use)),
+            palette,
+        ));
+    }
+    if !s.description.is_empty() {
+        lines.push(text_line(
+            format!("Description: {}", clean(&s.description)),
+            palette,
+        ));
+    }
+    if !s.connector_statuses.is_empty() {
+        let mut cspans = vec![Span::styled("Connectors: ", muted_style(palette))];
+        for (i, c) in s.connector_statuses.iter().enumerate() {
+            if i > 0 {
+                cspans.push(Span::styled(", ", muted_style(palette)));
+            }
+            let style = if c.ready && !c.expired {
+                secondary_style(palette)
+            } else {
+                Style::default().fg(palette.light)
+            };
+            let suffix = if c.expired {
+                " (expired)"
+            } else if !c.ready {
+                " (missing)"
+            } else {
+                ""
+            };
+            cspans.push(Span::styled(format!("{}{suffix}", clean(&c.name)), style));
+        }
+        lines.push(Line::from(cspans));
+    }
+
+    lines.push(Line::default());
+    lines.push(bold("Instructions", palette));
+    for row in detail.body.lines() {
+        lines.push(text_line(clean(row), palette));
+    }
+
+    if !detail.recent_changes.is_empty() {
+        lines.push(Line::default());
+        lines.push(bold("History (use [ / ] and u to undo)", palette));
+        let sel = history_index.min(detail.recent_changes.len() - 1);
+        for (idx, ch) in detail.recent_changes.iter().enumerate() {
+            let marker = if idx == sel { "▸ " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{marker}{}", clean(&ch.message)),
+                    if idx == sel {
+                        text_style(palette).add_modifier(Modifier::BOLD)
+                    } else {
+                        secondary_style(palette)
+                    },
+                ),
+                Span::styled(
+                    format!("  ({})", clean(&ch.author_name)),
+                    muted_style(palette),
+                ),
+            ]));
+        }
+    }
+
+    let view_scroll = into_view(scroll, area.height, lines.len());
+    paint(frame, area, lines, view_scroll, palette);
+}
+
+fn render_editor(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    ed: &SkillEditor,
+    palette: &Palette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let title = if ed.creating {
+        "New skill"
+    } else {
+        "Edit skill"
+    };
+    lines.push(bold(title, palette));
+    if let Some(err) = &ed.error {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(err)),
+            Style::default().fg(palette.light),
+        )));
+    }
+    lines.push(Line::default());
+
+    let field_line = |label: &str, value: String, focused: bool| -> Line<'static> {
+        let prefix = if focused { "▸ " } else { "  " };
+        let cursor = if focused { "▌" } else { "" };
+        Line::from(vec![
+            Span::styled(
+                format!("{prefix}{label}: "),
+                if focused {
+                    text_style(palette).add_modifier(Modifier::BOLD)
+                } else {
+                    muted_style(palette)
+                },
+            ),
+            Span::styled(format!("{value}{cursor}"), text_style(palette)),
+        ])
+    };
+
+    if ed.creating {
+        let scope_label = match ed.target {
+            StorageTarget::Personal => "Personal".to_owned(),
+            StorageTarget::Company => match &ed.team_id {
+                Some(tid) => app
+                    .company_data
+                    .teams
+                    .iter()
+                    .find(|t| &t.id == tid)
+                    .map(|t| format!("Team: {}", clean(&t.name)))
+                    .unwrap_or_else(|| "Team".into()),
+                None => "Company".into(),
+            },
+        };
+        lines.push(field_line(
+            "Scope (←/→/Space)",
+            scope_label,
+            ed.focus == EditorField::Scope,
+        ));
+    }
+    lines.push(field_line(
+        "Name",
+        clean(&ed.name),
+        ed.focus == EditorField::Name,
+    ));
+    if ed.creating {
+        lines.push(field_line(
+            "Slug",
+            if ed.slug.is_empty() {
+                format!("(auto: {})", ed.effective_slug())
+            } else {
+                clean(&ed.slug)
+            },
+            ed.focus == EditorField::Slug,
+        ));
+    }
+    lines.push(field_line(
+        "Slash alias",
+        if ed.slash.is_empty() {
+            format!("/{}", ed.effective_slug())
+        } else {
+            format!("/{}", clean(ed.slash.trim_start_matches('/')))
+        },
+        ed.focus == EditorField::Slash,
+    ));
+    lines.push(field_line(
+        "Show in / menu (Space)",
+        if ed.user_invocable { "Yes" } else { "No" }.into(),
+        ed.focus == EditorField::UserInvocable,
+    ));
+    lines.push(field_line(
+        "Argument hint",
+        clean(&ed.argument_hint),
+        ed.focus == EditorField::ArgumentHint,
+    ));
+    let surf_display = if ed.surfaces.is_empty() {
+        "all (0:all 1:chat 2:assistants 3:tasks 4:bridge)".into()
+    } else {
+        format!(
+            "{} (0:all 1:chat 2:assistants 3:tasks{})",
+            ed.surfaces.join(", "),
+            if ed.target == StorageTarget::Personal {
+                ""
+            } else {
+                " 4:bridge"
+            }
+        )
+    };
+    lines.push(field_line(
+        "Surfaces",
+        surf_display,
+        ed.focus == EditorField::Surfaces,
+    ));
+    lines.push(field_line(
+        "When to use",
+        clean(&ed.when_to_use),
+        ed.focus == EditorField::WhenToUse,
+    ));
+    lines.push(field_line(
+        "Description",
+        clean(&ed.description),
+        ed.focus == EditorField::Description,
+    ));
+    lines.push(field_line(
+        "Triggers (csv)",
+        clean(&ed.triggers),
+        ed.focus == EditorField::Triggers,
+    ));
+    lines.push(field_line(
+        "Required connectors (csv)",
+        clean(&ed.required_connectors),
+        ed.focus == EditorField::RequiredConnectors,
+    ));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        if ed.focus == EditorField::Body {
+            "▸ Instructions (Markdown — Enter adds newline, Ctrl-S saves):"
+        } else {
+            "  Instructions (Markdown):"
+        },
+        if ed.focus == EditorField::Body {
+            text_style(palette).add_modifier(Modifier::BOLD)
+        } else {
+            muted_style(palette)
+        },
+    )));
+    for row in ed.body.lines() {
+        lines.push(text_line(format!("  {}", clean(row)), palette));
+    }
+    if ed.focus == EditorField::Body {
+        lines.push(muted_line("  ▌", palette));
+    }
+    lines.push(Line::default());
+    lines.push(field_line(
+        "Change note (Enter saves)",
+        clean(&ed.message),
+        ed.focus == EditorField::Message,
+    ));
+
+    paint(frame, area, lines, 0, palette);
+}
+
+fn render_folder_form(
+    frame: &mut Frame,
+    area: Rect,
+    _app: &AppState,
+    form: &FolderForm,
+    palette: &Palette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(bold("Import or link local skill folder", palette));
+    lines.push(muted_line(
+        "Local-only. Press Ctrl-F to scan, Ctrl-L to link read-only, Ctrl-I to import selected.",
+        palette,
+    ));
+    if let Some(err) = &form.error {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(err)),
+            Style::default().fg(palette.light),
+        )));
+    }
+    lines.push(Line::default());
+
+    let scope = match form.target {
+        StorageTarget::Personal => "Personal",
+        StorageTarget::Company => "Company",
+    };
+    let row = |label: &str, val: String, focused: bool| {
+        Line::from(vec![
+            Span::styled(
+                format!("{}{label}: ", if focused { "▸ " } else { "  " }),
+                if focused {
+                    text_style(palette).add_modifier(Modifier::BOLD)
+                } else {
+                    muted_style(palette)
+                },
+            ),
+            Span::styled(
+                format!("{val}{}", if focused { "▌" } else { "" }),
+                text_style(palette),
+            ),
+        ])
+    };
+    lines.push(row(
+        "Scope (←/→)",
+        scope.into(),
+        form.focus == FolderFormFocus::Scope,
+    ));
+    lines.push(row(
+        "Folder path",
+        clean(&form.path),
+        form.focus == FolderFormFocus::Path,
+    ));
+    lines.push(row(
+        "Name (for linking)",
+        clean(&form.name),
+        form.focus == FolderFormFocus::Name,
+    ));
+    lines.push(Line::default());
+
+    if let Some(entries) = &form.scanned {
+        lines.push(bold(
+            &format!("Scanned skills ({}) — Ctrl-I to import", entries.len()),
+            palette,
+        ));
+        for (idx, e) in entries.iter().enumerate() {
+            let checked = if form.selected_slugs.contains(&e.slug) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let marker = if idx == form.scan_index { "▸ " } else { "  " };
+            let exists = if e.exists { " (exists)" } else { "" };
+            lines.push(text_line(
+                format!(
+                    "{marker}{checked} {} — {}{exists}",
+                    clean(&e.slug),
+                    clean(&e.name)
+                ),
+                palette,
+            ));
+        }
+    }
+
+    paint(frame, area, lines, 0, palette);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use zerohead_core::{
+        AdapterKind, SkillAppliesTo, SkillConnectorStatus, SkillStats, SlashExecutionMode,
+        SlashInvocation, SlashKind, SlashSurface, StandaloneChatId, StandaloneChatMessage,
+        StandaloneChatMessageId, StandaloneChatMessageKind, StandaloneChatMessageStatus,
+        StandaloneChatRole, StandaloneChatSummary,
+    };
+
+    use crate::state::{ConnectionStatus, Screen};
+    use crate::theme::ColorMode;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn skills_list_uses_amber_only_for_missing_or_expired_connectors() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: 56,
+            screen: Screen::Skills,
+            ..Default::default()
+        };
+        app.skills.personal_skills.push(SkillSummary {
+            path: "skills/outreach.md".into(),
+            slug: "outreach".into(),
+            scope: SkillScope::Personal,
+            team_id: None,
+            source_id: None,
+            source_name: None,
+            name: "Outreach".into(),
+            description: "Send follow-ups".into(),
+            when_to_use: "When reaching out".into(),
+            triggers: Vec::new(),
+            applies_to: SkillAppliesTo::default(),
+            required_connectors: vec!["github".into(), "gmail".into()],
+            slash: "outreach".into(),
+            user_invocable: true,
+            argument_hint: Some("<lead>".into()),
+            arguments: Vec::new(),
+            surfaces: Vec::new(),
+            default_model: None,
+            default_effort: None,
+            connector_statuses: vec![
+                SkillConnectorStatus {
+                    name: "github".into(),
+                    ready: true,
+                    expired: false,
+                },
+                SkillConnectorStatus {
+                    name: "gmail".into(),
+                    ready: false,
+                    expired: true,
+                },
+            ],
+            stats: SkillStats::default(),
+            read_only: false,
+            frontmatter_error: None,
+            changed_at: None,
+        });
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let palette = Palette::for_state(ColorMode::TrueColor, None);
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("/outreach"));
+        assert!(text.contains("<lead>"));
+        assert!(text.contains("[Personal]"));
+        assert!(text.contains("[github]"));
+        assert!(text.contains("[! gmail expired]"));
+
+        // Verify amber (`palette.light`) is applied to the expired badge, NOT the ready badge.
+        let buf = terminal.backend().buffer();
+        let mut found_amber_gmail = false;
+        let mut found_amber_github = false;
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            for x in 0..buf.area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            if let Some(pos) = row.find("! gmail expired")
+                && buf[(pos as u16, y)].fg == palette.light
+            {
+                found_amber_gmail = true;
+            }
+            if let Some(pos) = row.find("[github]")
+                && buf[(pos as u16, y)].fg == palette.light
+            {
+                found_amber_github = true;
+            }
+        }
+        assert!(found_amber_gmail, "expired connector must use amber");
+        assert!(!found_amber_github, "ready connector must not use amber");
+    }
+
+    #[test]
+    fn standalone_chat_renders_command_notice_muted_and_invocation_chip_without_raw_markdown() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: 56,
+            screen: Screen::StandaloneChat,
+            ..Default::default()
+        };
+        let cid = StandaloneChatId::from("c1");
+        app.standalone_chat.active_chat = Some(StandaloneChatSummary {
+            id: cid.clone(),
+            title: "Slash chat".into(),
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            effort: None,
+            company_id: None,
+            archived_at: None,
+            created_at: 0,
+            updated_at: 0,
+            last_message_at: 10,
+            last_preview: None,
+            is_running: false,
+            company_name: None,
+        });
+        app.standalone_chat.view = crate::standalone_chat::StandaloneChatView::Chat {
+            chat_id: cid.clone(),
+            scroll: 0,
+            follow_tail: true,
+        };
+        app.standalone_chat.messages = vec![
+            StandaloneChatMessage {
+                id: StandaloneChatMessageId::from("m1"),
+                chat_id: cid.clone(),
+                role: StandaloneChatRole::User,
+                content: "# SECRET RAW EXPANDED MARKDOWN BODY THAT MUST NEVER RENDER".into(),
+                status: StandaloneChatMessageStatus::Complete,
+                error: None,
+                adapter: None,
+                model: None,
+                effort: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_e7: None,
+                message_kind: Some(StandaloneChatMessageKind::Turn),
+                invocation: Some(SlashInvocation {
+                    kind: SlashKind::Skill,
+                    execution_mode: SlashExecutionMode::SkillExpansion,
+                    command: "/personal:review".into(),
+                    label: "Review".into(),
+                    surface: Some(SlashSurface::Chat),
+                    args: Some("src/lib.rs".into()),
+                    skill_path: Some("skills/review.md".into()),
+                    skill_scope: Some(SkillScope::Personal),
+                    scope_agent_id: None,
+                    harness: None,
+                }),
+                created_at: 1,
+                finished_at: Some(1),
+            },
+            StandaloneChatMessage {
+                id: StandaloneChatMessageId::from("m2"),
+                chat_id: cid,
+                role: StandaloneChatRole::Assistant,
+                content: "Tokens: 10 in / 20 out · Cost: $0.0010".into(),
+                status: StandaloneChatMessageStatus::Complete,
+                error: None,
+                adapter: None,
+                model: None,
+                effort: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_e7: None,
+                message_kind: Some(StandaloneChatMessageKind::CommandNotice),
+                invocation: Some(SlashInvocation {
+                    kind: SlashKind::SessionCommand,
+                    execution_mode: SlashExecutionMode::ControlPlane,
+                    command: "/cost".into(),
+                    label: "cost".into(),
+                    surface: Some(SlashSurface::Chat),
+                    args: None,
+                    skill_path: None,
+                    skill_scope: None,
+                    scope_agent_id: None,
+                    harness: None,
+                }),
+                created_at: 2,
+                finished_at: Some(2),
+            },
+        ];
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let palette = Palette::for_state(ColorMode::TrueColor, None);
+        terminal
+            .draw(|f| crate::standalone_chat::render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("[/personal:review · personal] src/lib.rs"));
+        assert!(!text.contains("SECRET RAW EXPANDED MARKDOWN"));
+        assert!(text.contains("· /cost — Tokens: 10 in / 20 out"));
+        // Command notice must NOT be styled as a fake Assistant speaker header.
+        assert!(!text.contains("\nAssistant\n"));
+    }
+}

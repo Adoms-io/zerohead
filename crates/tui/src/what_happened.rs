@@ -1794,7 +1794,15 @@ pub fn what_happened(input: &WhatHappenedInput<'_>) -> WhatHappened {
         order += 1;
         rows.push((step, order));
     };
-    let request = if input.task.description.trim().is_empty() {
+    let request_owned;
+    let request = if let Some(inv) = input.task.invocation.as_ref() {
+        let (badge, args) = crate::slash::format_invocation_user_text(inv);
+        request_owned = match args {
+            Some(a) => format!("{badge} {a}"),
+            None => badge,
+        };
+        request_owned.as_str()
+    } else if input.task.description.trim().is_empty() {
         input.task.title.trim()
     } else {
         input.task.description.trim()
@@ -1811,9 +1819,20 @@ pub fn what_happened(input: &WhatHappenedInput<'_>) -> WhatHappened {
         {
             continue;
         }
+        let body_owned;
+        let display_body = if let Some(inv) = comment.invocation.as_ref() {
+            let (badge, args) = crate::slash::format_invocation_user_text(inv);
+            body_owned = match args {
+                Some(a) => format!("{badge} {a}"),
+                None => badge,
+            };
+            body_owned.as_str()
+        } else {
+            comment.body.as_str()
+        };
         let Some(message) = message_step(
             comment.created_at,
-            &comment.body,
+            display_body,
             format!("comment:{}", comment.id),
         ) else {
             continue;

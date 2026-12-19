@@ -175,6 +175,12 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
     if let Some(notice) = app.status_notice.as_deref() {
         lines.push(styled(notice.to_owned(), text_style(palette)));
     }
+    if let Some(slash_note) = app.browse.slash_notice.as_deref() {
+        lines.push(styled(
+            format!("· {}", crate::memory_ui::clean(slash_note)),
+            muted(palette),
+        ));
+    }
     lines.push(Line::raw(""));
     lines.push(filter_line(&app.browse, &board.counts, palette));
     if app.browse.extra_open || app.browse.extra.is_active() {
@@ -335,6 +341,12 @@ fn render_detail(
     if let Some(notice) = app.status_notice.as_deref() {
         lines.push(styled(notice.to_owned(), text_style(palette)));
     }
+    if let Some(slash_note) = app.browse.slash_notice.as_deref() {
+        lines.push(styled(
+            format!("· {}", crate::memory_ui::clean(slash_note)),
+            muted(palette),
+        ));
+    }
     if let Some(error) = app
         .browse
         .comment_error
@@ -433,6 +445,35 @@ fn render_detail(
     }
     paint_log(frame, rows[0], lines, app, palette);
     render_dock(frame, rows[1], app, task, palette);
+    if app.browse.comment_armed {
+        let assignee = task
+            .assignee_agent_id
+            .as_ref()
+            .and_then(|id| app.company_data.agents.iter().find(|a| &a.id == id));
+        let active_model = task.model_override.as_deref().or_else(|| {
+            assignee.and_then(|a| {
+                a.adapter_config
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+            })
+        });
+        let picker_ctx = crate::slash::PickerContext {
+            adapter: assignee.map(|a| a.adapter),
+            active_model,
+            model_catalogs: &app.model_catalogs,
+            harnesses: app.harnesses.as_deref().unwrap_or(&[]),
+            companies: &app.companies,
+        };
+        crate::slash::render_overlay(
+            frame,
+            area,
+            &app.slash,
+            &app.browse.comment_draft,
+            &picker_ctx,
+            app.api_level,
+            palette,
+        );
+    }
 }
 
 fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palette: &Palette) {
