@@ -117,6 +117,8 @@ pub struct SlashInvocation {
     pub command: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SlashSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_path: Option<String>,

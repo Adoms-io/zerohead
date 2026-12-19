@@ -53,6 +53,16 @@ pub struct NewEstimate<'a> {
     pub cost_e7: i64,
 }
 
+/// Cumulative usage and pricing counts for one task, agent, or company across runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntityCostTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_e7: i64,
+    pub priced_count: u64,
+    pub unpriced_count: u64,
+}
+
 /// Spend and unfinished runs at one moment, read together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetPosition {
@@ -173,45 +183,59 @@ impl CompanyDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Cumulative `(input_tokens, output_tokens, cost_e7)` for one task or one agent across all runs.
+    /// Cumulative tokens, priced/estimated cost, and priced/unpriced row counts for one task,
+    /// one agent, or the whole company across all runs.
     pub fn entity_cost_totals(
         &self,
         task_id: Option<&TaskId>,
         agent_id: Option<&AgentId>,
-    ) -> Result<(u64, u64, i64)> {
+    ) -> Result<EntityCostTotals> {
         let conn = self.conn();
-        let (inp, out, cost): (i64, i64, i64) = if let Some(tid) = task_id {
-            conn.query_row(
-                "SELECT COALESCE(SUM(c.input_tokens), 0),
-                        COALESCE(SUM(c.output_tokens), 0),
-                        COALESCE(SUM(c.cost_e7), 0)
-                 FROM costs c
-                 JOIN runs r ON r.id = c.run_id
-                 WHERE r.task_id = ?1",
-                params![tid.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-        } else if let Some(aid) = agent_id {
-            conn.query_row(
-                "SELECT COALESCE(SUM(input_tokens), 0),
-                        COALESCE(SUM(output_tokens), 0),
-                        COALESCE(SUM(cost_e7), 0)
-                 FROM costs
-                 WHERE agent_id = ?1",
-                params![aid.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-        } else {
-            conn.query_row(
-                "SELECT COALESCE(SUM(input_tokens), 0),
-                        COALESCE(SUM(output_tokens), 0),
-                        COALESCE(SUM(cost_e7), 0)
-                 FROM costs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?
-        };
-        Ok((inp.max(0) as u64, out.max(0) as u64, cost))
+        let (inp, out, cost, priced, unpriced): (i64, i64, i64, i64, i64) =
+            if let Some(tid) = task_id {
+                conn.query_row(
+                    "SELECT COALESCE(SUM(c.input_tokens), 0),
+                            COALESCE(SUM(c.output_tokens), 0),
+                            COALESCE(SUM(c.cost_e7), 0),
+                            COALESCE(SUM(CASE WHEN c.cost_e7 IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN c.cost_e7 IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM costs c
+                     JOIN runs r ON r.id = c.run_id
+                     WHERE r.task_id = ?1",
+                    params![tid.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?
+            } else if let Some(aid) = agent_id {
+                conn.query_row(
+                    "SELECT COALESCE(SUM(input_tokens), 0),
+                            COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(cost_e7), 0),
+                            COALESCE(SUM(CASE WHEN cost_e7 IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN cost_e7 IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM costs
+                     WHERE agent_id = ?1",
+                    params![aid.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COALESCE(SUM(input_tokens), 0),
+                            COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(cost_e7), 0),
+                            COALESCE(SUM(CASE WHEN cost_e7 IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN cost_e7 IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM costs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?
+            };
+        Ok(EntityCostTotals {
+            input_tokens: inp.max(0) as u64,
+            output_tokens: out.max(0) as u64,
+            cost_e7: cost,
+            priced_count: priced.max(0) as u64,
+            unpriced_count: unpriced.max(0) as u64,
+        })
     }
 
     /// Spend per UTC day for one agent over the last `days` complete days, oldest first

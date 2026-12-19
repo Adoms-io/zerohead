@@ -2017,14 +2017,29 @@ mod tests {
             unassigned.text
         );
 
-        // Personal skills, native CLI passthrough, control commands, and reserved /note are blocked.
+        // Save a company skill whose slash alias collides with the reserved `/note` command.
+        crate::rpc::dispatch(
+            state,
+            &device,
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":"skills/note.md",
+                "frontmatter":{"name":"Note Skill","surfaces":["bridge"]},
+                "body":"Should never shadow reserved /note"
+            }),
+            false,
+        )
+        .ok()
+        .unwrap();
+
+        // Personal skills, native CLI passthrough, control commands, and unknown commands are blocked.
         for blocked in [
             "/personal:private",
             "/private",
             "/claude:review",
             "/agy:plan",
             "/model sonnet",
-            "/note remember this",
+            "/unknown-cmd remember this",
             "/chat-only",
         ] {
             let reply = handle_slash_command(state, &bridge, blocked, "m5", now).unwrap();
@@ -2034,6 +2049,15 @@ mod tests {
                 reply.text
             );
         }
+
+        // A company skill named `note` must never shadow the reserved `/note` bridge command.
+        let note_reply =
+            handle_slash_command(state, &bridge, "/note remember this", "m6", now).unwrap();
+        assert!(
+            note_reply.link_task.is_none(),
+            "company skill `note` must not create a task for reserved /note: {}",
+            note_reply.text
+        );
 
         server.shutdown().await;
     }

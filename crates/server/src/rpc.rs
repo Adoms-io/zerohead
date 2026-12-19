@@ -1216,6 +1216,19 @@ enum CommentSlash {
     ControlNotice { notice: String },
 }
 
+fn reject_native_passthrough(inv: Option<SlashInvocation>) -> Outcome<Option<SlashInvocation>> {
+    if let Some(ref i) = inv
+        && i.kind == zerohead_core::SlashKind::HarnessCommand
+        && i.execution_mode == zerohead_core::SlashExecutionMode::NativePassthrough
+    {
+        return Err(RpcError::invalid(
+            "Native harness slash commands are only supported in Standalone Chat.",
+        )
+        .into());
+    }
+    Ok(inv)
+}
+
 fn resolve_comment_slash(
     state: &AppState,
     surface: SlashSurface,
@@ -1242,7 +1255,9 @@ fn resolve_comment_slash(
         remote,
     )?;
     match res.outcome {
-        SlashOutcome::DispatchReady { invocation, .. } => Ok(CommentSlash::Send(invocation)),
+        SlashOutcome::DispatchReady { invocation, .. } => {
+            Ok(CommentSlash::Send(reject_native_passthrough(invocation)?))
+        }
         SlashOutcome::ControlNotice { notice, .. } => Ok(CommentSlash::ControlNotice { notice }),
         SlashOutcome::ConfirmRequired { summary, .. } => Err(RpcError::conflict(summary).into()),
     }
@@ -1256,22 +1271,33 @@ fn assistants_create_thread(
     if p.message.trim().is_empty() {
         return Err(RpcError::invalid("message cannot be empty").into());
     }
-    let invocation = match resolve_comment_slash(
-        state,
-        SlashSurface::Assistants,
-        &p.company_id,
-        None,
-        Some(&p.agent_id),
-        &p.message,
-        remote,
-    )? {
-        CommentSlash::Send(inv) => inv,
-        CommentSlash::ControlNotice { .. } => {
-            return Err(RpcError::invalid(
-                "Use slash.execute or an existing thread to run control commands.",
-            )
-            .into());
+    let invocation = if p.message.starts_with('/') {
+        let res = crate::slash::execute_sync_for_creation(
+            state,
+            SlashExecuteParams {
+                surface: SlashSurface::Assistants,
+                input: p.message.clone(),
+                company_id: Some(p.company_id.clone()),
+                agent_id: Some(p.agent_id.clone()),
+                task_id: None,
+                chat_id: None,
+                confirm_agent_update: None,
+            },
+            remote,
+        )?;
+        match res.outcome {
+            SlashOutcome::DispatchReady { invocation, .. } => {
+                reject_native_passthrough(invocation)?
+            }
+            SlashOutcome::ControlNotice { .. } | SlashOutcome::ConfirmRequired { .. } => {
+                return Err(RpcError::invalid(
+                    "Use slash.execute or an existing thread to run control commands.",
+                )
+                .into());
+            }
         }
+    } else {
+        None
     };
     let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let db = state.store.company(&p.company_id)?;
@@ -1405,7 +1431,7 @@ fn tasks_create(state: &AppState, p: TasksCreateParams, remote: bool) -> Outcome
     }
     let title = p.title.trim().to_owned();
     let (invoked_skill_path, invocation) = if title.starts_with('/') {
-        let res = crate::slash::execute_sync(
+        let res = crate::slash::execute_sync_for_creation(
             state,
             SlashExecuteParams {
                 surface: SlashSurface::Tasks,
@@ -1419,13 +1445,12 @@ fn tasks_create(state: &AppState, p: TasksCreateParams, remote: bool) -> Outcome
             remote,
         )?;
         match res.outcome {
-            SlashOutcome::DispatchReady {
-                invocation: Some(inv),
-                ..
-            } => (inv.skill_path.clone(), Some(inv)),
-            SlashOutcome::DispatchReady {
-                invocation: None, ..
-            } => (None, None),
+            SlashOutcome::DispatchReady { invocation, .. } => {
+                match reject_native_passthrough(invocation)? {
+                    Some(inv) => (inv.skill_path.clone(), Some(inv)),
+                    None => (None, None),
+                }
+            }
             SlashOutcome::ControlNotice { .. } | SlashOutcome::ConfirmRequired { .. } => {
                 return Err(RpcError::invalid(
                     "Use slash.execute or a task comment to run control commands.",

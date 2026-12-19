@@ -40,7 +40,7 @@ pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
     StoredConnector,
 };
-pub use costs::{BudgetPosition, NewCost, NewEstimate};
+pub use costs::{BudgetPosition, EntityCostTotals, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RecordedRuntime, RunFilter, RunFinish, RunTargetInfo};
@@ -1743,6 +1743,7 @@ pub(crate) mod tests {
             execution_mode: zerohead_core::SlashExecutionMode::SkillExpansion,
             command: "/review".into(),
             label: "Review".into(),
+            surface: Some(zerohead_core::SlashSurface::Tasks),
             args: Some("main.rs".into()),
             skill_path: Some("skills/review.md".into()),
             skill_scope: Some(zerohead_core::SkillScope::Company),

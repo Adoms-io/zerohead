@@ -218,7 +218,12 @@ impl Context {
                     MemoryScope::Company => SkillScope::Company,
                 };
                 if let Some(entry) = self.skill(&meta, kind, None, &connectors) {
-                    out.push(Candidate::new(entry));
+                    let explicit_description =
+                        (!meta.description.is_empty()).then(|| line(&meta.description));
+                    out.push(Candidate {
+                        explicit_description,
+                        ..Candidate::new(entry)
+                    });
                 }
             }
         }
@@ -230,7 +235,12 @@ impl Context {
                         && let Some(entry) =
                             self.skill(&meta, SkillScope::Personal, None, &connectors)
                     {
-                        out.push(Candidate::new(entry));
+                        let explicit_description =
+                            (!meta.description.is_empty()).then(|| line(&meta.description));
+                        out.push(Candidate {
+                            explicit_description,
+                            ..Candidate::new(entry)
+                        });
                     }
                 }
             }
@@ -273,12 +283,15 @@ impl Context {
             for file in files {
                 if let Some(entry) = self.skill(&file.parsed.meta, scope, Some(&source), connectors)
                 {
+                    let explicit_description = (!file.parsed.meta.description.is_empty())
+                        .then(|| line(&file.parsed.meta.description));
                     // Keep the exact bytes whose frontmatter was authorized, only for the requested alias.
                     let linked = wanted
                         .filter(|name| name.split(':').any(|part| part == entry.name))
                         .map(|_| Box::new(file.parsed));
                     out.push(Candidate {
                         linked,
+                        explicit_description,
                         ..Candidate::new(entry)
                     });
                 }
@@ -352,6 +365,7 @@ struct Candidate {
     entry: SlashEntry,
     linked: Option<Box<ParsedSkill>>,
     harness_source: Option<HarnessCommandSource>,
+    explicit_description: Option<String>,
 }
 impl Candidate {
     fn new(entry: SlashEntry) -> Self {
@@ -359,6 +373,7 @@ impl Candidate {
             entry,
             linked: None,
             harness_source: None,
+            explicit_description: None,
         }
     }
 
@@ -490,6 +505,38 @@ enum ExecuteStep {
     },
 }
 
+/// Resolution returned to `standalone_chat` so `send` and `create` can run `/compact` directly
+/// and return the actual `(user_message, assistant_message)` pair.
+pub(crate) enum ChatSlashResolution {
+    Ready(SlashExecuteResult),
+    CompactChat {
+        chat_id: zerohead_core::StandaloneChatId,
+        focus: Option<String>,
+        invocation: SlashInvocation,
+    },
+}
+
+/// Resolves a leading `/` Standalone Chat input without collapsing `/compact` into a single notice.
+pub(crate) async fn resolve_chat_input(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+) -> Outcome<ChatSlashResolution> {
+    let state_for_sync = state.clone();
+    match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
+        ExecuteStep::Ready(res) => Ok(ChatSlashResolution::Ready(res)),
+        ExecuteStep::CompactChat {
+            chat_id,
+            focus,
+            invocation,
+        } => Ok(ChatSlashResolution::CompactChat {
+            chat_id,
+            focus,
+            invocation,
+        }),
+    }
+}
+
 /// Async WebSocket entry point for `slash.execute` (supports spawning `/compact`).
 pub(crate) async fn dispatch(
     state: &AppState,
@@ -507,7 +554,7 @@ pub(crate) async fn execute(
     remote: bool,
 ) -> Outcome<SlashExecuteResult> {
     let state_for_sync = state.clone();
-    match blocking(move || execute_inner(&state_for_sync, p, remote)).await? {
+    match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
         ExecuteStep::Ready(res) => Ok(res),
         ExecuteStep::CompactChat {
             chat_id,
@@ -521,13 +568,14 @@ pub(crate) async fn execute(
                     CompactionOutcome::Empty { summary, message } => SlashOutcome::ControlNotice {
                         notice: message.content.clone(),
                         updated_chat: Some(Box::new(summary)),
-                        message: Some(Box::new(message)),
+                        message: Some(message),
                         created_thread_id: None,
                     },
                     CompactionOutcome::Started {
                         summary,
                         assistant_message,
                         compacted_count,
+                        ..
                     } => {
                         let noun = if compacted_count == 1 {
                             "message"
@@ -537,7 +585,7 @@ pub(crate) async fn execute(
                         SlashOutcome::ControlNotice {
                             notice: format!("Compacting {compacted_count} earlier {noun}…"),
                             updated_chat: Some(Box::new(summary)),
-                            message: Some(Box::new(assistant_message)),
+                            message: Some(assistant_message),
                             created_thread_id: None,
                         }
                     }
@@ -553,7 +601,7 @@ pub(crate) fn execute_sync(
     p: SlashExecuteParams,
     remote: bool,
 ) -> Outcome<SlashExecuteResult> {
-    match execute_inner(state, p, remote)? {
+    match execute_inner(state, p, remote, true)? {
         ExecuteStep::Ready(res) => Ok(res),
         ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
             "Use WebSocket slash.execute or standalone_chat.send to compact a chat.",
@@ -562,7 +610,28 @@ pub(crate) fn execute_sync(
     }
 }
 
-fn execute_inner(state: &AppState, p: SlashExecuteParams, remote: bool) -> Outcome<ExecuteStep> {
+/// Creation-safe synchronous slash resolution (`tasks.create`, `assistants.create_thread`):
+/// rejects control-plane commands before any side effect can execute.
+pub(crate) fn execute_sync_for_creation(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+) -> Outcome<SlashExecuteResult> {
+    match execute_inner(state, p, remote, false)? {
+        ExecuteStep::Ready(res) => Ok(res),
+        ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
+            "Use slash.execute or an existing thread or task to run control commands.",
+        )
+        .into()),
+    }
+}
+
+fn execute_inner(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+    allow_controls: bool,
+) -> Outcome<ExecuteStep> {
     let ctx = Context::load(
         state,
         SlashCatalogParams {
@@ -642,6 +711,7 @@ fn execute_inner(state: &AppState, p: SlashExecuteParams, remote: bool) -> Outco
         execution_mode: e.execution_mode,
         command: format!("/{name}"),
         label: e.label.clone(),
+        surface: Some(p.surface),
         args: (!args.is_empty()).then(|| args.to_owned()),
         skill_path: e.skill_path.clone(),
         skill_scope: e.skill_scope,
@@ -649,6 +719,12 @@ fn execute_inner(state: &AppState, p: SlashExecuteParams, remote: bool) -> Outco
     };
     let preview = match e.kind {
         SlashKind::ModelCommand | SlashKind::SessionCommand => {
+            if !allow_controls {
+                return Err(RpcError::invalid(
+                    "Use slash.execute or an existing thread or task to run control commands.",
+                )
+                .into());
+            }
             match controls::resolve(state, &ctx, &p, name, args, remote, &invocation)? {
                 controls::ControlStep::Done(outcome) => {
                     return Ok(ExecuteStep::Ready(SlashExecuteResult { outcome }));
@@ -695,7 +771,7 @@ fn execute_inner(state: &AppState, p: SlashExecuteParams, remote: bool) -> Outco
                 HarnessCommandSource::Builtin if adapter == AdapterKind::Codex => {
                     render_invoked_skill(
                         &e.label,
-                        "Review the changes for bugs, regressions, and missing tests. Report findings with file and line references.",
+                        zerohead_engine::skills::CODEX_REVIEW_PROMPT,
                         args,
                         &[],
                     )

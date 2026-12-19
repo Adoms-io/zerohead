@@ -230,10 +230,21 @@ fn format_cost(
     input_tokens: u64,
     output_tokens: u64,
     cost_e7: i64,
+    priced_count: u64,
+    unpriced_count: u64,
     windows: &[UsageWindow],
 ) -> String {
-    let dollars = cost_e7 as f64 / 10_000_000.0;
-    let mut out = format!("Tokens: {input_tokens} in / {output_tokens} out · Cost: ${dollars:.4}");
+    let cost_part = if priced_count == 0 && unpriced_count > 0 {
+        "Cost: unavailable (unpriced)".to_owned()
+    } else {
+        let dollars = cost_e7 as f64 / 10_000_000.0;
+        if unpriced_count > 0 {
+            format!("Cost: ${dollars:.4} (+ {unpriced_count} unpriced)")
+        } else {
+            format!("Cost: ${dollars:.4}")
+        }
+    };
+    let mut out = format!("Tokens: {input_tokens} in / {output_tokens} out · {cost_part}");
     for w in windows {
         out.push_str(&format!(" · {}: {:.0}%", line(&w.label), w.used_pct));
     }
@@ -249,11 +260,30 @@ fn format_skills_list(state: &AppState, ctx: &Context, filter: &str) -> Outcome<
         if e.kind != SlashKind::Skill {
             continue;
         }
+        let is_personal = matches!(
+            e.skill_scope,
+            Some(SkillScope::Personal | SkillScope::PersonalExternal)
+        );
+        // Never persist personal skills into company task/assistant comments read by agents.
+        if is_personal
+            && matches!(
+                ctx.surface,
+                SlashSurface::Tasks | SlashSurface::Assistants | SlashSurface::HomeDock
+            )
+        {
+            continue;
+        }
+        // For personal skills, never fall back to body-derived `when_to_use` in notices.
+        let desc = if is_personal {
+            c.explicit_description.as_deref().unwrap_or("")
+        } else {
+            e.description.as_str()
+        };
         if !needle.is_empty()
             && !e.name.to_ascii_lowercase().contains(&needle)
             && !e.qualified_name.to_ascii_lowercase().contains(&needle)
             && !e.label.to_ascii_lowercase().contains(&needle)
-            && !e.description.to_ascii_lowercase().contains(&needle)
+            && !desc.to_ascii_lowercase().contains(&needle)
         {
             continue;
         }
@@ -262,10 +292,10 @@ fn format_skills_list(state: &AppState, ctx: &Context, filter: &str) -> Outcome<
         } else {
             &e.name
         };
-        if e.description.is_empty() {
+        if desc.is_empty() {
             lines.push(format!("/{display}"));
         } else {
-            lines.push(format!("/{display} — {}", e.description));
+            lines.push(format!("/{display} — {desc}"));
         }
         if lines.len() >= 15 {
             break;
@@ -378,6 +408,8 @@ pub(super) fn resolve(
                     totals.input_tokens,
                     totals.output_tokens,
                     totals.cost_e7,
+                    totals.priced_count,
+                    totals.unpriced_count,
                     &windows,
                 );
                 return emit_chat_notice(state, &chat.id, text, invocation);
@@ -387,11 +419,18 @@ pub(super) fn resolve(
                 .as_ref()
                 .ok_or_else(|| RpcError::invalid("Choose a company first."))?;
             let db = state.store.company(company_id)?;
-            let (inp, out, cost_e7) = db.entity_cost_totals(
+            let totals = db.entity_cost_totals(
                 ctx.task.as_ref().map(|t| &t.id),
                 ctx.agent.as_ref().map(|a| &a.id),
             )?;
-            return Ok(plain_notice(format_cost(inp, out, cost_e7, &windows)));
+            return Ok(plain_notice(format_cost(
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.cost_e7,
+                totals.priced_count,
+                totals.unpriced_count,
+                &windows,
+            )));
         }
         "stop" => {
             if ctx.surface == SlashSurface::Chat {
@@ -405,6 +444,9 @@ pub(super) fn resolve(
                     "No reply is currently running."
                 };
                 return emit_chat_notice(state, &chat.id, text.into(), invocation);
+            }
+            if ctx.task.is_none() && ctx.agent.is_none() {
+                return Err(RpcError::invalid("Choose a task or agent to stop.").into());
             }
             let company_id = ctx
                 .company
@@ -599,6 +641,13 @@ pub(super) fn resolve(
         config = agent.adapter_config.clone();
     }
     config[key] = json!(value);
+    // Setting a Codex sandbox mode must clear the bypass flag, which otherwise takes precedence.
+    if cmd == "mode"
+        && adapter == AdapterKind::Codex
+        && let Some(obj) = config.as_object_mut()
+    {
+        obj.remove("bypass_approvals_and_sandbox");
+    }
     // Older saved configs can contain this server-only key.
     if let Some(obj) = config.as_object_mut() {
         obj.remove("secrets");

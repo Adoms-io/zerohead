@@ -3,5 +3,6 @@ import type { AdapterKind } from "./AdapterKind";
 import type { SkillScope } from "./SkillScope";
 import type { SlashExecutionMode } from "./SlashExecutionMode";
 import type { SlashKind } from "./SlashKind";
+import type { SlashSurface } from "./SlashSurface";
 
-export type SlashInvocation = { kind: SlashKind, execution_mode: SlashExecutionMode, command: string, label: string, args?: string, skill_path?: string, skill_scope?: SkillScope, harness?: AdapterKind, };
+export type SlashInvocation = { kind: SlashKind, execution_mode: SlashExecutionMode, command: string, label: string, surface?: SlashSurface, args?: string, skill_path?: string, skill_scope?: SkillScope, harness?: AdapterKind, };
