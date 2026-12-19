@@ -27,6 +27,7 @@ export interface FolderPickerSheetProps {
   title?: string;
   description?: string;
   recentPaths?: string[];
+  recentLabels?: Record<string, string>;
   onSelect: (path: string) => void;
 }
 
@@ -42,6 +43,7 @@ export function FolderPickerSheet({
   title = "Choose a folder",
   description,
   recentPaths = [],
+  recentLabels,
   onSelect,
 }: FolderPickerSheetProps) {
   const escapeHandlerRef = useRef<((event: globalThis.KeyboardEvent) => void) | null>(null);
@@ -61,6 +63,7 @@ export function FolderPickerSheet({
           key={resolvedInitial ?? "__home__"}
           initialPath={resolvedInitial}
           recentPaths={recentPaths}
+          recentLabels={recentLabels}
           onOpenChange={onOpenChange}
           onSelect={onSelect}
           escapeHandlerRef={escapeHandlerRef}
@@ -73,6 +76,7 @@ export function FolderPickerSheet({
 interface FolderPickerBodyProps {
   initialPath: string | undefined;
   recentPaths: string[];
+  recentLabels?: Record<string, string>;
   onOpenChange: (open: boolean) => void;
   onSelect: (path: string) => void;
   escapeHandlerRef: MutableRefObject<((event: globalThis.KeyboardEvent) => void) | null>;
@@ -81,6 +85,7 @@ interface FolderPickerBodyProps {
 function FolderPickerBody({
   initialPath,
   recentPaths,
+  recentLabels,
   onOpenChange,
   onSelect,
   escapeHandlerRef,
@@ -445,7 +450,7 @@ function FolderPickerBody({
                   : "border-[var(--border)] bg-[var(--bg)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
               }`}
             >
-              <span className="truncate">{pathBasename(recent) || recent}</span>
+              <span className="truncate">{recentLabels?.[recent] || pathBasename(recent) || recent}</span>
             </button>
           ))}
         </div>

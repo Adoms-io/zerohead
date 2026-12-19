@@ -1,7 +1,16 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useLocation, useSearchParams } from "react-router";
 import { FolderOpen, FolderPlus, Plus, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
 import {
+  useAddPersonalSkillSource,
+  useImportPersonalSkills,
+  usePersonalSkills,
+  usePersonalSkillSources,
+  useRemovePersonalSkillSource,
+  useSavePersonalSkill,
+  useScanPersonalSkills,
+  useSyncPersonalSkillSource,
+  useListDirs,
   useAddSkillSource,
   useImportSkills,
   useProjects,
@@ -14,7 +23,7 @@ import {
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasFolderPicker, hasSkills } from "../api/serverInfo";
+import { hasFolderPicker, hasSkills, hasSlashCommands, hasPersonalSkills } from "../api/serverInfo";
 import type { SkillScanEntry, SkillSummary } from "../api/types";
 import { FolderPickerSheet } from "../components/FolderPickerSheet";
 import { Button, Card, ErrorState, InlineAlert, LoadingState } from "../components/ui";
@@ -22,7 +31,16 @@ import { formatErrorMessage } from "../lib/errors";
 import { useMemoryScope } from "../lib/memoryScope";
 import { joinChildPath, pathBasename } from "../lib/paths";
 
-type ScopeFilter = "all" | "company" | "team" | "external";
+import { SlashFields, type SlashFieldsValue } from "../components/skills/SlashFields";
+import { CommandReference } from "../components/skills/CommandReference";
+
+const tabs = {
+  all: "All",
+  personal: "Personal",
+  company: "Company & Teams",
+  linked: "Linked",
+  commands: "Slash commands",
+};
 
 function deriveSourceLabel(folderPath: string): string {
   const trimmed = folderPath.trim();
@@ -55,14 +73,34 @@ function statsLabel(skill: SkillSummary): string {
   return parts.join(" · ");
 }
 
-/**
- * Memory → Skills tab (`plan/33` §6): lists Company, Team, and Linked external skills with
- * search, scope filter, New skill drawer, and Import / Link folder sheet.
- */
 export function SkillsPage() {
   const { activeCompanyId: companyId, connection, hosted, isRemote } = useApi();
   const scope = useMemoryScope();
-  const supported = hasSkills(connection.server);
+  const dedicated = useLocation().pathname.startsWith("/skills");
+  const unified = dedicated && hasPersonalSkills(connection.server);
+  const [params, setParams] = useSearchParams();
+  const requested = params.get("scope");
+  const companySupported = !!companyId && hasSkills(connection.server);
+  const supported = unified || (companySupported && !(dedicated && requested === "personal"));
+  const filter =
+    !requested ||
+    (!unified && ["personal", "commands"].includes(requested)) ||
+    (!companyId && requested === "company")
+      ? "all"
+      : requested;
+  const chooseScope = unified && !!companyId && (filter === "all" || filter === "linked");
+  const [targetScope, setTargetScope] = useState<"company" | "personal">("company");
+  const personal =
+    unified && (!companyId || filter === "personal" || (chooseScope && targetScope === "personal"));
+  const personalSkills = usePersonalSkills(unified);
+  const personalSources = usePersonalSkillSources(personal || (unified && filter === "linked"));
+  const savePersonal = useSavePersonalSkill();
+  const scanPersonal = useScanPersonalSkills();
+  const importPersonal = useImportPersonalSkills();
+  const addPersonal = useAddPersonalSkillSource();
+  const removePersonal = useRemovePersonalSkillSource();
+  const syncPersonal = useSyncPersonalSkillSource();
+  const [metadata, setMetadata] = useState<SlashFieldsValue>({});
   const localOnlyBlocked = hosted || isRemote;
   const pickerSupported = hasFolderPicker(connection.server) && !localOnlyBlocked;
 
@@ -70,7 +108,8 @@ export function SkillsPage() {
     agent_id: scope.agentId,
     include_external: !scope.agentId,
   });
-  const sourcesQuery = useSkillSources(scope.agentId ? null : companyId);
+  const companySources = useSkillSources(scope.agentId ? null : companyId);
+  const sourcesQuery = personal ? personalSources : companySources;
   const teamsQuery = useTeams(companyId);
   const projectsQuery = useProjects(companyId);
 
@@ -82,7 +121,7 @@ export function SkillsPage() {
   const syncSources = useSyncSkillSources();
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<ScopeFilter>("all");
+
   const [panel, setPanel] = useState<"none" | "new" | "import">("none");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -106,12 +145,45 @@ export function SkillsPage() {
   const [scannedEntries, setScannedEntries] = useState<SkillScanEntry[] | null>(null);
   const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(new Set());
 
+  const scanGeneration = useRef(0);
+  useEffect(() => {
+    setPanel("none");
+    setTargetScope("company");
+    setNewTeamId("");
+  }, [filter]);
+
+  useEffect(() => {
+    scanGeneration.current++;
+    setScannedEntries(null);
+    setSelectedSlugs(new Set());
+    setFolderPath("");
+    setSourceName("");
+    setFolderPickerOpen(false);
+    setImportTeamId("");
+    setOverwrite(false);
+    setError(null);
+    setNotice(null);
+  }, [filter, targetScope]);
+
   const teamsById = useMemo(
     () => new Map((teamsQuery.data ?? []).map((t) => [t.id, t.name])),
     [teamsQuery.data],
   );
 
+  const home = useListDirs(
+    { show_hidden: false },
+    personal && pickerSupported && panel === "import",
+  ).data?.home;
   const suggestedFolders = useMemo(() => {
+    if (personal)
+      return home
+        ? [".agents/skills", ".claude/skills", ".codex/skills", ".gemini/config/skills"].map(
+            (folder) => ({
+              label: "~/" + folder,
+              path: folder.split("/").reduce(joinChildPath, home),
+            }),
+          )
+        : [];
     const out: Array<{ label: string; path: string; projectId: string }> = [];
     for (const p of projectsQuery.data ?? []) {
       out.push({
@@ -126,7 +198,7 @@ export function SkillsPage() {
       });
     }
     return out;
-  }, [projectsQuery.data]);
+  }, [projectsQuery.data, home, personal]);
 
   const recentSkillPickerPaths = useMemo(() => {
     const seen = new Set<string>();
@@ -142,54 +214,44 @@ export function SkillsPage() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return (skillsQuery.data ?? []).filter((skill) => {
-      if (filter !== "all" && skill.scope !== filter) return false;
-      if (!q) return true;
-      return (
-        skill.name.toLowerCase().includes(q) ||
-        skill.when_to_use.toLowerCase().includes(q) ||
-        skill.description.toLowerCase().includes(q) ||
-        skill.path.toLowerCase().includes(q) ||
-        skill.triggers.some((t) => t.toLowerCase().includes(q))
-      );
-    });
-  }, [skillsQuery.data, search, filter]);
+    return [...(unified ? (personalSkills.data ?? []) : []), ...(skillsQuery.data ?? [])].filter(
+      (skill) => {
+        if (filter === "linked" && !skill.read_only) return false;
+        if (filter === "personal" && !skill.scope.startsWith("personal")) return false;
+        if (filter === "company" && !["company", "team", "agent"].includes(skill.scope))
+          return false;
+        if (!q) return true;
+        return (
+          ("/" + (skill.slash || skill.slug)).includes(q) ||
+          skill.name.toLowerCase().includes(q) ||
+          skill.when_to_use.toLowerCase().includes(q) ||
+          skill.description.toLowerCase().includes(q) ||
+          skill.path.toLowerCase().includes(q) ||
+          skill.triggers.some((t) => t.toLowerCase().includes(q))
+        );
+      },
+    );
+  }, [skillsQuery.data, personalSkills.data, unified, search, filter]);
 
-  const grouped = useMemo(() => {
-    const company: SkillSummary[] = [];
-    const byTeam = new Map<string, SkillSummary[]>();
-    const external: SkillSummary[] = [];
-    for (const s of filtered) {
-      if (s.scope === "external") {
-        external.push(s);
-      } else if (s.scope === "team" && s.team_id) {
-        const list = byTeam.get(s.team_id) ?? [];
-        list.push(s);
-        byTeam.set(s.team_id, list);
-      } else {
-        company.push(s);
-      }
-    }
-    return { company, byTeam, external };
-  }, [filtered]);
-
-  if (!companyId) return null;
   if (!supported) {
     return (
       <Card className="p-4 text-sm text-[var(--text-secondary)]">
-        Update zerohead on this computer to manage Company Skills.
+        Update zerohead on this computer to manage{" "}
+        {dedicated ? "personal skills" : "Company Skills"}.
       </Card>
     );
   }
 
   async function handleCreateSkill(e: React.FormEvent) {
     e.preventDefault();
-    if (!companyId || saveSkill.isPending) return;
+    if ((!companyId && !personal) || saveSkill.isPending || savePersonal.isPending) return;
     setError(null);
     setNotice(null);
     const slug = slugify(newSlug.trim() || newName);
     const path =
-      !scope.agentId && newTeamId ? `teams/${newTeamId}/skills/${slug}.md` : `skills/${slug}.md`;
+      !personal && !scope.agentId && newTeamId
+        ? `teams/${newTeamId}/skills/${slug}.md`
+        : `skills/${slug}.md`;
     const triggers = newTriggers
       .split(",")
       .map((s) => s.trim())
@@ -199,10 +261,10 @@ export function SkillsPage() {
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      await saveSkill.mutateAsync({
-        company_id: companyId,
+      const data = {
         path,
         frontmatter: {
+          ...metadata,
           name: newName.trim() || slug,
           description: newDesc.trim() || undefined,
           when_to_use: newWhen.trim() || undefined,
@@ -211,9 +273,17 @@ export function SkillsPage() {
           required_connectors,
         },
         body: newBody,
+        base_revision: "absent",
         message: `Create skill ${slug}`,
-        ...(scope.agentId ? { agent_id: scope.agentId } : {}),
-      });
+      };
+      if (personal) await savePersonal.mutateAsync(data);
+      else
+        await saveSkill.mutateAsync({
+          ...data,
+          company_id: companyId!,
+          agent_id: scope.agentId ?? undefined,
+        });
+      setMetadata({});
       setPanel("none");
       setNewName("");
       setNewSlug("");
@@ -229,35 +299,61 @@ export function SkillsPage() {
   }
 
   async function handleScan() {
-    if (!companyId || !folderPath.trim() || scanSkills.isPending) return;
+    if (
+      localOnlyBlocked ||
+      (!companyId && !personal) ||
+      !folderPath.trim() ||
+      scanSkills.isPending ||
+      scanPersonal.isPending
+    )
+      return;
     setError(null);
     setNotice(null);
+    const generation = ++scanGeneration.current;
     try {
-      const entries = await scanSkills.mutateAsync({
-        company_id: companyId,
-        source_path: folderPath.trim(),
-        ...(importTeamId ? { target_team_id: importTeamId } : {}),
-      });
+      const entries = personal
+        ? (await scanPersonal.mutateAsync({ source_path: folderPath.trim() })).entries
+        : await scanSkills.mutateAsync({
+            company_id: companyId!,
+            source_path: folderPath.trim(),
+            ...(importTeamId ? { target_team_id: importTeamId } : {}),
+          });
+      if (generation !== scanGeneration.current) return;
       setScannedEntries(entries);
       setSelectedSlugs(new Set(entries.map((e) => e.slug)));
     } catch (err) {
+      if (generation !== scanGeneration.current) return;
       setScannedEntries(null);
       setError(formatErrorMessage(err, "Could not scan folder."));
     }
   }
 
   async function handleImport() {
-    if (!companyId || !folderPath.trim() || selectedSlugs.size === 0 || importSkills.isPending) return;
+    if (
+      localOnlyBlocked ||
+      (!companyId && !personal) ||
+      !folderPath.trim() ||
+      selectedSlugs.size === 0 ||
+      importSkills.isPending ||
+      importPersonal.isPending
+    )
+      return;
     setError(null);
     setNotice(null);
     try {
-      const res = await importSkills.mutateAsync({
-        company_id: companyId,
-        source_path: folderPath.trim(),
-        ...(importTeamId ? { target_team_id: importTeamId } : {}),
-        slugs: Array.from(selectedSlugs),
-        overwrite,
-      });
+      const res = personal
+        ? await importPersonal.mutateAsync({
+            source_path: folderPath.trim(),
+            slugs: [...selectedSlugs],
+            overwrite,
+          })
+        : await importSkills.mutateAsync({
+            company_id: companyId!,
+            source_path: folderPath.trim(),
+            ...(importTeamId ? { target_team_id: importTeamId } : {}),
+            slugs: Array.from(selectedSlugs),
+            overwrite,
+          });
       setNotice(
         `Imported ${res.imported.length} skill${res.imported.length === 1 ? "" : "s"}${
           res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : ""
@@ -271,17 +367,26 @@ export function SkillsPage() {
   }
 
   async function handleLinkFolder() {
-    if (!companyId || !folderPath.trim() || addSource.isPending) return;
+    if (
+      localOnlyBlocked ||
+      (!companyId && !personal) ||
+      !folderPath.trim() ||
+      addSource.isPending ||
+      addPersonal.isPending
+    )
+      return;
     setError(null);
     setNotice(null);
     const label = sourceName.trim() || deriveSourceLabel(folderPath);
     try {
-      const res = await addSource.mutateAsync({
-        company_id: companyId,
-        name: label,
-        path: folderPath.trim(),
-        ...(importTeamId ? { team_id: importTeamId } : {}),
-      });
+      const res = personal
+        ? await addPersonal.mutateAsync({ name: label, path: folderPath.trim() })
+        : await addSource.mutateAsync({
+            company_id: companyId!,
+            name: label,
+            path: folderPath.trim(),
+            ...(importTeamId ? { team_id: importTeamId } : {}),
+          });
       setNotice(`Linked "${res.source.name}" (${res.source.skill_count} skills).`);
       setFolderPath("");
       setSourceName("");
@@ -293,23 +398,44 @@ export function SkillsPage() {
   }
 
   async function handleSyncSources() {
-    if (!companyId || localOnlyBlocked || syncSources.isPending) return;
+    if (
+      (!companyId && !personal) ||
+      localOnlyBlocked ||
+      syncSources.isPending ||
+      syncPersonal.isPending
+    )
+      return;
     setError(null);
     setNotice(null);
     try {
-      const res = await syncSources.mutateAsync({ company_id: companyId });
-      setNotice(`Synced ${res.sources.length} linked folder${res.sources.length === 1 ? "" : "s"}.`);
+      const res = personal
+        ? {
+            sources: await Promise.all(
+              (personalSources.data ?? []).map(({ id }) => syncPersonal.mutateAsync({ id })),
+            ),
+          }
+        : await syncSources.mutateAsync({ company_id: companyId! });
+      setNotice(
+        `Synced ${res.sources.length} linked folder${res.sources.length === 1 ? "" : "s"}.`,
+      );
     } catch (err) {
       setError(formatErrorMessage(err, "Could not sync linked folders."));
     }
   }
 
   async function handleRemoveSource(sourceId: string, name: string) {
-    if (!companyId || localOnlyBlocked || removeSource.isPending) return;
+    if (
+      (!companyId && !personal) ||
+      localOnlyBlocked ||
+      removeSource.isPending ||
+      removePersonal.isPending
+    )
+      return;
     setError(null);
     setNotice(null);
     try {
-      await removeSource.mutateAsync({ company_id: companyId, source_id: sourceId });
+      if (personal) await removePersonal.mutateAsync({ id: sourceId });
+      else await removeSource.mutateAsync({ company_id: companyId!, source_id: sourceId });
       setNotice(`Removed linked folder "${name}".`);
     } catch (err) {
       setError(formatErrorMessage(err, "Could not remove linked folder."));
@@ -317,30 +443,39 @@ export function SkillsPage() {
   }
 
   function renderSkillRow(skill: SkillSummary) {
-    const href = `${scope.base}/skills/${encodeURIComponent(skill.path)}`;
+    const href = `${dedicated ? "" : scope.base}/skills/${encodeURIComponent(skill.path)}${skill.scope.startsWith("personal") ? "?scope=personal" : ""}`;
     const scopeText =
-      skill.scope === "external"
-        ? `Linked · ${skill.source_name ?? "external"}`
-        : skill.scope === "team" && skill.team_id
-          ? teamsById.get(skill.team_id) ?? "Team"
-          : skill.scope === "agent"
-            ? "Own"
-            : "Company";
+      skill.scope === "personal"
+        ? "Personal"
+        : skill.scope === "external" || skill.scope === "personal_external"
+          ? `Linked · ${skill.source_name ?? "external"}`
+          : skill.scope === "team" && skill.team_id
+            ? (teamsById.get(skill.team_id) ?? "Team")
+            : skill.scope === "agent"
+              ? "Own"
+              : "Company";
 
     return (
-      <li key={skill.path} className="border-b border-[var(--border)] last:border-b-0">
+      <li
+        key={skill.scope + skill.path}
+        className="border-b border-[var(--border)] last:border-b-0"
+      >
         <Link
           to={href}
           className="flex flex-col gap-1 px-3 py-3 transition-colors hover:bg-[var(--surface-hover)] sm:flex-row sm:items-center sm:justify-between"
         >
           <div className="min-w-0 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
+              <code className="skill-alias">/{skill.slash || skill.slug}</code>
+              {skill.argument_hint && (
+                <span className="text-xs text-[var(--text-muted)]">{skill.argument_hint}</span>
+              )}
               <span className="text-sm font-semibold text-[var(--text)]">{skill.name}</span>
               <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
                 {scopeText}
               </span>
               {skill.frontmatter_error ? (
-                <span className="text-[11px] font-medium text-[var(--light)]">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
                   Frontmatter needs fixing
                 </span>
               ) : null}
@@ -348,7 +483,7 @@ export function SkillsPage() {
                 <span
                   key={c.name}
                   className={`rounded border px-1.5 py-0.5 font-mono text-[11px] ${
-                    c.ready
+                    c.ready && !c.expired
                       ? "border-[var(--border)] text-[var(--text-secondary)]"
                       : "border-[var(--light)] text-[var(--light)]"
                   }`}
@@ -358,8 +493,10 @@ export function SkillsPage() {
                 </span>
               ))}
             </div>
-            {skill.when_to_use ? (
-              <p className="truncate text-xs text-[var(--text-secondary)]">{skill.when_to_use}</p>
+            {skill.when_to_use || skill.description ? (
+              <p className="truncate text-xs text-[var(--text-secondary)]">
+                {skill.when_to_use || skill.description}
+              </p>
             ) : null}
           </div>
           <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
@@ -370,16 +507,30 @@ export function SkillsPage() {
     );
   }
 
+  const scopePicker = chooseScope && (
+    <label className="flex items-center gap-2 text-sm">
+      {panel === "import" ? "Folder scope" : "Skill scope"}
+      <select
+        className="rounded-control border border-[var(--field-line)] bg-[var(--raised)] px-2 py-1"
+        value={targetScope}
+        onChange={(e) => setTargetScope(e.target.value === "personal" ? "personal" : "company")}
+      >
+        <option value="company">Company</option>
+        <option value="personal">Personal</option>
+      </select>
+    </label>
+  );
+
   return (
-    <div className="space-y-4">
+    <div className="skills-workspace space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-serif text-2xl font-normal text-[var(--text)]">Skills</h1>
           <p className="text-sm text-[var(--text-secondary)]">
-            Playbooks your agents see when relevant and read in full before following.
+            Save instructions you can reuse with a slash command.
           </p>
         </div>
-        {scope.readOnly ? null : (
+        {scope.readOnly || filter === "commands" ? null : (
           <div className="flex flex-wrap items-center gap-2">
             {!scope.agentId && !localOnlyBlocked ? (
               <Button
@@ -405,6 +556,29 @@ export function SkillsPage() {
         )}
       </div>
 
+      {!scope.agentId && (
+        <div className="skill-tabs" role="group" aria-label="Filter by scope">
+          {Object.entries(tabs).map(([key, label]) => {
+            if (
+              (key === "company" && !companyId) ||
+              (key === "personal" && !unified) ||
+              (key === "commands" && (!unified || !hasSlashCommands(connection.server)))
+            )
+              return null;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={filter === key}
+                onClick={() => setParams(key === "all" ? {} : { scope: key })}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {error ? <InlineAlert className="text-sm">{error}</InlineAlert> : null}
       {notice ? (
         <p className="text-sm text-[var(--text-secondary)]" role="status">
@@ -415,7 +589,10 @@ export function SkillsPage() {
       {panel === "new" ? (
         <Card className="p-4">
           <form onSubmit={(e) => void handleCreateSkill(e)} className="space-y-3">
-            <h2 className="text-sm font-semibold text-[var(--text)]">New skill</h2>
+            <h2 className="text-sm font-semibold text-[var(--text)]">
+              New {personal ? "personal" : scope.agentId ? "agent" : "company"} skill
+            </h2>
+            {scopePicker}
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="space-y-1 text-xs text-[var(--text-secondary)]">
                 <span>Name</span>
@@ -439,7 +616,7 @@ export function SkillsPage() {
                 />
               </label>
             </div>
-            {!scope.agentId && (teamsQuery.data?.length ?? 0) > 0 ? (
+            {!personal && !scope.agentId && (teamsQuery.data?.length ?? 0) > 0 ? (
               <label className="block space-y-1 text-xs text-[var(--text-secondary)]">
                 <span>Scope</span>
                 <select
@@ -506,9 +683,23 @@ export function SkillsPage() {
                 className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text)]"
               />
             </label>
+            {hasPersonalSkills(connection.server) && (
+              <SlashFields
+                value={metadata}
+                onChange={setMetadata}
+                body={newBody}
+                slug={slugify(newSlug || newName)}
+                personal={personal}
+              />
+            )}
             <div className="flex items-center gap-2">
-              <Button type="submit" variant="primary" size="sm" disabled={saveSkill.isPending}>
-                {saveSkill.isPending ? "Saving…" : "Create skill"}
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={saveSkill.isPending || savePersonal.isPending}
+              >
+                {saveSkill.isPending || savePersonal.isPending ? "Saving…" : "Create skill"}
               </Button>
               <Button type="button" variant="ghost" size="sm" onClick={() => setPanel("none")}>
                 Cancel
@@ -520,10 +711,13 @@ export function SkillsPage() {
 
       {panel === "import" && !scope.agentId && !localOnlyBlocked ? (
         <Card className="space-y-3 p-4">
-          <h2 className="text-sm font-semibold text-[var(--text)]">Import or link a local skill folder</h2>
+          <h2 className="text-sm font-semibold text-[var(--text)]">
+            Import or link a local skill folder
+          </h2>
+          {scopePicker}
           <p className="text-xs text-[var(--text-secondary)]">
-            Import copies Markdown skills into company memory so you can edit them here. Link keeps a
-            read-only folder synced from disk without committing it to company memory.
+            Import an editable copy into {personal ? "personal skills" : "company memory"}, or link
+            a read-only folder on disk.
           </p>
           {suggestedFolders.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
@@ -532,6 +726,7 @@ export function SkillsPage() {
                   key={s.path}
                   type="button"
                   onClick={() => {
+                    setScannedEntries(null);
                     setFolderPath(s.path);
                     setSourceName(s.label);
                   }}
@@ -552,7 +747,10 @@ export function SkillsPage() {
                   id="skills-local-folder-path"
                   type="text"
                   value={folderPath}
-                  onChange={(e) => setFolderPath(e.target.value)}
+                  onChange={(e) => {
+                    setScannedEntries(null);
+                    setFolderPath(e.target.value);
+                  }}
                   placeholder="/path/to/repo/.agents/skills"
                   className="min-w-40 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-sm text-[var(--text)]"
                 />
@@ -581,7 +779,7 @@ export function SkillsPage() {
               />
             </label>
           </div>
-          {(teamsQuery.data?.length ?? 0) > 0 ? (
+          {!personal && (teamsQuery.data?.length ?? 0) > 0 ? (
             <label className="block space-y-1 text-xs text-[var(--text-secondary)]">
               <span>Target scope</span>
               <select
@@ -603,19 +801,19 @@ export function SkillsPage() {
               type="button"
               variant="secondary"
               size="sm"
-              disabled={!folderPath.trim() || scanSkills.isPending}
+              disabled={!folderPath.trim() || scanSkills.isPending || scanPersonal.isPending}
               onClick={() => void handleScan()}
             >
-              {scanSkills.isPending ? "Scanning…" : "Scan to import"}
+              {scanSkills.isPending || scanPersonal.isPending ? "Scanning…" : "Scan to import"}
             </Button>
             <Button
               type="button"
               variant="primary"
               size="sm"
-              disabled={!folderPath.trim() || addSource.isPending}
+              disabled={!folderPath.trim() || addSource.isPending || addPersonal.isPending}
               onClick={() => void handleLinkFolder()}
             >
-              {addSource.isPending ? "Linking…" : "Link read-only"}
+              {addSource.isPending || addPersonal.isPending ? "Linking…" : "Link read-only"}
             </Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => setPanel("none")}>
               Close
@@ -666,10 +864,12 @@ export function SkillsPage() {
                     type="button"
                     variant="primary"
                     size="sm"
-                    disabled={selectedSlugs.size === 0 || importSkills.isPending}
+                    disabled={
+                      selectedSlugs.size === 0 || importSkills.isPending || importPersonal.isPending
+                    }
                     onClick={() => void handleImport()}
                   >
-                    {importSkills.isPending
+                    {importSkills.isPending || importPersonal.isPending
                       ? "Importing…"
                       : `Import ${selectedSlugs.size} selected`}
                   </Button>
@@ -686,7 +886,7 @@ export function SkillsPage() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={syncSources.isPending || localOnlyBlocked}
+                  disabled={syncSources.isPending || syncPersonal.isPending || localOnlyBlocked}
                   onClick={() => void handleSyncSources()}
                 >
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -710,7 +910,9 @@ export function SkillsPage() {
                       variant="ghost"
                       size="sm"
                       aria-label={`Remove ${src.name}`}
-                      disabled={removeSource.isPending || localOnlyBlocked}
+                      disabled={
+                        removeSource.isPending || removePersonal.isPending || localOnlyBlocked
+                      }
                       onClick={() => void handleRemoveSource(src.id, src.name)}
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -738,90 +940,57 @@ export function SkillsPage() {
             className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] py-1.5 pr-3 pl-8 text-sm text-[var(--text)]"
           />
         </div>
-        {!scope.agentId ? (
-          <div className="flex items-center gap-1" role="group" aria-label="Filter by scope">
-            {(
-              [
-                ["all", "All"],
-                ["company", "Company"],
-                ["team", "Teams"],
-                ["external", "Linked"],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setFilter(key)}
-                aria-pressed={filter === key}
-                className={`rounded-md px-2.5 py-1.5 text-xs font-medium ${
-                  filter === key
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        ) : null}
       </div>
-
-      {skillsQuery.isLoading ? (
+      {filter === "linked" && unified && panel !== "import" && (
+        <div className="space-y-1 text-sm text-[var(--text-muted)]">
+          {[...(personalSources.data ?? []), ...(companySources.data ?? [])].map((source) => (
+            <p key={source.id}>
+              {source.name} · {source.skill_count} skills
+              {source.last_error && (
+                <span className="text-[var(--light)]"> {source.last_error}</span>
+              )}
+            </p>
+          ))}
+        </div>
+      )}
+      {filter === "commands" && unified && hasSlashCommands(connection.server) ? (
+        <CommandReference search={search} />
+      ) : skillsQuery.isLoading || (unified && personalSkills.isLoading) ? (
         <LoadingState label="Loading skills…" />
-      ) : skillsQuery.isError ? (
+      ) : skillsQuery.isError || (unified && personalSkills.isError) ? (
         <ErrorState
           title="Could not load skills"
-          message={formatErrorMessage(skillsQuery.error, "Could not load skills.")}
-          onRetry={() => void skillsQuery.refetch()}
+          message={formatErrorMessage(
+            skillsQuery.error ?? personalSkills.error,
+            "Could not load skills.",
+          )}
+          onRetry={() => {
+            if (companyId) void skillsQuery.refetch();
+            if (unified) void personalSkills.refetch();
+          }}
         />
-      ) : filtered.length === 0 ? (
+      ) : !filtered.length ? (
         <Card className="p-6 text-center text-sm text-[var(--text-secondary)]">
-          <Sparkles className="mx-auto mb-2 h-5 w-5 text-[var(--text-muted)]" aria-hidden="true" />
-          {(skillsQuery.data?.length ?? 0) === 0
-            ? "No skills yet. Create one or import from a local .agents/skills folder."
-            : "No skills match that filter."}
+          <Sparkles className="mx-auto mb-2 h-5 w-5" aria-hidden="true" />
+          {search
+            ? "No skills match that filter."
+            : "No skills yet. Create one or import from a local .agents/skills folder."}
         </Card>
       ) : (
-        <div className="space-y-4">
-          {grouped.company.length > 0 ? (
-            <section className="space-y-1.5">
-              <h2 className="text-xs font-semibold text-[var(--text-muted)]">
-                {scope.agentId ? "Own skills" : "Company"}
-              </h2>
-              <ul className="rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-                {grouped.company.map(renderSkillRow)}
-              </ul>
-            </section>
-          ) : null}
-
-          {Array.from(grouped.byTeam.entries()).map(([teamId, list]) => (
-            <section key={teamId} className="space-y-1.5">
-              <h2 className="text-xs font-semibold text-[var(--text-muted)]">
-                {teamsById.get(teamId) ?? teamId}
-              </h2>
-              <ul className="rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-                {list.map(renderSkillRow)}
-              </ul>
-            </section>
-          ))}
-
-          {grouped.external.length > 0 ? (
-            <section className="space-y-1.5">
-              <h2 className="text-xs font-semibold text-[var(--text-muted)]">Linked folders</h2>
-              <ul className="rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-                {grouped.external.map(renderSkillRow)}
-              </ul>
-            </section>
-          ) : null}
-        </div>
+        <ul className="rounded-card border border-[var(--line)] bg-[var(--raised)]">
+          {filtered.map(renderSkillRow)}
+        </ul>
       )}
 
       <FolderPickerSheet
-        open={folderPickerOpen}
+        open={pickerSupported && folderPickerOpen}
         onOpenChange={setFolderPickerOpen}
         initialPath={folderPath}
         title="Choose skill folder"
-        recentPaths={recentSkillPickerPaths}
+        recentLabels={
+          personal ? Object.fromEntries(suggestedFolders.map((s) => [s.path, s.label])) : undefined
+        }
+        recentPaths={personal ? suggestedFolders.map((s) => s.path) : recentSkillPickerPaths}
         onSelect={(selectedPath) => {
           setFolderPath(selectedPath);
           setScannedEntries(null);

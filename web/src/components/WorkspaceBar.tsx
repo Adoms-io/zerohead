@@ -3,7 +3,7 @@ import { ChevronRight, Plus, Search } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useCreateTask, useProjects, useTaskTeams } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAgentProjects, hasAssistants, hasSkills, hasStandaloneChat } from "../api/serverInfo";
+import { hasAgentProjects, hasAssistants, hasPersonalSkills, hasSkills, hasStandaloneChat } from "../api/serverInfo";
 import type { Agent, CompanyId, Task } from "../api/types";
 import { SETTINGS_SECTIONS } from "../lib/settings";
 import { visibleMoreItems } from "./MoreMenu";
@@ -33,6 +33,7 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
   const destinations = [
     ...(companyId ? navigation : []),
     ...(hasStandaloneChat(server) ? [{ to: "/chat", label: "Chat" }] : []),
+    ...(hasPersonalSkills(server) ? [{ to: "/skills", label: "Skills" }] : []),
     ...visibleMoreItems(server, !!companyId),
     ...(companyId ? [{ to: "/runs", label: "Runs" }] : []),
   ];
@@ -86,7 +87,7 @@ export function WorkspaceBar({ companyId, companyName, navigation, agents, tasks
       })),
       ...(companyId
         ? [
-            ...(hasSkills(server) ? [{ to: "/memory/skills", label: "Skills" }] : []),
+            ...(hasSkills(server) && !hasPersonalSkills(server) ? [{ to: "/memory/skills", label: "Skills" }] : []),
             { to: "/memory/changes", label: "Memory changes" },
             { to: "/memory/proposals", label: "Memory proposals" },
             { to: "/budgets/costs", label: "Costs" },

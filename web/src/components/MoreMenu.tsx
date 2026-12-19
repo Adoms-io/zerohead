@@ -2,6 +2,7 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
   BookOpen,
+  BookMarked,
   Check,
   ClipboardCheck,
   Ellipsis,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasMediaLibrary, hasRemotes, hasRoutines, hasStandaloneChat, type ServerInfo } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasMediaLibrary, hasRemotes, hasRoutines, hasStandaloneChat, hasPersonalSkills, type ServerInfo } from "../api/serverInfo";
 import type { RemoteId } from "../api/types";
 import { listRouteForDetailPath } from "../lib/routes";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -75,12 +76,14 @@ export function MoreMenu({
   const assistantsOn = hasAssistants(connection.server);
   const standaloneChatOn = hasStandaloneChat(connection.server);
   const { confirmLeave } = useUnsavedGuard();
+  const skillsCurrent = /^\/skills(?:\/|$)/.test(pathname);
   const memoryInMore = hasCompanies && variant === "tab" && inboxOn;
   const teamInMore = hasCompanies && variant === "tab" && assistantsOn;
   const assistantsInMore = hasCompanies && variant === "tab" && assistantsOn && standaloneChatOn;
   const current =
     (isMorePath(pathname) && (variant === "tab" || !/^\/(projects|budgets)(\/|$)/.test(pathname))) ||
     (assistantsInMore && (pathname === "/assistants" || pathname.startsWith("/assistants/"))) ||
+    (variant === "tab" && skillsCurrent) ||
     (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/"))) ||
     (teamInMore && (pathname === "/agents" || pathname.startsWith("/agents/")));
 
@@ -155,6 +158,19 @@ export function MoreMenu({
               </Link>
             </DropdownMenu.Item>
           ) : null}
+          {variant === "tab" && hasPersonalSkills(connection.server) && (
+            <DropdownMenu.Item asChild>
+              <Link
+                to="/skills"
+                className="menu-item"
+                data-current={skillsCurrent ? "true" : undefined}
+                aria-current={skillsCurrent ? "page" : undefined}
+              >
+                <BookMarked className="icon" aria-hidden="true" />
+                Skills
+              </Link>
+            </DropdownMenu.Item>
+          )}
           {memoryInMore ? (
             <DropdownMenu.Item asChild>
               <Link

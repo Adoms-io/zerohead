@@ -1,3 +1,6 @@
+import { SlashComposer } from "../components/slash/SlashComposer";
+import { useSlashActions } from "../components/slash/useSlashActions";
+import { SlashInvocationChip } from "../components/slash/SlashInvocationChip";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
@@ -235,6 +238,8 @@ export function TaskDetailPage() {
   const agentsState = useAgentsState(activeCompanyId);
   // Per-task model and effort overrides (plan/49): the assignee's model catalog for the menu.
   const assigneeAgent = agentsById.get(task?.assignee_agent_id ?? "") ?? null;
+  const slash = useSlashActions({ surface: "tasks", company_id: activeCompanyId ?? undefined,
+    agent_id: assigneeAgent?.id, task_id: taskId });
   const canOverrideModel =
     hasTaskModelOverride(connection.server) && task != null && task.kind !== "chat";
   const overrideCatalog = useHarnessModels(
@@ -485,11 +490,10 @@ export function TaskDetailPage() {
   }
 
   /** The docked box: a comment on the task, reopening a Done task when continuing with a live assignee. */
-  async function send(e: { preventDefault: () => void }) {
-    e.preventDefault();
+  async function send(input = draft) {
     // A second send while one is going is refused, even in the same moment.
     if (sending.current || dockPending || !task) return;
-    const body = draft.trim();
+    const body = input.trim();
     if (!body) {
       setDockStatus(null);
       setDockError("Write something before sending.");
@@ -510,6 +514,10 @@ export function TaskDetailPage() {
     sending.current = true;
     setDockPending(true);
     try {
+      if (await slash.resolve(body)) {
+        if (isCurrent()) setDraft("");
+        return;
+      }
       await commentMedia.submitStaged((ids) => addComment.mutateAsync({
         company_id: targetCompanyId, task_id: targetTaskId, body,
         ...(ids && { staged_upload_ids: ids }),
@@ -594,7 +602,7 @@ export function TaskDetailPage() {
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (window.matchMedia?.("(pointer: coarse)").matches) return;
     e.preventDefault();
-    void send(e);
+    void send();
   }
 
   const togglePanel = (which: "files" | "pages" | "written") => setPanel((p) => (p === which ? null : which));
@@ -696,11 +704,16 @@ export function TaskDetailPage() {
         <p className="dock-note">{dockHint}</p>
       ) : null}
       <MediaUploads queue={commentMedia} label="Attach to comment" disabled={dockPending} />
-      <form className="write" {...commentMedia.dropTarget(dockPending)} onSubmit={(e) => void send(e)}>
+      {slash.feedback}
+      <form className="write" {...commentMedia.dropTarget(dockPending)} onSubmit={(e) => { e.preventDefault(); void send(); }}>
         <label className="sr-only" htmlFor="task-write">
           {label}
         </label>
-        <textarea
+        <SlashComposer
+          context={{ surface: "tasks", company_id: companyId, agent_id: assigneeAgent?.id }}
+          agent={assigneeAgent}
+          model={task.model_override}
+          onRun={text => void send(text)}
           id="task-write"
           rows={1}
           placeholder={label}
@@ -708,8 +721,8 @@ export function TaskDetailPage() {
           value={draft}
           readOnly={dockPending}
           aria-busy={dockPending}
-          onChange={(e) => {
-            setDraft(e.target.value);
+          onValueChange={(value) => {
+            setDraft(value);
             if (dockStatus) setDockStatus(null);
             if (dockError) setDockError(null);
           }}
@@ -735,7 +748,8 @@ export function TaskDetailPage() {
             <p className="crumb">
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
-            <h1 className="say">{task.title}</h1>
+            <SlashInvocationChip invocation={task.invocation} />
+            <h1 className="say">{task.invocation?.args || task.invocation?.label || task.title}</h1>
             <div className="meta-row state-line">
               <span className="state-words">
                 {pageState.alert ? (

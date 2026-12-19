@@ -29,3 +29,36 @@ describe("what each method of the protocol does", () => {
     for (const name of ["presets", "list", "grants", "calls"]) expect(READING_METHODS.has(`connectors.${name}`), name).toBe(true);
   });
 });
+
+it.each([
+  "personal_skills.list",
+  "personal_skills.get",
+  "personal_skills.scan",
+  "personal_skills.sources.list",
+  "harness.commands",
+  "slash.catalog",
+  "voice.status",
+  "people.resolve",
+])("classifies %s as reading", (method) => {
+  expect(READING_METHODS.has(method)).toBe(true);
+});
+
+it.each([
+  "personal_skills.save",
+  "personal_skills.delete",
+  "personal_skills.undo",
+  "personal_skills.import",
+  "personal_skills.sources.add",
+  "personal_skills.sources.remove",
+  "personal_skills.sources.sync",
+  "slash.execute",
+  "voice.configure",
+  "voice.test",
+  "capture.audio_start",
+  "capture.audio_chunk",
+  "capture.audio_finish",
+  "capture.audio_abort",
+  "capture.create",
+])("classifies %s as mutating", (method) => {
+  expect(MUTATING_METHODS.has(method)).toBe(true);
+});

@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { Navigate, useLocation, useNavigate, type RouteObject } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
-import { hasStandaloneChat } from "./api/serverInfo";
+import { hasPersonalSkills, hasStandaloneChat } from "./api/serverInfo";
 import { AppShell } from "./components/AppShell";
 import { RemoteProblemView } from "./components/RemoteProblemView";
 import { Button, ErrorState, LoadingState } from "./components/ui";
@@ -234,7 +234,11 @@ function AuthenticatedShell() {
 
   // Ensure an active company is selected whenever companies are available
   useEffect(() => {
-    if (!companies || companies.length === 0) return;
+    if (!companies) return;
+    if (!companies.length) {
+      if (activeCompanyId) setActiveCompanyId(null);
+      return;
+    }
     if (!activeCompanyId || !companies.some((c) => c.id === activeCompanyId)) {
       const first = companies[0];
       if (first) {
@@ -353,11 +357,12 @@ function AuthenticatedShell() {
   }
 
   const zeroCompanyShellRoute =
-    hasStandaloneChat(connection.server) &&
-    (location.pathname === "/chat" ||
-      location.pathname.startsWith("/chat/") ||
-      location.pathname === "/settings" ||
-      location.pathname.startsWith("/settings/"));
+    (hasPersonalSkills(connection.server) && /^\/skills(?:\/|$)/.test(location.pathname)) ||
+    (hasStandaloneChat(connection.server) &&
+      (location.pathname === "/chat" ||
+        location.pathname.startsWith("/chat/") ||
+        location.pathname === "/settings" ||
+        location.pathname.startsWith("/settings/")));
 
   if (companies && companies.length === 0 && !zeroCompanyShellRoute) {
     return <FirstCompanyPage />;
@@ -398,6 +403,14 @@ export const appRoutes: RouteObject[] = [
             <InboxPage />
           </Suspense>
         ),
+      },
+      {
+        path: "skills",
+        element: <Suspense fallback={<RouteFallback />}><SkillsPage /></Suspense>,
+      },
+      {
+        path: "skills/*",
+        element: <Suspense fallback={<RouteFallback />}><SkillDetailPage /></Suspense>,
       },
       {
         path: "chat",

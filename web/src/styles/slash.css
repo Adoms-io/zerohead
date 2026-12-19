@@ -1,0 +1,129 @@
+.slash-field {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+}
+.slash-field textarea {
+  min-width: 0;
+  flex: 1;
+}
+.slash-trigger,
+.slash-chip {
+  font-family: var(--font-code);
+  color: var(--text-muted);
+  border-radius: var(--rounded-control);
+}
+.slash-trigger {
+  min-width: 32px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.slash-trigger:hover,
+.slash-menu button:hover {
+  background: var(--hover);
+}
+.slash-chip {
+  display: inline-block;
+  background: var(--current);
+  border: 1px solid var(--line);
+  padding: 2px 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+[data-design="alpine"] .chat-owner .slash-chip {
+  background: var(--pine-current);
+  border-color: transparent;
+  color: var(--pine-text);
+}
+.slash-menu,
+.slash-warning {
+  position: absolute;
+  inset: auto 0 calc(100% + 10px);
+  z-index: 20;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  max-height: min(320px, 45dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  font-size: 13px;
+  color: var(--text);
+}
+.slash-menu button,
+.slash-confirm {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 8px;
+  padding: 8px;
+  width: 100%;
+  border-radius: var(--rounded-control);
+}
+.slash-menu button[aria-selected="true"] {
+  background: var(--current);
+}
+.slash-menu :is(span, small, code) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.slash-menu code {
+  max-width: 70%;
+  flex-shrink: 0;
+}
+.slash-heading,
+.slash-menu :is(span, small),
+.slash-notice {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.slash-heading {
+  padding: 8px;
+  text-transform: capitalize;
+}
+.slash-menu span {
+  flex: 1;
+}
+.slash-notice {
+  border-block: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px 0;
+}
+.slash-confirm,
+.slash-warning {
+  padding: 10px;
+  background: var(--raised);
+  border: 1px solid var(--light);
+  font-size: 14px;
+  flex-wrap: wrap;
+}
+.slash-warning,
+.slash-menu .slash-attention,
+.slash-confirm strong {
+  color: var(--light);
+}
+.slash-confirm strong {
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 599px) {
+  .slash-menu button,
+  .slash-trigger,
+  .slash-confirm button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .slash-menu button {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .slash-menu span {
+    flex-basis: 100%;
+    order: 1;
+  }
+}

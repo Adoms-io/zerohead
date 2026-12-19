@@ -138,6 +138,35 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     };
   }
 
+  it.each([
+    [53, "/skills", "Create your first company"],
+    [53, "/skills/skills%2Fexample.md", "Create your first company"],
+    [54, "/skills", "Skills"],
+  ] as const)("gates zero-company skills at level %i on %s", async (level, path, title) => {
+    const { sockets } = mountApp(
+      path,
+      defaultHandler((frame, ws) => {
+        switch (frame.method) {
+          case "auth.login":
+            ws.replyOk(frame.id, {
+              device: SAMPLE_DEVICE,
+              server: { version: "0.1.0", api_level: level, min_app_level: 1 },
+            });
+            return true;
+          case "companies.list":
+            ws.replyOk(frame.id, { companies: [] });
+            return true;
+          case "personal_skills.list":
+            ws.replyOk(frame.id, { skills: [] });
+            return true;
+        }
+      }),
+    );
+    await act(async () => sockets[0]!.triggerOpen());
+    expect(await screen.findByRole("heading", { name: title })).toBeVisible();
+    expect(sockets[0]!.sent.some((f) => f.method === "personal_skills.list")).toBe(level >= 54);
+  });
+
   it("keeps the app shell and unsaved comment draft mounted across a reconnect cycle (I2 regression)", async () => {
     const user = userEvent.setup();
     const { sockets } = mountApp("/tasks/task-a1", defaultHandler());

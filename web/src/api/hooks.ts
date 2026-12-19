@@ -33,6 +33,9 @@ import {
   hasOwnInstructions,
   hasRoutines,
   hasSkills,
+  hasPersonalSkills,
+  hasSlashCommands,
+  hasSlashDispatch,
   hasStandaloneChat,
   hasTemplates,
   hasTeams, hasTeamTasks,
@@ -127,6 +130,11 @@ import type {
   AssistantsUpdateThreadParams,
   AssistantsUpdateThreadResult,
   SkillDetail,
+  MethodName,
+  MethodParams,
+  MethodResult,
+  SlashCatalogParams,
+  SlashExecuteParams,
   SkillScanEntry,
   SkillSource,
   SkillSourcesAddParams,
@@ -2904,6 +2912,7 @@ export function useSaveSkill() {
         queryKeys.skillDetail(params.company_id, params.path, params.agent_id ?? null),
         res.skill,
       );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id ?? null),
@@ -2942,6 +2951,7 @@ export function useRunFeedback() {
           used_skills: prev?.used_skills ?? [],
         }),
       );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
       void queryClient.invalidateQueries({ queryKey: ["skill-detail", params.company_id] });
     },
@@ -2961,6 +2971,7 @@ export function useImportSkills() {
   return useMutation<SkillsImportResult, unknown, SkillsImportParams>({
     mutationFn: async (params) => await client.rpc("skills.import", params),
     onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.memoryPagesAll(params.company_id, null),
@@ -2987,6 +2998,7 @@ export function useAddSkillSource() {
     mutationFn: async (params) => await client.rpc("skills.sources.add", params),
     onSuccess: (_res, params) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
     },
   });
@@ -2999,6 +3011,7 @@ export function useRemoveSkillSource() {
     mutationFn: async (params) => await client.rpc("skills.sources.remove", params),
     onSuccess: (_res, params) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
     },
   });
@@ -3011,6 +3024,7 @@ export function useSyncSkillSources() {
     mutationFn: async (params) => await client.rpc("skills.sources.sync", params),
     onSuccess: (_res, params) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(params.company_id) });
     },
   });
@@ -3197,8 +3211,12 @@ export function useSendStandaloneChatMessage() {
         queryKeys.standaloneChat(params.chat_id),
         (prev) => {
           if (!prev) return prev;
-          let messages = mergeStandaloneChatMessage(prev.messages, res.user_message);
-          messages = mergeStandaloneChatMessage(messages, res.assistant_message);
+          // Merge the pair atomically, including when either event arrived first.
+          // Synchronous notices occupy both fields with the same id.
+          const messages = [res.user_message, res.assistant_message].reduce(
+            mergeStandaloneChatMessage,
+            prev.messages,
+          );
           const mergedAssistant = messages.find((m) => m.id === res.assistant_message.id);
           const stillRunning = mergedAssistant?.status === "running";
           return {
@@ -3335,6 +3353,126 @@ export function useDeleteAttachment() {
           queryKey: queryKeys.standaloneChatAttachments(params.chat_id),
         });
       }
+    },
+  });
+}
+
+export function usePersonalSkills(enabled = true) {
+  const { client, connection } = useApi();
+  return useQuery({
+    queryKey: [...queryKeys.personalSkills, "list"],
+    queryFn: async () =>
+      (await client.rpc("personal_skills.list", { include_external: true })).skills,
+    enabled: useIsConnected() && enabled && hasPersonalSkills(connection.server),
+  });
+}
+
+export function usePersonalSkill(path: string | null) {
+  const { client, connection } = useApi();
+  return useQuery({
+    queryKey: [...queryKeys.personalSkills, "detail", path],
+    queryFn: async () => (await client.rpc("personal_skills.get", { path: path! })).skill,
+    enabled: useIsConnected() && !!path && hasPersonalSkills(connection.server),
+  });
+}
+
+export function usePersonalSkillSources(enabled = true) {
+  const { client, connection } = useApi();
+  return useQuery({
+    queryKey: [...queryKeys.personalSkills, "sources"],
+    queryFn: async () => (await client.rpc("personal_skills.sources.list")).sources,
+    enabled: useIsConnected() && enabled && hasPersonalSkills(connection.server),
+  });
+}
+
+type PersonalMutation = Exclude<
+  Extract<MethodName, `personal_skills.${string}`>,
+  "personal_skills.sources.list" | "personal_skills.list" | "personal_skills.get"
+>;
+
+function usePersonalMutation<M extends PersonalMutation>(method: M) {
+  const { client, connection, hosted, isRemote } = useApi();
+  const cache = useQueryClient();
+  return useMutation<MethodResult<M>, unknown, MethodParams<M>>({
+    mutationFn: async (params) => {
+      if (!hasPersonalSkills(connection.server))
+        throw new Error("Update zerohead to manage personal skills.");
+      if ((hosted || isRemote) && /\.(scan|import|sources\.)/.test(method)) {
+        throw new Error("Manage folders on the computer running zerohead.");
+      }
+      return client.rpc(method, params);
+    },
+    onSuccess: () => {
+      if (method === "personal_skills.scan") return;
+      void cache.invalidateQueries({ queryKey: queryKeys.personalSkills });
+      void cache.invalidateQueries({ queryKey: queryKeys.slashCatalog });
+    },
+  });
+}
+
+export const useSavePersonalSkill = () => usePersonalMutation("personal_skills.save");
+export const useDeletePersonalSkill = () => usePersonalMutation("personal_skills.delete");
+export const useUndoPersonalSkill = () => usePersonalMutation("personal_skills.undo");
+export const useScanPersonalSkills = () => usePersonalMutation("personal_skills.scan");
+export const useImportPersonalSkills = () => usePersonalMutation("personal_skills.import");
+export const useAddPersonalSkillSource = () => usePersonalMutation("personal_skills.sources.add");
+export const useRemovePersonalSkillSource = () =>
+  usePersonalMutation("personal_skills.sources.remove");
+export const useSyncPersonalSkillSource = () => usePersonalMutation("personal_skills.sources.sync");
+
+export function useHarnessCommands(harness?: AdapterKind) {
+  const { client, connection } = useApi();
+  return useQuery({
+    queryKey: [...queryKeys.harnessCommands, harness],
+    queryFn: async () => (await client.rpc("harness.commands", { harness })).catalogs,
+    enabled: useIsConnected() && hasSlashCommands(connection.server),
+  });
+}
+
+export function useRefreshHarnessCommands() {
+  const { client, connection, hosted, isRemote } = useApi();
+  const cache = useQueryClient();
+  return useMutation({
+    mutationFn: async (harness?: AdapterKind) => {
+      if (hosted || isRemote || !hasSlashCommands(connection.server)) {
+        throw new Error("Refresh commands on the computer running zerohead.");
+      }
+      return client.rpc("harness.commands", { harness, refresh: true });
+    },
+    onSuccess: () => {
+      void cache.invalidateQueries({ queryKey: queryKeys.harnessCommands });
+      void cache.invalidateQueries({ queryKey: queryKeys.slashCatalog });
+    },
+  });
+}
+
+export function useSlashCatalog(params: SlashCatalogParams, enabled = true) {
+  const { client, connection } = useApi();
+  return useQuery({
+    queryKey: [...queryKeys.slashCatalog, params],
+    queryFn: async () => (await client.rpc("slash.catalog", params)).entries,
+    enabled: useIsConnected() && enabled && hasSlashCommands(connection.server),
+  });
+}
+
+export function useExecuteSlash() {
+  const { client, connection } = useApi();
+  const cache = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: SlashExecuteParams) => {
+      if (!hasSlashDispatch(connection.server)) throw new Error("Update zerohead to run commands.");
+      const { outcome } = await client.rpc("slash.execute", params);
+      // Do not retain expanded skill bodies in the mutation cache.
+      return outcome.kind === "dispatch_ready"
+        ? { kind: outcome.kind, invocation: outcome.invocation }
+        : outcome;
+    },
+    onSuccess: (outcome) => {
+      if (outcome.kind !== "control_notice") return;
+      if (outcome.updated_chat) {
+        applyStandaloneChatUpdated(cache, outcome.updated_chat, outcome.message);
+      }
+      void cache.invalidateQueries({ queryKey: queryKeys.slashCatalog });
     },
   });
 }

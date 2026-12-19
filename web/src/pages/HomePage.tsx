@@ -16,7 +16,7 @@ import {
   useTaskTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAgentProjects } from "../api/serverInfo";
+import { hasAgentProjects, hasSlashDispatch } from "../api/serverInfo";
 import {
   isApiError,
   type AdapterKind,
@@ -634,6 +634,7 @@ export function HomePage() {
 
       <TaskDockComposer
         companyId={companyId}
+        slashEnabled={hasSlashDispatch(connection.server)}
         inputId="home-new-task"
         label="New task"
         placeholder="Write a task for your company"

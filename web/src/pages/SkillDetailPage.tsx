@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowLeft, Code, RotateCcw } from "lucide-react";
 import {
   useAgents,
+  usePersonalSkill,
+  useSavePersonalSkill,
+  useUndoPersonalSkill,
+  useDeletePersonalSkill,
   useSaveSkill,
   useSkillDetail,
   useTeams,
@@ -10,7 +14,8 @@ import {
   useWriteMemoryPage,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasSkills } from "../api/serverInfo";
+import { SlashFields, type SlashFieldsValue } from "../components/skills/SlashFields";
+import { hasPersonalSkills, hasSkills } from "../api/serverInfo";
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { Button, Card, ErrorState, InlineAlert, LoadingState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
@@ -18,20 +23,36 @@ import { decodeMemoryPageSplat } from "../lib/memory";
 import { useMemoryScope } from "../lib/memoryScope";
 
 /**
- * Skill detail & structured editor (`/memory/skills/*`, `plan/33` §6).
+ * Structured editor for personal and scoped memory skills.
  */
 export function SkillDetailPage() {
   const { activeCompanyId: companyId, connection } = useApi();
   const scope = useMemoryScope();
-  const supported = hasSkills(connection.server);
+  const dedicated = useLocation().pathname.startsWith("/skills/");
+  const [query] = useSearchParams();
+  const navigate = useNavigate();
+  const personal = dedicated && (query.get("scope") === "personal" || !companyId);
+  const back = dedicated
+    ? personal
+      ? "/skills?scope=personal"
+      : "/skills"
+    : scope.base + "/skills";
+  const supported = personal ? hasPersonalSkills(connection.server) : hasSkills(connection.server);
+  const [metadata, setMetadata] = useState<SlashFieldsValue>({});
+  const [deleting, setDeleting] = useState(false);
+  const savePersonal = useSavePersonalSkill();
+  const deletePersonal = useDeletePersonalSkill();
+  const undoPersonal = useUndoPersonalSkill();
   const params = useParams();
   const skillPath = decodeMemoryPageSplat(params["*"]) ?? "";
 
-  const detailQuery = useSkillDetail(
-    supported ? companyId : null,
+  const personalQuery = usePersonalSkill(personal ? skillPath : null);
+  const companyQuery = useSkillDetail(
+    supported && !personal ? companyId : null,
     supported && skillPath ? skillPath : null,
     scope.agentId,
   );
+  const detailQuery = personal ? personalQuery : companyQuery;
   const teamsQuery = useTeams(companyId);
   const agentsQuery = useAgents(companyId);
   const saveSkill = useSaveSkill();
@@ -53,6 +74,7 @@ export function SkillDetailPage() {
   const [undoTarget, setUndoTarget] = useState<{ id: string; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const revision = useRef<string | undefined>(undefined);
   const hydratedPathRef = useRef<string | null>(null);
 
   const skill = detailQuery.data;
@@ -61,13 +83,16 @@ export function SkillDetailPage() {
     setError(null);
     setNotice(null);
     hydratedPathRef.current = null;
-  }, [skillPath, scope.agentId]);
+    setRawMode(false);
+  }, [skillPath, scope.agentId, personal]);
 
   useEffect(() => {
     if (!skill) return;
     const pathChanged = hydratedPathRef.current !== skill.summary.path;
     if (!pathChanged && dirty) return;
     hydratedPathRef.current = skill.summary.path;
+    revision.current = skill.revision;
+    setMetadata(skill.frontmatter);
     setName(skill.frontmatter.name ?? skill.summary.name);
     setDescription(skill.frontmatter.description ?? "");
     setWhenToUse(skill.frontmatter.when_to_use ?? "");
@@ -79,11 +104,11 @@ export function SkillDetailPage() {
     setRawContent(skill.raw);
   }, [skill, dirty]);
 
-  if (!companyId) return null;
+  if (!companyId && !personal) return null;
   if (!supported) {
     return (
       <Card className="p-4 text-sm text-[var(--text-secondary)]">
-        Update zerohead on this computer to manage Company Skills.
+        Update zerohead on this computer to manage {personal ? "personal skills" : "company skills"}.
       </Card>
     );
   }
@@ -98,28 +123,29 @@ export function SkillDetailPage() {
     );
   }
 
-  const readOnly = scope.readOnly || skill.summary.read_only;
+  const readOnly =
+    scope.readOnly || skill.summary.read_only || skill.summary.scope === "personal_external";
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!companyId || !skill || readOnly) return;
+    if ((!personal && !companyId) || !skill || readOnly) return;
     setError(null);
     setNotice(null);
     try {
-      if (rawMode) {
+      if (rawMode && companyId && !personal) {
         await writeRaw.mutateAsync({
           company_id: companyId,
           path: skill.summary.path,
           content: rawContent,
           message: commitMessage.trim() || `Update ${skill.summary.path}`,
-          base_revision: skill.revision,
+          base_revision: revision.current,
           ...(scope.agentId ? { agent_id: scope.agentId } : {}),
         });
       } else {
-        await saveSkill.mutateAsync({
-          company_id: companyId,
+        const data = {
           path: skill.summary.path,
           frontmatter: {
+            ...metadata,
             name: name.trim() || undefined,
             description: description.trim() || undefined,
             when_to_use: whenToUse.trim() || undefined,
@@ -138,9 +164,15 @@ export function SkillDetailPage() {
           },
           body,
           message: commitMessage.trim() || `Update ${skill.summary.path}`,
-          base_revision: skill.revision,
-          ...(scope.agentId ? { agent_id: scope.agentId } : {}),
-        });
+          base_revision: revision.current,
+        };
+        if (personal) await savePersonal.mutateAsync(data);
+        else
+          await saveSkill.mutateAsync({
+            ...data,
+            company_id: companyId!,
+            agent_id: scope.agentId ?? undefined,
+          });
       }
       setCommitMessage("");
       setDirty(false);
@@ -152,15 +184,18 @@ export function SkillDetailPage() {
   }
 
   async function handleUndo(changeId: string) {
-    if (!companyId || readOnly || undoChange.isPending) return;
+    if ((!personal && !companyId) || readOnly || undoChange.isPending || undoPersonal.isPending)
+      return;
     setError(null);
     setNotice(null);
     try {
-      await undoChange.mutateAsync({
-        company_id: companyId,
-        change_id: changeId,
-        ...(scope.agentId ? { agent_id: scope.agentId } : {}),
-      });
+      if (personal) await undoPersonal.mutateAsync({ commit: changeId });
+      else
+        await undoChange.mutateAsync({
+          company_id: companyId!,
+          change_id: changeId,
+          ...(scope.agentId ? { agent_id: scope.agentId } : {}),
+        });
       setDirty(false);
       setNotice("Change undone.");
       setUndoTarget(null);
@@ -171,11 +206,11 @@ export function SkillDetailPage() {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="skills-workspace space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
           <Link
-            to={`${scope.base}/skills`}
+            to={back}
             className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text)]"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -186,23 +221,45 @@ export function SkillDetailPage() {
           </h1>
           <p className="font-mono text-xs text-[var(--text-muted)]">{skill.summary.path}</p>
         </div>
-        {!readOnly ? (
+        {personal && skill.summary.scope === "personal_external" && (
           <Button
-            type="button"
-            variant="secondary"
             size="sm"
-            onClick={() => setRawMode((v) => !v)}
+            disabled={savePersonal.isPending}
+            onClick={async () => {
+              const path = "skills/" + skill.summary.slug + ".md";
+              try {
+                await savePersonal.mutateAsync({
+                  path,
+                  frontmatter: skill.frontmatter,
+                  body: skill.body,
+                  base_revision: "absent",
+                });
+                void navigate("/skills/" + encodeURIComponent(path) + "?scope=personal");
+              } catch (err) {
+                setError(formatErrorMessage(err, "Could not copy skill."));
+              }
+            }}
           >
+            Copy to Personal
+          </Button>
+        )}
+        {personal && !readOnly && (
+          <Button size="sm" variant="secondary" onClick={() => setDeleting(true)}>
+            Delete skill
+          </Button>
+        )}
+        {!readOnly && !personal ? (
+          <Button type="button" variant="secondary" size="sm" onClick={() => setRawMode((v) => !v)}>
             <Code className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{rawMode ? "Structured editor" : "Raw Markdown"}</span>
           </Button>
         ) : null}
       </div>
 
-      {skill.summary.read_only ? (
+      {skill.summary.read_only || skill.summary.scope === "personal_external" ? (
         <p className="text-xs text-[var(--text-secondary)]" role="note">
           This skill is linked read-only from {skill.summary.source_name ?? "an external folder"}.
-          Edit the file on disk or import it into company memory to customize it here.
+          Edit the file on disk or make an editable copy.
         </p>
       ) : null}
       {skill.summary.frontmatter_error ? (
@@ -304,7 +361,9 @@ export function SkillDetailPage() {
                   />
                 </label>
               </div>
-              {!readOnly && ((teamsQuery.data?.length ?? 0) > 0 || (agentsQuery.data?.length ?? 0) > 0) ? (
+              {!personal &&
+              !readOnly &&
+              ((teamsQuery.data?.length ?? 0) > 0 || (agentsQuery.data?.length ?? 0) > 0) ? (
                 <div className="space-y-1 text-xs text-[var(--text-secondary)]">
                   <span>Applies to (leave all unchecked for everyone)</span>
                   <div className="flex flex-wrap gap-2 pt-1">
@@ -345,6 +404,19 @@ export function SkillDetailPage() {
                   </div>
                 </div>
               ) : null}
+              {hasPersonalSkills(connection.server) && (
+                <SlashFields
+                  value={metadata}
+                  slug={skill.summary.slug}
+                  body={body}
+                  readOnly={readOnly}
+                  personal={personal}
+                  onChange={(next) => {
+                    setMetadata(next);
+                    setDirty(true);
+                  }}
+                />
+              )}
               <label className="block space-y-1 text-xs text-[var(--text-secondary)]">
                 <span>Instructions (Markdown)</span>
                 <textarea
@@ -374,9 +446,11 @@ export function SkillDetailPage() {
                 type="submit"
                 variant="primary"
                 size="sm"
-                disabled={saveSkill.isPending || writeRaw.isPending}
+                disabled={saveSkill.isPending || savePersonal.isPending || writeRaw.isPending}
               >
-                {saveSkill.isPending || writeRaw.isPending ? "Saving…" : "Save"}
+                {saveSkill.isPending || savePersonal.isPending || writeRaw.isPending
+                  ? "Saving…"
+                  : "Save"}
               </Button>
             </div>
           ) : null}
@@ -389,7 +463,9 @@ export function SkillDetailPage() {
             Recent runs ({skill.summary.stats.runs_used})
           </h2>
           {skill.recent_uses.length === 0 ? (
-            <p className="text-xs text-[var(--text-secondary)]">No runs have read this skill yet.</p>
+            <p className="text-xs text-[var(--text-secondary)]">
+              No runs have read this skill yet.
+            </p>
           ) : (
             <ul className="divide-y divide-[var(--border)] text-xs">
               {skill.recent_uses.map((u) => (
@@ -453,7 +529,7 @@ export function SkillDetailPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
-                    disabled={undoChange.isPending}
+                    disabled={undoChange.isPending || undoPersonal.isPending}
                     onClick={() => setUndoTarget({ id: ch.id, message: ch.message })}
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -466,6 +542,22 @@ export function SkillDetailPage() {
         </Card>
       ) : null}
 
+      <ConfirmSheet
+        open={deleting}
+        title="Delete personal skill?"
+        body={skill.summary.name}
+        action="Delete skill"
+        onClose={() => setDeleting(false)}
+        onConfirm={async () => {
+          try {
+            await deletePersonal.mutateAsync({ path: skillPath, base_revision: revision.current });
+            void navigate(back);
+          } catch (err) {
+            setDeleting(false);
+            setError(formatErrorMessage(err, "Could not delete skill."));
+          }
+        }}
+      />
       <ConfirmSheet
         open={undoTarget !== null}
         title="Undo this change?"

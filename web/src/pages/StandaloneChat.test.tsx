@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyStandaloneChatDelta, applyStandaloneChatUpdated, queryKeys } from "../api/events";
@@ -9,7 +9,7 @@ import type {
   StandaloneChatMessage,
   StandaloneChatSummary,
 } from "../api/types";
-import { renderInShell } from "../test/harness";
+import { NEVER_ANSWERED, renderInShell } from "../test/harness";
 import { FirstCompanyPage } from "./FirstCompanyPage";
 import { StandaloneChatPage } from "./StandaloneChatPage";
 
@@ -92,7 +92,9 @@ describe("StandaloneChatPage", () => {
       },
     });
     expect(await screen.findByText(/API level 42/i)).toBeInTheDocument();
-    expect(screen.queryByRole("navigation", { name: "Computer navigation" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("navigation", { name: "Computer navigation" }),
+    ).not.toBeInTheDocument();
     expect(calls).toEqual([]);
   });
 
@@ -147,7 +149,11 @@ describe("StandaloneChatPage", () => {
       handlers: {
         "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
         "standalone_chat.list": () => ({ chats: [currentChat] }),
-        "standalone_chat.get": () => ({ chat: currentChat, messages: [...messages], has_more: false }),
+        "standalone_chat.get": () => ({
+          chat: currentChat,
+          messages: [...messages],
+          has_more: false,
+        }),
         "standalone_chat.send": (params) => {
           sent.push(params as Record<string, unknown>);
           currentChat = { ...currentChat, is_running: true };
@@ -401,11 +407,240 @@ describe("StandaloneChatPage", () => {
     await user.click(loadBtn);
 
     expect(await screen.findByText("Earlier question")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Load earlier messages/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Load earlier messages/i }),
+    ).not.toBeInTheDocument();
     expect(getCalls).toContainEqual({
       chat_id: "sc-1",
       limit: 100,
       before_message_id: "msg-1",
     });
   });
+});
+
+it("merges a control response and skill turn with live messages by id and keeps expanded instructions private", async () => {
+  const chat = makeChat();
+  const notice = makeMessage({
+    id: "control",
+    role: "assistant",
+    message_kind: "command_notice",
+    content: "No usage yet",
+    invocation: {
+      kind: "session_command",
+      command: "/cost",
+      label: "Cost",
+      execution_mode: "control_plane",
+    },
+  });
+  const user = makeMessage({
+    id: "request",
+    content: "Private instructions",
+    invocation: {
+      kind: "skill",
+      command: "/review",
+      label: "Review",
+      execution_mode: "skill_expansion",
+      args: "the budget",
+    },
+  });
+  const reply = makeMessage({ id: "answer", role: "assistant", content: "All done" });
+  const { calls, emitInstall } = await renderInShell({
+    entry: "/chat/sc-1",
+    routes: [{ path: "chat/:chatId", element: <StandaloneChatPage /> }],
+    serverApiLevel: 56,
+    handlers: {
+      "companies.list": () => ({ companies: [] }),
+      "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+      "standalone_chat.list": () => ({ chats: [chat] }),
+      "standalone_chat.get": () => ({ chat, messages: [], has_more: false }),
+      "slash.catalog": () => ({ entries: [] }),
+      "slash.execute": (p) => ({
+        outcome:
+          p.input === "/cost"
+            ? {
+                kind: "control_notice",
+                notice: notice.content,
+                updated_chat: chat,
+                message: notice,
+              }
+            : {
+                kind: "dispatch_ready",
+                invocation: user.invocation,
+                expanded_prompt_preview: "Private instructions",
+              },
+      }),
+      "standalone_chat.send": (p) =>
+        p.content === "/notice"
+          ? { user_message: notice, assistant_message: notice }
+          : { user_message: user, assistant_message: reply },
+    },
+  });
+  const input = await screen.findByLabelText("Chat message");
+  function send(value: string) {
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+  send("/cost");
+  expect(await screen.findByText("No usage yet")).toHaveClass("slash-notice");
+  expect(calls.some((c) => c.method === "standalone_chat.send")).toBe(false);
+  send("/review the budget");
+  await screen.findByText("All done");
+  send("/notice");
+  await waitFor(() =>
+    expect(calls.filter((c) => c.method === "standalone_chat.send")).toHaveLength(2),
+  );
+  for (const message of [notice, user, reply])
+    await emitInstall("standalone_chat.updated", { chat, message });
+  expect(calls.find((c) => c.method === "standalone_chat.send")?.params.content).toBe(
+    "/review the budget",
+  );
+  for (const text of ["No usage yet", "/review", "the budget", "All done"])
+    expect(screen.getAllByText(text)).toHaveLength(1);
+  expect(screen.queryByText("Private instructions")).toBeNull();
+});
+
+it.each([
+  ["/compact focus", 20],
+  ["/compress", 10],
+] as const)("orders the %s pair when the running row arrives first", async (input, time) => {
+  const chat = makeChat();
+  const user = makeMessage({
+    id: "command",
+    created_at: 10,
+    content: input,
+    invocation: {
+      kind: "session_command",
+      label: "Compact",
+      command: input.split(" ")[0]!,
+      execution_mode: "control_plane",
+    },
+  });
+  const assistant = makeMessage({
+    id: "progress",
+    role: "assistant",
+    status: "running",
+    created_at: time,
+    content: "",
+  });
+  const { calls, sockets, emitInstall, queryClient } = await renderInShell({
+    entry: "/chat/sc-1",
+    serverApiLevel: 56,
+    routes: [{ path: "chat/:chatId", element: <StandaloneChatPage /> }],
+    handlers: {
+      "companies.list": () => ({ companies: [] }),
+      "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+      "standalone_chat.list": () => ({ chats: [chat] }),
+      "standalone_chat.get": () => ({ chat, messages: [], has_more: false }),
+      "standalone_chat.send": () => NEVER_ANSWERED,
+      "slash.catalog": () => ({ entries: [] }),
+    },
+  });
+  const composer = await screen.findByRole("combobox", { name: "Chat message" });
+  fireEvent.change(composer, { target: { value: input } });
+  fireEvent.keyDown(composer, { key: "Enter" });
+  const socket = sockets[0]!;
+  await waitFor(() =>
+    expect(socket.sent.some((frame) => frame.method === "standalone_chat.send")).toBe(true),
+  );
+  const request = socket.sent.find((frame) => frame.method === "standalone_chat.send");
+  expect(request?.params).toEqual({ chat_id: chat.id, content: input });
+  expect(calls.some((c) => c.method === "slash.execute")).toBe(false);
+  await emitInstall("standalone_chat.updated", {
+    chat: { ...chat, is_running: true },
+    message: assistant,
+  });
+  await act(async () =>
+    socket.replyOk(request!.id, { user_message: user, assistant_message: assistant }),
+  );
+  await screen.findByText("Compacting earlier messages…");
+  await emitInstall("standalone_chat.updated", {
+    chat: { ...chat, is_running: true },
+    message: user,
+  });
+  const cached = queryClient.getQueryData<StandaloneChatGetResult>(
+    queryKeys.standaloneChat(chat.id),
+  );
+  expect(cached?.messages.map((m) => m.id)).toEqual(["command", "progress"]);
+  await emitInstall("standalone_chat.updated", {
+    chat,
+    message: {
+      ...assistant,
+      status: "complete",
+      message_kind: "command_notice",
+      content: "Compaction finished",
+    },
+  });
+  expect(await screen.findByText("Compaction finished")).toHaveClass("slash-notice");
+  expect(screen.queryByText("Compacting earlier messages…")).toBeNull();
+});
+
+it.each(["/skills", "/help"])(
+  "handles %s and queries before creating a chat, without a harness",
+  async (command) => {
+    const { calls, router } = await renderInShell({
+      entry: "/chat",
+      serverApiLevel: 56,
+      companies: [],
+      routes: [
+        { path: "chat", element: <StandaloneChatPage /> },
+        { path: "skills", element: <p>Skill workspace</p> },
+      ],
+      handlers: {
+        "companies.list": () => ({ companies: [] }),
+        "slash.catalog": () => ({ entries: [] }),
+        "slash.execute": (p) => ({
+          outcome: { kind: "control_notice", notice: "Result for " + p.input },
+        }),
+      },
+    });
+    await screen.findByText(/No agent tool is connected yet/);
+    const input = screen.getByLabelText("Chat message");
+    for (const text of ["/harness", command + " notes", command]) {
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      if (text !== command) {
+        await screen.findByText("Result for " + text);
+        expect(router.state.location.pathname).toBe("/chat");
+      }
+    }
+    await screen.findByText("Skill workspace");
+    expect(calls.filter((c) => c.method === "slash.execute").map((c) => c.params)).toEqual([
+      { surface: "chat", input: "/harness" },
+      { surface: "chat", input: command + " notes" },
+    ]);
+    expect(calls.some((c) => c.method === "standalone_chat.create")).toBe(false);
+  },
+);
+
+it("lets the server derive the company and keeps filtered results in a running chat", async () => {
+  const chat = makeChat({ is_running: true, company_id: "another", company_name: "Another" });
+  const { calls, router } = await renderInShell({
+    entry: "/chat/sc-1",
+    serverApiLevel: 56,
+    routes: [{ path: "chat/:chatId", element: <StandaloneChatPage /> }],
+    handlers: {
+      "companies.list": () => ({ companies: [] }),
+      "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+      "standalone_chat.list": () => ({ chats: [chat] }),
+      "standalone_chat.get": () => ({ chat, messages: [], has_more: false }),
+      "slash.catalog": () => ({ entries: [] }),
+      "slash.execute": (p) => ({
+        outcome: { kind: "control_notice", notice: "Matches for " + p.input },
+      }),
+    },
+  });
+  const input = await screen.findByLabelText("Chat message");
+  for (const command of ["/skills notes", "/help work"]) {
+    fireEvent.change(input, { target: { value: command } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("Matches for " + command);
+    expect(router.state.location.pathname).toBe("/chat/sc-1");
+  }
+  const requests = calls.filter((c) => c.method === "slash.catalog");
+  expect(requests.length).toBeGreaterThan(0);
+  for (const { params } of requests) {
+    expect(params.chat_id).toBe(chat.id);
+    expect(params).not.toHaveProperty("company_id");
+  }
+  expect(calls.some((c) => c.method === "standalone_chat.send")).toBe(false);
 });

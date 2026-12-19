@@ -265,3 +265,31 @@ describe("AssistantsPage", () => {
     expect(await screen.findByText(/task #42/i)).toBeInTheDocument();
   });
 });
+
+it("opens the thread created by /new without sending a model turn", async () => {
+  const user = userEvent.setup();
+  const { calls, router } = await renderInShell({
+    entry: "/assistants/" + BO.id,
+    serverApiLevel: 56,
+    routes: [
+      { path: "assistants/:agentId", element: <AssistantsPage /> },
+      { path: "assistants/:agentId/:threadId", element: <p>New conversation</p> },
+    ],
+    handlers: {
+      "agents.list": () => ({ agents: [BO] }),
+      "companies.list": () => ({ companies: [] }),
+      "slash.catalog": () => ({ entries: [] }),
+      "slash.execute": () => ({
+        outcome: { kind: "control_notice", created_thread_id: "next", notice: "Started" },
+      }),
+    },
+  });
+  await user.type(await screen.findByRole("combobox", { name: "Message Bo" }), "/new{Enter}");
+  await screen.findByText("New conversation");
+  expect(router.state.location.pathname).toBe("/assistants/" + BO.id + "/next");
+  expect(
+    calls.filter(
+      (c) => c.method === "assistants.create_thread" || c.method === "assistants.send_message",
+    ),
+  ).toHaveLength(0);
+});
