@@ -99,7 +99,8 @@ zerohead is a single Rust server with an embedded web app and terminal UI (\`zer
 - [Routines](${site}/docs/using-zerohead/routines): Schedule recurring tasks on daily, weekday, or hourly intervals, one at a time.
 - [Teams](${site}/docs/using-zerohead/teams): Group agents into nested teams under a manager.
 - [Hiring and instructions](${site}/docs/using-zerohead/hiring-and-instructions): Let agents request new hires for your approval and maintain their own instructions.
-- [Company Skills](${site}/docs/using-zerohead/skills): Store reusable playbooks in git-backed memory, load them cleanly into prompts, and improve them from run feedback.
+- [Skills](${site}/docs/using-zerohead/skills): Store reusable Personal and Company Skills in git-backed Markdown, link local folders, invoke them with \`/\` commands, and improve them from run feedback.
+- [Slash commands](${site}/docs/using-zerohead/slash-commands): Inline \`/\` autocomplete for zerohead control commands, Personal and Company Skills, and zero-token discovered harness commands with per-surface safety rules.
 - [Inbox and reporting up](${site}/docs/using-zerohead/inbox): Single read/unread, decision-only Inbox for questions, decisions, approvals, reviews, and manager escalations.
 - [Agents on their own](${site}/docs/using-zerohead/agents-on-their-own): Run independent agents outside the team with isolated private memory.
 - [Personal Assistants](${site}/docs/using-zerohead/assistants): Direct 1-on-1 chat with independent agents, private memory, and one-click promotion to tracked tasks.
