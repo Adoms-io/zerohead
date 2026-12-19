@@ -494,6 +494,8 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             model_override_set_by: None,
 
             inherit_default_project: false,
+            invoked_skill_path: None,
+            invocation: None,
         })
         .unwrap();
     let flagged = db
@@ -578,6 +580,8 @@ async fn telegram_pairing_stranger_drop_mirror_buttons_delete_guard_reply_and_ra
             model_override_set_by: None,
 
             inherit_default_project: false,
+            invoked_skill_path: None,
+            invocation: None,
         })
         .unwrap();
     let act_flagged = db
@@ -1040,6 +1044,8 @@ async fn system_generated_inbox_items_mirror_and_resolve_without_manual_inbox_ev
                 model_override_set_by: None,
 
                 inherit_default_project: false,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();

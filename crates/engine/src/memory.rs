@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use zerohead_core::{
     Actor, Agent, AgentId, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
     MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemoryProposalResolution,
-    MemorySearchHit, MemorySnippetPart, Task, TaskComment, Team, TeamId,
+    MemorySearchHit, MemorySnippetPart, SkillScope, SlashExecutionMode, SlashInvocation, SlashKind,
+    Task, TaskComment, TaskKind, Team, TeamId,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryRepo, Page, PageInfo, PathAction, Proposal, SearchHit,
@@ -266,6 +267,7 @@ impl Engine {
 
     /// Reads the relevant summary for a run's prompt, from the memory the agent uses. Any memory
     /// failure is logged and treated as empty so it never prevents a run.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn memory_brief(
         &self,
         company_id: &CompanyId,
@@ -274,6 +276,7 @@ impl Engine {
         task: Option<&Task>,
         comments: &[TaskComment],
         team_memory: Option<&TeamMemory>,
+        last_run_at: Option<i64>,
     ) -> Option<MemoryBrief> {
         let scope = MemoryScope::for_agent(agent);
         let repo = match self.memory_in(company_id, &scope) {
@@ -423,16 +426,204 @@ impl Engine {
             &fts_scores,
         );
 
-        if summary.trim().is_empty() && team_pages.is_empty() && skills.is_empty() {
+        let (invoked_skill, invoked_skill_ref) = match task {
+            Some(task) => {
+                match self.resolve_invoked_skill(
+                    db,
+                    &repo,
+                    &scope,
+                    agent,
+                    team_memory,
+                    &team_ids,
+                    task,
+                    comments,
+                    last_run_at,
+                ) {
+                    Some((rendered, path, skill_scope)) => {
+                        (Some(rendered), Some((path, skill_scope)))
+                    }
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+
+        if summary.trim().is_empty()
+            && team_pages.is_empty()
+            && skills.is_empty()
+            && invoked_skill.is_none()
+        {
             None
         } else {
             Some(MemoryBrief {
                 summary,
                 team_pages,
                 skills,
+                invoked_skill,
+                invoked_skill_ref,
             })
         }
     }
+
+    /// Re-validates and resolves an explicitly invoked `/` skill for the task/comment triggering
+    /// this wakeup. Never trusts client-supplied bodies and never injects personal skills passively.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_invoked_skill(
+        &self,
+        db: &CompanyDb,
+        repo: &MemoryRepo,
+        scope: &MemoryScope,
+        agent: &Agent,
+        team_memory: Option<&TeamMemory>,
+        team_ids: &HashSet<String>,
+        task: &Task,
+        comments: &[TaskComment],
+        last_run_at: Option<i64>,
+    ) -> Option<(String, String, SkillScope)> {
+        let invocation = triggering_skill_invocation(task, comments, last_run_at)?;
+        let skill_path = invocation.skill_path.as_deref()?;
+        let skill_scope = invocation.skill_scope?;
+
+        let parsed = match skill_scope {
+            SkillScope::Personal => {
+                if !zerohead_memory::is_personal_skill_path(skill_path)
+                    || !self.inner.store.root().join("skills").is_dir()
+                {
+                    return None;
+                }
+                let personal_repo =
+                    MemoryRepo::open_personal_skills(self.inner.store.root()).ok()?;
+                let page = personal_repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::PersonalExternal => {
+                let virtual_path = skill_path.strip_prefix("personal-")?;
+                let (source_slug, slug) = crate::skills::parse_external_skill_path(virtual_path)?;
+                let source = self
+                    .inner
+                    .store
+                    .personal_skill_source_by_slug(source_slug)
+                    .ok()??;
+                let file = crate::skills::scan_registered_folder(Path::new(&source.path))
+                    .ok()?
+                    .into_iter()
+                    .find(|f| f.slug == slug)?;
+                file.parsed
+            }
+            SkillScope::Company => {
+                if *scope != MemoryScope::Company || team_folder_of(skill_path).is_some() {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                let parsed = zerohead_memory::parse_skill_document(skill_path, &page.content);
+                if !crate::skills::applies_to_agent(&parsed.meta.applies_to, agent, team_ids) {
+                    return None;
+                }
+                parsed
+            }
+            SkillScope::Team => {
+                if *scope != MemoryScope::Company
+                    || !team_memory.is_some_and(|tm| tm.reaches(skill_path))
+                {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                let parsed = zerohead_memory::parse_skill_document(skill_path, &page.content);
+                if !crate::skills::applies_to_agent(&parsed.meta.applies_to, agent, team_ids) {
+                    return None;
+                }
+                parsed
+            }
+            SkillScope::Agent => {
+                if !matches!(scope, MemoryScope::Agent(id) if id == &agent.id) {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::External => {
+                if *scope != MemoryScope::Company {
+                    return None;
+                }
+                let (source_slug, slug) = crate::skills::parse_external_skill_path(skill_path)?;
+                let source = db
+                    .list_skill_sources()
+                    .ok()?
+                    .into_iter()
+                    .find(|s| s.slug == source_slug)?;
+                if let Some(tid) = &source.team_id
+                    && !team_ids.contains(tid.as_str())
+                {
+                    return None;
+                }
+                let file = crate::skills::scan_external_folder(Path::new(&source.path))
+                    .ok()?
+                    .into_iter()
+                    .find(|f| f.slug == slug)?;
+                if !crate::skills::applies_to_agent(&file.parsed.meta.applies_to, agent, team_ids) {
+                    return None;
+                }
+                file.parsed
+            }
+        };
+
+        if parsed.meta.frontmatter_error.is_some() || !parsed.meta.user_invocable {
+            return None;
+        }
+        let surface_ok = parsed.meta.surfaces.is_empty()
+            || parsed.meta.surfaces.iter().any(|s| {
+                s == "all"
+                    || if task.kind == TaskKind::Chat {
+                        s == "assistants"
+                    } else {
+                        s == "tasks" || s == "bridge"
+                    }
+            });
+        if !surface_ok {
+            return None;
+        }
+        let label = sanitize_single_line(&parsed.meta.name, &invocation.label);
+        let args = invocation.args.as_deref().unwrap_or("");
+        let rendered = crate::skills::render_invoked_skill(
+            &label,
+            &parsed.body,
+            args,
+            &parsed.frontmatter.arguments,
+        );
+        Some((rendered, skill_path.to_owned(), skill_scope))
+    }
+}
+
+fn is_skill_expansion(inv: &SlashInvocation) -> bool {
+    inv.kind == SlashKind::Skill && inv.execution_mode == SlashExecutionMode::SkillExpansion
+}
+
+fn triggering_skill_invocation<'a>(
+    task: &'a Task,
+    comments: &'a [TaskComment],
+    last_run_at: Option<i64>,
+) -> Option<&'a SlashInvocation> {
+    if task.kind == TaskKind::Chat {
+        let last = comments.last()?;
+        if last.author != Actor::User {
+            return None;
+        }
+        return last.invocation.as_ref().filter(|i| is_skill_expansion(i));
+    }
+    let newest_user_comment = comments
+        .iter()
+        .rev()
+        .find(|c| c.author == Actor::User && last_run_at.is_none_or(|ts| c.created_at >= ts));
+    if let Some(inv) = newest_user_comment
+        .and_then(|c| c.invocation.as_ref())
+        .filter(|i| is_skill_expansion(i))
+    {
+        return Some(inv);
+    }
+    if last_run_at.is_none() {
+        return task.invocation.as_ref().filter(|i| is_skill_expansion(i));
+    }
+    None
 }
 
 pub fn author_for_user() -> Author {

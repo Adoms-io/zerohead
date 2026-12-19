@@ -427,6 +427,8 @@ mod tests {
             }),
             created_at: 1,
             updated_at: 2,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 

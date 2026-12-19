@@ -2908,6 +2908,8 @@ mod tests {
             created_by: zerohead_core::Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         home.company_data.approvals[0].task_id = Some(zerohead_core::TaskId::from("t1"));
         home.company_data.approvals[0].details =
@@ -3228,6 +3230,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 2_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         app.company_data.approvals[0].task_id = Some(task_id.clone());
         app.company_data.task_costs = Some(vec![TaskCostRow {
@@ -3362,6 +3366,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         let mut failed = app.company_data.runs[0].clone();
         failed.id = RunId::from("r-fail");
@@ -3520,6 +3526,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         app.company_data.runs.clear();
         app.company_data.approvals[0].task_id = Some(task_id);
@@ -3585,6 +3593,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         app.screen = Screen::Tasks;
         app.browse.extra.agent = crate::tasks_model::UNASSIGNED.into();
@@ -3706,6 +3716,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         });
         app.screen = Screen::Tasks;
         app.browse.open_id = Some("t-long".into());
@@ -6815,6 +6827,8 @@ mod tests {
             created_by: Actor::User,
             created_at: 1_000,
             updated_at: 1_000,
+            invoked_skill_path: None,
+            invocation: None,
         }];
         app.browse.open_id = Some(task_id.to_string());
         app.browse.overlay = Some(Overlay::Details(DetailsDraft {

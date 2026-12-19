@@ -5,6 +5,7 @@ use ts_rs::TS;
 
 use crate::governance::AgentHold;
 use crate::ids::*;
+use crate::slash::SlashInvocation;
 use crate::worktrees::{SandboxMode, TaskWorktree, WorkspaceMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -491,6 +492,14 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree: Option<TaskWorktree>,
+    /// Skill path explicitly invoked when creating this task (API level 56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub invoked_skill_path: Option<String>,
+    /// Compact metadata for a `/` slash invocation on this task (API level 56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub invocation: Option<SlashInvocation>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -502,6 +511,10 @@ pub struct TaskComment {
     pub task_id: TaskId,
     pub author: Actor,
     pub body: String,
+    /// Compact metadata for a `/` slash invocation on this comment (API level 56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub invocation: Option<SlashInvocation>,
     pub created_at: i64,
 }
 

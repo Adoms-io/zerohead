@@ -8,6 +8,7 @@ use crate::harness::EffortLevel;
 use crate::ids::{CompanyId, StandaloneChatId, StandaloneChatMessageId};
 use crate::model::AdapterKind;
 use crate::rpc::patch;
+use crate::slash::SlashInvocation;
 
 /// Who authored a message in a standalone chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -16,6 +17,19 @@ use crate::rpc::patch;
 pub enum StandaloneChatRole {
     User,
     Assistant,
+}
+
+/// Optional semantic kind of a standalone chat message (API level 56).
+///
+/// Control-plane notices are stored with `role = 'assistant'`, `status = 'complete'`,
+/// `adapter = NULL`, and `invocation_json` populated so no `instance.sqlite` schema rebuild
+/// is required; `CommandNotice` is derived when reading `role == Assistant && invocation.is_some()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum StandaloneChatMessageKind {
+    Turn,
+    CommandNotice,
 }
 
 /// Lifecycle status of a standalone chat message.
@@ -80,6 +94,12 @@ pub struct StandaloneChatMessage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cost_e7: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_kind: Option<StandaloneChatMessageKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub invocation: Option<SlashInvocation>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }

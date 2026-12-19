@@ -1322,6 +1322,8 @@ mod tests {
             model_override_set_by: None,
             created_at: 0,
             updated_at: 0,
+            invoked_skill_path: None,
+            invocation: None,
         };
         assert_eq!(
             branch_name_for_task(&task),
@@ -1429,6 +1431,8 @@ mod tests {
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let _wt = engine

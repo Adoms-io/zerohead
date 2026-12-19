@@ -712,6 +712,8 @@ mod tests {
                 created_by: zerohead_core::Actor::User,
                 created_at: 1,
                 updated_at: 1,
+                invoked_skill_path: None,
+                invocation: None,
             }],
             agents: vec![Agent {
                 project_ids: Vec::new(),

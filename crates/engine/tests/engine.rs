@@ -283,6 +283,8 @@ fn new_task(title: &str, assignee: Option<&Agent>, created_by: Actor) -> NewTask
         effort_override: None,
         model_override_set_by: None,
         inherit_default_project: true,
+        invoked_skill_path: None,
+        invocation: None,
     }
 }
 
@@ -1725,6 +1727,8 @@ async fn prompt_includes_memory_summary_and_the_last_run_and_omits_them_when_emp
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();
@@ -1878,6 +1882,8 @@ async fn prompt_quotes_untrusted_memory_headings_and_the_last_run_after_instruct
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();
@@ -2247,6 +2253,8 @@ async fn an_agent_on_its_own_reads_its_own_memory_only() {
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();

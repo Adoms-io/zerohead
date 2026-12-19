@@ -497,6 +497,8 @@ mod tests {
             model_override_set_by: None,
             created_at: updated_at,
             updated_at,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 

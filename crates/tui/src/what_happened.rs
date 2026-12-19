@@ -2133,6 +2133,7 @@ mod tests {
             task_id: task.id.clone(),
             author: Actor::System,
             body: "Run failed: exited with code 1. It will not be retried automatically.".into(),
+            invocation: None,
             created_at: BASE,
         };
         let history = what_happened(&WhatHappenedInput {
@@ -2171,6 +2172,7 @@ mod tests {
             task_id: task.id.clone(),
             author: Actor::System,
             body: "Marked done: the run finished and nothing was left to do.".into(),
+            invocation: None,
             // What the engine writes: one millisecond after the run's end. A note in the same
             // millisecond would be said above "Finished.".
             created_at: run.finished_at.unwrap_or(BASE) + 1,
@@ -2223,6 +2225,8 @@ mod tests {
             model_override_set_by: None,
             created_at: BASE,
             updated_at: BASE,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 

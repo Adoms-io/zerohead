@@ -18,12 +18,14 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use zerohead_core::{
     AdapterKind, CompanyId, EffortLevel, HarnessState, InstallEvent, RpcError, RunEvent,
-    RunOutcome, StandaloneChatCancelParams, StandaloneChatCancelResult, StandaloneChatCreateParams,
-    StandaloneChatCreateResult, StandaloneChatDeleteParams, StandaloneChatDeleteResult,
-    StandaloneChatGetParams, StandaloneChatGetResult, StandaloneChatId, StandaloneChatListParams,
-    StandaloneChatListResult, StandaloneChatMessage, StandaloneChatMessageId,
-    StandaloneChatMessageStatus, StandaloneChatRole, StandaloneChatSendParams,
-    StandaloneChatSendResult, StandaloneChatUpdateParams, StandaloneChatUpdateResult, enum_str,
+    RunOutcome, SkillScope, SlashExecuteParams, SlashExecutionMode, SlashInvocation, SlashKind,
+    SlashOutcome, SlashSurface, StandaloneChatCancelParams, StandaloneChatCancelResult,
+    StandaloneChatCreateParams, StandaloneChatCreateResult, StandaloneChatDeleteParams,
+    StandaloneChatDeleteResult, StandaloneChatGetParams, StandaloneChatGetResult, StandaloneChatId,
+    StandaloneChatListParams, StandaloneChatListResult, StandaloneChatMessage,
+    StandaloneChatMessageId, StandaloneChatMessageStatus, StandaloneChatRole,
+    StandaloneChatSendParams, StandaloneChatSendResult, StandaloneChatSummary,
+    StandaloneChatUpdateParams, StandaloneChatUpdateResult, enum_str,
 };
 use zerohead_engine::agent_config;
 use zerohead_engine::openrouter::{KEY_VAR as OPENROUTER_KEY_VAR, needs_install_key};
@@ -229,7 +231,12 @@ impl StandaloneChatRuntime {
 }
 
 /// Dispatches a `standalone_chat.*` RPC method. Allowed on both local and remote Connect sessions.
-pub(crate) async fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Value> {
+pub(crate) async fn dispatch(
+    state: &AppState,
+    method: &str,
+    raw: Value,
+    remote: bool,
+) -> Outcome<Value> {
     match method {
         "standalone_chat.list" => {
             let p: StandaloneChatListParams = rpc::params(raw)?;
@@ -245,7 +252,7 @@ pub(crate) async fn dispatch(state: &AppState, method: &str, raw: Value) -> Outc
         }
         "standalone_chat.send" => {
             let p: StandaloneChatSendParams = rpc::params(raw)?;
-            rpc::result(send(state, p).await?)
+            rpc::result(send(state, p, remote).await?)
         }
         "standalone_chat.cancel" => {
             let p: StandaloneChatCancelParams = rpc::params(raw)?;
@@ -518,8 +525,67 @@ async fn create(
     }
 }
 
-async fn send(state: &AppState, p: StandaloneChatSendParams) -> Outcome<StandaloneChatSendResult> {
+async fn send(
+    state: &AppState,
+    p: StandaloneChatSendParams,
+    remote: bool,
+) -> Outcome<StandaloneChatSendResult> {
     let content = validate_content(&p.content)?;
+    if content.starts_with('/') {
+        let result = crate::slash::execute(
+            state,
+            SlashExecuteParams {
+                surface: SlashSurface::Chat,
+                input: content.clone(),
+                company_id: None,
+                agent_id: None,
+                task_id: None,
+                chat_id: Some(p.chat_id.clone()),
+                confirm_agent_update: None,
+            },
+            remote,
+        )
+        .await?;
+        return match result.outcome {
+            SlashOutcome::ControlNotice {
+                message: Some(msg), ..
+            } => Ok(StandaloneChatSendResult {
+                user_message: (*msg).clone(),
+                assistant_message: *msg,
+            }),
+            SlashOutcome::ControlNotice { .. } => {
+                Err(RpcError::invalid("Choose a chat first.").into())
+            }
+            SlashOutcome::ConfirmRequired { summary, .. } => {
+                Err(RpcError::conflict(summary).into())
+            }
+            SlashOutcome::DispatchReady {
+                invocation,
+                expanded_prompt_preview,
+            } => {
+                let prompt_content = expanded_prompt_preview.unwrap_or_else(|| content.clone());
+                let is_native = invocation
+                    .as_ref()
+                    .is_some_and(|i| i.execution_mode == SlashExecutionMode::NativePassthrough);
+                let (_summary, user_message, assistant_message) = start_turn_with_input(
+                    state,
+                    p.chat_id,
+                    TurnInput {
+                        display_content: content,
+                        prompt_content,
+                        invocation,
+                        disable_slash_commands: !is_native,
+                        compaction: None,
+                    },
+                )
+                .await?;
+                Ok(StandaloneChatSendResult {
+                    user_message,
+                    assistant_message,
+                })
+            }
+        };
+    }
     let (_summary, user_message, assistant_message) = start_turn(state, p.chat_id, content).await?;
     Ok(StandaloneChatSendResult {
         user_message,
@@ -675,12 +741,170 @@ async fn check_turn_readiness(
     }
 }
 
+/// Outcome of launching or short-circuiting `/compact` on a standalone chat.
+pub(crate) enum CompactionOutcome {
+    Empty {
+        summary: StandaloneChatSummary,
+        message: StandaloneChatMessage,
+    },
+    Started {
+        summary: StandaloneChatSummary,
+        assistant_message: StandaloneChatMessage,
+        compacted_count: usize,
+    },
+}
+
+struct CompactionRequest {
+    compacted_count: usize,
+    prompt_override: String,
+    system_override: String,
+    invocation: SlashInvocation,
+}
+
+struct TurnInput {
+    display_content: String,
+    prompt_content: String,
+    invocation: Option<SlashInvocation>,
+    disable_slash_commands: bool,
+    compaction: Option<CompactionRequest>,
+}
+
+/// Starts a single-turn compaction run (`/compact [focus]`) with locked-down read-only config.
+pub(crate) async fn start_compaction(
+    state: &AppState,
+    chat_id: StandaloneChatId,
+    focus: Option<String>,
+    invocation: SlashInvocation,
+) -> Outcome<CompactionOutcome> {
+    let store = state.store.clone();
+    let cid = chat_id.clone();
+    let (stored, messages) = blocking(move || {
+        let stored = store
+            .get_standalone_chat_internal(&cid)
+            .map_err(map_store_error)?;
+        let messages = store
+            .standalone_chat_messages_to_compact(&cid, 200)
+            .map_err(map_store_error)?;
+        Ok((stored, messages))
+    })
+    .await?;
+
+    let has_prior_summary = stored
+        .compaction_summary
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if messages.is_empty() && !has_prior_summary {
+        let notice = "Nothing to compact yet.".to_owned();
+        let store = state.store.clone();
+        let cid = chat_id.clone();
+        let inv = invocation.clone();
+        let notice_for_db = notice.clone();
+        let (summary, message) = blocking(move || {
+            store
+                .append_standalone_chat_notice(&cid, &notice_for_db, &inv)
+                .map_err(map_store_error)
+        })
+        .await?;
+        state
+            .standalone_chat
+            .emit(InstallEvent::StandaloneChatUpdated {
+                chat: Box::new(summary.clone()),
+                message: Some(message.clone()),
+            });
+        return Ok(CompactionOutcome::Empty { summary, message });
+    }
+
+    let compacted_count = messages.len();
+    let max_chars = if is_cli_arg_adapter(stored.chat.adapter) {
+        MAX_CLI_ARG_TRANSCRIPT_CHARS
+    } else {
+        MAX_TRANSCRIPT_CHARS
+    };
+    let mut prompt_override = assemble_transcript_with_summary(
+        stored.compaction_summary.as_deref(),
+        &messages,
+        "Summarize the conversation above into a concise checkpoint.",
+        max_chars,
+    );
+    if is_cli_arg_adapter(stored.chat.adapter) && prompt_override.len() > MAX_CLI_ARG_MESSAGE_BYTES
+    {
+        let mut end = MAX_CLI_ARG_MESSAGE_BYTES;
+        while !prompt_override.is_char_boundary(end) {
+            end -= 1;
+        }
+        prompt_override.truncate(end);
+    }
+
+    let mut system_override = "Summarize the conversation below into a concise, accurate \
+        checkpoint that preserves key facts, decisions, code references, constraints, and open \
+        questions. Reply with the summary only."
+        .to_owned();
+    let focus_trimmed = focus
+        .as_deref()
+        .map(sanitize_prompt_label)
+        .filter(|s| !s.is_empty());
+    if let Some(ref f) = focus_trimmed {
+        system_override.push_str("\nFocus especially on: ");
+        system_override.push_str(f);
+    }
+    let display_content = match focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("/compact {f}"),
+        None => "/compact".to_owned(),
+    };
+
+    let (summary, _user_msg, assistant_message) = start_turn_with_input(
+        state,
+        chat_id,
+        TurnInput {
+            display_content,
+            prompt_content: prompt_override.clone(),
+            invocation: Some(invocation.clone()),
+            disable_slash_commands: true,
+            compaction: Some(CompactionRequest {
+                compacted_count,
+                prompt_override,
+                system_override,
+                invocation,
+            }),
+        },
+    )
+    .await?;
+    Ok(CompactionOutcome::Started {
+        summary,
+        assistant_message,
+        compacted_count,
+    })
+}
+
 async fn start_turn(
     state: &AppState,
     chat_id: StandaloneChatId,
     content: String,
 ) -> Outcome<(
-    zerohead_core::StandaloneChatSummary,
+    StandaloneChatSummary,
+    StandaloneChatMessage,
+    StandaloneChatMessage,
+)> {
+    start_turn_with_input(
+        state,
+        chat_id,
+        TurnInput {
+            display_content: content.clone(),
+            prompt_content: content,
+            invocation: None,
+            disable_slash_commands: false,
+            compaction: None,
+        },
+    )
+    .await
+}
+
+async fn start_turn_with_input(
+    state: &AppState,
+    chat_id: StandaloneChatId,
+    input: TurnInput,
+) -> Outcome<(
+    StandaloneChatSummary,
     StandaloneChatMessage,
     StandaloneChatMessage,
 )> {
@@ -694,7 +918,7 @@ async fn start_turn(
     })
     .await?;
 
-    validate_content_for_adapter(stored.chat.adapter, &content)?;
+    validate_content_for_adapter(stored.chat.adapter, &input.prompt_content)?;
     let prepared_config = validate_adapter_config(
         stored.chat.adapter,
         stored.chat.model.as_deref(),
@@ -704,22 +928,36 @@ async fn start_turn(
 
     let store = state.store.clone();
     let id_for_turn = chat_id.clone();
-    let content_for_db = content.clone();
+    let content_for_db = input.display_content.clone();
+    let invocation_for_db = input.invocation.clone();
     let expected_adapter = stored.chat.adapter;
     let expected_model = stored.chat.model.clone();
     let expected_effort = stored.chat.effort;
     let (summary, user_msg, asst_msg, stored_after) = blocking(move || {
-        store
-            .begin_standalone_chat_turn(
+        let res = store
+            .begin_standalone_chat_turn_with_invocation(
                 &id_for_turn,
                 &content_for_db,
+                invocation_for_db.as_ref(),
                 Some(ExpectedStandaloneChatConfig {
                     adapter: expected_adapter,
                     model: expected_model.as_deref(),
                     effort: expected_effort,
                 }),
             )
-            .map_err(map_store_error)
+            .map_err(map_store_error)?;
+        // Log personal skill usage without touching company memory/DB.
+        if let Some(inv) = invocation_for_db.as_ref()
+            && inv.kind == SlashKind::Skill
+            && matches!(
+                inv.skill_scope,
+                Some(SkillScope::Personal | SkillScope::PersonalExternal)
+            )
+            && let Some(path) = inv.skill_path.as_deref()
+        {
+            let _ = store.record_personal_skill_use(path, Some(&id_for_turn), Some(&res.1.id));
+        }
+        Ok(res)
     })
     .await?;
 
@@ -754,7 +992,7 @@ async fn start_turn(
                 stored_after,
                 user_id,
                 asst_id,
-                content,
+                input,
                 prepared_config,
                 openrouter_key,
             )
@@ -772,7 +1010,7 @@ async fn run_turn(
     stored: StoredStandaloneChat,
     user_message_id: StandaloneChatMessageId,
     assistant_message_id: StandaloneChatMessageId,
-    user_content: String,
+    input: TurnInput,
     mut run_config: Value,
     openrouter_key: Option<zeroize::Zeroizing<String>>,
 ) {
@@ -818,7 +1056,19 @@ async fn run_turn(
     let company_id = stored.chat.company_id.clone();
     let company_name = stored.company_name.clone();
     let session_id = stored.harness_session_id.clone();
-    let user_content_for_prep = user_content.clone();
+    let compaction_summary = stored.compaction_summary.clone();
+    let is_compaction = input.compaction.is_some();
+    let is_native_passthrough = input
+        .invocation
+        .as_ref()
+        .is_some_and(|i| i.execution_mode == SlashExecutionMode::NativePassthrough);
+    let disable_slash_commands = input.disable_slash_commands;
+    let prompt_content_for_prep = input.prompt_content.clone();
+    let display_content_for_prep = input.display_content.clone();
+    let compaction_override = input
+        .compaction
+        .as_ref()
+        .map(|c| (c.prompt_override.clone(), c.system_override.clone()));
     let run_config_for_prep = run_config.clone();
     let turn_for_prep = Arc::clone(&turn);
     let shutdown_for_prep = state.shutdown.clone();
@@ -849,32 +1099,43 @@ async fn run_turn(
             None
         };
 
-        let resume_session = if adapter_kind == AdapterKind::Pi {
-            None
-        } else {
-            session_id
-        };
+        let (resume_session, prompt, system_append) =
+            if let Some((comp_prompt, comp_system)) = compaction_override {
+                (None, comp_prompt, comp_system)
+            } else {
+                let resume_session = if adapter_kind == AdapterKind::Pi {
+                    None
+                } else {
+                    session_id
+                };
 
-        let prompt = if resume_session.is_some() {
-            user_content_for_prep.clone()
-        } else {
-            let prior = store
-                .recent_standalone_chat_messages(
-                    &chat_id_for_prep,
-                    &user_message_id,
-                    MAX_TRANSCRIPT_TURNS,
-                )
-                .unwrap_or_default();
-            assemble_transcript_bounded(&prior, &user_content_for_prep, max_transcript_chars)
-        };
+                let prompt = if resume_session.is_some() {
+                    prompt_content_for_prep.clone()
+                } else {
+                    let prior = store
+                        .recent_standalone_chat_messages(
+                            &chat_id_for_prep,
+                            &user_message_id,
+                            MAX_TRANSCRIPT_TURNS,
+                        )
+                        .unwrap_or_default();
+                    assemble_transcript_with_summary(
+                        compaction_summary.as_deref(),
+                        &prior,
+                        &prompt_content_for_prep,
+                        max_transcript_chars,
+                    )
+                };
 
-        let system_append = build_system_prompt(
-            &store,
-            &engine,
-            company_id.as_ref(),
-            company_name.as_deref(),
-            &user_content_for_prep,
-        );
+                let system_append = build_system_prompt(
+                    &store,
+                    &engine,
+                    company_id.as_ref(),
+                    company_name.as_deref(),
+                    &display_content_for_prep,
+                );
+                (resume_session, prompt, system_append)
+            };
 
         Ok((
             cwd,
@@ -930,6 +1191,15 @@ async fn run_turn(
         && let Some(obj) = run_config.as_object_mut()
     {
         obj.insert("resolved_model".into(), Value::String(resolved_model));
+    }
+    if adapter_kind == AdapterKind::Antigravity
+        && let Some(obj) = run_config.as_object_mut()
+    {
+        if disable_slash_commands {
+            obj.insert("disable_slash_commands".into(), Value::Bool(true));
+        } else if is_native_passthrough {
+            obj.insert("disable_slash_commands".into(), Value::Bool(false));
+        }
     }
 
     let was_resumed = resume_session.is_some();
@@ -1046,18 +1316,23 @@ async fn run_turn(
                         }).await;
                     }
                     RunEvent::Session { id } => {
-                        let store = state.store.clone();
-                        let cid = chat_id.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = store.set_standalone_chat_session(&cid, Some(&id));
-                        }).await;
+                        if !is_compaction {
+                            let store = state.store.clone();
+                            let cid = chat_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = store.set_standalone_chat_session(&cid, Some(&id));
+                            })
+                            .await;
+                        }
                     }
                     RunEvent::Text { text } => {
                         let safe = redact_text(&text, &secrets);
                         if !safe.is_empty() {
                             emitted_any_text = true;
                             full_text.push_str(&safe);
-                            pending_delta.push_str(&safe);
+                            if !is_compaction {
+                                pending_delta.push_str(&safe);
+                            }
                             pending_activity = None;
                         }
                     }
@@ -1177,6 +1452,78 @@ async fn run_turn(
             "Previous session expired; send again or click Retry to continue with fresh context."
                 .to_owned(),
         );
+    }
+
+    if let Some(comp) = input.compaction {
+        let store = state.store.clone();
+        let cid = chat_id.clone();
+        let mid = assistant_message_id.clone();
+        if status == StandaloneChatMessageStatus::Complete && !final_content.trim().is_empty() {
+            let noun = if comp.compacted_count == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            let notice = format!(
+                "Compacted {} earlier {noun} into a summary checkpoint.",
+                comp.compacted_count
+            );
+            let summary_text = final_content.trim().to_owned();
+            let inv = comp.invocation;
+            if let Ok(Ok((summary, message))) = tokio::task::spawn_blocking(move || {
+                store.finish_standalone_chat_compaction(
+                    &cid,
+                    &mid,
+                    &summary_text,
+                    &mid,
+                    &notice,
+                    &inv,
+                    input_tokens,
+                    output_tokens,
+                    cost_e7,
+                )
+            })
+            .await
+            {
+                state
+                    .standalone_chat
+                    .emit(InstallEvent::StandaloneChatUpdated {
+                        chat: Box::new(summary),
+                        message: Some(message),
+                    });
+            }
+        } else {
+            let err_msg = error.or_else(|| {
+                (status == StandaloneChatMessageStatus::Complete)
+                    .then(|| "Compaction returned an empty summary.".to_owned())
+            });
+            let fail_status = if status == StandaloneChatMessageStatus::Cancelled {
+                StandaloneChatMessageStatus::Cancelled
+            } else {
+                StandaloneChatMessageStatus::Failed
+            };
+            let finish = StandaloneChatFinish {
+                content: String::new(),
+                status: fail_status,
+                error: err_msg,
+                input_tokens,
+                output_tokens,
+                cost_e7,
+            };
+            if let Ok(Ok((summary, message))) = tokio::task::spawn_blocking(move || {
+                store.finish_standalone_chat_turn(&cid, &mid, finish)
+            })
+            .await
+            {
+                state
+                    .standalone_chat
+                    .emit(InstallEvent::StandaloneChatUpdated {
+                        chat: Box::new(summary),
+                        message: Some(message),
+                    });
+            }
+        }
+        return;
     }
 
     let (final_content, raw_attach_items) = if status == StandaloneChatMessageStatus::Complete {
@@ -1501,6 +1848,28 @@ fn resolve_cursor_model(store: &zerohead_store::Store, run_config: &Value) -> Op
     let resolved =
         zerohead_runner::models::resolve_cursor_model(&cached.models, base_model, effort);
     (saved_model != Some(resolved.as_str())).then_some(resolved)
+}
+
+fn assemble_transcript_with_summary(
+    compaction_summary: Option<&str>,
+    prior: &[StandaloneChatMessage],
+    current_user_message: &str,
+    max_chars: usize,
+) -> String {
+    let summary_prefix = compaction_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Earlier conversation summary:\n{s}\n\n"));
+    let summary_len = summary_prefix.as_deref().map_or(0, |s| s.chars().count());
+    let body = assemble_transcript_bounded(
+        prior,
+        current_user_message,
+        max_chars.saturating_sub(summary_len),
+    );
+    match summary_prefix {
+        Some(prefix) => format!("{prefix}{body}"),
+        None => body,
+    }
 }
 
 fn assemble_transcript_bounded(

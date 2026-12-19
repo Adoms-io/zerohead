@@ -23,6 +23,37 @@ pub const PROMPT_SKILLS_MAX_CHARS: usize = 2_400;
 pub const MAX_EXTERNAL_SKILLS_PER_SOURCE: usize = 200;
 /// Maximum size in bytes for any external skill `.md` file (`plan/33` §5).
 pub const MAX_EXTERNAL_SKILL_BYTES: u64 = 256 * 1024;
+/// Maximum byte length of an explicitly invoked skill body after argument substitution (`plan/47` §5).
+pub const MAX_INVOKED_SKILL_BYTES: usize = 16 * 1024;
+const INVOKED_SKILL_TRUNCATED_MARKER: &str = "\n[Skill truncated at 16 KiB]";
+
+/// Substitutes arguments into an invoked skill body, caps at 16 KiB on a UTF-8 boundary, and
+/// wraps it in `SKILLS_NOTICE` framing (`plan/47` §5).
+pub fn render_invoked_skill(
+    label: &str,
+    body: &str,
+    args: &str,
+    defs: &[zerohead_memory::SkillArgument],
+) -> String {
+    let mut text = zerohead_memory::skills::substitute_skill_arguments_until(
+        body,
+        args,
+        defs,
+        MAX_INVOKED_SKILL_BYTES,
+    );
+    if text.len() > MAX_INVOKED_SKILL_BYTES {
+        let mut end = MAX_INVOKED_SKILL_BYTES - INVOKED_SKILL_TRUNCATED_MARKER.len();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(INVOKED_SKILL_TRUNCATED_MARKER);
+    }
+    format!(
+        "{}\n\n## Invoked skill: {label}\n\n{text}\n\n## End of invoked skill",
+        crate::SKILLS_NOTICE
+    )
+}
 
 /// One `.md` skill file discovered inside an external local folder.
 #[derive(Debug, Clone)]

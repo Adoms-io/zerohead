@@ -8,10 +8,11 @@ use serde_json::json;
 use tokio::sync::mpsc::{self, Receiver};
 use zerohead_core::{
     Actor, Agent, AgentId, AgentStatus, AgentTrust, Approval, CompanyId, Event, Project, Run,
-    RunEvent, RunId, RunOutcome, RunStatus, SandboxMode, Task, WakeReason, WorkspaceMode, now_ms,
+    RunEvent, RunId, RunOutcome, RunStatus, SandboxMode, SkillScope, Task, WakeReason,
+    WorkspaceMode, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
-use zerohead_store::{CompanyDb, RunFinish, RunTargetInfo, new_token};
+use zerohead_store::{CompanyDb, RunFilter, RunFinish, RunTargetInfo, new_token};
 
 use crate::agent_config;
 use crate::budgets::StartCheck;
@@ -41,6 +42,8 @@ struct Planned {
     sandbox_project: Option<Project>,
     /// The scheduler clock when this run was planned.
     clock: i64,
+    /// Disable native slash command parsing on Antigravity when a skill was expanded server-side.
+    disable_slash_commands: bool,
 }
 
 impl Engine {
@@ -539,8 +542,8 @@ impl Engine {
                     continue;
                 }
             };
-            match self.brief(company_id, db, &agent, task, &notes) {
-                Ok((prompt, cwd, worktree_target, sandbox_project)) => {
+            match self.brief(company_id, db, &context.run_id, &agent, task, &notes) {
+                Ok((prompt, cwd, worktree_target, sandbox_project, disable_slash_commands)) => {
                     planned.push(Planned {
                         context,
                         agent,
@@ -551,6 +554,7 @@ impl Engine {
                         worktree_target,
                         sandbox_project,
                         clock: now,
+                        disable_slash_commands,
                     });
                 }
                 // The run is already claimed, so it must not be left queued.
@@ -567,12 +571,13 @@ impl Engine {
         Ok(())
     }
 
-    /// The prompt, working folder, and optional worktree target for a run.
+    /// The prompt, working folder, optional worktree target, and invoked-skill flag for a run.
     #[allow(clippy::type_complexity)]
     fn brief(
         &self,
         company_id: &CompanyId,
         db: &CompanyDb,
+        run_id: &RunId,
         agent: &Agent,
         task: Option<Task>,
         approvals: &[Approval],
@@ -581,6 +586,7 @@ impl Engine {
         std::result::Result<PathBuf, String>,
         Option<(Project, Task)>,
         Option<Project>,
+        bool,
     )> {
         let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
             Some(project_id) => Some(db.get_project(project_id)?),
@@ -668,6 +674,21 @@ impl Engine {
                 None
             }
         };
+        let last_run_at = brief.as_ref().and_then(|b| {
+            db.list_runs(
+                &RunFilter {
+                    task_id: Some(b.task.id.clone()),
+                    ..Default::default()
+                },
+                4,
+            )
+            .ok()
+            .and_then(|runs| {
+                runs.into_iter()
+                    .find(|r| r.id != *run_id && r.finished_at.is_some())
+                    .and_then(|r| r.started_at.or(r.finished_at))
+            })
+        });
         let memory = self.memory_brief(
             company_id,
             db,
@@ -675,7 +696,28 @@ impl Engine {
             brief.as_ref().map(|b| &b.task),
             brief.as_ref().map_or(&[], |b| b.comments.as_slice()),
             team_memory.as_ref(),
+            last_run_at,
         );
+        let invoked_skill = memory.as_ref().and_then(|m| m.invoked_skill_ref.clone());
+        let disable_slash_commands = invoked_skill.is_some();
+        if let Some((path, skill_scope)) = invoked_skill {
+            if matches!(
+                skill_scope,
+                SkillScope::Personal | SkillScope::PersonalExternal
+            ) {
+                let _ = self
+                    .inner
+                    .store
+                    .record_personal_skill_use(&path, None, None);
+            } else {
+                let _ = db.record_skill_use(
+                    &path,
+                    run_id,
+                    brief.as_ref().map(|b| &b.task.id),
+                    &agent.id,
+                );
+            }
+        }
         // A grant (explicit or from the company setting) is read once per run, for the standing
         // line about outside tools. A failure leaves no line, never a failed run.
         let connectors = db
@@ -716,6 +758,7 @@ impl Engine {
             cwd,
             worktree_target,
             project,
+            disable_slash_commands,
         ))
     }
 
@@ -731,6 +774,7 @@ impl Engine {
             worktree_target,
             sandbox_project,
             clock,
+            disable_slash_commands,
         } = planned;
         let mut worktree_branch: Option<String> = None;
         // Prepare or reuse per-task git worktree off the async threads, before `start_adapter`
@@ -890,7 +934,17 @@ impl Engine {
                 let engine = self.clone();
                 let run_id = context.run_id.clone();
                 let task_id = context.task_id.as_ref().map(ToString::to_string);
-                let start_target = target.clone();
+                let mut start_target = target.clone();
+                if disable_slash_commands
+                    && start_target.adapter == zerohead_core::AdapterKind::Antigravity
+                {
+                    if !start_target.config.is_object() {
+                        start_target.config = json!({});
+                    }
+                    if let Some(obj) = start_target.config.as_object_mut() {
+                        obj.insert("disable_slash_commands".into(), json!(true));
+                    }
+                }
                 let start = tokio::spawn(async move {
                     engine
                         .start_adapter(
@@ -2064,6 +2118,8 @@ mod tests {
             model_override: Some("openrouter/vendor/model".into()),
             effort_override: Some("high".into()),
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 
@@ -2307,6 +2363,8 @@ mod tests {
                     model_override: None,
                     effort_override: None,
                     model_override_set_by: None,
+                    invoked_skill_path: None,
+                    invocation: None,
                 })
                 .unwrap()
             };

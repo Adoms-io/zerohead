@@ -164,6 +164,8 @@ impl Fixture {
                     effort_override: None,
                     model_override_set_by: None,
                     inherit_default_project: true,
+                    invoked_skill_path: None,
+                    invocation: None,
                 },
             )
             .unwrap();

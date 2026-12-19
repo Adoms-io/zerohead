@@ -3,6 +3,7 @@ import type { Actor } from "./Actor";
 import type { AgentId } from "./AgentId";
 import type { ProjectId } from "./ProjectId";
 import type { RunId } from "./RunId";
+import type { SlashInvocation } from "./SlashInvocation";
 import type { TaskId } from "./TaskId";
 import type { TaskKind } from "./TaskKind";
 import type { TaskPriority } from "./TaskPriority";
@@ -67,4 +68,12 @@ model_override_set_by?: Actor,
 /**
  * Active or past git worktree for this task, when one exists (`plan/34`, API level 34).
  */
-worktree?: TaskWorktree, created_at: number, updated_at: number, };
+worktree?: TaskWorktree, 
+/**
+ * Skill path explicitly invoked when creating this task (API level 56).
+ */
+invoked_skill_path?: string, 
+/**
+ * Compact metadata for a `/` slash invocation on this task (API level 56).
+ */
+invocation?: SlashInvocation, created_at: number, updated_at: number, };

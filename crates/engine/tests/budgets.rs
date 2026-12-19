@@ -232,6 +232,8 @@ impl Harness {
                     effort_override: None,
                     model_override_set_by: None,
                     inherit_default_project: true,
+                    invoked_skill_path: None,
+                    invocation: None,
                 },
             )
             .unwrap()
@@ -258,6 +260,8 @@ impl Harness {
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
     }
@@ -1607,6 +1611,8 @@ async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();

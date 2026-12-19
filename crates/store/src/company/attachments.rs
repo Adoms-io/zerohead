@@ -423,6 +423,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
 
@@ -555,6 +557,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_wakeup(
@@ -634,6 +638,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_wakeup(
@@ -736,6 +742,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let chat = db
@@ -756,6 +764,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.insert_attachment(NewCompanyAttachment {

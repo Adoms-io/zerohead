@@ -154,7 +154,7 @@ async fn chat_allows_reasoning_blocks_native_writes_and_keeps_literal_slashes() 
     );
     assert_eq!(
         run(&mut client, &ctx, "/company OFF").await["kind"],
-        "dispatch_ready"
+        "control_notice"
     );
     let id = company(&mut client, "Other").await;
     refused(
@@ -363,12 +363,17 @@ async fn model_change_accepts_legacy_agent_secrets_without_exposing_them() {
     let confirmed = client
         .ok("slash.execute", outcome["action_payload"].clone())
         .await;
-    assert_eq!(confirmed["outcome"]["kind"], "dispatch_ready");
+    assert_eq!(confirmed["outcome"]["kind"], "control_notice");
     assert!(!confirmed.to_string().contains("legacy-test-value"));
     assert_eq!(
-        db.get_agent(&stored.id).unwrap().adapter_config,
-        stored.adapter_config
+        db.get_agent(&stored.id).unwrap().adapter_config["model"],
+        json!("sonnet")
     );
+    let fetched = client
+        .ok("agents.get", json!({"company_id":id,"agent_id":agent}))
+        .await;
+    assert_eq!(fetched["agent"]["adapter_config"]["model"], json!("sonnet"));
+    assert!(!fetched.to_string().contains("legacy-test-value"));
     server.stop().await;
 }
 
@@ -395,7 +400,7 @@ async fn task_reads_overrides_and_requires_confirmation_before_dispatching_agent
         let confirmed = client
             .ok("slash.execute", outcome["action_payload"].clone())
             .await;
-        assert_eq!(confirmed["outcome"]["kind"], "dispatch_ready");
+        assert_eq!(confirmed["outcome"]["kind"], "control_notice");
     }
     for input in [
         "/model invalid-id",
@@ -407,7 +412,17 @@ async fn task_reads_overrides_and_requires_confirmation_before_dispatching_agent
     let stored = client
         .ok("agents.get", json!({"company_id":id,"agent_id":agent}))
         .await;
-    assert_eq!(stored["agent"]["adapter_config"], json!({"model":"opus"}));
+    assert_eq!(stored["agent"]["adapter_config"]["model"], json!("sonnet"));
+    assert_eq!(stored["agent"]["adapter_config"]["effort"], json!("high"));
+    assert_eq!(
+        stored["agent"]["adapter_config"]["permission_mode"],
+        json!("plan")
+    );
+    let stored_task = client
+        .ok("tasks.get", json!({"company_id":id,"task_id":task}))
+        .await;
+    assert_eq!(stored_task["task"]["model_override"], json!("sonnet"));
+    assert_eq!(stored_task["task"]["effort_override"], json!("low"));
     server.stop().await;
 }
 
@@ -442,5 +457,469 @@ async fn independent_agent_uses_own_memory_and_truncates_expansion_on_a_characte
         run(&mut client, &ctx, "/personal:check").await["invocation"]["skill_scope"],
         "personal"
     );
+    server.stop().await;
+}
+
+async fn wait_for_standalone_done(client: &mut Client, chat_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, client.frame())
+            .await
+            .expect("timed out waiting for standalone_chat.updated")
+            .expect("socket closed");
+        if frame["event"] == "standalone_chat.updated"
+            && frame["data"]["chat"]["id"] == chat_id
+            && let Some(msg) = frame["data"].get("message")
+            && msg["role"] == "assistant"
+            && msg["status"] != "running"
+        {
+            return msg.clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn standalone_chat_control_commands_persist_notices_and_reset_context() {
+    assert_eq!(zerohead_core::SLASH_DISPATCH_API_LEVEL, 56);
+    const { assert!(zerohead_core::API_LEVEL >= zerohead_core::SLASH_DISPATCH_API_LEVEL) };
+
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let co_id = company(&mut client, "Acme").await;
+    let created = client
+        .ok("standalone_chat.create", json!({"adapter":"claude_code"}))
+        .await;
+    let chat_id = created["chat"]["id"].as_str().unwrap().to_owned();
+    let ctx = json!({"surface":"chat","chat_id":chat_id});
+
+    // Save a personal skill so /skills finds it.
+    client
+        .ok(
+            "personal_skills.save",
+            json!({"path":"skills/hello.md","frontmatter":{"name":"Hello skill","description":"Say hi"},"body":"Greet $ARGUMENTS"}),
+        )
+        .await;
+
+    // /model via slash.execute
+    let out = run(&mut client, &ctx, "/model sonnet").await;
+    assert_eq!(out["kind"], "control_notice");
+    assert_eq!(out["updated_chat"]["model"], "sonnet");
+    assert_eq!(out["message"]["role"], "assistant");
+    assert_eq!(out["message"]["status"], "complete");
+    assert!(out["message"]["adapter"].is_null());
+    assert_eq!(out["message"]["message_kind"], "command_notice");
+    assert_eq!(out["message"]["invocation"]["command"], "/model");
+
+    // /effort via standalone_chat.send behaves identically
+    let sent = client
+        .ok(
+            "standalone_chat.send",
+            json!({"chat_id":chat_id,"content":"/effort high"}),
+        )
+        .await;
+    assert_eq!(sent["assistant_message"]["message_kind"], "command_notice");
+    assert_eq!(sent["user_message"]["id"], sent["assistant_message"]["id"]);
+
+    // /company attach & detach
+    let out = run(&mut client, &ctx, "/company Acme").await;
+    assert_eq!(out["kind"], "control_notice");
+    assert_eq!(out["updated_chat"]["company_id"], co_id);
+    let out = run(&mut client, &ctx, "/company off").await;
+    assert_eq!(out["kind"], "control_notice");
+    assert!(out["updated_chat"]["company_id"].is_null());
+
+    // /cost, /skills, /stop (idle), /harness
+    assert!(
+        run(&mut client, &ctx, "/cost").await["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Tokens:")
+    );
+    assert!(
+        run(&mut client, &ctx, "/skills").await["notice"]
+            .as_str()
+            .unwrap()
+            .contains("/hello")
+    );
+    assert!(
+        run(&mut client, &ctx, "/stop").await["notice"]
+            .as_str()
+            .unwrap()
+            .contains("No reply")
+    );
+    let out = run(&mut client, &ctx, "/harness codex").await;
+    assert_eq!(out["kind"], "control_notice");
+    assert_eq!(out["updated_chat"]["adapter"], "codex");
+    // Model/effort cleared on harness switch.
+    assert!(out["updated_chat"]["model"].is_null());
+    assert!(out["updated_chat"]["effort"].is_null());
+
+    // /new clears session and sets context_reset_before_message_id
+    let cid = zerohead_core::StandaloneChatId::from(chat_id.clone());
+    server
+        .server
+        .store()
+        .set_standalone_chat_session(&cid, Some("sess-old"))
+        .unwrap();
+    let out = run(&mut client, &ctx, "/new").await;
+    assert_eq!(out["kind"], "control_notice");
+    let stored = server
+        .server
+        .store()
+        .get_standalone_chat_internal(&cid)
+        .unwrap();
+    assert!(stored.harness_session_id.is_none());
+    assert!(stored.context_reset_before_message_id.is_some());
+
+    // Command notices are excluded from prompt history loading.
+    let (_s, u, a, _) = server
+        .server
+        .store()
+        .begin_standalone_chat_turn(&cid, "After reset", None)
+        .unwrap();
+    let prior = server
+        .server
+        .store()
+        .recent_standalone_chat_messages(&cid, &u.id, 50)
+        .unwrap();
+    assert!(
+        prior.is_empty(),
+        "expected empty prior after /new, got {prior:?}"
+    );
+
+    // /stop while a turn is running does not collide with the partial unique index.
+    let stop_out = run(&mut client, &ctx, "/stop").await;
+    assert_eq!(stop_out["kind"], "control_notice");
+    assert_eq!(stop_out["message"]["message_kind"], "command_notice");
+    let _ = server.server.store().finish_standalone_chat_turn(
+        &cid,
+        &a.id,
+        zerohead_store::StandaloneChatFinish {
+            content: String::new(),
+            status: zerohead_core::StandaloneChatMessageStatus::Cancelled,
+            error: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+        },
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_chat_compact_and_skill_expansion_and_literal_slash() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let created = client
+        .ok("standalone_chat.create", json!({"adapter":"claude_code"}))
+        .await;
+    let chat_id = created["chat"]["id"].as_str().unwrap().to_owned();
+    let cid = zerohead_core::StandaloneChatId::from(chat_id.clone());
+    let ctx = json!({"surface":"chat","chat_id":chat_id});
+
+    // Empty chat /compact short-circuits synchronously.
+    let empty_compact = run(&mut client, &ctx, "/compact").await;
+    assert_eq!(empty_compact["kind"], "control_notice");
+    assert!(
+        empty_compact["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing to compact")
+    );
+
+    // Save a personal skill and invoke it via standalone_chat.send.
+    client
+        .ok(
+            "personal_skills.save",
+            json!({
+                "path":"skills/greet.md",
+                "frontmatter":{"name":"Greet","description":"Greeting"},
+                "body":"SUPER_SECRET_SKILL_BODY_MARKER for $ARGUMENTS"
+            }),
+        )
+        .await;
+    let sent = client
+        .ok(
+            "standalone_chat.send",
+            json!({"chat_id":chat_id,"content":"/greet Alice"}),
+        )
+        .await;
+    // Visible user bubble stores compact text, NOT raw skill Markdown.
+    assert_eq!(sent["user_message"]["content"], "/greet Alice");
+    assert!(
+        !sent["user_message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("SUPER_SECRET_SKILL_BODY_MARKER")
+    );
+    assert_eq!(sent["user_message"]["invocation"]["kind"], "skill");
+    assert_eq!(
+        sent["user_message"]["invocation"]["skill_scope"],
+        "personal"
+    );
+    let done = wait_for_standalone_done(&mut client, &chat_id).await;
+    assert_eq!(done["status"], "complete");
+    // Normal assistant replies never carry invocation or command_notice.
+    assert!(done.get("invocation").is_none());
+    assert!(done.get("message_kind").is_none());
+
+    // Personal skill use was logged.
+    let stats = server.server.store().personal_skill_stats_map().unwrap();
+    assert_eq!(stats.get("skills/greet.md").map(|s| s.uses), Some(1));
+
+    // Literal slash passes through verbatim with no invocation.
+    let lit = client
+        .ok(
+            "standalone_chat.send",
+            json!({"chat_id":chat_id,"content":"/usr/local/bin/foo"}),
+        )
+        .await;
+    assert_eq!(lit["user_message"]["content"], "/usr/local/bin/foo");
+    assert!(lit["user_message"].get("invocation").is_none());
+    let _ = wait_for_standalone_done(&mut client, &chat_id).await;
+
+    // Now /compact runs a single compaction turn and stores compaction_summary.
+    server
+        .server
+        .store()
+        .set_standalone_chat_session(&cid, Some("sess-before-compact"))
+        .unwrap();
+    let comp = run(&mut client, &ctx, "/compact focus on greeting").await;
+    assert_eq!(comp["kind"], "control_notice");
+    assert_eq!(comp["message"]["status"], "running");
+    let comp_done = wait_for_standalone_done(&mut client, &chat_id).await;
+    assert_eq!(comp_done["status"], "complete");
+    assert_eq!(comp_done["message_kind"], "command_notice");
+    assert!(comp_done["adapter"].is_null());
+    assert!(comp_done["content"].as_str().unwrap().contains("Compacted"));
+    let stored = server
+        .server
+        .store()
+        .get_standalone_chat_internal(&cid)
+        .unwrap();
+    assert!(
+        stored
+            .compaction_summary
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(stored.compacted_up_to_message_id.is_some());
+    assert!(stored.harness_session_id.is_none());
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn assistants_and_tasks_inject_invoked_skill_and_log_uses_and_controls() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(common::HoldingAdapter::install(config));
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+
+    let co_id = company(&mut client, "Example").await;
+    let cid = CompanyId::from(co_id.as_str().unwrap());
+    let team_id = client
+        .ok("teams.create", json!({"company_id":co_id,"name":"Core"}))
+        .await["team"]["id"]
+        .clone();
+    let worker_id = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id":co_id,"name":"Worker","title":"Dev",
+                "adapter":"antigravity","adapter_config":{}
+            }),
+        )
+        .await["agent"]["id"]
+        .clone();
+    let assistant_id = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id":co_id,"name":"Helper","title":"Assistant",
+                "adapter":"claude_code","independent":true,"adapter_config":{}
+            }),
+        )
+        .await["agent"]["id"]
+        .clone();
+
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":"skills/review.md",
+                "frontmatter":{"name":"Review","description":"Code review"},
+                "body":"REVIEW_PLAYBOOK_BODY target=$ARGUMENTS"
+            }),
+        )
+        .await;
+    let team_skill_path = format!("teams/{}/skills/secret.md", team_id.as_str().unwrap());
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":team_skill_path,
+                "frontmatter":{"name":"Secret"},
+                "body":"TEAM_SECRET"
+            }),
+        )
+        .await;
+    client
+        .ok(
+            "personal_skills.save",
+            json!({
+                "path":"skills/my-personal.md",
+                "frontmatter":{"name":"My personal"},
+                "body":"PERSONAL_ONLY_BODY"
+            }),
+        )
+        .await;
+
+    // Unauthorized scope crossing on tasks.create is rejected.
+    let err = client
+        .call(
+            "tasks.create",
+            json!({
+                "company_id":co_id,"title":"/team:core:secret check",
+                "assignee_agent_id":worker_id
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Control command on tasks.create is rejected.
+    let err = client
+        .call(
+            "tasks.create",
+            json!({
+                "company_id":co_id,"title":"/model sonnet",
+                "assignee_agent_id":worker_id
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+
+    // Plain task does NOT get personal skill in passive catalog.
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id":co_id,"title":"Plain task","assignee_agent_id":worker_id}),
+        )
+        .await;
+    let plain_spec = common::next_run(&mut specs).await;
+    assert!(!plain_spec.prompt.contains("PERSONAL_ONLY_BODY"));
+    assert!(!plain_spec.prompt.contains("## Invoked skill"));
+    // Cancel the held run using /stop!
+    let stop_out = run(
+        &mut client,
+        &json!({"surface":"tasks","company_id":co_id,"agent_id":worker_id}),
+        "/stop",
+    )
+    .await;
+    assert_eq!(stop_out["kind"], "control_notice");
+    assert!(stop_out["notice"].as_str().unwrap().contains("Stopped"));
+
+    // Task created with /review injects ## Invoked skill, SKILLS_NOTICE, disable_slash_commands, and logs skill_uses.
+    let task_res = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id":co_id,"title":"/review auth.rs",
+                "assignee_agent_id":worker_id
+            }),
+        )
+        .await;
+    assert_eq!(task_res["task"]["invoked_skill_path"], "skills/review.md");
+    assert_eq!(task_res["task"]["invocation"]["command"], "/review");
+    let review_spec = common::next_run(&mut specs).await;
+    assert!(review_spec.prompt.contains("## Invoked skill: Review"));
+    assert!(
+        review_spec
+            .prompt
+            .contains("REVIEW_PLAYBOOK_BODY target=auth.rs")
+    );
+    assert!(review_spec.prompt.contains("bypass approvals"));
+    assert_eq!(review_spec.config["disable_slash_commands"], json!(true));
+    let db = server.server.store().company(&cid).unwrap();
+    let uses = db
+        .list_skill_uses_for_run(&zerohead_core::RunId::from(review_spec.run_id.clone()))
+        .unwrap();
+    assert!(uses.iter().any(|u| u.skill_path == "skills/review.md"));
+
+    // /cost and /skills on tasks surface
+    assert!(
+        run(
+            &mut client,
+            &json!({"surface":"tasks","company_id":co_id,"task_id":task_res["task"]["id"]}),
+            "/cost"
+        )
+        .await["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Tokens:")
+    );
+    assert!(
+        run(
+            &mut client,
+            &json!({"surface":"tasks","company_id":co_id,"agent_id":worker_id}),
+            "/skills"
+        )
+        .await["notice"]
+            .as_str()
+            .unwrap()
+            .contains("/review")
+    );
+
+    // /new on assistants creates a new empty thread with no wakeup.
+    let new_out = run(
+        &mut client,
+        &json!({"surface":"assistants","company_id":co_id,"agent_id":assistant_id}),
+        "/new",
+    )
+    .await;
+    assert_eq!(new_out["kind"], "control_notice");
+    let thread_id = new_out["created_thread_id"].as_str().unwrap().to_owned();
+
+    // assistants.send_message with /personal:my-personal stores invocation and injects into prompt.
+    let msg_res = client
+        .ok(
+            "assistants.send_message",
+            json!({
+                "company_id":co_id,"thread_id":thread_id,
+                "body":"/personal:my-personal help"
+            }),
+        )
+        .await;
+    assert_eq!(msg_res["comment"]["invocation"]["skill_scope"], "personal");
+    let asst_spec = common::next_run(&mut specs).await;
+    assert!(asst_spec.prompt.contains("PERSONAL_ONLY_BODY"));
+    assert!(asst_spec.prompt.contains("## Invoked skill: My personal"));
+    let p_stats = server.server.store().personal_skill_stats_map().unwrap();
+    assert!(
+        p_stats
+            .get("skills/my-personal.md")
+            .is_some_and(|s| s.uses >= 1)
+    );
+
+    // ConfirmRequired returned as Conflict if sent directly to assistants.send_message.
+    let err = client
+        .call(
+            "assistants.send_message",
+            json!({
+                "company_id":co_id,"thread_id":thread_id,
+                "body":"/model sonnet"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+
     server.stop().await;
 }

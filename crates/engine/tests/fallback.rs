@@ -783,6 +783,8 @@ async fn exhausted_handed_off_wakeup_releases_team_ask_and_records_inbox_and_com
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();
@@ -1005,6 +1007,8 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap_err();
@@ -1034,6 +1038,8 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 effort_override: Some("super-duper".into()),
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap_err();
@@ -1064,6 +1070,8 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 effort_override: Some("low".into()),
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();
@@ -1124,6 +1132,8 @@ async fn task_model_and_effort_overrides_do_not_mutate_agent_and_isolate_cooldow
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             },
         )
         .unwrap();

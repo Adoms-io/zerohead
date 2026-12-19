@@ -4,8 +4,8 @@
 
 use serde_json::json;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentId, AgentStatus, CompanyId, EffortLevel, Event, RunId, Task,
-    TaskComment, TaskId, TaskKind, TaskStatus, WakeReason, enum_str, now_ms,
+    Actor, AdapterKind, Agent, AgentId, AgentStatus, CompanyId, EffortLevel, Event, RunId,
+    SlashInvocation, Task, TaskComment, TaskId, TaskKind, TaskStatus, WakeReason, enum_str, now_ms,
 };
 use zerohead_store::{CompanyDb, NewTask, OwnerUpload, TaskPatch, TaskUpdateOutcome};
 
@@ -306,7 +306,7 @@ impl Engine {
         body: &str,
         run_id: &RunId,
     ) -> Result<TaskComment> {
-        self.add_comment_inner(company_id, actor, task_id, body, Some(run_id), &[])
+        self.add_comment_inner(company_id, actor, task_id, body, Some(run_id), &[], None)
     }
 
     pub fn add_comment_with_uploads(
@@ -317,9 +317,22 @@ impl Engine {
         body: &str,
         uploads: &[OwnerUpload],
     ) -> Result<TaskComment> {
-        self.add_comment_inner(company_id, actor, task_id, body, None, uploads)
+        self.add_comment_inner(company_id, actor, task_id, body, None, uploads, None)
     }
 
+    pub fn add_comment_with_uploads_and_invocation(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        body: &str,
+        uploads: &[OwnerUpload],
+        invocation: Option<&SlashInvocation>,
+    ) -> Result<TaskComment> {
+        self.add_comment_inner(company_id, actor, task_id, body, None, uploads, invocation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_comment_inner(
         &self,
         company_id: &CompanyId,
@@ -328,6 +341,7 @@ impl Engine {
         body: &str,
         tool_run: Option<&RunId>,
         uploads: &[OwnerUpload],
+        invocation: Option<&SlashInvocation>,
     ) -> Result<TaskComment> {
         let db = self.inner.store.company(company_id)?;
         if body.trim().is_empty() {
@@ -339,7 +353,9 @@ impl Engine {
                     db.add_comment_with_report_reply(task_id, actor, body, Some(run_id))?;
                 (comment, propagated, Vec::new())
             }
-            None => db.add_comment_with_uploads(task_id, actor, body, uploads)?,
+            None => db.add_comment_with_uploads_and_invocation(
+                task_id, actor, body, uploads, invocation,
+            )?,
         };
         self.publish(
             company_id,

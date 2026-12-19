@@ -2,7 +2,8 @@
 
 use rusqlite::{TransactionBehavior, params};
 use zerohead_core::{
-    AdapterKind, AgentId, CostGroup, CostId, CostSummaryRow, RunId, TaskCostRow, enum_str, now_ms,
+    AdapterKind, AgentId, CostGroup, CostId, CostSummaryRow, RunId, TaskCostRow, TaskId, enum_str,
+    now_ms,
 };
 
 use super::CompanyDb;
@@ -170,6 +171,47 @@ impl CompanyDb {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cumulative `(input_tokens, output_tokens, cost_e7)` for one task or one agent across all runs.
+    pub fn entity_cost_totals(
+        &self,
+        task_id: Option<&TaskId>,
+        agent_id: Option<&AgentId>,
+    ) -> Result<(u64, u64, i64)> {
+        let conn = self.conn();
+        let (inp, out, cost): (i64, i64, i64) = if let Some(tid) = task_id {
+            conn.query_row(
+                "SELECT COALESCE(SUM(c.input_tokens), 0),
+                        COALESCE(SUM(c.output_tokens), 0),
+                        COALESCE(SUM(c.cost_e7), 0)
+                 FROM costs c
+                 JOIN runs r ON r.id = c.run_id
+                 WHERE r.task_id = ?1",
+                params![tid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        } else if let Some(aid) = agent_id {
+            conn.query_row(
+                "SELECT COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cost_e7), 0)
+                 FROM costs
+                 WHERE agent_id = ?1",
+                params![aid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cost_e7), 0)
+                 FROM costs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        };
+        Ok((inp.max(0) as u64, out.max(0) as u64, cost))
     }
 
     /// Spend per UTC day for one agent over the last `days` complete days, oldest first

@@ -1720,6 +1720,8 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
             model_override_set_by: None,
 
             inherit_default_project: false,
+            invoked_skill_path: None,
+            invocation: None,
         };
         let task = db.create_task(new_task("Was running")).unwrap();
         let waiting = db.create_task(new_task("Was waiting")).unwrap();
