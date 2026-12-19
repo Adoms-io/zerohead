@@ -708,7 +708,7 @@ async fn standalone_chat_compact_and_skill_expansion_and_literal_slash() {
     let comp_done = wait_for_standalone_done(&mut client, &chat_id).await;
     assert_eq!(comp_done["status"], "complete");
     assert_eq!(comp_done["message_kind"], "command_notice");
-    assert!(comp_done["adapter"].is_null());
+    assert_eq!(comp_done["adapter"], "claude_code");
     assert!(comp_done["content"].as_str().unwrap().contains("Compacted"));
     let stored = server
         .server
@@ -723,6 +723,17 @@ async fn standalone_chat_compact_and_skill_expansion_and_literal_slash() {
     );
     assert!(stored.compacted_up_to_message_id.is_some());
     assert!(stored.harness_session_id.is_none());
+
+    // Immediate second `/compact` with no new messages returns "Nothing new to compact." synchronously.
+    let noop_compact = run(&mut client, &ctx, "/compact").await;
+    assert_eq!(noop_compact["kind"], "control_notice");
+    assert_eq!(noop_compact["message"]["status"], "complete");
+    assert!(
+        noop_compact["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing new to compact")
+    );
 
     server.stop().await;
 }
@@ -1251,6 +1262,7 @@ async fn wakeup_enforces_applies_to_for_all_scopes_and_exact_originating_surface
         args: Some("issue".into()),
         skill_path: Some("skills/triage.md".into()),
         skill_scope: Some(zerohead_core::SkillScope::Company),
+        scope_agent_id: None,
         harness: None,
     };
     let db = server.server.store().company(&cid).unwrap();
@@ -2070,6 +2082,372 @@ async fn codex_mode_change_clears_bypass_approvals_and_sandbox() {
     assert_ne!(
         spec.config.get("bypass_approvals_and_sandbox"),
         Some(&json!(true))
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn skills_command_omits_team_skills_and_body_excerpts_on_shared_surfaces() {
+    let server = TestServer::start_unconnected().await;
+    let mut client = server.client().await;
+    let co_id = company(&mut client, "Example").await;
+    let team_id = client
+        .ok(
+            "teams.create",
+            json!({"company_id":co_id,"name":"SecretOps"}),
+        )
+        .await["team"]["id"]
+        .clone();
+    let agent_id = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"Worker","title":"Dev","adapter":"claude_code","paused":true}),
+        )
+        .await["agent"]["id"]
+        .clone();
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id":co_id,"agent_id":agent_id,"team_id":team_id}),
+        )
+        .await;
+    let task_id = client
+        .ok(
+            "tasks.create",
+            json!({"company_id":co_id,"title":"Shared task","assignee_agent_id":agent_id}),
+        )
+        .await["task"]["id"]
+        .clone();
+
+    const TEAM_BODY_MARKER: &str = "TEAM_SECRET_BODY_MARKER_7711";
+    const COMPANY_BODY_MARKER: &str = "COMPANY_BODY_EXCERPT_MARKER_8822";
+    let team_path = format!("teams/{}/skills/ops.md", team_id.as_str().unwrap());
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":team_path,
+                "frontmatter":{"name":"Ops"},
+                "body": format!("{TEAM_BODY_MARKER} internal team steps.")
+            }),
+        )
+        .await;
+    // Descriptionless company skill: name is shown, but body-derived when_to_use must not appear.
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":"skills/deploy.md",
+                "frontmatter":{"name":"Deploy"},
+                "body": format!("{COMPANY_BODY_MARKER} body instructions.")
+            }),
+        )
+        .await;
+
+    let comment = client
+        .ok(
+            "tasks.comment",
+            json!({"company_id":co_id,"task_id":task_id,"body":"/skills"}),
+        )
+        .await["comment"]["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(comment.contains("/deploy"));
+    assert!(!comment.contains("/ops"));
+    assert!(!comment.contains(TEAM_BODY_MARKER));
+    assert!(!comment.contains(COMPANY_BODY_MARKER));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn agent_scoped_skill_reassignment_does_not_inject_second_agents_skill() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(common::HoldingAdapter::install(config));
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+    let co_id = company(&mut client, "Example").await;
+
+    let agent_a = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"SoloA","title":"A","adapter":"claude_code","independent":true,"paused":true}),
+        )
+        .await["agent"]["id"]
+        .clone();
+    let agent_b = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"SoloB","title":"B","adapter":"claude_code","independent":true}),
+        )
+        .await["agent"]["id"]
+        .clone();
+
+    // Both independent agents define a skill at the exact same relative path `skills/private.md`.
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"agent_id":agent_a,"path":"skills/private.md",
+                "frontmatter":{"name":"Private A","when_to_use":"Use for private A work"},
+                "body":"SOLO_A_SKILL_BODY"
+            }),
+        )
+        .await;
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"agent_id":agent_b,"path":"skills/private.md",
+                "frontmatter":{"name":"Private B","when_to_use":"Use for private B work"},
+                "body":"SOLO_B_SKILL_BODY"
+            }),
+        )
+        .await;
+
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id":co_id,"title":"/private run","assignee_agent_id":agent_a}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(task["invocation"]["skill_scope"], "agent");
+    assert_eq!(task["invocation"]["scope_agent_id"], agent_a);
+
+    // Reassigning the task to SoloB must NOT inject SoloB's `skills/private.md`.
+    client
+        .ok(
+            "tasks.update",
+            json!({"company_id":co_id,"task_id":task["id"],"assignee_agent_id":agent_b}),
+        )
+        .await;
+    let spec_b = common::next_run(&mut specs).await;
+    assert!(
+        !spec_b.prompt.contains("## Invoked skill")
+            && !spec_b.prompt.contains("SOLO_A_SKILL_BODY")
+            && !spec_b.prompt.contains("SOLO_B_SKILL_BODY"),
+        "reassigned agent-scoped skill must not inject another agent's skill at the same path"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn disk_codex_command_beats_builtin_and_catalog_omits_native_passthrough_off_chat() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(common::HoldingAdapter::install(config));
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+
+    // Define a disk Codex `review` command overriding the built-in `review`.
+    let codex_prompts = server.dir.path().join("home/.codex/prompts");
+    fs::create_dir_all(&codex_prompts).unwrap();
+    fs::write(
+        codex_prompts.join("review.md"),
+        "CUSTOM_DISK_CODEX_REVIEW_BODY $ARGUMENTS",
+    )
+    .unwrap();
+    client
+        .ok(
+            "harness.commands",
+            json!({"harness":"codex","refresh":true}),
+        )
+        .await;
+
+    let co_id = company(&mut client, "Example").await;
+    let codex_agent = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"Codex","title":"Dev","adapter":"codex"}),
+        )
+        .await["agent"]["id"]
+        .clone();
+    let claude_agent = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"Claude","title":"Dev","adapter":"claude_code","paused":true}),
+        )
+        .await["agent"]["id"]
+        .clone();
+
+    // (a) Disk-defined Codex `review` must beat built-in `review` at wakeup.
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id":co_id,"title":"/codex:review pr-99","assignee_agent_id":codex_agent}),
+        )
+        .await;
+    let codex_spec = common::next_run(&mut specs).await;
+    assert!(
+        codex_spec
+            .prompt
+            .contains("CUSTOM_DISK_CODEX_REVIEW_BODY pr-99"),
+        "disk Codex command must override built-in at wakeup: {}",
+        codex_spec.prompt
+    );
+
+    // (b) `slash.catalog` for Tasks and Assistants must omit NativePassthrough commands.
+    for surface in ["tasks", "assistants"] {
+        let catalog = client
+            .ok(
+                "slash.catalog",
+                json!({"surface":surface,"company_id":co_id,"agent_id":claude_agent}),
+            )
+            .await;
+        let entries = catalog["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|e| e["execution_mode"] != "native_passthrough"),
+            "surface {surface} catalog must omit native_passthrough commands: {entries:?}"
+        );
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cancelled_skill_run_consumes_invocation_and_unpriced_compaction_shows_unavailable() {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(common::HoldingAdapter::install(config));
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+
+    let co_id = company(&mut client, "Example").await;
+    let cid = CompanyId::from(co_id.as_str().unwrap());
+    let db = server.server.store().company(&cid).unwrap();
+    let worker_id = client
+        .ok(
+            "agents.create",
+            json!({"company_id":co_id,"name":"Worker","title":"Dev","adapter":"claude_code"}),
+        )
+        .await["agent"]["id"]
+        .clone();
+    client
+        .ok(
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":"skills/once.md",
+                "frontmatter":{"name":"Once","description":"Run once"},
+                "body":"CANCELLED_ONCE_BODY"
+            }),
+        )
+        .await;
+
+    let task_id = client
+        .ok(
+            "tasks.create",
+            json!({"company_id":co_id,"title":"/once start","assignee_agent_id":worker_id}),
+        )
+        .await["task"]["id"]
+        .clone();
+    let first_spec = common::next_run(&mut specs).await;
+    assert!(first_spec.prompt.contains("CANCELLED_ONCE_BODY"));
+    let first_run_id = zerohead_core::RunId::from(first_spec.run_id.clone());
+    wait_for_run_started(&db, &first_run_id).await;
+
+    // Explicitly cancel the skill run via /stop.
+    let stop = run(
+        &mut client,
+        &json!({"surface":"tasks","company_id":co_id,"task_id":task_id}),
+        "/stop",
+    )
+    .await;
+    assert_eq!(stop["kind"], "control_notice");
+    // Wait until the cancelled run finishes in DB.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if db.get_run(&first_run_id).unwrap().status == zerohead_core::RunStatus::Cancelled {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Subsequent ordinary comment must NOT replay the cancelled `/once` skill.
+    client
+        .ok(
+            "tasks.comment",
+            json!({"company_id":co_id,"task_id":task_id,"body":"plain follow up"}),
+        )
+        .await;
+    let second_spec = common::next_run(&mut specs).await;
+    assert!(
+        !second_spec.prompt.contains("## Invoked skill")
+            && !second_spec.prompt.contains("CANCELLED_ONCE_BODY"),
+        "cancelled skill run must consume the invocation so ordinary follow-up does not replay it"
+    );
+
+    // Standalone Chat: completed model-backed compaction with no cost/token telemetry reports
+    // `Cost: unavailable (unpriced)`.
+    let chat_id = client
+        .ok("standalone_chat.create", json!({"adapter":"claude_code"}))
+        .await["chat"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_id_typed = zerohead_core::StandaloneChatId::from(chat_id.clone());
+    let compact_inv = zerohead_core::SlashInvocation {
+        kind: zerohead_core::SlashKind::SessionCommand,
+        execution_mode: zerohead_core::SlashExecutionMode::ControlPlane,
+        command: "/compact".into(),
+        label: "compact".into(),
+        surface: Some(zerohead_core::SlashSurface::Chat),
+        args: None,
+        skill_path: None,
+        skill_scope: None,
+        scope_agent_id: None,
+        harness: None,
+    };
+    let (_, u1, a1, _) = server
+        .server
+        .store()
+        .begin_standalone_chat_turn_with_invocation(
+            &chat_id_typed,
+            "/compact",
+            Some(&compact_inv),
+            None,
+        )
+        .unwrap();
+    server
+        .server
+        .store()
+        .finish_standalone_chat_compaction(
+            &chat_id_typed,
+            &a1.id,
+            "Summary",
+            &u1.id,
+            "Compacted 1 earlier message into a summary checkpoint.",
+            &compact_inv,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let cost_notice = run(
+        &mut client,
+        &json!({"surface":"chat","chat_id":chat_id}),
+        "/cost",
+    )
+    .await["notice"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        cost_notice.contains("Cost: unavailable (unpriced)"),
+        "expected unpriced compaction notice, got: {cost_notice}"
     );
 
     server.stop().await;

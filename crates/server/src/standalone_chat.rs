@@ -629,7 +629,10 @@ async fn dispatch_chat_message(
                     assistant_message,
                 }),
             },
-            crate::slash::ChatSlashResolution::Ready(result) => match result.outcome {
+            crate::slash::ChatSlashResolution::Ready {
+                result,
+                chat_snapshot,
+            } => match result.outcome {
                 SlashOutcome::ControlNotice {
                     updated_chat: Some(summary),
                     message: Some(msg),
@@ -676,6 +679,7 @@ async fn dispatch_chat_message(
                             prompt_content,
                             invocation,
                             disable_slash_commands: !is_native,
+                            expected_config: chat_snapshot,
                             compaction: None,
                         },
                     )
@@ -882,6 +886,9 @@ pub(crate) enum CompactionOutcome {
 }
 
 struct CompactionSnapshot {
+    adapter: AdapterKind,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
     company_id: Option<CompanyId>,
     context_reset_before_message_id: Option<StandaloneChatMessageId>,
     compacted_up_to_message_id: Option<StandaloneChatMessageId>,
@@ -902,6 +909,7 @@ struct TurnInput {
     prompt_content: String,
     invocation: Option<SlashInvocation>,
     disable_slash_commands: bool,
+    expected_config: Option<crate::slash::ChatConfigSnapshot>,
     compaction: Option<CompactionRequest>,
 }
 
@@ -959,35 +967,20 @@ fn build_compaction_prompt(
         ));
     }
 
+    // Preserve the entire prior summary without truncation; fail cleanly if it leaves no room
+    // for new messages.
     let summary_prefix = prior_summary
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            let header = "Earlier conversation summary:\n";
-            let tail = "\n\n";
-            let mut body = s.to_owned();
-            // Leave room for footer and at least half the remaining budget for messages.
-            if let Some(limit) = max_bytes {
-                let max_summary_bytes = limit
-                    .saturating_sub(footer_bytes)
-                    .saturating_div(2)
-                    .saturating_sub(header.len() + tail.len());
-                if body.len() > max_summary_bytes {
-                    body = truncate_utf8_bytes(&body, max_summary_bytes).to_owned();
-                }
-            }
-            let max_summary_chars = max_chars
-                .saturating_sub(footer_chars)
-                .saturating_div(2)
-                .saturating_sub(header.chars().count() + tail.chars().count());
-            if body.chars().count() > max_summary_chars {
-                body = body.chars().take(max_summary_chars).collect();
-            }
-            format!("{header}{body}{tail}")
-        });
+        .map(|s| format!("Earlier conversation summary:\n{s}\n\n"));
 
     let mut used_chars = footer_chars + summary_prefix.as_deref().map_or(0, |s| s.chars().count());
     let mut used_bytes = footer_bytes + summary_prefix.as_deref().map_or(0, str::len);
+    if used_chars > max_chars || max_bytes.is_some_and(|limit| used_bytes > limit) {
+        return Err(RpcError::invalid(
+            "The existing compaction summary exceeds this tool's prompt limit; use /new to start a fresh context.",
+        ));
+    }
 
     let mut kept_blocks: Vec<String> = Vec::new();
     let mut covered_count = 0usize;
@@ -1062,8 +1055,12 @@ pub(crate) async fn start_compaction(
         .compaction_summary
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    if messages.is_empty() && !has_prior_summary {
-        let notice = "Nothing to compact yet.".to_owned();
+    if messages.is_empty() {
+        let notice = if has_prior_summary {
+            "Nothing new to compact.".to_owned()
+        } else {
+            "Nothing to compact yet.".to_owned()
+        };
         let store = state.store.clone();
         let cid = chat_id.clone();
         let inv = invocation.clone();
@@ -1104,6 +1101,9 @@ pub(crate) async fn start_compaction(
     };
 
     let snapshot = CompactionSnapshot {
+        adapter: stored.chat.adapter,
+        model: stored.chat.model.clone(),
+        effort: stored.chat.effort,
         company_id: stored.chat.company_id.clone(),
         context_reset_before_message_id: stored.context_reset_before_message_id.clone(),
         compacted_up_to_message_id: stored.compacted_up_to_message_id.clone(),
@@ -1118,6 +1118,7 @@ pub(crate) async fn start_compaction(
             prompt_content: plan.prompt.clone(),
             invocation: Some(invocation.clone()),
             disable_slash_commands: true,
+            expected_config: None,
             compaction: Some(CompactionRequest {
                 compacted_count,
                 covered_up_to_message_id,
@@ -1154,6 +1155,7 @@ async fn start_turn(
             prompt_content: content,
             invocation: None,
             disable_slash_commands: false,
+            expected_config: None,
             compaction: None,
         },
     )
@@ -1169,36 +1171,65 @@ async fn start_turn_with_input(
     StandaloneChatMessage,
     StandaloneChatMessage,
 )> {
-    // Load chat and verify harness + OpenRouter readiness before inserting messages.
-    let store = state.store.clone();
-    let id_for_read = chat_id.clone();
-    let stored = blocking(move || {
-        store
-            .get_standalone_chat_internal(&id_for_read)
-            .map_err(map_store_error)
-    })
-    .await?;
+    // Use the exact snapshot captured during compaction planning or slash resolution so concurrent
+    // adapter/model/effort/company changes are caught atomically at turn reservation.
+    let (expected_adapter, expected_model, expected_effort, expected_company_id) =
+        if let Some(ref comp) = input.compaction {
+            (
+                comp.snapshot.adapter,
+                comp.snapshot.model.clone(),
+                comp.snapshot.effort,
+                comp.snapshot.company_id.clone(),
+            )
+        } else if let Some(ref snap) = input.expected_config {
+            (
+                snap.adapter,
+                snap.model.clone(),
+                snap.effort,
+                snap.company_id.clone(),
+            )
+        } else {
+            let store = state.store.clone();
+            let id_for_read = chat_id.clone();
+            let stored = blocking(move || {
+                store
+                    .get_standalone_chat_internal(&id_for_read)
+                    .map_err(map_store_error)
+            })
+            .await?;
+            (
+                stored.chat.adapter,
+                stored.chat.model,
+                stored.chat.effort,
+                stored.chat.company_id,
+            )
+        };
 
-    if input.compaction.is_none() {
-        validate_content_for_adapter(stored.chat.adapter, &input.prompt_content)?;
+    if let Some(ref comp) = input.compaction {
+        if is_cli_arg_adapter(expected_adapter) {
+            let total_bytes = cli_prompt_overhead_bytes(expected_adapter, &comp.system_override)
+                + comp.prompt_override.len();
+            if total_bytes > MAX_CLI_ARG_MESSAGE_BYTES {
+                return Err(RpcError::invalid(format!(
+                    "Compaction prompt exceeds {}'s {MAX_CLI_ARG_MESSAGE_BYTES} byte CLI limit.",
+                    enum_str(&expected_adapter)
+                ))
+                .into());
+            }
+        }
+    } else {
+        validate_content_for_adapter(expected_adapter, &input.prompt_content)?;
     }
-    let prepared_config = validate_adapter_config(
-        stored.chat.adapter,
-        stored.chat.model.as_deref(),
-        stored.chat.effort,
-    )?;
-    let openrouter_key = check_turn_readiness(state, stored.chat.adapter, &prepared_config).await?;
+    let prepared_config =
+        validate_adapter_config(expected_adapter, expected_model.as_deref(), expected_effort)?;
+    let openrouter_key = check_turn_readiness(state, expected_adapter, &prepared_config).await?;
 
     let store = state.store.clone();
     let id_for_turn = chat_id.clone();
     let content_for_db = input.display_content.clone();
     let invocation_for_db = input.invocation.clone();
-    let expected_adapter = stored.chat.adapter;
-    let expected_model = stored.chat.model.clone();
-    let expected_effort = stored.chat.effort;
     let compaction_snapshot = input.compaction.as_ref().map(|c| {
         (
-            c.snapshot.company_id.clone(),
             c.snapshot.context_reset_before_message_id.clone(),
             c.snapshot.compacted_up_to_message_id.clone(),
             c.snapshot.latest_message_id.clone(),
@@ -1209,8 +1240,9 @@ async fn start_turn_with_input(
             adapter: expected_adapter,
             model: expected_model.as_deref(),
             effort: expected_effort,
+            company_id: expected_company_id.as_ref(),
         };
-        if let Some((comp_co, comp_reset, comp_up_to, comp_latest)) = compaction_snapshot {
+        if let Some((comp_reset, comp_up_to, comp_latest)) = compaction_snapshot {
             let inv = invocation_for_db
                 .as_ref()
                 .ok_or_else(|| RpcError::internal("missing compaction invocation"))?;
@@ -1221,7 +1253,6 @@ async fn start_turn_with_input(
                     inv,
                     ExpectedStandaloneChatCompaction {
                         config: expected_cfg,
-                        company_id: comp_co.as_ref(),
                         context_reset_before_message_id: comp_reset.as_ref(),
                         compacted_up_to_message_id: comp_up_to.as_ref(),
                         latest_message_id: comp_latest.as_ref(),
@@ -2642,5 +2673,31 @@ mod tests {
         // If the very first uncompacted message exceeds the budget, refuse cleanly.
         let huge = fake_msg("m_huge", StandaloneChatRole::User, &"🚀".repeat(6_000));
         assert!(build_compaction_prompt(AdapterKind::Opencode, None, &[huge], &system).is_err());
+
+        // An oversized prior summary must NEVER be truncated; refuse cleanly if it cannot fit
+        // alongside at least one new uncompacted message.
+        let huge_summary = "S".repeat(19_000);
+        let small_msg = fake_msg("m_small", StandaloneChatRole::User, "follow up");
+        assert!(
+            build_compaction_prompt(
+                AdapterKind::Opencode,
+                Some(&huge_summary),
+                std::slice::from_ref(&small_msg),
+                &system,
+            )
+            .is_err()
+        );
+        // A prior summary that leaves room for new messages is preserved in full (zero truncation).
+        let medium_summary = format!("BEGIN_SUMMARY {} END_SUMMARY", "X".repeat(12_000));
+        let plan_with_summary = build_compaction_prompt(
+            AdapterKind::Opencode,
+            Some(&medium_summary),
+            &[small_msg],
+            &system,
+        )
+        .expect("medium summary plus small message should fit");
+        assert!(plan_with_summary.prompt.contains("BEGIN_SUMMARY"));
+        assert!(plan_with_summary.prompt.contains("END_SUMMARY"));
+        assert_eq!(plan_with_summary.covered_count, 1);
     }
 }

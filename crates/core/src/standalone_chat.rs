@@ -174,6 +174,11 @@ pub struct StandaloneChatSendParams {
     pub content: String,
 }
 
+/// Result of `standalone_chat.send`.
+///
+/// For model turns (including `/compact`), `user_message` and `assistant_message` are distinct
+/// rows. For zero-token control notices (such as `/cost` or `/skills`), both fields carry the
+/// same `command_notice` row and clients should deduplicate by message `id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct StandaloneChatSendResult {

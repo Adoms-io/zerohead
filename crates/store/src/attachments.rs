@@ -346,6 +346,7 @@ mod tests {
             adapter: AdapterKind::ClaudeCode,
             model: None,
             effort: None,
+            company_id: None,
         };
         let (_summary, _user_msg, asst_msg, _stored) = store
             .begin_standalone_chat_turn(&chat.id, "Show me a chart", Some(expected))

@@ -254,31 +254,33 @@ fn format_cost(
 fn format_skills_list(state: &AppState, ctx: &Context, filter: &str) -> Outcome<String> {
     let needle = filter.trim().to_ascii_lowercase();
     let entries = ctx.candidates(state, None)?;
+    let shared_surface = matches!(
+        ctx.surface,
+        SlashSurface::Tasks | SlashSurface::Assistants | SlashSurface::HomeDock
+    );
     let mut lines = Vec::new();
     for c in entries {
         let e = c.entry;
         if e.kind != SlashKind::Skill {
             continue;
         }
-        let is_personal = matches!(
-            e.skill_scope,
-            Some(SkillScope::Personal | SkillScope::PersonalExternal)
-        );
-        // Never persist personal skills into company task/assistant comments read by agents.
-        if is_personal
-            && matches!(
-                ctx.surface,
-                SlashSurface::Tasks | SlashSurface::Assistants | SlashSurface::HomeDock
-            )
+        // On shared task/assistant surfaces, never persist personal, team-scoped, or agent-scoped
+        // skill metadata into comments that can later be read after reassignment.
+        if shared_surface
+            && (matches!(
+                e.skill_scope,
+                Some(
+                    SkillScope::Personal
+                        | SkillScope::PersonalExternal
+                        | SkillScope::Team
+                        | SkillScope::Agent
+                )
+            ) || (e.skill_scope == Some(SkillScope::External) && e.team_id.is_some()))
         {
             continue;
         }
-        // For personal skills, never fall back to body-derived `when_to_use` in notices.
-        let desc = if is_personal {
-            c.explicit_description.as_deref().unwrap_or("")
-        } else {
-            e.description.as_str()
-        };
+        // Never fall back to body-derived `when_to_use` excerpts in persisted notices or bridge listings.
+        let desc = c.explicit_description.as_deref().unwrap_or("");
         if !needle.is_empty()
             && !e.name.to_ascii_lowercase().contains(&needle)
             && !e.qualified_name.to_ascii_lowercase().contains(&needle)

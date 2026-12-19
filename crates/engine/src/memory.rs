@@ -277,7 +277,7 @@ impl Engine {
         task: Option<&Task>,
         comments: &[TaskComment],
         team_memory: Option<&TeamMemory>,
-        last_succeeded_run_at: Option<i64>,
+        last_consumed_run_at: Option<i64>,
     ) -> Option<MemoryBrief> {
         let scope = MemoryScope::for_agent(agent);
         let repo = match self.memory_in(company_id, &scope) {
@@ -439,7 +439,7 @@ impl Engine {
                     &team_ids,
                     task,
                     comments,
-                    last_succeeded_run_at,
+                    last_consumed_run_at,
                 ) {
                     Some((rendered, skill_ref)) => (Some(rendered), skill_ref),
                     None => (None, None),
@@ -480,9 +480,9 @@ impl Engine {
         team_ids: &HashSet<String>,
         task: &Task,
         comments: &[TaskComment],
-        last_succeeded_run_at: Option<i64>,
+        last_consumed_run_at: Option<i64>,
     ) -> Option<(String, Option<(String, SkillScope)>)> {
-        let invocation = triggering_invocation(task, comments, last_succeeded_run_at)?;
+        let invocation = triggering_invocation(task, comments, last_consumed_run_at)?;
 
         if invocation.kind == SlashKind::HarnessCommand {
             return self.resolve_invoked_harness_command(invocation, effective_adapter, task);
@@ -534,7 +534,9 @@ impl Engine {
                 zerohead_memory::parse_skill_document(skill_path, &page.content)
             }
             SkillScope::Agent => {
-                if !matches!(scope, MemoryScope::Agent(id) if id == &agent.id) {
+                if !matches!(scope, MemoryScope::Agent(id) if id == &agent.id)
+                    || invocation.scope_agent_id.as_ref() != Some(&agent.id)
+                {
                     return None;
                 }
                 let page = repo.read(skill_path).ok()?;
@@ -641,9 +643,19 @@ impl Engine {
             .flatten()
             .map(|c| c.commands)
             .unwrap_or_else(|| zerohead_runner::commands::builtins(effective_adapter));
-        let cmd = commands.into_iter().find(|c| {
+        let mut selected: Option<zerohead_core::HarnessCommandEntry> = None;
+        for c in commands.into_iter().filter(|c| {
             c.name == cmd_name && c.execution_mode == SlashExecutionMode::SkillExpansion
-        })?;
+        }) {
+            if c.source == HarnessCommandSource::Disk {
+                selected = Some(c);
+                break;
+            }
+            if selected.is_none() {
+                selected = Some(c);
+            }
+        }
+        let cmd = selected?;
         let label = sanitize_single_line(&invocation.label, &cmd.name);
         let args = invocation.args.as_deref().unwrap_or("");
         let rendered = match cmd.source {
@@ -694,13 +706,13 @@ fn is_expandable_invocation(inv: &SlashInvocation) -> bool {
 fn triggering_invocation<'a>(
     task: &'a Task,
     comments: &'a [TaskComment],
-    last_succeeded_run_at: Option<i64>,
+    last_consumed_run_at: Option<i64>,
 ) -> Option<&'a SlashInvocation> {
     for comment in comments.iter().rev() {
         if task.kind == TaskKind::Chat && matches!(comment.author, Actor::Agent(_)) {
             break;
         }
-        if let Some(ts) = last_succeeded_run_at
+        if let Some(ts) = last_consumed_run_at
             && comment.created_at < ts
         {
             break;
@@ -716,7 +728,7 @@ fn triggering_invocation<'a>(
             return Some(inv);
         }
     }
-    if last_succeeded_run_at.is_none() {
+    if last_consumed_run_at.is_none() {
         return task
             .invocation
             .as_ref()

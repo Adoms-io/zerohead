@@ -125,6 +125,8 @@ pub struct SlashInvocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_scope: Option<SkillScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<AdapterKind>,
 }
 

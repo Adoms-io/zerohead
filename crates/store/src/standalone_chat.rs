@@ -73,12 +73,13 @@ pub struct StandaloneChatFinish {
 }
 
 /// Expected runtime config checked atomically inside [`Store::begin_standalone_chat_turn`]
-/// to prevent TOCTOU races with concurrent `standalone_chat.update` calls.
+/// to prevent TOCTOU races with concurrent `standalone_chat.update` or `/company` calls.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedStandaloneChatConfig<'a> {
     pub adapter: AdapterKind,
     pub model: Option<&'a str>,
     pub effort: Option<EffortLevel>,
+    pub company_id: Option<&'a CompanyId>,
 }
 
 /// Expected snapshot state checked atomically when reserving a `/compact` turn so a concurrent
@@ -86,7 +87,6 @@ pub struct ExpectedStandaloneChatConfig<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedStandaloneChatCompaction<'a> {
     pub config: ExpectedStandaloneChatConfig<'a>,
-    pub company_id: Option<&'a CompanyId>,
     pub context_reset_before_message_id: Option<&'a StandaloneChatMessageId>,
     pub compacted_up_to_message_id: Option<&'a StandaloneChatMessageId>,
     pub latest_message_id: Option<&'a StandaloneChatMessageId>,
@@ -824,7 +824,8 @@ impl Store {
         if let Some(exp) = expected
             && (stored.chat.adapter != exp.adapter
                 || stored.chat.model.as_deref() != exp.model
-                || stored.chat.effort != exp.effort)
+                || stored.chat.effort != exp.effort
+                || stored.chat.company_id.as_ref() != exp.company_id)
         {
             return Err(StoreError::Conflict(
                 "Chat settings changed while starting your message. Send again.".to_owned(),
@@ -835,7 +836,7 @@ impl Store {
             if stored.chat.adapter != exp.config.adapter
                 || stored.chat.model.as_deref() != exp.config.model
                 || stored.chat.effort != exp.config.effort
-                || stored.chat.company_id.as_ref() != exp.company_id
+                || stored.chat.company_id.as_ref() != exp.config.company_id
                 || stored.context_reset_before_message_id.as_ref()
                     != exp.context_reset_before_message_id
                 || stored.compacted_up_to_message_id.as_ref() != exp.compacted_up_to_message_id
@@ -1094,9 +1095,6 @@ impl Store {
                 SET content = ?1,
                     status = 'complete',
                     error = NULL,
-                    adapter = NULL,
-                    model = NULL,
-                    effort = NULL,
                     input_tokens = ?2,
                     output_tokens = ?3,
                     cost_e7 = ?4,
@@ -1675,9 +1673,33 @@ mod tests {
                 adapter: AdapterKind::ClaudeCode,
                 model: Some("opus"),
                 effort: None,
+                company_id: None,
             }),
         );
         assert!(matches!(mismatch, Err(StoreError::Conflict(_))));
+
+        // Company change between resolution snapshot and turn reservation must fail with Conflict.
+        let co = store.create_company("Acme").unwrap();
+        store
+            .update_standalone_chat(
+                &chat.id,
+                StandaloneChatPatch {
+                    company_id: Some(Some(co.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let company_mismatch = store.begin_standalone_chat_turn(
+            &chat.id,
+            "Hi",
+            Some(ExpectedStandaloneChatConfig {
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("sonnet"),
+                effort: None,
+                company_id: None,
+            }),
+        );
+        assert!(matches!(company_mismatch, Err(StoreError::Conflict(_))));
     }
 
     #[test]
@@ -1721,6 +1743,7 @@ mod tests {
             args: None,
             skill_path: None,
             skill_scope: None,
+            scope_agent_id: None,
             harness: None,
         };
 
@@ -1739,8 +1762,8 @@ mod tests {
                     adapter: snap_chat.chat.adapter,
                     model: snap_chat.chat.model.as_deref(),
                     effort: snap_chat.chat.effort,
+                    company_id: snap_chat.chat.company_id.as_ref(),
                 },
-                company_id: snap_chat.chat.company_id.as_ref(),
                 context_reset_before_message_id: snap_chat.context_reset_before_message_id.as_ref(),
                 compacted_up_to_message_id: snap_chat.compacted_up_to_message_id.as_ref(),
                 latest_message_id: snap_latest.as_ref(),
@@ -1770,8 +1793,8 @@ mod tests {
                     adapter: snap2.chat.adapter,
                     model: snap2.chat.model.as_deref(),
                     effort: snap2.chat.effort,
+                    company_id: snap2.chat.company_id.as_ref(),
                 },
-                company_id: snap2.chat.company_id.as_ref(),
                 context_reset_before_message_id: snap2.context_reset_before_message_id.as_ref(),
                 compacted_up_to_message_id: snap2.compacted_up_to_message_id.as_ref(),
                 latest_message_id: latest2.as_ref(),
@@ -1783,5 +1806,82 @@ mod tests {
         let cost = store.standalone_chat_cost(&chat.id).unwrap();
         assert_eq!(cost.priced_count, 0);
         assert_eq!(cost.unpriced_count, 1);
+
+        // Completed model-backed compaction with no token/cost telemetry preserves adapter and
+        // increments unpriced_count.
+        let (snap3, _, latest3) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        let (_, _, comp_asst, _) = store
+            .begin_standalone_chat_compaction_turn(
+                &chat.id,
+                "/compact",
+                &compact_inv,
+                ExpectedStandaloneChatCompaction {
+                    config: ExpectedStandaloneChatConfig {
+                        adapter: snap3.chat.adapter,
+                        model: snap3.chat.model.as_deref(),
+                        effort: snap3.chat.effort,
+                        company_id: snap3.chat.company_id.as_ref(),
+                    },
+                    context_reset_before_message_id: snap3.context_reset_before_message_id.as_ref(),
+                    compacted_up_to_message_id: snap3.compacted_up_to_message_id.as_ref(),
+                    latest_message_id: latest3.as_ref(),
+                },
+            )
+            .unwrap();
+        let (_, done_comp) = store
+            .finish_standalone_chat_compaction(
+                &chat.id,
+                &comp_asst.id,
+                "Summary",
+                &a1.id,
+                "Compacted 1 earlier message into a summary checkpoint.",
+                &compact_inv,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(done_comp.adapter, Some(AdapterKind::ClaudeCode));
+        assert_eq!(
+            done_comp.message_kind,
+            Some(StandaloneChatMessageKind::CommandNotice)
+        );
+        let cost_after = store.standalone_chat_cost(&chat.id).unwrap();
+        assert_eq!(cost_after.priced_count, 0);
+        assert_eq!(cost_after.unpriced_count, 2);
+
+        // Adapter change between compaction planning and reservation must fail with Conflict.
+        let (snap4, _, latest4) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        store
+            .update_standalone_chat(
+                &chat.id,
+                StandaloneChatPatch {
+                    adapter: Some(AdapterKind::Opencode),
+                    model: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err4 = store.begin_standalone_chat_compaction_turn(
+            &chat.id,
+            "/compact",
+            &compact_inv,
+            ExpectedStandaloneChatCompaction {
+                config: ExpectedStandaloneChatConfig {
+                    adapter: snap4.chat.adapter,
+                    model: snap4.chat.model.as_deref(),
+                    effort: snap4.chat.effort,
+                    company_id: snap4.chat.company_id.as_ref(),
+                },
+                context_reset_before_message_id: snap4.context_reset_before_message_id.as_ref(),
+                compacted_up_to_message_id: snap4.compacted_up_to_message_id.as_ref(),
+                latest_message_id: latest4.as_ref(),
+            },
+        );
+        assert!(matches!(err4, Err(StoreError::Conflict(_))));
     }
 }

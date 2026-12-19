@@ -695,19 +695,21 @@ impl Engine {
                 None
             }
         };
-        let last_succeeded_run_at = brief.as_ref().and_then(|b| {
+        let last_consumed_run_at = brief.as_ref().and_then(|b| {
             db.list_runs(
                 &RunFilter {
                     task_id: Some(b.task.id.clone()),
-                    status: Some(RunStatus::Succeeded),
                     ..Default::default()
                 },
-                4,
+                20,
             )
             .ok()
             .and_then(|runs| {
                 runs.into_iter()
-                    .find(|r| r.id != *run_id)
+                    .find(|r| {
+                        r.id != *run_id
+                            && matches!(r.status, RunStatus::Succeeded | RunStatus::Cancelled)
+                    })
                     .and_then(|r| r.started_at.or(r.finished_at))
             })
         });
@@ -719,7 +721,7 @@ impl Engine {
             brief.as_ref().map(|b| &b.task),
             brief.as_ref().map_or(&[], |b| b.comments.as_slice()),
             team_memory.as_ref(),
-            last_succeeded_run_at,
+            last_consumed_run_at,
         );
         let invoked_skill_ref = memory.as_ref().and_then(|m| m.invoked_skill_ref.clone());
         let disable_slash_commands = memory.as_ref().is_some_and(|m| m.invoked_skill.is_some());
@@ -1041,9 +1043,6 @@ impl Engine {
                 return;
             }
         };
-        if let Err(error) = db.mark_run_running(&context.run_id) {
-            tracing::error!(run = %context.run_id, %error, "could not persist run start time");
-        }
         if let Some((path, skill_scope)) = invoked_skill_ref {
             if matches!(
                 skill_scope,
@@ -1070,6 +1069,9 @@ impl Engine {
                     "could not record skill use after run start"
                 );
             }
+        }
+        if let Err(error) = db.mark_run_running(&context.run_id) {
+            tracing::error!(run = %context.run_id, %error, "could not persist run start time");
         }
         if decisions.is_empty() {
             return;

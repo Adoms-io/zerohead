@@ -1747,6 +1747,7 @@ pub(crate) mod tests {
             args: Some("main.rs".into()),
             skill_path: Some("skills/review.md".into()),
             skill_scope: Some(zerohead_core::SkillScope::Company),
+            scope_agent_id: None,
             harness: None,
         };
         let created = db

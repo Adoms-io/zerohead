@@ -310,7 +310,11 @@ impl Context {
             && let Some(ns) = namespace(adapter)
         {
             for cmd in state.harnesses.cached_commands(adapter)?.commands {
-                if self.surface == SlashSurface::Chat && !cmd.chat_safe {
+                if self.surface == SlashSurface::Chat {
+                    if !cmd.chat_safe {
+                        continue;
+                    }
+                } else if cmd.execution_mode == SlashExecutionMode::NativePassthrough {
                     continue;
                 }
                 let mut entry = basic(&cmd.name, SlashKind::HarnessCommand, cmd.execution_mode);
@@ -388,7 +392,11 @@ impl Candidate {
                 c.name == self.entry.name
                     && c.execution_mode == self.entry.execution_mode
                     && Some(c.source) == self.harness_source
-                    && (surface != SlashSurface::Chat || c.chat_safe)
+                    && if surface == SlashSurface::Chat {
+                        c.chat_safe
+                    } else {
+                        c.execution_mode != SlashExecutionMode::NativePassthrough
+                    }
             })
             .ok_or_else(|| RpcError::conflict("Command unavailable. Refresh the command list."))
     }
@@ -496,8 +504,21 @@ fn literal(input: String) -> SlashExecuteResult {
     }
 }
 
+/// Runtime chat configuration captured during slash resolution so turn reservation can reject
+/// concurrent `/company`, `/harness`, `/model`, or `/effort` updates atomically.
+#[derive(Debug, Clone)]
+pub(crate) struct ChatConfigSnapshot {
+    pub adapter: AdapterKind,
+    pub model: Option<String>,
+    pub effort: Option<zerohead_core::EffortLevel>,
+    pub company_id: Option<CompanyId>,
+}
+
 enum ExecuteStep {
-    Ready(SlashExecuteResult),
+    Ready {
+        result: SlashExecuteResult,
+        chat_snapshot: Option<ChatConfigSnapshot>,
+    },
     CompactChat {
         chat_id: zerohead_core::StandaloneChatId,
         focus: Option<String>,
@@ -506,9 +527,13 @@ enum ExecuteStep {
 }
 
 /// Resolution returned to `standalone_chat` so `send` and `create` can run `/compact` directly
-/// and return the actual `(user_message, assistant_message)` pair.
+/// and return the actual `(user_message, assistant_message)` pair while binding turn reservation
+/// to the exact chat config used during slash resolution.
 pub(crate) enum ChatSlashResolution {
-    Ready(SlashExecuteResult),
+    Ready {
+        result: SlashExecuteResult,
+        chat_snapshot: Option<ChatConfigSnapshot>,
+    },
     CompactChat {
         chat_id: zerohead_core::StandaloneChatId,
         focus: Option<String>,
@@ -524,7 +549,13 @@ pub(crate) async fn resolve_chat_input(
 ) -> Outcome<ChatSlashResolution> {
     let state_for_sync = state.clone();
     match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
-        ExecuteStep::Ready(res) => Ok(ChatSlashResolution::Ready(res)),
+        ExecuteStep::Ready {
+            result,
+            chat_snapshot,
+        } => Ok(ChatSlashResolution::Ready {
+            result,
+            chat_snapshot,
+        }),
         ExecuteStep::CompactChat {
             chat_id,
             focus,
@@ -555,7 +586,7 @@ pub(crate) async fn execute(
 ) -> Outcome<SlashExecuteResult> {
     let state_for_sync = state.clone();
     match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
-        ExecuteStep::Ready(res) => Ok(res),
+        ExecuteStep::Ready { result, .. } => Ok(result),
         ExecuteStep::CompactChat {
             chat_id,
             focus,
@@ -602,7 +633,7 @@ pub(crate) fn execute_sync(
     remote: bool,
 ) -> Outcome<SlashExecuteResult> {
     match execute_inner(state, p, remote, true)? {
-        ExecuteStep::Ready(res) => Ok(res),
+        ExecuteStep::Ready { result, .. } => Ok(result),
         ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
             "Use WebSocket slash.execute or standalone_chat.send to compact a chat.",
         )
@@ -618,7 +649,7 @@ pub(crate) fn execute_sync_for_creation(
     remote: bool,
 ) -> Outcome<SlashExecuteResult> {
     match execute_inner(state, p, remote, false)? {
-        ExecuteStep::Ready(res) => Ok(res),
+        ExecuteStep::Ready { result, .. } => Ok(result),
         ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
             "Use slash.execute or an existing thread or task to run control commands.",
         )
@@ -643,15 +674,27 @@ fn execute_inner(
         },
         p.task_id.as_ref(),
     )?;
+    let chat_snapshot = ctx.chat.as_ref().map(|c| ChatConfigSnapshot {
+        adapter: c.adapter,
+        model: c.model.clone(),
+        effort: c.effort,
+        company_id: c.company_id.clone(),
+    });
     let Some(rest) = p.input.strip_prefix('/') else {
-        return Ok(ExecuteStep::Ready(literal(p.input)));
+        return Ok(ExecuteStep::Ready {
+            result: literal(p.input),
+            chat_snapshot,
+        });
     };
     let (name, args) = rest
         .split_once(char::is_whitespace)
         .map(|(n, a)| (n, a.trim()))
         .unwrap_or((rest, ""));
     if name.is_empty() || name.contains('/') {
-        return Ok(ExecuteStep::Ready(literal(p.input)));
+        return Ok(ExecuteStep::Ready {
+            result: literal(p.input),
+            chat_snapshot,
+        });
     }
     let mut candidate = if reserved(name, p.surface) {
         let control = controls::entries(p.surface)
@@ -698,7 +741,10 @@ fn execute_inner(
             {
                 return Err(RpcError::invalid("Command unavailable in this context.").into());
             }
-            return Ok(ExecuteStep::Ready(literal(p.input)));
+            return Ok(ExecuteStep::Ready {
+                result: literal(p.input),
+                chat_snapshot,
+            });
         };
         c
     };
@@ -715,6 +761,9 @@ fn execute_inner(
         args: (!args.is_empty()).then(|| args.to_owned()),
         skill_path: e.skill_path.clone(),
         skill_scope: e.skill_scope,
+        scope_agent_id: (e.skill_scope == Some(SkillScope::Agent))
+            .then(|| ctx.agent.as_ref().map(|a| a.id.clone()))
+            .flatten(),
         harness: e.harness,
     };
     let preview = match e.kind {
@@ -727,7 +776,10 @@ fn execute_inner(
             }
             match controls::resolve(state, &ctx, &p, name, args, remote, &invocation)? {
                 controls::ControlStep::Done(outcome) => {
-                    return Ok(ExecuteStep::Ready(SlashExecuteResult { outcome }));
+                    return Ok(ExecuteStep::Ready {
+                        result: SlashExecuteResult { outcome },
+                        chat_snapshot,
+                    });
                 }
                 controls::ControlStep::CompactChat {
                     chat_id,
@@ -785,12 +837,15 @@ fn execute_inner(
             })
         }
     };
-    Ok(ExecuteStep::Ready(SlashExecuteResult {
-        outcome: SlashOutcome::DispatchReady {
-            invocation: Some(invocation),
-            expanded_prompt_preview: preview,
+    Ok(ExecuteStep::Ready {
+        result: SlashExecuteResult {
+            outcome: SlashOutcome::DispatchReady {
+                invocation: Some(invocation),
+                expanded_prompt_preview: preview,
+            },
         },
-    }))
+        chat_snapshot,
+    })
 }
 
 #[cfg(test)]
