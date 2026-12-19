@@ -119,6 +119,9 @@ pub struct RpcClient {
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     next_id: Arc<AtomicU64>,
+    /// True when this socket is bound to a remembered Connect computer OR connected to a
+    /// non-loopback address.
+    is_remote: bool,
     /// The reader and writer tasks, so `close` can end the socket.
     tasks: Arc<TaskGuard>,
 }
@@ -206,14 +209,15 @@ impl RpcClient {
             let _ = event_tx.try_send(ServerMessage::Closed);
         });
 
+        let bound = remote_id.is_some();
         let client = Self {
             outbound: outbound_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(0)),
+            is_remote: bound || !crate::computers::is_loopback_addr(addr),
             tasks: Arc::new(TaskGuard([read_task.abort_handle(), write_abort])),
         };
 
-        let bound = remote_id.is_some();
         let params = AuthLoginParams {
             token: token.to_owned(),
             remote_id,
@@ -284,6 +288,11 @@ impl RpcClient {
                 .await
                 .map_err(|error| TuiError::Protocol(format!("pairing task failed: {error}")))??;
         Self::connect_with_token(addr, &paired.token).await
+    }
+
+    /// True when this socket targets a remote Connect computer or a non-loopback server host.
+    pub fn is_remote(&self) -> bool {
+        self.is_remote
     }
 
     /// Ends the socket: both of its tasks stop and the connection is dropped. Every clone of

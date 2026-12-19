@@ -214,6 +214,26 @@ impl Session {
                         );
                     }
                 }
+                if app.screen == crate::state::Screen::Skills
+                    && crate::skills::SkillsState::is_supported(
+                        self.api_level,
+                        app.active_company_id.is_some(),
+                    )
+                {
+                    let calls = app
+                        .skills
+                        .reload_calls(self.api_level, app.active_company_id.as_ref());
+                    for call in calls {
+                        crate::spawn_browse_call(
+                            &self.client,
+                            &self.control,
+                            crate::browse::Call::Skills(call),
+                            &self.action_tx,
+                            &self.note_tx,
+                            self.generation,
+                        );
+                    }
+                }
             }
             Err(Reconnect::Words(message)) => {
                 self.events = None;

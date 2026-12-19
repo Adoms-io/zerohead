@@ -19,7 +19,7 @@ const shots = process.argv[2] && resolve(process.argv[2])
 if (shots) await mkdir(shots, { recursive: true })
 
 const pagesOfBuild = report.paths
-assert.equal(pagesOfBuild.length, 49)
+assert.equal(pagesOfBuild.length, 50)
 const { policy, buildId, rules, longest } = await run(output, true, exportedRoutes(pagesOfBuild))
 assert.equal(buildId, report.buildId)
 assert.equal(rules, report.csp.rules)
@@ -453,7 +453,7 @@ if (failures.length) {
   console.error(`\n${new Set(failures).size} failure(s).`)
   process.exitCode = 1
 } else {
-  console.log(`Browser checks passed (${caseName}, installer ${installer}, macOS and Windows ${everywhere ? 'on' : 'off'}). 49 canonical pages and 404 in four design/theme pairs, 16 header widths, ${scanned} files audited.`)
+  console.log(`Browser checks passed (${caseName}, installer ${installer}, macOS and Windows ${everywhere ? 'on' : 'off'}). 50 canonical pages and 404 in four design/theme pairs, 16 header widths, ${scanned} files audited.`)
 }
 
 async function checkHttp() {

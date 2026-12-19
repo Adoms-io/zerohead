@@ -28,6 +28,9 @@ pub mod screens;
 mod session;
 pub mod settings;
 pub mod settings_ui;
+pub mod skills;
+pub mod skills_ui;
+pub mod slash;
 pub mod spending;
 pub mod spending_ui;
 pub mod standalone_chat;
@@ -124,7 +127,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let (control, _login, control_rx, _control_flags) =
         RpcClient::connect_local(&home, addr).await?;
 
-    let base = AppState {
+    let mut base = AppState {
         reduce_motion: options.reduce_motion
             || std::env::var("ZEROHEAD_NO_MOTION")
                 .ok()
@@ -132,6 +135,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
         local_zone: jiff::tz::TimeZone::system(),
         ..AppState::default()
     };
+    base.computers.direct_remote = !computers::is_loopback_addr(addr);
     let mut app = computers::state_for(&base, &opened, None);
     app.computers.local_api_level = opened.api_level;
     app.computers.held = false;
@@ -426,6 +430,8 @@ async fn event_loop(
                             app.activity = crate::activity::ActivityState::default();
                             app.inbox = crate::inbox::InboxState::default();
                             app.assistants = crate::assistants::AssistantsState::default();
+                            app.skills.reset_company();
+                            app.slash.invalidate();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -608,6 +614,34 @@ async fn event_loop(
                                         });
                                     }
                                 });
+                            }
+                            EventSideEffect::Calls(calls) => {
+                                for call in calls {
+                                    spawn_browse_call(
+                                        &s.client,
+                                        &s.control,
+                                        call,
+                                        &s.action_tx,
+                                        &s.note_tx,
+                                        s.generation,
+                                    );
+                                }
+                            }
+                            EventSideEffect::RefreshCompanyAndCalls(calls) => {
+                                request_refresh(
+                                    &s.client, app, s.api_level, s.generation, false, &s.note_tx,
+                                    &mut s.gate,
+                                );
+                                for call in calls {
+                                    spawn_browse_call(
+                                        &s.client,
+                                        &s.control,
+                                        call,
+                                        &s.action_tx,
+                                        &s.note_tx,
+                                        s.generation,
+                                    );
+                                }
                             }
                         }
                     }
@@ -882,6 +916,22 @@ pub(crate) fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = crate::standalone_chat::execute(&c, call).await;
                 let _ = tx.send(ActionResult::StandaloneChat(Box::new(result)));
+            });
+        }
+        Call::Skills(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::skills::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Skills(Box::new(result)));
+            });
+        }
+        Call::Slash(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::slash::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Slash(Box::new(result)));
             });
         }
         Call::LoadRunLog { company_id, run_id } => {

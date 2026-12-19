@@ -61,6 +61,9 @@ pub struct Computers {
     pub error: Option<String>,
     /// The remembered computer being shown, `None` for this one.
     pub active: Option<RemoteId>,
+    /// True when the direct server socket targets a non-loopback host (for example via
+    /// `--bind` / `ZEROHEAD_BIND` to a LAN IP).
+    pub direct_remote: bool,
     pub phase: Phase,
     /// The switcher menu (`C`): the row it is on.
     pub picker: Option<usize>,
@@ -80,6 +83,7 @@ impl Default for Computers {
             loaded: false,
             error: None,
             active: None,
+            direct_remote: false,
             phase: Phase::Ready,
             picker: None,
             held: false,
@@ -125,7 +129,7 @@ impl Computers {
     }
 
     pub fn is_remote(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.direct_remote
     }
 
     pub fn blocked(&self) -> bool {
@@ -595,4 +599,91 @@ pub fn problem_state(
         connect_device_id,
     }));
     app
+}
+
+/// Returns true when `addr` targets the loopback interface (`127.0.0.0/8` or `::1`).
+pub fn is_loopback_addr(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Returns true only when `host` names loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`, or any
+/// loopback IP). Unspecified (`0.0.0.0`, `::`), LAN IPs, and hostnames return false.
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns true when a server URL or `host:port` string targets a non-loopback host.
+pub fn is_remote_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority_raw = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority_raw
+        .rsplit_once('@')
+        .map_or(authority_raw, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or("", |(ip, _)| ip)
+    } else if authority.matches(':').count() == 1 {
+        authority.split_once(':').map_or(authority, |(h, _)| h)
+    } else {
+        authority
+    };
+    !is_loopback_host(host)
+}
+
+#[cfg(test)]
+mod locality_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn loopback_and_non_loopback_addresses_and_urls_classify_accurately() {
+        assert!(is_loopback_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            3100
+        )));
+        assert!(is_loopback_addr(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            3100
+        )));
+        assert!(!is_loopback_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            3100
+        )));
+        assert!(!is_loopback_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            3100
+        )));
+
+        assert!(!is_remote_url("http://127.0.0.1:3100"));
+        assert!(!is_remote_url("ws://localhost:3100/ws"));
+        assert!(!is_remote_url("http://[::1]:3100"));
+        assert!(!is_remote_url("::1"));
+        assert!(is_remote_url("http://192.168.1.50:3100"));
+        assert!(is_remote_url("http://0.0.0.0:3100"));
+        assert!(is_remote_url("https://my-machine.example.com"));
+
+        let mut comps = Computers::default();
+        assert!(!comps.is_remote());
+        comps.direct_remote = true;
+        assert!(comps.is_remote());
+        comps.direct_remote = false;
+        comps.active = Some(RemoteId::from("r1"));
+        assert!(comps.is_remote());
+    }
 }

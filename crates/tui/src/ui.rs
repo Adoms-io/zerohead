@@ -109,6 +109,9 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
     } else if let Some(popup) = app.home_notes_popup.as_ref() {
         crate::updates::render_notes_popup(frame, popup, &palette);
     }
+    if let Some(confirm) = app.slash.pending_confirm.as_ref() {
+        crate::confirm::render(frame, confirm, &palette);
+    }
 }
 
 fn render_narrow(
@@ -564,6 +567,10 @@ fn render_main(
     }
     if app.screen == Screen::StandaloneChat {
         crate::standalone_chat::render(frame, inner, app, now_ms, palette);
+        return;
+    }
+    if app.screen == Screen::Skills {
+        crate::skills_ui::render(frame, inner, app, now_ms, palette);
         return;
     }
 
@@ -1438,6 +1445,9 @@ fn render_first_company_keybar(frame: &mut Frame, area: Rect, app: &AppState, pa
     if app.api_level >= crate::standalone_chat::STANDALONE_CHAT_API_LEVEL {
         parts.push("Ctrl-H Chat");
     }
+    if app.api_level >= crate::skills::PERSONAL_SKILLS_API_LEVEL {
+        parts.push("Ctrl-K Skills");
+    }
     parts.extend(["Ctrl-U Clear", "Ctrl-C Quit"]);
     let text = parts.join("  ");
     let bar = Paragraph::new(truncate(&text, area.width as usize))
@@ -1452,7 +1462,9 @@ fn render_keybar(
     result: Option<&AgentsStateResult>,
     palette: &Palette,
 ) {
-    let text = if app.computers.picker.is_some() {
+    let text = if app.slash.pending_confirm.is_some() {
+        "←→ Choose  Enter Confirm  Esc Cancel".to_owned()
+    } else if app.computers.picker.is_some() {
         "j/k Move  Enter Open  Esc Close".to_owned()
     } else if app.computers.blocked() {
         let mut parts = vec![];
@@ -1577,6 +1589,12 @@ fn render_keybar(
             crate::standalone_chat::keybar(app).to_owned()
         } else {
             format!("{}  q Quit", crate::standalone_chat::keybar(app))
+        }
+    } else if app.screen == Screen::Skills {
+        if app.skills.is_capturing_text() {
+            crate::skills_ui::keybar(app)
+        } else {
+            format!("{}  q Quit", crate::skills_ui::keybar(app))
         }
     } else if app.screen == Screen::Settings {
         let bar = crate::settings_ui::keybar(app);
