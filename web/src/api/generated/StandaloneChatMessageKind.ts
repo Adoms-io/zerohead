@@ -3,8 +3,10 @@
 /**
  * Optional semantic kind of a standalone chat message (API level 56).
  *
- * Control-plane notices are stored with `role = 'assistant'`, `status = 'complete'`,
- * `adapter = NULL`, and `invocation_json` populated so no `instance.sqlite` schema rebuild
- * is required; `CommandNotice` is derived when reading `role == Assistant && invocation.is_some()`.
+ * Notices are stored with `role = 'assistant'`, `status = 'complete'`, and `invocation_json`
+ * populated so no `instance.sqlite` schema rebuild is required; `CommandNotice` is derived when
+ * reading `role == Assistant && invocation.is_some()`. Synchronous control-plane notices persist
+ * `adapter = NULL`, while model-backed `/compact` notices retain `adapter` (along with `model`
+ * and `effort`) so unpriced compactions still count in `/cost`.
  */
 export type StandaloneChatMessageKind = "turn" | "command_notice";

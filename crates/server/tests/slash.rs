@@ -2295,20 +2295,33 @@ async fn disk_codex_command_beats_builtin_and_catalog_omits_native_passthrough_o
         codex_spec.prompt
     );
 
-    // (b) `slash.catalog` for Tasks and Assistants must omit NativePassthrough commands.
+    // (b) `slash.catalog` for Tasks and Assistants must omit NativePassthrough commands,
+    // bare unsupported native commands (e.g. `/review` on Claude without a matching skill) must be
+    // rejected with `Command unavailable in this context.`, and genuinely unknown `/foo` commands
+    // must still fall through as literal text.
     for surface in ["tasks", "assistants"] {
-        let catalog = client
-            .ok(
-                "slash.catalog",
-                json!({"surface":surface,"company_id":co_id,"agent_id":claude_agent}),
-            )
-            .await;
+        let ctx = json!({"surface":surface,"company_id":co_id,"agent_id":claude_agent});
+        let catalog = client.ok("slash.catalog", ctx.clone()).await;
         let entries = catalog["entries"].as_array().unwrap();
         assert!(
             entries
                 .iter()
                 .all(|e| e["execution_mode"] != "native_passthrough"),
             "surface {surface} catalog must omit native_passthrough commands: {entries:?}"
+        );
+
+        let mut bare_native = ctx.clone();
+        bare_native["input"] = json!("/review");
+        let err = client.call("slash.execute", bare_native).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+        assert_eq!(err.message, "Command unavailable in this context.");
+
+        let unknown = run(&mut client, &ctx, "/definitelynotacommand arg").await;
+        assert_eq!(unknown["kind"], "dispatch_ready");
+        assert!(unknown.get("invocation").is_none());
+        assert_eq!(
+            unknown["expanded_prompt_preview"],
+            "/definitelynotacommand arg"
         );
     }
 

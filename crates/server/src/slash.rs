@@ -166,7 +166,9 @@ impl Context {
         );
         entry.qualified_name = format!("{ns}:{}", meta.slash);
         entry.label = line(&meta.name);
-        entry.description = line(if meta.description.is_empty() {
+        entry.description = line(if self.surface == SlashSurface::Bridge {
+            &meta.description
+        } else if meta.description.is_empty() {
             &meta.when_to_use
         } else {
             &meta.description
@@ -709,16 +711,26 @@ fn execute_inner(
         });
         let Some(c) = found else {
             let blocked = match ctx.adapter {
-                Some(adapter)
-                    if p.surface == SlashSurface::Chat && namespace(adapter).is_some() =>
-                {
-                    state
+                Some(adapter) if namespace(adapter).is_some() => match p.surface {
+                    SlashSurface::Chat => state
                         .harnesses
                         .cached_commands(adapter)?
                         .commands
                         .iter()
-                        .any(|c| c.name == name && !c.chat_safe)
-                }
+                        .any(|c| c.name == name && !c.chat_safe),
+                    SlashSurface::Bridge => false,
+                    SlashSurface::Tasks | SlashSurface::Assistants | SlashSurface::HomeDock => {
+                        state
+                            .harnesses
+                            .cached_commands(adapter)?
+                            .commands
+                            .iter()
+                            .any(|c| {
+                                c.name == name
+                                    && c.execution_mode == SlashExecutionMode::NativePassthrough
+                            })
+                    }
+                },
                 _ => false,
             };
             if name.split_once(':').is_some_and(|(ns, _)| {

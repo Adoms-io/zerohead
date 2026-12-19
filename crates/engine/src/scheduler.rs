@@ -12,7 +12,7 @@ use zerohead_core::{
     WorkspaceMode, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
-use zerohead_store::{CompanyDb, RunFilter, RunFinish, RunTargetInfo, new_token};
+use zerohead_store::{CompanyDb, RunFinish, RunTargetInfo, new_token};
 
 use crate::agent_config;
 use crate::budgets::StartCheck;
@@ -695,24 +695,9 @@ impl Engine {
                 None
             }
         };
-        let last_consumed_run_at = brief.as_ref().and_then(|b| {
-            db.list_runs(
-                &RunFilter {
-                    task_id: Some(b.task.id.clone()),
-                    ..Default::default()
-                },
-                20,
-            )
-            .ok()
-            .and_then(|runs| {
-                runs.into_iter()
-                    .find(|r| {
-                        r.id != *run_id
-                            && matches!(r.status, RunStatus::Succeeded | RunStatus::Cancelled)
-                    })
-                    .and_then(|r| r.started_at.or(r.finished_at))
-            })
-        });
+        let last_consumed_run_at = brief
+            .as_ref()
+            .and_then(|b| db.last_consumed_run_at(&b.task.id, run_id).ok().flatten());
         let memory = self.memory_brief(
             company_id,
             db,

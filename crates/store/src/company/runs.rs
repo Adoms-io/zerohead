@@ -365,6 +365,32 @@ impl CompanyDb {
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Timestamp (`started_at`, falling back to `finished_at`) of the newest run on `task_id`
+    /// that consumed its skill invocation (`succeeded` or `cancelled`), excluding `exclude_run_id`.
+    /// Filtering happens in SQL before `LIMIT 1` so an arbitrary number of failed fallback retries
+    /// never crowd out an earlier consumed run.
+    pub fn last_consumed_run_at(
+        &self,
+        task_id: &TaskId,
+        exclude_run_id: &RunId,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn();
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT started_at, finished_at
+                 FROM runs
+                 WHERE task_id = ?1
+                   AND id != ?2
+                   AND status IN ('succeeded', 'cancelled')
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![task_id.as_str(), exclude_run_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(started, finished)| started.or(finished)))
+    }
+
     /// The newest finished run on a task that left a result, for the next run's prompt. A run
     /// by a low-trust agent is skipped, so its output never reaches another prompt without the
     /// owner's approval.
@@ -1411,5 +1437,43 @@ mod tests {
         run.finished_at = Some(finished);
         let (_task, note) = db.auto_done_task(&run).unwrap().unwrap();
         assert_eq!(note.created_at, finished + 1);
+    }
+
+    #[test]
+    fn last_consumed_run_at_survives_more_than_twenty_failed_runs() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        for consumed_status in [RunStatus::Succeeded, RunStatus::Cancelled] {
+            let task = db.create_task(new_task("t", Some(&agent.id))).unwrap();
+            db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+                .unwrap();
+            let w0 = db.pending_wakeups().unwrap().remove(0);
+            let consumed = db.claim_wakeup(&w0).unwrap().unwrap();
+            db.mark_run_running(&consumed.id).unwrap();
+            let consumed = db
+                .finish_run(&consumed.id, finish(consumed_status))
+                .unwrap();
+            let expected_ts = consumed.started_at.or(consumed.finished_at);
+            assert!(expected_ts.is_some());
+
+            // 25 subsequent failed runs must not crowd out the consumed run in SQL.
+            for _ in 0..25 {
+                db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Manual)
+                    .unwrap();
+                let w = db.pending_wakeups().unwrap().remove(0);
+                let r = db.claim_wakeup(&w).unwrap().unwrap();
+                db.finish_run(&r.id, finish(RunStatus::Failed)).unwrap();
+            }
+
+            assert_eq!(
+                db.last_consumed_run_at(&task.id, &RunId::new()).unwrap(),
+                expected_ts
+            );
+            // Excluding the consumed run itself returns None when no earlier consumed run exists.
+            assert_eq!(
+                db.last_consumed_run_at(&task.id, &consumed.id).unwrap(),
+                None
+            );
+        }
     }
 }

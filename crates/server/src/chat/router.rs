@@ -1935,6 +1935,21 @@ mod tests {
         )
         .ok()
         .unwrap();
+        // Descriptionless bridge-enabled company skill must never leak its body excerpt in `/skills`.
+        const BRIDGE_BODY_MARKER: &str = "BRIDGE_PRIVATE_BODY_MARKER_4455";
+        crate::rpc::dispatch(
+            state,
+            &device,
+            "skills.save",
+            json!({
+                "company_id":co_id,"path":"skills/quiet.md",
+                "frontmatter":{"name":"Quiet","surfaces":["bridge"]},
+                "body": format!("{BRIDGE_BODY_MARKER} internal runbook steps.")
+            }),
+            false,
+        )
+        .ok()
+        .unwrap();
         crate::rpc::dispatch(
             state,
             &device,
@@ -1979,9 +1994,16 @@ mod tests {
         assert!(help.text.contains("/status"));
         assert!(help.text.contains("/skills"));
 
-        // /skills lists company bridge skills and omits personal and chat-only skills.
+        // /skills lists company bridge skills (without body-derived excerpts) and omits personal
+        // and chat-only skills.
         let listed = handle_slash_command(state, &bridge, "/skills", "m2", now).unwrap();
-        assert!(listed.text.contains("/triage"));
+        assert!(listed.text.contains("/triage — Triage incoming issues"));
+        assert!(listed.text.contains("/quiet"));
+        assert!(
+            !listed.text.contains(BRIDGE_BODY_MARKER),
+            "bridge /skills must not leak body-derived when_to_use: {}",
+            listed.text
+        );
         assert!(!listed.text.contains("private"));
         assert!(!listed.text.contains("chat-only"));
 
