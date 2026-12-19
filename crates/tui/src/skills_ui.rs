@@ -7,15 +7,50 @@ use ratatui::text::{Line, Span};
 use zerohead_core::{HarnessState, SkillScope, SkillSummary, Team};
 
 use crate::memory_ui::{
-    bold, clean, fit, into_view, muted_line, muted_style, paint, secondary_style, text_line,
-    text_style,
+    bold, clean, fit, muted_line, muted_style, paint, secondary_style, text_line, text_style,
 };
 use crate::skills::{
     EditorField, FolderForm, FolderFormFocus, PERSONAL_SKILLS_API_LEVEL, SkillEditor, SkillsState,
-    SkillsTab, SkillsView, StorageTarget, effective_alias,
+    SkillsTab, SkillsView, StorageTarget, effective_alias, redact_remote_history_message,
 };
 use crate::state::AppState;
 use crate::theme::Palette;
+
+/// Computes the total wrapped visual row count for `lines` inside `width`.
+fn wrapped_rows(lines: &[Line<'_>], width: u16) -> usize {
+    let w = usize::from(width.max(1));
+    lines.iter().map(|l| 1.max(l.width().div_ceil(w))).sum()
+}
+
+/// Computes the visual row index where logical line `logical_idx` starts.
+fn visual_row_of(lines: &[Line<'_>], logical_idx: usize, width: u16) -> usize {
+    let w = usize::from(width.max(1));
+    lines
+        .iter()
+        .take(logical_idx)
+        .map(|l| 1.max(l.width().div_ceil(w)))
+        .sum()
+}
+
+/// Computes a clamped scroll offset that keeps `focus_row..=focus_end` inside the viewport
+/// (`0..=max_scroll`) without scrolling the first item off-screen or scrolling into blank space.
+pub fn scroll_to_keep_visible(
+    current: usize,
+    focus_row: usize,
+    focus_end: usize,
+    total_rows: usize,
+    viewport_height: u16,
+) -> (usize, usize) {
+    let h = usize::from(viewport_height.max(1));
+    let max_scroll = total_rows.saturating_sub(h);
+    let mut scroll = current.min(max_scroll);
+    if focus_row < scroll {
+        scroll = focus_row;
+    } else if focus_end >= scroll + h {
+        scroll = focus_end + 1 - h;
+    }
+    (scroll.min(max_scroll), max_scroll)
+}
 
 pub fn keybar(app: &AppState) -> String {
     if app.skills.confirm.is_some() {
@@ -26,7 +61,7 @@ pub fn keybar(app: &AppState) -> String {
             "Tab Next field  Shift-Tab Prev  Space Toggle  Ctrl-S Save  Esc Cancel".into()
         }
         SkillsView::ImportLink(_) => {
-            "Tab Field  Ctrl-F Scan  Ctrl-I Import  Ctrl-L Link  Esc Cancel".into()
+            "Tab Field  Space Toggle  Ctrl-F Scan  Ctrl-E Import  Ctrl-L Link  Esc Cancel".into()
         }
         SkillsView::Detail { .. } => {
             let read_only = app.skills.detail.as_ref().is_some_and(|d| {
@@ -58,9 +93,10 @@ pub fn keybar(app: &AppState) -> String {
             match app.skills.tab {
                 SkillsTab::Commands => {
                     if remote {
-                        "Tab Switch tab  / Filter  r Reload".into()
+                        "Tab Switch tab  j/k Scroll  / Filter  r Reload".into()
                     } else {
-                        "Tab Switch tab  / Filter  R Refresh (0 tokens)  r Reload".into()
+                        "Tab Switch tab  j/k Scroll  / Filter  R Refresh (0 tokens)  r Reload"
+                            .into()
                     }
                 }
                 SkillsTab::Linked => {
@@ -97,6 +133,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, _now_ms: i64, palet
                 palette,
             ),
         ];
+        app.skills.last_max_scroll.set(0);
         paint(frame, area, lines, 0, palette);
         return;
     }
@@ -166,6 +203,7 @@ fn render_tabs(app: &AppState, palette: &Palette) -> Line<'static> {
 fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let width = usize::from(area.width.saturating_sub(2));
+    let remote = app.computers.is_remote();
     lines.push(bold("Skills", palette));
     lines.push(muted_line(
         "Reusable instructions you can run with a `/` slash command.",
@@ -198,13 +236,26 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
 
     if app.skills.tab == SkillsTab::Commands {
         render_commands_tab(&mut lines, app, palette);
-        paint(frame, area, lines, 0, palette);
+        let total = wrapped_rows(&lines, area.width);
+        let max_scroll = total.saturating_sub(usize::from(area.height.max(1)));
+        app.skills.last_max_scroll.set(max_scroll);
+        let scroll = app.skills.commands_scroll.min(max_scroll);
+        paint(
+            frame,
+            area,
+            lines,
+            u16::try_from(scroll).unwrap_or(u16::MAX),
+            palette,
+        );
         return;
     }
 
+    let mut focus_line_start: Option<usize> = None;
+    let mut focus_line_end: Option<usize> = None;
+
     if app.skills.tab == SkillsTab::Linked {
         let sources = app.skills.all_linked_sources();
-        if app.computers.is_remote() {
+        if remote {
             lines.push(muted_line(
                 "Linked folder management (scan, import, link, sync, remove) is local-only on that computer.",
                 palette,
@@ -217,7 +268,7 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
         )));
         if sources.is_empty() {
             lines.push(muted_line(
-                if app.computers.is_remote() {
+                if remote {
                     "No linked folders."
                 } else {
                     "No linked folders yet. Press `i` to import or link a local folder."
@@ -225,12 +276,10 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
                 palette,
             ));
         } else {
+            let sel_src = app.skills.source_selected.min(sources.len() - 1);
             for (idx, (target, src)) in sources.iter().enumerate() {
-                let marker = if idx == app.skills.source_selected {
-                    "▸ "
-                } else {
-                    "  "
-                };
+                let start_idx = lines.len();
+                let marker = if idx == sel_src { "▸ " } else { "  " };
                 let kind = match target {
                     StorageTarget::Personal => "Personal",
                     StorageTarget::Company => "Company",
@@ -249,12 +298,27 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
                         muted_style(palette),
                     ),
                 ]));
-                lines.push(muted_line(format!("    {}", clean(&src.path)), palette));
-                if let Some(err) = &src.last_error {
-                    lines.push(Line::from(Span::styled(
-                        format!("    ! {}", clean(err)),
-                        Style::default().fg(palette.light),
-                    )));
+                // Never expose host filesystem paths or raw scan/sync errors on remote sessions.
+                if remote {
+                    lines.push(muted_line("    Linked folder on remote host", palette));
+                    if src.last_error.is_some() {
+                        lines.push(Line::from(Span::styled(
+                            "    ! Sync error (inspect locally)",
+                            Style::default().fg(palette.light),
+                        )));
+                    }
+                } else {
+                    lines.push(muted_line(format!("    {}", clean(&src.path)), palette));
+                    if let Some(err) = &src.last_error {
+                        lines.push(Line::from(Span::styled(
+                            format!("    ! {}", clean(err)),
+                            Style::default().fg(palette.light),
+                        )));
+                    }
+                }
+                if idx == sel_src {
+                    focus_line_start = Some(start_idx);
+                    focus_line_end = Some(lines.len().saturating_sub(1));
                 }
             }
         }
@@ -271,14 +335,37 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
             "No skills here yet. Press `n` to create one."
         };
         lines.push(muted_line(empty_msg, palette));
-        paint(frame, area, lines, 0, palette);
+        let total = wrapped_rows(&lines, area.width);
+        let (scroll, max_scroll) = if let (Some(fs), Some(fe)) = (focus_line_start, focus_line_end)
+        {
+            let v_start = visual_row_of(&lines, fs, area.width);
+            let v_end = visual_row_of(&lines, fe + 1, area.width).saturating_sub(1);
+            scroll_to_keep_visible(
+                app.skills.list_scroll.get(),
+                v_start,
+                v_end,
+                total,
+                area.height,
+            )
+        } else {
+            (0, total.saturating_sub(usize::from(area.height.max(1))))
+        };
+        app.skills.list_scroll.set(scroll);
+        app.skills.last_max_scroll.set(max_scroll);
+        paint(
+            frame,
+            area,
+            lines,
+            u16::try_from(scroll).unwrap_or(u16::MAX),
+            palette,
+        );
         return;
     }
 
-    let header_rows = lines.len();
     let selected = app.skills.selected.min(filtered.len() - 1);
     for (idx, (skill, qualified)) in filtered.iter().enumerate() {
         let is_selected = idx == selected;
+        let row_start = lines.len();
         let marker = if is_selected { "▸ " } else { "  " };
         let row_bg = if is_selected && !palette.is_plain {
             palette.current_bg
@@ -362,11 +449,38 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
                 palette,
             ));
         }
+        if is_selected {
+            focus_line_start = Some(row_start);
+            focus_line_end = Some(lines.len().saturating_sub(1));
+        }
     }
 
-    let focus_row = header_rows + selected.saturating_mul(2);
-    let scroll = into_view(focus_row, area.height, lines.len());
-    paint(frame, area, lines, scroll, palette);
+    let total = wrapped_rows(&lines, area.width);
+    let (scroll, max_scroll) = if selected == 0 && app.skills.tab != SkillsTab::Linked {
+        // Keep the header and first skill visible at scroll 0.
+        (0, total.saturating_sub(usize::from(area.height.max(1))))
+    } else if let (Some(fs), Some(fe)) = (focus_line_start, focus_line_end) {
+        let v_start = visual_row_of(&lines, fs, area.width);
+        let v_end = visual_row_of(&lines, fe + 1, area.width).saturating_sub(1);
+        scroll_to_keep_visible(
+            app.skills.list_scroll.get(),
+            v_start,
+            v_end,
+            total,
+            area.height,
+        )
+    } else {
+        (0, total.saturating_sub(usize::from(area.height.max(1))))
+    };
+    app.skills.list_scroll.set(scroll);
+    app.skills.last_max_scroll.set(max_scroll);
+    paint(
+        frame,
+        area,
+        lines,
+        u16::try_from(scroll).unwrap_or(u16::MAX),
+        palette,
+    );
 }
 
 fn render_commands_tab(lines: &mut Vec<Line<'static>>, app: &AppState, palette: &Palette) {
@@ -383,7 +497,6 @@ fn render_commands_tab(lines: &mut Vec<Line<'static>>, app: &AppState, palette: 
 
     let needle = app.skills.search.trim().to_ascii_lowercase();
 
-    // 1. Zerohead control-plane commands
     let controls: Vec<_> = app
         .skills
         .control_commands
@@ -409,7 +522,6 @@ fn render_commands_tab(lines: &mut Vec<Line<'static>>, app: &AppState, palette: 
         lines.push(Line::default());
     }
 
-    // 2. Discovered harness commands (zero-token)
     let connected_harnesses = app.harnesses.as_deref().unwrap_or(&[]);
     for catalog in &app.skills.harness_commands {
         let label = connected_harnesses
@@ -460,6 +572,7 @@ fn render_detail(
     palette: &Palette,
 ) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let remote = app.computers.is_remote();
     if app.skills.detail_loading || app.skills.detail.is_none() {
         lines.push(bold("Skill", palette));
         lines.push(Line::default());
@@ -471,6 +584,7 @@ fn render_detail(
             },
             palette,
         ));
+        app.skills.last_max_scroll.set(0);
         paint(frame, area, lines, 0, palette);
         return;
     }
@@ -583,9 +697,14 @@ fn render_detail(
         let sel = history_index.min(detail.recent_changes.len() - 1);
         for (idx, ch) in detail.recent_changes.iter().enumerate() {
             let marker = if idx == sel { "▸ " } else { "  " };
+            let msg = if remote {
+                redact_remote_history_message(&ch.message)
+            } else {
+                ch.message.clone()
+            };
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{marker}{}", clean(&ch.message)),
+                    format!("{marker}{}", clean(&msg)),
                     if idx == sel {
                         text_style(palette).add_modifier(Modifier::BOLD)
                     } else {
@@ -600,8 +719,17 @@ fn render_detail(
         }
     }
 
-    let view_scroll = into_view(scroll, area.height, lines.len());
-    paint(frame, area, lines, view_scroll, palette);
+    let total = wrapped_rows(&lines, area.width);
+    let max_scroll = total.saturating_sub(usize::from(area.height.max(1)));
+    app.skills.last_max_scroll.set(max_scroll);
+    let clamped = scroll.min(max_scroll);
+    paint(
+        frame,
+        area,
+        lines,
+        u16::try_from(clamped).unwrap_or(u16::MAX),
+        palette,
+    );
 }
 
 fn render_editor(
@@ -626,10 +754,22 @@ fn render_editor(
     }
     lines.push(Line::default());
 
-    let field_line = |label: &str, value: String, focused: bool| -> Line<'static> {
+    let mut focus_start = 0usize;
+    let mut focus_end = 0usize;
+
+    fn push_editor_field(
+        lines: &mut Vec<Line<'static>>,
+        focus_start: &mut usize,
+        focus_end: &mut usize,
+        palette: &Palette,
+        label: &str,
+        value: String,
+        focused: bool,
+    ) {
+        let idx = lines.len();
         let prefix = if focused { "▸ " } else { "  " };
         let cursor = if focused { "▌" } else { "" };
-        Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled(
                 format!("{prefix}{label}: "),
                 if focused {
@@ -639,8 +779,12 @@ fn render_editor(
                 },
             ),
             Span::styled(format!("{value}{cursor}"), text_style(palette)),
-        ])
-    };
+        ]));
+        if focused {
+            *focus_start = idx;
+            *focus_end = idx;
+        }
+    }
 
     if ed.creating {
         let scope_label = match ed.target {
@@ -656,19 +800,31 @@ fn render_editor(
                 None => "Company".into(),
             },
         };
-        lines.push(field_line(
+        push_editor_field(
+            &mut lines,
+            &mut focus_start,
+            &mut focus_end,
+            palette,
             "Scope (←/→/Space)",
             scope_label,
             ed.focus == EditorField::Scope,
-        ));
+        );
     }
-    lines.push(field_line(
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Name",
         clean(&ed.name),
         ed.focus == EditorField::Name,
-    ));
+    );
     if ed.creating {
-        lines.push(field_line(
+        push_editor_field(
+            &mut lines,
+            &mut focus_start,
+            &mut focus_end,
+            palette,
             "Slug",
             if ed.slug.is_empty() {
                 format!("(auto: {})", ed.effective_slug())
@@ -676,9 +832,13 @@ fn render_editor(
                 clean(&ed.slug)
             },
             ed.focus == EditorField::Slug,
-        ));
+        );
     }
-    lines.push(field_line(
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Slash alias",
         if ed.slash.is_empty() {
             format!("/{}", ed.effective_slug())
@@ -686,17 +846,25 @@ fn render_editor(
             format!("/{}", clean(ed.slash.trim_start_matches('/')))
         },
         ed.focus == EditorField::Slash,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Show in / menu (Space)",
         if ed.user_invocable { "Yes" } else { "No" }.into(),
         ed.focus == EditorField::UserInvocable,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Argument hint",
         clean(&ed.argument_hint),
         ed.focus == EditorField::ArgumentHint,
-    ));
+    );
     let surf_display = if ed.surfaces.is_empty() {
         "all (0:all 1:chat 2:assistants 3:tasks 4:bridge)".into()
     } else {
@@ -710,32 +878,53 @@ fn render_editor(
             }
         )
     };
-    lines.push(field_line(
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Surfaces",
         surf_display,
         ed.focus == EditorField::Surfaces,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "When to use",
         clean(&ed.when_to_use),
         ed.focus == EditorField::WhenToUse,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Description",
         clean(&ed.description),
         ed.focus == EditorField::Description,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Triggers (csv)",
         clean(&ed.triggers),
         ed.focus == EditorField::Triggers,
-    ));
-    lines.push(field_line(
+    );
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Required connectors (csv)",
         clean(&ed.required_connectors),
         ed.focus == EditorField::RequiredConnectors,
-    ));
+    );
     lines.push(Line::default());
+    let body_start = lines.len();
     lines.push(Line::from(Span::styled(
         if ed.focus == EditorField::Body {
             "▸ Instructions (Markdown — Enter adds newline, Ctrl-S saves):"
@@ -753,28 +942,45 @@ fn render_editor(
     }
     if ed.focus == EditorField::Body {
         lines.push(muted_line("  ▌", palette));
+        focus_start = body_start;
+        focus_end = lines.len().saturating_sub(1);
     }
     lines.push(Line::default());
-    lines.push(field_line(
+    push_editor_field(
+        &mut lines,
+        &mut focus_start,
+        &mut focus_end,
+        palette,
         "Change note (Enter saves)",
         clean(&ed.message),
         ed.focus == EditorField::Message,
-    ));
+    );
 
-    paint(frame, area, lines, 0, palette);
+    let total = wrapped_rows(&lines, area.width);
+    let v_start = visual_row_of(&lines, focus_start, area.width);
+    let v_end = visual_row_of(&lines, focus_end + 1, area.width).saturating_sub(1);
+    let (scroll, max_scroll) = scroll_to_keep_visible(0, v_start, v_end, total, area.height);
+    app.skills.last_max_scroll.set(max_scroll);
+    paint(
+        frame,
+        area,
+        lines,
+        u16::try_from(scroll).unwrap_or(u16::MAX),
+        palette,
+    );
 }
 
 fn render_folder_form(
     frame: &mut Frame,
     area: Rect,
-    _app: &AppState,
+    app: &AppState,
     form: &FolderForm,
     palette: &Palette,
 ) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(bold("Import or link local skill folder", palette));
     lines.push(muted_line(
-        "Local-only. Press Ctrl-F to scan, Ctrl-L to link read-only, Ctrl-I to import selected.",
+        "Local-only. Ctrl-F Scan · Ctrl-L Link read-only · Ctrl-E Import · Tab switch fields.",
         palette,
     ));
     if let Some(err) = &form.error {
@@ -785,12 +991,16 @@ fn render_folder_form(
     }
     lines.push(Line::default());
 
+    let mut focus_start = 0usize;
+    let mut focus_end = 0usize;
+
     let scope = match form.target {
         StorageTarget::Personal => "Personal",
         StorageTarget::Company => "Company",
     };
-    let row = |label: &str, val: String, focused: bool| {
-        Line::from(vec![
+    let mut push_row = |label: &str, val: String, focused: bool| {
+        let idx = lines.len();
+        lines.push(Line::from(vec![
             Span::styled(
                 format!("{}{label}: ", if focused { "▸ " } else { "  " }),
                 if focused {
@@ -803,50 +1013,83 @@ fn render_folder_form(
                 format!("{val}{}", if focused { "▌" } else { "" }),
                 text_style(palette),
             ),
-        ])
+        ]));
+        if focused {
+            focus_start = idx;
+            focus_end = idx;
+        }
     };
-    lines.push(row(
-        "Scope (←/→)",
-        scope.into(),
-        form.focus == FolderFormFocus::Scope,
-    ));
-    lines.push(row(
+    let can_choose_scope =
+        app.api_level >= PERSONAL_SKILLS_API_LEVEL && app.active_company_id.is_some();
+    if can_choose_scope {
+        push_row(
+            "Scope (←/→)",
+            scope.into(),
+            form.focus == FolderFormFocus::Scope,
+        );
+    }
+    push_row(
         "Folder path",
         clean(&form.path),
         form.focus == FolderFormFocus::Path,
-    ));
-    lines.push(row(
+    );
+    push_row(
         "Name (for linking)",
         clean(&form.name),
         form.focus == FolderFormFocus::Name,
-    ));
+    );
     lines.push(Line::default());
 
     if let Some(entries) = &form.scanned {
         lines.push(bold(
-            &format!("Scanned skills ({}) — Ctrl-I to import", entries.len()),
+            &format!(
+                "Scanned skills ({}) — Tab here, Space toggle, Enter/Ctrl-E import",
+                entries.len()
+            ),
             palette,
         ));
         for (idx, e) in entries.iter().enumerate() {
+            let line_idx = lines.len();
             let checked = if form.selected_slugs.contains(&e.slug) {
                 "[x]"
             } else {
                 "[ ]"
             };
-            let marker = if idx == form.scan_index { "▸ " } else { "  " };
+            let focused_item = form.focus == FolderFormFocus::Scanned && idx == form.scan_index;
+            let marker = if focused_item { "▸ " } else { "  " };
             let exists = if e.exists { " (exists)" } else { "" };
-            lines.push(text_line(
+            let style = if focused_item {
+                text_style(palette).add_modifier(Modifier::BOLD)
+            } else {
+                text_style(palette)
+            };
+            lines.push(Line::from(Span::styled(
                 format!(
                     "{marker}{checked} {} — {}{exists}",
                     clean(&e.slug),
                     clean(&e.name)
                 ),
-                palette,
-            ));
+                style,
+            )));
+            if focused_item {
+                focus_start = line_idx;
+                focus_end = line_idx;
+            }
         }
     }
 
-    paint(frame, area, lines, 0, palette);
+    let total = wrapped_rows(&lines, area.width);
+    let v_start = visual_row_of(&lines, focus_start, area.width);
+    let v_end = visual_row_of(&lines, focus_end + 1, area.width).saturating_sub(1);
+    let (scroll, max_scroll) = scroll_to_keep_visible(0, v_start, v_end, total, area.height);
+    app.skills.last_max_scroll.set(max_scroll);
+    paint(
+        frame,
+        area,
+        lines,
+        u16::try_from(scroll).unwrap_or(u16::MAX),
+        palette,
+    );
 }
 
 #[cfg(test)]
@@ -855,7 +1098,8 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use zerohead_core::{
-        AdapterKind, SkillAppliesTo, SkillConnectorStatus, SkillStats, SlashExecutionMode,
+        AdapterKind, MemoryChange, SkillAppliesTo, SkillConnectorStatus, SkillDetail,
+        SkillFrontmatter, SkillSource, SkillSourceId, SkillStats, SlashExecutionMode,
         SlashInvocation, SlashKind, SlashSurface, StandaloneChatId, StandaloneChatMessage,
         StandaloneChatMessageId, StandaloneChatMessageKind, StandaloneChatMessageStatus,
         StandaloneChatRole, StandaloneChatSummary,
@@ -874,6 +1118,209 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn remote_linked_and_history_never_leak_host_paths_or_raw_scan_errors() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: 56,
+            screen: Screen::Skills,
+            ..Default::default()
+        };
+        app.computers.direct_remote = true;
+        app.skills.tab = SkillsTab::Linked;
+        app.skills.personal_sources.push(SkillSource {
+            id: SkillSourceId::from("s1"),
+            slug: "team-skills".into(),
+            name: "Local Repo".into(),
+            path: "/home/secret-user/private-repo/.agents/skills".into(),
+            project_id: None,
+            team_id: None,
+            skill_count: 2,
+            last_synced_at: None,
+            last_error: Some("ENOENT: /home/secret-user/private-repo/.agents/skills".into()),
+            created_at: 0,
+            updated_at: 0,
+        });
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let palette = Palette::for_state(ColorMode::TrueColor, None);
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let linked_text = buffer_text(&terminal);
+        assert!(linked_text.contains("Local Repo"));
+        assert!(linked_text.contains("Linked folder on remote host"));
+        assert!(linked_text.contains("Sync error (inspect locally)"));
+        assert!(!linked_text.contains("/home/secret-user"));
+        assert!(!linked_text.contains("ENOENT"));
+
+        // History on remote detail view redacts path-bearing import commit messages.
+        app.skills.detail = Some(SkillDetail {
+            summary: SkillSummary {
+                path: "skills/demo.md".into(),
+                slug: "demo".into(),
+                scope: SkillScope::Personal,
+                team_id: None,
+                source_id: None,
+                source_name: None,
+                name: "Demo".into(),
+                description: String::new(),
+                when_to_use: String::new(),
+                triggers: Vec::new(),
+                applies_to: SkillAppliesTo::default(),
+                required_connectors: Vec::new(),
+                slash: "demo".into(),
+                user_invocable: true,
+                argument_hint: None,
+                arguments: Vec::new(),
+                surfaces: Vec::new(),
+                default_model: None,
+                default_effort: None,
+                connector_statuses: Vec::new(),
+                stats: SkillStats::default(),
+                read_only: false,
+                frontmatter_error: None,
+                changed_at: None,
+            },
+            frontmatter: SkillFrontmatter::default(),
+            body: "# Demo".into(),
+            raw: "# Demo".into(),
+            revision: "r1".into(),
+            recent_changes: vec![MemoryChange {
+                id: "c1".into(),
+                message: "Import 2 skills from /home/secret-user/work/.claude/skills".into(),
+                author_id: "user".into(),
+                author_name: "You".into(),
+                changed_at: 0,
+                paths: Vec::new(),
+                changed: true,
+            }],
+            recent_uses: Vec::new(),
+            recent_feedback: Vec::new(),
+        });
+        app.skills.view = SkillsView::Detail {
+            target: StorageTarget::Personal,
+            path: "skills/demo.md".into(),
+            scroll: 0,
+            history_index: 0,
+        };
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let detail_text = buffer_text(&terminal);
+        assert!(detail_text.contains("Imported skills (local path hidden)"));
+        assert!(!detail_text.contains("/home/secret-user"));
+    }
+
+    #[test]
+    fn scrolling_keeps_first_skill_visible_clamps_detail_and_scrolls_small_editor() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            api_level: 56,
+            screen: Screen::Skills,
+            ..Default::default()
+        };
+        for i in 0..20 {
+            app.skills.personal_skills.push(SkillSummary {
+                path: format!("skills/s{i}.md"),
+                slug: format!("s{i}"),
+                scope: SkillScope::Personal,
+                team_id: None,
+                source_id: None,
+                source_name: None,
+                name: format!("Skill {i}"),
+                description: format!("Summary {i}"),
+                when_to_use: format!("Use {i}"),
+                triggers: Vec::new(),
+                applies_to: SkillAppliesTo::default(),
+                required_connectors: Vec::new(),
+                slash: format!("s{i}"),
+                user_invocable: true,
+                argument_hint: None,
+                arguments: Vec::new(),
+                surfaces: Vec::new(),
+                default_model: None,
+                default_effort: None,
+                connector_statuses: Vec::new(),
+                stats: SkillStats::default(),
+                read_only: false,
+                frontmatter_error: None,
+                changed_at: None,
+            });
+        }
+        let palette = Palette::for_state(ColorMode::TrueColor, None);
+        let mut terminal = Terminal::new(TestBackend::new(70, 14)).unwrap();
+        // List at selected=0 must keep the first skill (/s0) visible at the top!
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let top_text = buffer_text(&terminal);
+        assert!(
+            top_text.contains("/s0"),
+            "first skill scrolled off-screen:\n{top_text}"
+        );
+        assert_eq!(app.skills.list_scroll.get(), 0);
+
+        // Long detail opens at top (scroll=0), NOT near the bottom.
+        let long_body = (0..40)
+            .map(|i| format!("Body line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.skills.detail = Some(SkillDetail {
+            summary: app.skills.personal_skills[0].clone(),
+            frontmatter: SkillFrontmatter::default(),
+            body: long_body,
+            raw: String::new(),
+            revision: "r1".into(),
+            recent_changes: Vec::new(),
+            recent_uses: Vec::new(),
+            recent_feedback: Vec::new(),
+        });
+        app.skills.view = SkillsView::Detail {
+            target: StorageTarget::Personal,
+            path: "skills/s0.md".into(),
+            scroll: 0,
+            history_index: 0,
+        };
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let detail_top = buffer_text(&terminal);
+        assert!(
+            detail_top.contains("Skill 0"),
+            "detail did not start at top"
+        );
+        assert!(detail_top.contains("Body line 0"));
+
+        // Over-scrolling detail clamps cleanly to max_scroll (no blank viewport).
+        app.skills.view = SkillsView::Detail {
+            target: StorageTarget::Personal,
+            path: "skills/s0.md".into(),
+            scroll: 999,
+            history_index: 0,
+        };
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let detail_bottom = buffer_text(&terminal);
+        assert!(detail_bottom.contains("Body line 39"));
+
+        // Editor on small viewport (70x14) scrolls to keep the focused bottom field visible.
+        let mut ed = SkillEditor::new_blank(StorageTarget::Personal);
+        ed.focus = EditorField::Message;
+        ed.message = "Commit note".into();
+        app.skills.view = SkillsView::Editor(Box::new(ed));
+        terminal
+            .draw(|f| render(f, f.area(), &app, 0, &palette))
+            .unwrap();
+        let ed_text = buffer_text(&terminal);
+        assert!(
+            ed_text.contains("Commit note"),
+            "editor did not scroll to focused field:\n{ed_text}"
+        );
     }
 
     #[test]
@@ -935,7 +1382,6 @@ mod tests {
         assert!(text.contains("[github]"));
         assert!(text.contains("[! gmail expired]"));
 
-        // Verify amber (`palette.light`) is applied to the expired badge, NOT the ready badge.
         let buf = terminal.backend().buffer();
         let mut found_amber_gmail = false;
         let mut found_amber_github = false;
@@ -1059,7 +1505,6 @@ mod tests {
         assert!(text.contains("[/personal:review · personal] src/lib.rs"));
         assert!(!text.contains("SECRET RAW EXPANDED MARKDOWN"));
         assert!(text.contains("· /cost — Tokens: 10 in / 20 out"));
-        // Command notice must NOT be styled as a fake Assistant speaker header.
         assert!(!text.contains("\nAssistant\n"));
     }
 }

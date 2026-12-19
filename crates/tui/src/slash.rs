@@ -55,6 +55,9 @@ pub enum SlashTarget {
     StandaloneChat {
         chat_id: Option<StandaloneChatId>,
         adapter: AdapterKind,
+        model: Option<String>,
+        effort: Option<EffortLevel>,
+        company_id: Option<CompanyId>,
     },
     AssistantNewChat {
         company_id: CompanyId,
@@ -82,6 +85,7 @@ pub struct SlashConfirmPayload {
 pub enum SlashCall {
     LoadCatalog(CatalogKey),
     Execute {
+        request_gen: u64,
         target: SlashTarget,
         params: SlashExecuteParams,
     },
@@ -94,6 +98,7 @@ pub enum SlashResult {
         result: Result<Vec<SlashEntry>, String>,
     },
     Executed {
+        request_gen: u64,
         target: SlashTarget,
         original_input: String,
         result: Result<SlashOutcome, String>,
@@ -111,7 +116,11 @@ pub async fn execute(client: &RpcClient, call: SlashCall) -> SlashResult {
                 .map_err(crate::format_tui_error);
             SlashResult::CatalogLoaded { key, result }
         }
-        SlashCall::Execute { target, params } => {
+        SlashCall::Execute {
+            request_gen,
+            target,
+            params,
+        } => {
             let original_input = params.input.clone();
             let result = client
                 .call::<_, SlashExecuteResult>("slash.execute", &params)
@@ -119,6 +128,7 @@ pub async fn execute(client: &RpcClient, call: SlashCall) -> SlashResult {
                 .map(|r| r.outcome)
                 .map_err(crate::format_tui_error);
             SlashResult::Executed {
+                request_gen,
                 target,
                 original_input,
                 result,
@@ -134,15 +144,38 @@ pub struct SlashState {
     pub entries: Vec<SlashEntry>,
     pub loading: bool,
     pub selection: Option<usize>,
+    /// True only when the user explicitly moved selection with `Up`/`Down`/`Ctrl+P`/`Ctrl+N`.
+    pub user_selected: bool,
     pub dismissed_text: Option<String>,
     pub pending_confirm: Option<Confirm<SlashConfirmPayload>>,
+    /// Monotonic generation bumped on every context switch or invalidation so delayed responses
+    /// are dropped cleanly.
+    pub request_gen: u64,
     pub busy: bool,
 }
 
 impl SlashState {
-    /// Invalidates the cached catalog (for example after `PersonalSkillsChanged`,
-    /// `HarnessCommandsUpdated`, or switching company/computer).
+    /// Bumps the execution generation and returns the new value.
+    pub fn next_request_gen(&mut self) -> u64 {
+        self.request_gen = self.request_gen.wrapping_add(1);
+        self.request_gen
+    }
+
+    /// Full invalidation on screen/company/computer/context switches: clears cached catalog,
+    /// bumps `request_gen`, clears `pending_confirm`, releases `busy`, and resets overlay.
     pub fn invalidate(&mut self) {
+        self.catalog_key = None;
+        self.entries.clear();
+        self.loading = false;
+        self.pending_confirm = None;
+        self.busy = false;
+        self.next_request_gen();
+        self.reset_overlay();
+    }
+
+    /// Invalidates only the cached catalog (for background skill/memory/harness events) so the
+    /// next open or active composer reloads without tearing down an unrelated in-flight request.
+    pub fn invalidate_catalog(&mut self) {
         self.catalog_key = None;
         self.entries.clear();
         self.loading = false;
@@ -151,6 +184,7 @@ impl SlashState {
 
     pub fn reset_overlay(&mut self) {
         self.selection = None;
+        self.user_selected = false;
         self.dismissed_text = None;
     }
 
@@ -179,8 +213,13 @@ impl SlashState {
             return;
         }
         self.loading = false;
-        if let Ok(entries) = result {
-            self.entries = entries;
+        match result {
+            Ok(entries) => self.entries = entries,
+            // Release failed cache key so subsequent opens retry instead of staying stuck empty.
+            Err(_) => {
+                self.catalog_key = None;
+                self.entries.clear();
+            }
         }
     }
 
@@ -191,14 +230,17 @@ impl SlashState {
             ConfirmKey::Stay => Some(None),
             ConfirmKey::Close => {
                 self.pending_confirm = None;
+                self.busy = false;
                 Some(None)
             }
             ConfirmKey::Send => {
                 let mut payload = confirm.kind.action_payload.clone();
                 payload.confirm_agent_update = Some(true);
                 let target = confirm.kind.target.clone();
+                let req_gen = self.next_request_gen();
                 self.busy = true;
                 Some(Some(SlashCall::Execute {
+                    request_gen: req_gen,
                     target,
                     params: payload,
                 }))
@@ -255,59 +297,99 @@ impl SlashState {
         match key.code {
             KeyCode::Down if !is_ctrl => {
                 self.selection = Some((active + 1) % count);
+                self.user_selected = true;
                 SlashKeyResult::Consumed
             }
             KeyCode::Char('n') if is_ctrl => {
                 self.selection = Some((active + 1) % count);
+                self.user_selected = true;
                 SlashKeyResult::Consumed
             }
             KeyCode::Up if !is_ctrl => {
                 self.selection = Some((active + count - 1) % count);
+                self.user_selected = true;
                 SlashKeyResult::Consumed
             }
             KeyCode::Char('p') if is_ctrl => {
                 self.selection = Some((active + count - 1) % count);
+                self.user_selected = true;
                 SlashKeyResult::Consumed
             }
             KeyCode::Esc => {
                 self.dismissed_text = Some(input.to_owned());
                 self.selection = None;
+                self.user_selected = false;
                 SlashKeyResult::Consumed
             }
-            KeyCode::Tab => self.choose(&menu, active, true),
-            KeyCode::Enter => self.choose(&menu, active, false),
+            KeyCode::Tab => self.choose(&menu, active, input, true, api_level),
+            KeyCode::Enter => self.choose(&menu, active, input, false, api_level),
             _ => SlashKeyResult::PassThrough,
         }
     }
 
-    fn choose(&mut self, menu: &ActiveMenu, index: usize, is_tab: bool) -> SlashKeyResult {
+    fn choose(
+        &mut self,
+        menu: &ActiveMenu,
+        index: usize,
+        raw_input: &str,
+        is_tab: bool,
+        api_level: u32,
+    ) -> SlashKeyResult {
         match menu {
             ActiveMenu::SubPicker {
                 command_name: cmd,
+                query,
                 options,
                 ..
             } => {
                 let Some(option) = options.get(index) else {
                     return SlashKeyResult::PassThrough;
                 };
+                let exact = query.trim().eq_ignore_ascii_case(&option.value);
+                if !is_tab && !self.user_selected && !exact {
+                    // Never hijack partial unnavigated input on Enter; pass literal text through.
+                    self.dismissed_text = Some(raw_input.to_owned());
+                    self.selection = None;
+                    self.user_selected = false;
+                    return SlashKeyResult::PassThrough;
+                }
                 let next = format!("/{cmd} {}", option.value);
                 self.selection = None;
+                self.user_selected = false;
                 self.dismissed_text = Some(next.clone());
                 SlashKeyResult::UpdateBuffer(next)
             }
-            ActiveMenu::Commands { groups, .. } => {
+            ActiveMenu::Commands { query, groups, .. } => {
                 let flat: Vec<&SlashEntry> = groups.iter().flat_map(|g| g.entries.iter()).collect();
                 let Some(entry) = flat.get(index) else {
                     return SlashKeyResult::PassThrough;
                 };
                 let token = command_name(entry);
-                if !is_tab && entry.picker.is_none() && entry.runs_without_args {
+                let exact = query.eq_ignore_ascii_case(token)
+                    || query.eq_ignore_ascii_case(&entry.qualified_name);
+                if !is_tab && !self.user_selected && !exact {
+                    // Prevent fuzzy autocomplete from hijacking incomplete tokens (e.g. `/sto`)
+                    // or single-component literal paths (e.g. `/tmp`) on Enter.
+                    self.dismissed_text = Some(raw_input.to_owned());
                     self.selection = None;
+                    self.user_selected = false;
+                    return SlashKeyResult::PassThrough;
+                }
+                // Gate immediate execution strictly on API level >= 56. On API 55, autocomplete
+                // remains completion-only and never invokes `slash.execute`.
+                if !is_tab
+                    && api_level >= SLASH_DISPATCH_API_LEVEL
+                    && entry.picker.is_none()
+                    && entry.runs_without_args
+                {
+                    self.selection = None;
+                    self.user_selected = false;
                     self.dismissed_text = Some(format!("/{token}"));
                     SlashKeyResult::ExecuteNow(format!("/{token}"))
                 } else {
                     let next = format!("/{token} ");
                     self.selection = None;
+                    self.user_selected = false;
                     self.dismissed_text = None;
                     SlashKeyResult::UpdateBuffer(next)
                 }
@@ -318,6 +400,7 @@ impl SlashState {
     /// Call whenever the composer text changes due to normal typing/backspace.
     pub fn on_buffer_edited(&mut self) {
         self.selection = None;
+        self.user_selected = false;
         self.dismissed_text = None;
     }
 
@@ -341,6 +424,7 @@ impl SlashState {
             Some(ActiveMenu::SubPicker {
                 command_name: name.to_owned(),
                 picker: picker.to_owned(),
+                query: args.to_owned(),
                 options,
                 preferred,
             })
@@ -353,7 +437,11 @@ impl SlashState {
                 .iter()
                 .flat_map(|g| g.entries.iter())
                 .position(|e| command_name(e) == name);
-            Some(ActiveMenu::Commands { groups, preferred })
+            Some(ActiveMenu::Commands {
+                query: name.to_owned(),
+                groups,
+                preferred,
+            })
         }
     }
 
@@ -404,12 +492,14 @@ pub struct CommandGroup {
 #[derive(Debug, Clone)]
 pub enum ActiveMenu {
     Commands {
+        query: String,
         groups: Vec<CommandGroup>,
         preferred: Option<usize>,
     },
     SubPicker {
         command_name: String,
         picker: String,
+        query: String,
         options: Vec<PickerOption>,
         preferred: Option<usize>,
     },
@@ -467,6 +557,19 @@ pub fn should_execute_slash(input: &str, api_level: u32) -> bool {
         .split_once(char::is_whitespace)
         .map_or(rest, |(name, _)| name);
     !token.is_empty() && !token.contains('/')
+}
+
+/// Returns true for `/compact` or `/compress` (with optional focus arguments), which Standalone
+/// Chat routes through `standalone_chat.send` to receive the ordered `(user, assistant)` pair.
+pub fn is_compact_command(input: &str) -> bool {
+    let trimmed = input.trim();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let token = rest
+        .split_once(char::is_whitespace)
+        .map_or(rest, |(name, _)| name);
+    matches!(token, "compact" | "compress")
 }
 
 /// Returns true for bare `/skills` or `/help` (with no filter arguments).
@@ -681,8 +784,8 @@ pub fn format_invocation_badge(invocation: &SlashInvocation) -> String {
     }
 }
 
-/// Formats a user message with an attached `SlashInvocation` as a compact single-line or
-/// badge + args pair, never showing raw expanded Markdown.
+/// Formats a user message with an attached `SlashInvocation` as a compact badge + args pair,
+/// never showing raw expanded Markdown.
 pub fn format_invocation_user_text(invocation: &SlashInvocation) -> (String, Option<String>) {
     let badge = format_invocation_badge(invocation);
     let args = invocation
@@ -694,8 +797,7 @@ pub fn format_invocation_user_text(invocation: &SlashInvocation) -> (String, Opt
     (badge, args)
 }
 
-/// Renders the inline `/` autocomplete overlay or sub-picker anchored above `composer_area`
-/// (or inside `bounds` when compact).
+/// Renders the inline `/` autocomplete overlay or sub-picker anchored above the composer.
 pub fn render_overlay(
     frame: &mut Frame,
     bounds: Rect,
@@ -719,7 +821,7 @@ pub fn render_overlay(
         ActiveMenu::SubPicker {
             picker, options, ..
         } => {
-            title = format!("Choose {picker} (↑↓/Ctrl-P/N  Tab/Enter pick  Esc close)");
+            title = format!("Choose {picker} (↑↓/Ctrl-P/N  Tab complete  Enter pick  Esc close)");
             for (idx, opt) in options.iter().enumerate() {
                 let selected = idx == active;
                 let marker = if selected { "▸ " } else { "  " };
@@ -750,7 +852,11 @@ pub fn render_overlay(
             }
         }
         ActiveMenu::Commands { groups, .. } => {
-            title = "Slash commands (↑↓/Ctrl-P/N  Tab complete  Enter run/pick  Esc close)".into();
+            title = if api_level >= SLASH_DISPATCH_API_LEVEL {
+                "Slash commands (↑↓/Ctrl-P/N  Tab complete  Enter run/pick  Esc close)".into()
+            } else {
+                "Slash commands (↑↓/Ctrl-P/N  Tab complete  Esc close)".into()
+            };
             for group in groups {
                 lines.push(Line::from(Span::styled(
                     clean(&group.label),
@@ -842,14 +948,13 @@ pub fn render_overlay(
         return;
     }
 
-    // Keep the selected row visible inside the scrollable popup.
     let inner_h = usize::from(popup.height.saturating_sub(2));
     let selected_line = match &menu {
         ActiveMenu::SubPicker { .. } => active,
         ActiveMenu::Commands { groups, .. } => {
             let mut row = 0usize;
             for g in groups {
-                row += 1; // heading
+                row += 1;
                 if active >= g.start && active < g.start + g.entries.len() {
                     row += active - g.start;
                     break;
@@ -993,6 +1098,138 @@ mod tests {
     }
 
     #[test]
+    fn api_55_is_completion_only_and_never_emits_execute_now() {
+        let catalogs = sample_catalogs();
+        let harnesses = vec![sample_harness(AdapterKind::Pi, "Pi")];
+        let ctx = PickerContext {
+            adapter: Some(AdapterKind::Pi),
+            active_model: Some("fast"),
+            model_catalogs: &catalogs,
+            harnesses: &harnesses,
+            companies: &[],
+        };
+        let mut slash = SlashState {
+            entries: vec![entry(
+                "cost",
+                "cost",
+                false,
+                SlashKind::SessionCommand,
+                None,
+                true,
+            )],
+            ..Default::default()
+        };
+
+        // API 55: exact `/cost` + Enter completes instead of ExecuteNow.
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Enter), "/cost", &ctx, SLASH_COMMANDS_API_LEVEL),
+            SlashKeyResult::UpdateBuffer("/cost ".into())
+        );
+
+        // API 56: exact `/cost` + Enter executes immediately.
+        slash.on_buffer_edited();
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Enter), "/cost", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::ExecuteNow("/cost".into())
+        );
+    }
+
+    #[test]
+    fn fuzzy_autocomplete_never_executes_unnavigated_incomplete_tokens_or_single_component_paths() {
+        let catalogs = sample_catalogs();
+        let harnesses = vec![sample_harness(AdapterKind::Pi, "Pi")];
+        let ctx = PickerContext {
+            adapter: Some(AdapterKind::Pi),
+            active_model: Some("fast"),
+            model_catalogs: &catalogs,
+            harnesses: &harnesses,
+            companies: &[],
+        };
+        let mut cleanup = entry(
+            "clean",
+            "personal:clean",
+            false,
+            SlashKind::Skill,
+            None,
+            true,
+        );
+        cleanup.description = "Clear /tmp build files".into();
+        let mut slash = SlashState {
+            entries: vec![
+                entry("stop", "stop", false, SlashKind::SessionCommand, None, true),
+                cleanup,
+            ],
+            ..Default::default()
+        };
+
+        // 1. `/sto` + Enter (without navigating) -> PassThrough (literal preserved, not `/stop`).
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Enter), "/sto", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::PassThrough
+        );
+
+        // 2. `/sto` + Tab -> completes `/stop `.
+        slash.on_buffer_edited();
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Tab), "/sto", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::UpdateBuffer("/stop ".into())
+        );
+
+        // 3. `/sto` + Down + Enter -> explicit navigation selects and executes `/stop`.
+        slash.on_buffer_edited();
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Down), "/sto", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::Consumed
+        );
+        assert!(slash.user_selected);
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Enter), "/sto", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::ExecuteNow("/stop".into())
+        );
+
+        // 4. Single-component literal path `/tmp` matching a description + Enter -> PassThrough.
+        slash.on_buffer_edited();
+        assert!(slash.is_menu_open("/tmp", &ctx, SLASH_DISPATCH_API_LEVEL));
+        assert_eq!(
+            slash.on_composer_key(key(KeyCode::Enter), "/tmp", &ctx, SLASH_DISPATCH_API_LEVEL),
+            SlashKeyResult::PassThrough
+        );
+    }
+
+    #[test]
+    fn failed_catalog_load_clears_cache_key_so_subsequent_open_retries() {
+        let mut slash = SlashState::default();
+        let key = CatalogKey {
+            surface: SlashSurface::Chat,
+            company_id: None,
+            agent_id: None,
+            chat_id: None,
+            adapter: Some(AdapterKind::ClaudeCode),
+        };
+        assert!(
+            slash
+                .ensure_catalog(key.clone(), SLASH_COMMANDS_API_LEVEL)
+                .is_some()
+        );
+        assert!(
+            slash
+                .ensure_catalog(key.clone(), SLASH_COMMANDS_API_LEVEL)
+                .is_none()
+        );
+
+        slash.apply_catalog(&key, Err("temporary failure".into()));
+        assert!(!slash.loading);
+        assert!(slash.catalog_key.is_none());
+
+        // Subsequent open retries!
+        assert!(
+            slash
+                .ensure_catalog(key, SLASH_COMMANDS_API_LEVEL)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn groups_filters_navigates_completes_qualified_and_preserves_literal_paths() {
         let catalogs = sample_catalogs();
         let harnesses = vec![sample_harness(AdapterKind::Pi, "Pi")];
@@ -1041,14 +1278,12 @@ mod tests {
             ..Default::default()
         };
 
-        // Group order & non-empty grouping.
         let groups = filter_commands(&slash.entries, "");
         assert_eq!(
             groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
             vec!["Skills", "Model & session", "claude code commands"]
         );
 
-        // Up wraps to last item; Down wraps back; Ctrl+N / Ctrl+P move selection.
         assert_eq!(
             slash.on_composer_key(key(KeyCode::Up), "/", &ctx, SLASH_DISPATCH_API_LEVEL),
             SlashKeyResult::Consumed
@@ -1064,13 +1299,11 @@ mod tests {
             SlashKeyResult::Consumed
         );
         assert_eq!(slash.selection, Some(1));
-        // Tab completes qualified name with trailing space when shadowed.
         assert_eq!(
             slash.on_composer_key(key(KeyCode::Tab), "/", &ctx, SLASH_DISPATCH_API_LEVEL),
             SlashKeyResult::UpdateBuffer("/company:read ".into())
         );
 
-        // Ctrl+P moves back to index 0; Enter executes immediately because runs_without_args=true.
         slash.on_buffer_edited();
         slash.selection = Some(1);
         assert_eq!(
@@ -1081,13 +1314,6 @@ mod tests {
         assert_eq!(
             slash.on_composer_key(key(KeyCode::Enter), "/", &ctx, SLASH_DISPATCH_API_LEVEL),
             SlashKeyResult::ExecuteNow("/report".into())
-        );
-
-        // Enter on entry with runs_without_args=false completes with trailing space instead.
-        slash.on_buffer_edited();
-        assert_eq!(
-            slash.on_composer_key(key(KeyCode::Enter), "/read", &ctx, SLASH_DISPATCH_API_LEVEL),
-            SlashKeyResult::UpdateBuffer("/company:read ".into())
         );
 
         // Esc dismisses overlay and leaves raw text untouched.
@@ -1107,6 +1333,9 @@ mod tests {
         ));
         assert!(should_execute_slash("/cost", SLASH_DISPATCH_API_LEVEL));
         assert!(!should_execute_slash("/cost", SLASH_COMMANDS_API_LEVEL));
+        assert!(is_compact_command("/compact"));
+        assert!(is_compact_command("/compress focus on tests"));
+        assert!(!is_compact_command("/company Acme"));
     }
 
     #[test]
@@ -1164,14 +1393,14 @@ mod tests {
             ..Default::default()
         };
 
-        // /model -> Tab opens sub-picker -> Enter picks filtered OpenRouter model.
         assert_eq!(
             slash.on_composer_key(key(KeyCode::Tab), "/model", &ctx, SLASH_DISPATCH_API_LEVEL),
             SlashKeyResult::UpdateBuffer("/model ".into())
         );
+        // Tab completes filtered OpenRouter model even without Down; Down + Enter also picks.
         assert_eq!(
             slash.on_composer_key(
-                key(KeyCode::Enter),
+                key(KeyCode::Tab),
                 "/model rem",
                 &ctx,
                 SLASH_DISPATCH_API_LEVEL
@@ -1179,11 +1408,10 @@ mod tests {
             SlashKeyResult::UpdateBuffer("/model provider/remote".into())
         );
 
-        // /effort resolves openrouter/ prefix effort levels.
         slash.on_buffer_edited();
         assert_eq!(
             slash.on_composer_key(
-                key(KeyCode::Enter),
+                key(KeyCode::Tab),
                 "/effort ",
                 &ctx,
                 SLASH_DISPATCH_API_LEVEL
@@ -1191,11 +1419,10 @@ mod tests {
             SlashKeyResult::UpdateBuffer("/effort medium".into())
         );
 
-        // /harness lists connected harnesses.
         slash.on_buffer_edited();
         assert_eq!(
             slash.on_composer_key(
-                key(KeyCode::Enter),
+                key(KeyCode::Tab),
                 "/harness ",
                 &ctx,
                 SLASH_DISPATCH_API_LEVEL
@@ -1203,11 +1430,10 @@ mod tests {
             SlashKeyResult::UpdateBuffer("/harness pi".into())
         );
 
-        // /company offers Independent ("off") and companies.
         slash.on_buffer_edited();
         assert_eq!(
             slash.on_composer_key(
-                key(KeyCode::Enter),
+                key(KeyCode::Tab),
                 "/company ac",
                 &ctx,
                 SLASH_DISPATCH_API_LEVEL
@@ -1217,7 +1443,7 @@ mod tests {
         slash.on_buffer_edited();
         assert_eq!(
             slash.on_composer_key(
-                key(KeyCode::Enter),
+                key(KeyCode::Tab),
                 "/company ind",
                 &ctx,
                 SLASH_DISPATCH_API_LEVEL
@@ -1244,7 +1470,6 @@ mod tests {
         assert_eq!(badge, "[/personal:review · personal]");
         assert_eq!(args.as_deref(), Some("src/main.rs"));
 
-        // Verify connector warning metadata doesn't break rendering.
         let mut e = entry("send", "company:send", false, SlashKind::Skill, None, true);
         e.connector_statuses.push(SkillConnectorStatus {
             name: "gmail".into(),

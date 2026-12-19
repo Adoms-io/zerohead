@@ -5,17 +5,19 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use zerohead_core::harness::EffortLevel;
 use zerohead_core::rpc::{AgentsCreateParams, CompaniesCreateParams};
 use zerohead_core::{
     AdapterKind, AgentTrust, PersonalSkillsDeleteParams, PersonalSkillsSaveParams,
-    PersonalSkillsUndoParams, SkillFrontmatter, SlashCatalogParams, SlashExecuteParams,
-    SlashOutcome, SlashSurface, StandaloneChatCreateParams,
+    PersonalSkillsUndoParams, SkillArgument, SkillFrontmatter, SlashCatalogParams,
+    SlashExecuteParams, SlashOutcome, SlashSurface, StandaloneChatCreateParams, StandaloneChatRole,
+    StandaloneChatSendParams,
 };
 use zerohead_engine::EngineConfig;
 use zerohead_server::{Config, PushMessage, PushTransport, Server};
 use zerohead_tui::client::RpcClient;
 use zerohead_tui::skills::{
-    PERSONAL_SKILLS_API_LEVEL, SkillsCall, SkillsResult, SkillsState, StorageTarget,
+    PERSONAL_SKILLS_API_LEVEL, SkillEditor, SkillsCall, SkillsResult, SkillsState, StorageTarget,
     execute as execute_skills,
 };
 use zerohead_tui::slash::{
@@ -180,6 +182,7 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
     let get_res = execute_skills(
         &client,
         SkillsCall::GetPersonal {
+            request_gen: 1,
             path: "skills/triage.md".into(),
         },
     )
@@ -188,6 +191,88 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
         panic!("expected detail");
     };
     let restored = result.expect("detail ok");
+
+    // B1 round-trip against real server: save a skill with arguments, default_model,
+    // default_effort, surfaces, slash, argument_hint, user_invocable, edit ONLY the body via
+    // SkillEditor, save back, and verify every unedited frontmatter field survives intact.
+    let rich_fm = SkillFrontmatter {
+        name: Some("Release check".into()),
+        description: Some("Verify release readiness".into()),
+        when_to_use: Some("Before tagging a release".into()),
+        slash: Some("rel".into()),
+        user_invocable: true,
+        argument_hint: Some("<version> [channel]".into()),
+        arguments: vec![
+            SkillArgument {
+                name: "version".into(),
+                description: "Semver version".into(),
+                required: true,
+                default: None,
+            },
+            SkillArgument {
+                name: "channel".into(),
+                description: "Release channel".into(),
+                required: false,
+                default: Some("stable".into()),
+            },
+        ],
+        surfaces: vec!["chat".into(), "assistants".into()],
+        default_model: Some("claude-opus-4-6".into()),
+        default_effort: Some("high".into()),
+        ..Default::default()
+    };
+    let rich_save = execute_skills(
+        &client,
+        SkillsCall::SavePersonal(PersonalSkillsSaveParams {
+            path: "skills/release-check.md".into(),
+            frontmatter: rich_fm.clone(),
+            body: "# Release check\n\nVerify {{version}} on {{channel}}.".into(),
+            message: Some("Create rich skill".into()),
+            base_revision: Some("absent".into()),
+        }),
+    )
+    .await;
+    let SkillsResult::Saved { result, .. } = rich_save else {
+        panic!("expected rich save ok");
+    };
+    let rich_saved = result.expect("rich save ok");
+    let mut editor = SkillEditor::from_detail(&rich_saved.skill, StorageTarget::Personal);
+    editor.body = "# Release check v2\n\nVerify {{version}} carefully.".into();
+    let rt_save = execute_skills(
+        &client,
+        SkillsCall::SavePersonal(PersonalSkillsSaveParams {
+            path: editor.path.clone(),
+            frontmatter: editor.frontmatter(),
+            body: editor.body.clone(),
+            message: Some("Edit body via SkillEditor".into()),
+            base_revision: editor.base_revision.clone(),
+        }),
+    )
+    .await;
+    let SkillsResult::Saved { result, .. } = rt_save else {
+        panic!("expected round-trip save ok");
+    };
+    let rt_saved = result.expect("round-trip save ok");
+    assert_eq!(rt_saved.skill.frontmatter.arguments, rich_fm.arguments);
+    assert_eq!(
+        rt_saved.skill.frontmatter.default_model,
+        rich_fm.default_model
+    );
+    assert_eq!(
+        rt_saved.skill.frontmatter.default_effort,
+        rich_fm.default_effort
+    );
+    assert_eq!(rt_saved.skill.frontmatter.surfaces, rich_fm.surfaces);
+    assert_eq!(rt_saved.skill.frontmatter.slash, rich_fm.slash);
+    assert_eq!(
+        rt_saved.skill.frontmatter.argument_hint,
+        rich_fm.argument_hint
+    );
+    assert_eq!(
+        rt_saved.skill.frontmatter.user_invocable,
+        rich_fm.user_invocable
+    );
+
     let del_res = execute_skills(
         &client,
         SkillsCall::DeletePersonal(PersonalSkillsDeleteParams {
@@ -222,9 +307,13 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
     let cost_res = execute_slash(
         &client,
         SlashCall::Execute {
+            request_gen: 1,
             target: SlashTarget::StandaloneChat {
                 chat_id: Some(chat_id.clone()),
                 adapter: AdapterKind::ClaudeCode,
+                model: None,
+                effort: None,
+                company_id: None,
             },
             params: SlashExecuteParams {
                 surface: SlashSurface::Chat,
@@ -252,12 +341,95 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
         Some(zerohead_core::StandaloneChatMessageKind::CommandNotice)
     );
 
+    // I4: Execute `/compact` on a nonempty Standalone Chat via `standalone_chat.send` and verify
+    // the returned ordered user + assistant pair.
+    let first_turn = client
+        .call::<_, zerohead_core::StandaloneChatSendResult>(
+            "standalone_chat.send",
+            &StandaloneChatSendParams {
+                chat_id: chat_id.clone(),
+                content: "Remember the codename is Aurora.".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_turn.user_message.role, StandaloneChatRole::User);
+    // Wait briefly for the fake-agent turn to settle before compacting.
+    for _ in 0..100 {
+        let fetched = client
+            .call::<_, zerohead_core::StandaloneChatGetResult>(
+                "standalone_chat.get",
+                &zerohead_core::StandaloneChatGetParams {
+                    chat_id: chat_id.clone(),
+                    before_message_id: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        if !fetched.chat.is_running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let compact_turn = client
+        .call::<_, zerohead_core::StandaloneChatSendResult>(
+            "standalone_chat.send",
+            &StandaloneChatSendParams {
+                chat_id: chat_id.clone(),
+                content: "/compact".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(compact_turn.user_message.role, StandaloneChatRole::User);
+    assert_eq!(compact_turn.user_message.content, "/compact");
+    assert_eq!(
+        compact_turn.assistant_message.role,
+        StandaloneChatRole::Assistant
+    );
+    assert!(compact_turn.user_message.created_at <= compact_turn.assistant_message.created_at);
+    // Wait for compaction to finish so subsequent server calls stay clean.
+    for _ in 0..100 {
+        let fetched = client
+            .call::<_, zerohead_core::StandaloneChatGetResult>(
+                "standalone_chat.get",
+                &zerohead_core::StandaloneChatGetParams {
+                    chat_id: chat_id.clone(),
+                    before_message_id: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        if !fetched.chat.is_running {
+            let user_pos = fetched
+                .messages
+                .iter()
+                .position(|m| m.id == compact_turn.user_message.id);
+            let asst_pos = fetched
+                .messages
+                .iter()
+                .position(|m| m.id == compact_turn.assistant_message.id);
+            assert!(
+                user_pos.is_some() && asst_pos.is_some() && user_pos < asst_pos,
+                "expected user /compact before assistant notice: user={user_pos:?} asst={asst_pos:?}"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     let path_res = execute_slash(
         &client,
         SlashCall::Execute {
+            request_gen: 2,
             target: SlashTarget::StandaloneChat {
                 chat_id: Some(chat_id.clone()),
                 adapter: AdapterKind::ClaudeCode,
+                model: None,
+                effort: Some(EffortLevel::Medium),
+                company_id: None,
             },
             params: SlashExecuteParams {
                 surface: SlashSurface::Chat,
@@ -342,6 +514,7 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
     let model_req = execute_slash(
         &client,
         SlashCall::Execute {
+            request_gen: 3,
             target: SlashTarget::AssistantNewChat {
                 company_id: company.id.clone(),
                 agent_id: agent.id.clone(),
@@ -370,6 +543,7 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
     let confirmed = execute_slash(
         &client,
         SlashCall::Execute {
+            request_gen: 4,
             target: SlashTarget::AssistantNewChat {
                 company_id: company.id.clone(),
                 agent_id: agent.id.clone(),
@@ -389,6 +563,7 @@ async fn dedicated_personal_skills_and_slash_commands_work_against_real_server()
     let new_thread = execute_slash(
         &client,
         SlashCall::Execute {
+            request_gen: 5,
             target: SlashTarget::AssistantNewChat {
                 company_id: company.id.clone(),
                 agent_id: agent.id.clone(),

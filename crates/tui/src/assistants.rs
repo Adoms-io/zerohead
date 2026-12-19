@@ -1224,6 +1224,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
 
     if let Some(mode) = &app.assistants.compose {
         lines.push(Line::default());
+        if let Some(err) = &app.assistants.error {
+            lines.push(Line::from(Span::styled(
+                format!("Error: {}", clean(err)),
+                Style::default().fg(palette.light),
+            )));
+        }
+        if let Some(slash_note) = &app.assistants.slash_notice {
+            lines.push(muted_line(format!("· {}", clean(slash_note)), palette));
+        }
         let (label, value) = match mode {
             ComposeMode::NewChat { draft, .. } => ("New chat message: ", draft.as_str()),
             ComposeMode::Reply { draft, .. } => ("Message: ", draft.as_str()),

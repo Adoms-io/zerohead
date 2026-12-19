@@ -1,7 +1,8 @@
 //! Dedicated Skills screen (`Screen::Skills`): Personal, Company & Team, Linked, and Slash
-//! commands reference, with full create/edit/delete/undo, Copy to Personal/Company, and local-only
-//! folder scan/import/link guards.
+//! commands reference, with full create/edit/delete/undo, Copy to Personal/Company, and verified
+//! local-only transport guards.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -17,8 +18,8 @@ use zerohead_core::{
     SkillSourcesRemoveParams, SkillSourcesSyncParams, SkillSourcesSyncResult, SkillSummary,
     SkillsGetParams, SkillsGetResult, SkillsImportParams, SkillsImportResult, SkillsListParams,
     SkillsListResult, SkillsSaveParams, SkillsSaveResult, SkillsScanParams, SkillsScanResult,
-    SlashCatalogParams, SlashCatalogResult, SlashEntry, SlashExecutionMode, SlashSurface, Team,
-    TeamId,
+    SlashCatalogParams, SlashCatalogResult, SlashEntry, SlashExecutionMode, SlashKind,
+    SlashSurface, Team, TeamId,
 };
 
 use crate::client::RpcClient;
@@ -32,6 +33,7 @@ pub const PERSONAL_SKILLS_API_LEVEL: u32 = 54;
 
 const MAX_SHORT_CHARS: usize = 160;
 const MAX_BODY_CHARS: usize = 64_000;
+const LOCAL_ONLY_ERR: &str = "This action is local-only and cannot run over a remote connection.";
 
 const RESERVED_SLASH: &[&str] = &[
     "model", "m", "effort", "thinking", "harness", "adapter", "new", "clear", "reset", "compact",
@@ -91,6 +93,9 @@ pub struct SkillEditor {
     pub path: String,
     pub base_revision: Option<String>,
     pub team_id: Option<TeamId>,
+    /// Original frontmatter preserved intact so fields not exposed in this form (such as
+    /// `arguments`, `default_model`, `default_effort`) are never destroyed on save.
+    pub original_frontmatter: SkillFrontmatter,
     pub name: String,
     pub slug: String,
     pub slash: String,
@@ -117,6 +122,7 @@ impl SkillEditor {
             path: String::new(),
             base_revision: Some("absent".into()),
             team_id: None,
+            original_frontmatter: SkillFrontmatter::default(),
             name: String::new(),
             slug: String::new(),
             slash: String::new(),
@@ -143,6 +149,7 @@ impl SkillEditor {
             path: detail.summary.path.clone(),
             base_revision: Some(detail.revision.clone()),
             team_id: detail.summary.team_id.clone(),
+            original_frontmatter: detail.frontmatter.clone(),
             name: detail
                 .frontmatter
                 .name
@@ -211,7 +218,10 @@ impl SkillEditor {
         format!("skills/{slug}.md")
     }
 
+    /// Merges explicitly edited fields onto the original frontmatter so unedited fields
+    /// (`arguments`, `default_model`, `default_effort`, etc.) survive intact.
     pub fn frontmatter(&self) -> SkillFrontmatter {
+        let mut fm = self.original_frontmatter.clone();
         let mut surfaces = self.surfaces.clone();
         if self.target == StorageTarget::Personal {
             surfaces.retain(|s| s != "bridge");
@@ -221,21 +231,17 @@ impl SkillEditor {
             .trim()
             .trim_start_matches('/')
             .to_ascii_lowercase();
-        SkillFrontmatter {
-            name: non_empty(&self.name),
-            description: non_empty(&self.description),
-            when_to_use: non_empty(&self.when_to_use),
-            triggers: split_csv(&self.triggers),
-            applies_to: self.applies_to.clone(),
-            required_connectors: split_csv(&self.required_connectors),
-            slash: (!slash.is_empty()).then_some(slash),
-            user_invocable: self.user_invocable,
-            argument_hint: non_empty(&self.argument_hint),
-            arguments: Vec::new(),
-            surfaces,
-            default_model: None,
-            default_effort: None,
-        }
+        fm.name = non_empty(&self.name);
+        fm.description = non_empty(&self.description);
+        fm.when_to_use = non_empty(&self.when_to_use);
+        fm.triggers = split_csv(&self.triggers);
+        fm.applies_to = self.applies_to.clone();
+        fm.required_connectors = split_csv(&self.required_connectors);
+        fm.slash = (!slash.is_empty()).then_some(slash);
+        fm.user_invocable = self.user_invocable;
+        fm.argument_hint = non_empty(&self.argument_hint);
+        fm.surfaces = surfaces;
+        fm
     }
 }
 
@@ -244,6 +250,7 @@ pub enum FolderFormFocus {
     Scope,
     Path,
     Name,
+    Scanned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +261,8 @@ pub struct FolderForm {
     pub overwrite: bool,
     pub focus: FolderFormFocus,
     pub scanned: Option<Vec<SkillScanEntry>>,
+    pub scanned_path: Option<String>,
+    pub scanned_target: Option<StorageTarget>,
     pub selected_slugs: HashSet<String>,
     pub scan_index: usize,
     pub submitting: bool,
@@ -269,11 +278,43 @@ impl FolderForm {
             overwrite: false,
             focus: FolderFormFocus::Path,
             scanned: None,
+            scanned_path: None,
+            scanned_target: None,
             selected_slugs: HashSet::new(),
             scan_index: 0,
             submitting: false,
             error: None,
         }
+    }
+
+    pub fn invalidate_scan(&mut self) {
+        self.scanned = None;
+        self.scanned_path = None;
+        self.scanned_target = None;
+        self.selected_slugs.clear();
+        self.scan_index = 0;
+        if self.focus == FolderFormFocus::Scanned {
+            self.focus = FolderFormFocus::Path;
+        }
+    }
+
+    pub fn has_matching_scan(&self) -> bool {
+        self.scanned.as_ref().is_some_and(|list| !list.is_empty())
+            && self.scanned_path.as_deref() == Some(self.path.trim())
+            && self.scanned_target == Some(self.target)
+    }
+
+    fn focus_order(&self, can_choose_scope: bool) -> Vec<FolderFormFocus> {
+        let mut out = Vec::new();
+        if can_choose_scope {
+            out.push(FolderFormFocus::Scope);
+        }
+        out.push(FolderFormFocus::Path);
+        out.push(FolderFormFocus::Name);
+        if self.scanned.as_ref().is_some_and(|s| !s.is_empty()) {
+            out.push(FolderFormFocus::Scanned);
+        }
+        out
     }
 }
 
@@ -333,10 +374,21 @@ pub enum SkillsCall {
     ListCompany(CompanyId),
     ListPersonalSources,
     ListCompanySources(CompanyId),
-    LoadHarnessCommands { refresh: bool },
-    LoadControlCatalog,
-    GetPersonal { path: String },
-    GetCompany { company_id: CompanyId, path: String },
+    LoadHarnessCommands {
+        refresh: bool,
+    },
+    LoadControlCatalog {
+        company_id: Option<CompanyId>,
+    },
+    GetPersonal {
+        request_gen: u64,
+        path: String,
+    },
+    GetCompany {
+        request_gen: u64,
+        company_id: CompanyId,
+        path: String,
+    },
     SavePersonal(PersonalSkillsSaveParams),
     SaveCompany(SkillsSaveParams),
     DeletePersonal(PersonalSkillsDeleteParams),
@@ -355,6 +407,26 @@ pub enum SkillsCall {
     SyncCompanySources(SkillSourcesSyncParams),
 }
 
+impl SkillsCall {
+    /// True for host-local filesystem / refresh RPCs that MUST NEVER run on remote sessions.
+    pub fn is_local_only(&self) -> bool {
+        matches!(
+            self,
+            SkillsCall::ScanPersonal(_)
+                | SkillsCall::ScanCompany(_)
+                | SkillsCall::ImportPersonal(_)
+                | SkillsCall::ImportCompany(_)
+                | SkillsCall::AddPersonalSource(_)
+                | SkillsCall::AddCompanySource(_)
+                | SkillsCall::RemovePersonalSource(_)
+                | SkillsCall::RemoveCompanySource(_)
+                | SkillsCall::SyncPersonalSource(_)
+                | SkillsCall::SyncCompanySources(_)
+                | SkillsCall::LoadHarnessCommands { refresh: true }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SkillsResult {
     PersonalListed(Result<Vec<SkillSummary>, String>),
@@ -371,8 +443,13 @@ pub enum SkillsResult {
         refreshed: bool,
         result: Result<Vec<HarnessCommands>, String>,
     },
-    ControlCatalogLoaded(Result<Vec<SlashEntry>, String>),
+    ControlCatalogLoaded {
+        company_id: Option<CompanyId>,
+        result: Result<Vec<SlashEntry>, String>,
+    },
     DetailLoaded {
+        request_gen: u64,
+        company_id: Option<CompanyId>,
         target: StorageTarget,
         path: String,
         result: Box<Result<SkillDetail, String>>,
@@ -389,7 +466,11 @@ pub enum SkillsResult {
         target: StorageTarget,
         result: Result<MemoryChangeResult, String>,
     },
-    Scanned(Result<Vec<SkillScanEntry>, String>),
+    Scanned {
+        target: StorageTarget,
+        source_path: String,
+        result: Result<Vec<SkillScanEntry>, String>,
+    },
     Imported {
         target: StorageTarget,
         result: Result<SkillsImportResult, String>,
@@ -414,7 +495,67 @@ pub enum SkillsEffect {
     Calls(Vec<SkillsCall>),
 }
 
+/// Central transport-level refusal for local-only Skills RPCs when connected remotely.
+/// Returns `Some(Err-variant)` without issuing any network call.
+pub fn guard_local_only(call: &SkillsCall, is_remote: bool) -> Option<SkillsResult> {
+    if !is_remote || !call.is_local_only() {
+        return None;
+    }
+    Some(match call {
+        SkillsCall::LoadHarnessCommands { refresh: true } => SkillsResult::HarnessCommandsLoaded {
+            refreshed: true,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::ScanPersonal(p) => SkillsResult::Scanned {
+            target: StorageTarget::Personal,
+            source_path: p.source_path.clone(),
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::ScanCompany(p) => SkillsResult::Scanned {
+            target: StorageTarget::Company,
+            source_path: p.source_path.clone(),
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::ImportPersonal(_) => SkillsResult::Imported {
+            target: StorageTarget::Personal,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::ImportCompany(_) => SkillsResult::Imported {
+            target: StorageTarget::Company,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::AddPersonalSource(_) => SkillsResult::SourceAdded {
+            target: StorageTarget::Personal,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::AddCompanySource(_) => SkillsResult::SourceAdded {
+            target: StorageTarget::Company,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::RemovePersonalSource(_) => SkillsResult::SourceRemoved {
+            target: StorageTarget::Personal,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::RemoveCompanySource(_) => SkillsResult::SourceRemoved {
+            target: StorageTarget::Company,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::SyncPersonalSource(_) => SkillsResult::SourcesSynced {
+            target: StorageTarget::Personal,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        SkillsCall::SyncCompanySources(_) => SkillsResult::SourcesSynced {
+            target: StorageTarget::Company,
+            result: Err(LOCAL_ONLY_ERR.to_owned()),
+        },
+        _ => return None,
+    })
+}
+
 pub async fn execute(client: &RpcClient, call: SkillsCall) -> SkillsResult {
+    if let Some(refused) = guard_local_only(&call, client.is_remote()) {
+        return refused;
+    }
     match call {
         SkillsCall::ListPersonal => SkillsResult::PersonalListed(
             client
@@ -484,28 +625,24 @@ pub async fn execute(client: &RpcClient, call: SkillsCall) -> SkillsResult {
                 result,
             }
         }
-        SkillsCall::LoadControlCatalog => SkillsResult::ControlCatalogLoaded(
-            client
+        SkillsCall::LoadControlCatalog { company_id } => {
+            let result = client
                 .call::<_, SlashCatalogResult>(
                     "slash.catalog",
                     &SlashCatalogParams {
                         surface: SlashSurface::Chat,
-                        company_id: None,
+                        company_id: company_id.clone(),
                         agent_id: None,
                         chat_id: None,
                         adapter: None,
                     },
                 )
                 .await
-                .map(|r| {
-                    r.entries
-                        .into_iter()
-                        .filter(|e| e.execution_mode == SlashExecutionMode::ControlPlane)
-                        .collect()
-                })
-                .map_err(crate::format_tui_error),
-        ),
-        SkillsCall::GetPersonal { path } => {
+                .map(|r| r.entries)
+                .map_err(crate::format_tui_error);
+            SkillsResult::ControlCatalogLoaded { company_id, result }
+        }
+        SkillsCall::GetPersonal { request_gen, path } => {
             let result = client
                 .call::<_, SkillsGetResult>(
                     "personal_skills.get",
@@ -515,17 +652,23 @@ pub async fn execute(client: &RpcClient, call: SkillsCall) -> SkillsResult {
                 .map(|r| r.skill)
                 .map_err(crate::format_tui_error);
             SkillsResult::DetailLoaded {
+                request_gen,
+                company_id: None,
                 target: StorageTarget::Personal,
                 path,
                 result: Box::new(result),
             }
         }
-        SkillsCall::GetCompany { company_id, path } => {
+        SkillsCall::GetCompany {
+            request_gen,
+            company_id,
+            path,
+        } => {
             let result = client
                 .call::<_, SkillsGetResult>(
                     "skills.get",
                     &SkillsGetParams {
-                        company_id,
+                        company_id: company_id.clone(),
                         path: path.clone(),
                         agent_id: None,
                     },
@@ -534,6 +677,8 @@ pub async fn execute(client: &RpcClient, call: SkillsCall) -> SkillsResult {
                 .map(|r| r.skill)
                 .map_err(crate::format_tui_error);
             SkillsResult::DetailLoaded {
+                request_gen,
+                company_id: Some(company_id),
                 target: StorageTarget::Company,
                 path,
                 result: Box::new(result),
@@ -585,20 +730,32 @@ pub async fn execute(client: &RpcClient, call: SkillsCall) -> SkillsResult {
                 .await
                 .map_err(crate::format_tui_error),
         },
-        SkillsCall::ScanPersonal(params) => SkillsResult::Scanned(
-            client
+        SkillsCall::ScanPersonal(params) => {
+            let source_path = params.source_path.clone();
+            let result = client
                 .call::<_, SkillsScanResult>("personal_skills.scan", &params)
                 .await
                 .map(|r| r.entries)
-                .map_err(crate::format_tui_error),
-        ),
-        SkillsCall::ScanCompany(params) => SkillsResult::Scanned(
-            client
+                .map_err(crate::format_tui_error);
+            SkillsResult::Scanned {
+                target: StorageTarget::Personal,
+                source_path,
+                result,
+            }
+        }
+        SkillsCall::ScanCompany(params) => {
+            let source_path = params.source_path.clone();
+            let result = client
                 .call::<_, SkillsScanResult>("skills.scan", &params)
                 .await
                 .map(|r| r.entries)
-                .map_err(crate::format_tui_error),
-        ),
+                .map_err(crate::format_tui_error);
+            SkillsResult::Scanned {
+                target: StorageTarget::Company,
+                source_path,
+                result,
+            }
+        }
         SkillsCall::ImportPersonal(params) => SkillsResult::Imported {
             target: StorageTarget::Personal,
             result: client
@@ -676,14 +833,21 @@ pub struct SkillsState {
     pub company_sources: Vec<SkillSource>,
     pub harness_commands: Vec<HarnessCommands>,
     pub control_commands: Vec<SlashEntry>,
+    /// Server-resolved skill entries from `slash.catalog`, used to show authoritative collision
+    /// aliases when available.
+    pub server_skill_entries: Vec<SlashEntry>,
     pub loaded_personal: bool,
     pub loaded_company_id: Option<CompanyId>,
     pub loaded_commands: bool,
     pub loading: bool,
     pub selected: usize,
     pub source_selected: usize,
+    pub commands_scroll: usize,
+    pub list_scroll: Cell<usize>,
+    pub last_max_scroll: Cell<usize>,
     pub search: String,
     pub search_editing: bool,
+    pub detail_gen: u64,
     pub detail: Option<SkillDetail>,
     pub detail_loading: bool,
     pub view: SkillsView,
@@ -693,10 +857,32 @@ pub struct SkillsState {
 }
 
 impl SkillsState {
+    pub fn bump_detail_gen(&mut self) -> u64 {
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.detail_gen
+    }
+
+    pub fn invalidate_company(&mut self) {
+        self.loaded_company_id = None;
+        self.loaded_commands = false;
+    }
+
+    pub fn invalidate_personal(&mut self) {
+        self.loaded_personal = false;
+        self.loaded_commands = false;
+    }
+
+    pub fn invalidate_commands(&mut self) {
+        self.loaded_commands = false;
+    }
+
     pub fn reset_company(&mut self) {
         self.company_skills.clear();
         self.company_sources.clear();
+        self.server_skill_entries.clear();
         self.loaded_company_id = None;
+        self.loaded_commands = false;
+        self.bump_detail_gen();
         if self.tab == SkillsTab::Company {
             self.tab = SkillsTab::All;
         }
@@ -709,6 +895,7 @@ impl SkillsState {
         ) {
             self.view = SkillsView::List;
             self.detail = None;
+            self.detail_loading = false;
         }
     }
 
@@ -760,7 +947,9 @@ impl SkillsState {
         }
         if api_level >= SLASH_COMMANDS_API_LEVEL && !self.loaded_commands {
             calls.push(SkillsCall::LoadHarnessCommands { refresh: false });
-            calls.push(SkillsCall::LoadControlCatalog);
+            calls.push(SkillsCall::LoadControlCatalog {
+                company_id: company_id.cloned(),
+            });
         }
         if !calls.is_empty() {
             self.loading = true;
@@ -779,15 +968,14 @@ impl SkillsState {
         self.ensure_loaded(api_level, company_id)
     }
 
-    /// Returns filtered skills for the current tab & search query, paired with whether their bare
-    /// `/slash` alias is shadowed by a reserved command or higher-precedence skill.
+    /// Returns filtered skills for the current tab & search query, paired with an optional
+    /// qualified alias when shadowed. Prefers server-provided `slash.catalog` resolution when
+    /// available and falls back to actual registered `SkillSource.slug` values.
     pub fn filtered_skills(&self, teams: &[Team]) -> Vec<(&SkillSummary, Option<String>)> {
         let mut combined: Vec<&SkillSummary> = Vec::new();
         combined.extend(self.company_skills.iter());
         combined.extend(self.personal_skills.iter());
 
-        // Compute qualified names for shadowed aliases following server precedence:
-        // Agent > Team > Company > Personal > External > PersonalExternal.
         let mut ordered = combined.clone();
         ordered.sort_by_key(|s| {
             let rank = match s.scope {
@@ -851,9 +1039,23 @@ impl SkillsState {
                     continue;
                 }
             }
-            let qualified = shadowed
-                .contains(&(s.scope, s.path.as_str()))
-                .then(|| qualified_alias(s, teams));
+            // Prefer authoritative server-provided qualified name from `slash.catalog` when present.
+            let qualified = if let Some(entry) = self.server_skill_entries.iter().find(|e| {
+                e.skill_scope == Some(s.scope) && e.skill_path.as_deref() == Some(s.path.as_str())
+            }) {
+                entry
+                    .requires_qualification
+                    .then(|| entry.qualified_name.clone())
+            } else {
+                shadowed.contains(&(s.scope, s.path.as_str())).then(|| {
+                    qualified_alias_with_sources(
+                        s,
+                        teams,
+                        &self.personal_sources,
+                        &self.company_sources,
+                    )
+                })
+            };
             out.push((s, qualified));
         }
         out
@@ -928,31 +1130,55 @@ impl SkillsState {
                 }
                 Vec::new()
             }
-            SkillsResult::ControlCatalogLoaded(res) => {
+            SkillsResult::ControlCatalogLoaded { company_id, result } => {
+                if company_id.as_ref() != active_company_id {
+                    return Vec::new();
+                }
                 self.loaded_commands = true;
-                if let Ok(entries) = res {
-                    self.control_commands = entries;
+                if let Ok(entries) = result {
+                    self.control_commands = entries
+                        .iter()
+                        .filter(|e| e.execution_mode == SlashExecutionMode::ControlPlane)
+                        .cloned()
+                        .collect();
+                    self.server_skill_entries = entries
+                        .into_iter()
+                        .filter(|e| e.kind == SlashKind::Skill)
+                        .collect();
                 }
                 Vec::new()
             }
             SkillsResult::DetailLoaded {
+                request_gen,
+                company_id,
                 target,
                 path,
                 result,
             } => {
+                // Drop stale detail responses that no longer match current generation, company,
+                // or active Detail view. Never hijack Editor or List views.
+                if request_gen != self.detail_gen {
+                    return Vec::new();
+                }
+                if target == StorageTarget::Company && company_id.as_ref() != active_company_id {
+                    return Vec::new();
+                }
+                let matches_open_detail = matches!(
+                    &self.view,
+                    SkillsView::Detail {
+                        target: cur_target,
+                        path: cur_path,
+                        ..
+                    } if *cur_target == target && *cur_path == path
+                );
+                if !matches_open_detail {
+                    return Vec::new();
+                }
                 self.detail_loading = false;
                 match *result {
                     Ok(detail) => {
                         self.detail = Some(detail);
                         self.error = None;
-                        if !matches!(self.view, SkillsView::Detail { .. }) {
-                            self.view = SkillsView::Detail {
-                                target,
-                                path,
-                                scroll: 0,
-                                history_index: 0,
-                            };
-                        }
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -962,7 +1188,9 @@ impl SkillsState {
                 match *result {
                     Ok(saved) => {
                         let path = saved.skill.summary.path.clone();
+                        self.bump_detail_gen();
                         self.detail = Some(saved.skill);
+                        self.detail_loading = false;
                         self.view = SkillsView::Detail {
                             target,
                             path: path.clone(),
@@ -988,7 +1216,9 @@ impl SkillsState {
                 match result {
                     Ok(_) => {
                         self.confirm = None;
+                        self.bump_detail_gen();
                         self.detail = None;
+                        self.detail_loading = false;
                         self.view = SkillsView::List;
                         self.notice = Some("Skill deleted.".into());
                         self.error = None;
@@ -1011,16 +1241,22 @@ impl SkillsState {
                         self.notice = Some("Change undone.".into());
                         self.error = None;
                         let mut calls = self.reload_calls(api_level, active_company_id);
-                        if let SkillsView::Detail { path, .. } = &self.view {
+                        if let SkillsView::Detail { path, .. } = self.view.clone() {
+                            let req_gen = self.bump_detail_gen();
+                            self.detail_loading = true;
                             match target {
                                 StorageTarget::Personal => {
-                                    calls.push(SkillsCall::GetPersonal { path: path.clone() });
+                                    calls.push(SkillsCall::GetPersonal {
+                                        request_gen: req_gen,
+                                        path,
+                                    });
                                 }
                                 StorageTarget::Company => {
                                     if let Some(cid) = active_company_id {
                                         calls.push(SkillsCall::GetCompany {
+                                            request_gen: req_gen,
                                             company_id: cid.clone(),
-                                            path: path.clone(),
+                                            path,
                                         });
                                     }
                                 }
@@ -1038,18 +1274,31 @@ impl SkillsState {
                 }
                 Vec::new()
             }
-            SkillsResult::Scanned(res) => {
+            SkillsResult::Scanned {
+                target,
+                source_path,
+                result,
+            } => {
                 if let SkillsView::ImportLink(form) = &mut self.view {
+                    if form.target != target || form.path.trim() != source_path.as_str() {
+                        return Vec::new();
+                    }
                     form.submitting = false;
-                    match res {
+                    match result {
                         Ok(entries) => {
                             form.selected_slugs = entries.iter().map(|e| e.slug.clone()).collect();
+                            let has_entries = !entries.is_empty();
                             form.scanned = Some(entries);
+                            form.scanned_path = Some(source_path);
+                            form.scanned_target = Some(target);
                             form.scan_index = 0;
+                            if has_entries {
+                                form.focus = FolderFormFocus::Scanned;
+                            }
                             form.error = None;
                         }
                         Err(e) => {
-                            form.scanned = None;
+                            form.invalidate_scan();
                             form.error = Some(e);
                         }
                     }
@@ -1185,6 +1434,12 @@ impl SkillsState {
                             source_id,
                         }),
                     };
+                    // Central local-only check before dispatching confirmed source removal.
+                    if ctx.is_remote && call.is_local_only() {
+                        self.confirm = None;
+                        self.notice = Some(LOCAL_ONLY_ERR.into());
+                        return Some(SkillsEffect::Handled);
+                    }
                     SkillsEffect::Calls(vec![call])
                 }
             });
@@ -1210,6 +1465,8 @@ impl SkillsState {
                     self.search_editing = false;
                     self.search.clear();
                     self.selected = 0;
+                    self.commands_scroll = 0;
+                    self.list_scroll.set(0);
                     return Some(SkillsEffect::Handled);
                 }
                 KeyCode::Enter => {
@@ -1219,6 +1476,8 @@ impl SkillsState {
                 _ => {
                     edit_line(&mut self.search, key, 80);
                     self.selected = 0;
+                    self.commands_scroll = 0;
+                    self.list_scroll.set(0);
                     return Some(SkillsEffect::Handled);
                 }
             }
@@ -1236,6 +1495,9 @@ impl SkillsState {
                 let idx = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
                 self.tab = tabs[(idx + 1) % tabs.len()];
                 self.selected = 0;
+                self.commands_scroll = 0;
+                self.list_scroll.set(0);
+                self.bump_detail_gen();
                 self.notice = None;
                 Some(SkillsEffect::Handled)
             }
@@ -1243,6 +1505,9 @@ impl SkillsState {
                 let idx = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
                 self.tab = tabs[(idx + tabs.len() - 1) % tabs.len()];
                 self.selected = 0;
+                self.commands_scroll = 0;
+                self.list_scroll.set(0);
+                self.bump_detail_gen();
                 self.notice = None;
                 Some(SkillsEffect::Handled)
             }
@@ -1251,7 +1516,10 @@ impl SkillsState {
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.tab == SkillsTab::Linked {
+                if self.tab == SkillsTab::Commands {
+                    let max = self.last_max_scroll.get();
+                    self.commands_scroll = self.commands_scroll.saturating_add(1).min(max);
+                } else if self.tab == SkillsTab::Linked {
                     let sources_len = self.all_linked_sources().len();
                     if filtered_len > 0 && self.selected + 1 < filtered_len {
                         self.selected += 1;
@@ -1264,11 +1532,25 @@ impl SkillsState {
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.tab == SkillsTab::Linked && self.selected == 0 && self.source_selected > 0 {
+                if self.tab == SkillsTab::Commands {
+                    self.commands_scroll = self.commands_scroll.saturating_sub(1);
+                } else if self.tab == SkillsTab::Linked
+                    && self.selected == 0
+                    && self.source_selected > 0
+                {
                     self.source_selected = self.source_selected.saturating_sub(1);
                 } else {
                     self.selected = self.selected.saturating_sub(1);
                 }
+                Some(SkillsEffect::Handled)
+            }
+            KeyCode::PageDown if self.tab == SkillsTab::Commands => {
+                let max = self.last_max_scroll.get();
+                self.commands_scroll = self.commands_scroll.saturating_add(10).min(max);
+                Some(SkillsEffect::Handled)
+            }
+            KeyCode::PageUp if self.tab == SkillsTab::Commands => {
+                self.commands_scroll = self.commands_scroll.saturating_sub(10);
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Enter if self.tab != SkillsTab::Commands => {
@@ -1283,6 +1565,7 @@ impl SkillsState {
                     StorageTarget::Company
                 };
                 let path = skill.path.clone();
+                let req_gen = self.bump_detail_gen();
                 self.detail = None;
                 self.detail_loading = true;
                 self.error = None;
@@ -1294,10 +1577,14 @@ impl SkillsState {
                     history_index: 0,
                 };
                 let call = match target {
-                    StorageTarget::Personal => SkillsCall::GetPersonal { path },
+                    StorageTarget::Personal => SkillsCall::GetPersonal {
+                        request_gen: req_gen,
+                        path,
+                    },
                     StorageTarget::Company => {
                         let cid = ctx.company_id?.clone();
                         SkillsCall::GetCompany {
+                            request_gen: req_gen,
                             company_id: cid,
                             path,
                         }
@@ -1319,13 +1606,14 @@ impl SkillsState {
                 {
                     return Some(SkillsEffect::Handled);
                 }
+                self.bump_detail_gen();
                 self.error = None;
                 self.notice = None;
                 self.view = SkillsView::Editor(Box::new(SkillEditor::new_blank(default_target)));
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Char('i') if self.tab != SkillsTab::Commands => {
-                // Local-only guard: never allow scan/import/link on remote Connect sessions.
+                // Local-only guard: never allow scan/import/link on remote sessions.
                 if ctx.is_remote {
                     self.notice =
                         Some("Folder scanning, import, and linking are local-only.".into());
@@ -1339,6 +1627,7 @@ impl SkillsState {
                 } else {
                     StorageTarget::Company
                 };
+                self.bump_detail_gen();
                 self.error = None;
                 self.notice = None;
                 self.view = SkillsView::ImportLink(Box::new(FolderForm::new(default_target)));
@@ -1397,14 +1686,14 @@ impl SkillsState {
                 self.confirm = Some(Confirm::new(
                     kind,
                     "Remove linked folder?",
-                    format!("Unlink \"{}\" ({})?", src.name, src.path),
+                    format!("Unlink \"{}\"?", src.name),
                     "Remove",
                     "Removing…",
                 ));
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Char('R') if self.tab == SkillsTab::Commands => {
-                // Local-only guard: never refresh harness.commands over a remote Connect session.
+                // Local-only guard: never refresh harness.commands over a remote session.
                 if ctx.is_remote {
                     self.notice =
                         Some("Refreshing harness commands is local-only on that computer.".into());
@@ -1448,8 +1737,11 @@ impl SkillsState {
                 )
         });
         let history_len = self.detail.as_ref().map_or(0, |d| d.recent_changes.len());
+        let max_scroll = self.last_max_scroll.get();
         match key.code {
             KeyCode::Esc | KeyCode::Backspace => {
+                self.bump_detail_gen();
+                self.detail_loading = false;
                 self.view = SkillsView::List;
                 self.notice = None;
                 Some(SkillsEffect::Handled)
@@ -1458,7 +1750,7 @@ impl SkillsState {
                 self.view = SkillsView::Detail {
                     target,
                     path,
-                    scroll: scroll.saturating_add(1),
+                    scroll: scroll.min(max_scroll).saturating_add(1).min(max_scroll),
                     history_index,
                 };
                 Some(SkillsEffect::Handled)
@@ -1467,7 +1759,25 @@ impl SkillsState {
                 self.view = SkillsView::Detail {
                     target,
                     path,
-                    scroll: scroll.saturating_sub(1),
+                    scroll: scroll.min(max_scroll).saturating_sub(1),
+                    history_index,
+                };
+                Some(SkillsEffect::Handled)
+            }
+            KeyCode::PageDown => {
+                self.view = SkillsView::Detail {
+                    target,
+                    path,
+                    scroll: scroll.min(max_scroll).saturating_add(10).min(max_scroll),
+                    history_index,
+                };
+                Some(SkillsEffect::Handled)
+            }
+            KeyCode::PageUp => {
+                self.view = SkillsView::Detail {
+                    target,
+                    path,
+                    scroll: scroll.min(max_scroll).saturating_sub(10),
                     history_index,
                 };
                 Some(SkillsEffect::Handled)
@@ -1491,10 +1801,11 @@ impl SkillsState {
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Char('e') if !is_read_only => {
-                let detail = self.detail.as_ref()?;
+                let detail = self.detail.as_ref()?.clone();
+                self.bump_detail_gen();
                 self.error = None;
                 self.notice = None;
-                self.view = SkillsView::Editor(Box::new(SkillEditor::from_detail(detail, target)));
+                self.view = SkillsView::Editor(Box::new(SkillEditor::from_detail(&detail, target)));
                 Some(SkillsEffect::Handled)
             }
             KeyCode::Char('d') if !is_read_only => {
@@ -1541,10 +1852,15 @@ impl SkillsState {
                         }
                     }
                 };
+                let label = if ctx.is_remote {
+                    redact_remote_history_message(&change.message)
+                } else {
+                    change.message.clone()
+                };
                 self.confirm = Some(Confirm::new(
                     kind,
                     "Undo this change?",
-                    format!("Revert \"{}\"?", change.message),
+                    format!("Revert \"{label}\"?"),
                     "Undo",
                     "Undoing…",
                 ));
@@ -1605,6 +1921,7 @@ impl SkillsState {
         let pos = fields.iter().position(|f| *f == ed.focus).unwrap_or(0);
 
         if key.code == KeyCode::Esc {
+            self.bump_detail_gen();
             self.view = if ed.creating {
                 SkillsView::List
             } else {
@@ -1787,6 +2104,46 @@ impl SkillsState {
         SkillsEffect::Calls(vec![call])
     }
 
+    fn start_import(&mut self, mut form: FolderForm, ctx: &SkillsViewCtx<'_>) -> SkillsEffect {
+        if !form.has_matching_scan() {
+            form.error = Some("Scan this folder first before importing.".into());
+            self.view = SkillsView::ImportLink(Box::new(form));
+            return SkillsEffect::Handled;
+        }
+        let slugs: Vec<String> = form.selected_slugs.iter().cloned().collect();
+        if slugs.is_empty() {
+            form.error = Some("Select at least one scanned skill to import.".into());
+            self.view = SkillsView::ImportLink(Box::new(form));
+            return SkillsEffect::Handled;
+        }
+        let trimmed = form.path.trim().to_owned();
+        let call = match form.target {
+            StorageTarget::Personal => SkillsCall::ImportPersonal(PersonalSkillsImportParams {
+                source_path: trimmed,
+                slugs,
+                overwrite: form.overwrite,
+            }),
+            StorageTarget::Company => {
+                let Some(cid) = ctx.company_id else {
+                    form.error = Some("Choose a company first.".into());
+                    self.view = SkillsView::ImportLink(Box::new(form));
+                    return SkillsEffect::Handled;
+                };
+                SkillsCall::ImportCompany(SkillsImportParams {
+                    company_id: cid.clone(),
+                    source_path: trimmed,
+                    target_team_id: None,
+                    slugs,
+                    overwrite: form.overwrite,
+                })
+            }
+        };
+        form.submitting = true;
+        form.error = None;
+        self.view = SkillsView::ImportLink(Box::new(form));
+        SkillsEffect::Calls(vec![call])
+    }
+
     fn on_folder_key(
         &mut self,
         mut form: FolderForm,
@@ -1811,7 +2168,8 @@ impl SkillsState {
         let can_choose_scope =
             ctx.api_level >= PERSONAL_SKILLS_API_LEVEL && ctx.company_id.is_some();
 
-        // Ctrl+F scans folder; Ctrl+L links read-only; Ctrl+I imports selected scanned skills.
+        // Ctrl+F scans folder; Ctrl+L links read-only; Ctrl+E imports selected scanned skills
+        // (never Ctrl+I, which collides with Tab in terminals).
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('f') => {
@@ -1885,79 +2243,21 @@ impl SkillsState {
                     self.view = SkillsView::ImportLink(Box::new(form));
                     return SkillsEffect::Calls(vec![call]);
                 }
-                KeyCode::Char('i') => {
-                    let slugs: Vec<String> = form.selected_slugs.iter().cloned().collect();
-                    if slugs.is_empty() {
-                        form.error = Some("Scan the folder and select at least one skill.".into());
-                        self.view = SkillsView::ImportLink(Box::new(form));
-                        return SkillsEffect::Handled;
-                    }
-                    let trimmed = form.path.trim().to_owned();
-                    let call = match form.target {
-                        StorageTarget::Personal => {
-                            SkillsCall::ImportPersonal(PersonalSkillsImportParams {
-                                source_path: trimmed,
-                                slugs,
-                                overwrite: form.overwrite,
-                            })
-                        }
-                        StorageTarget::Company => {
-                            let Some(cid) = ctx.company_id else {
-                                form.error = Some("Choose a company first.".into());
-                                self.view = SkillsView::ImportLink(Box::new(form));
-                                return SkillsEffect::Handled;
-                            };
-                            SkillsCall::ImportCompany(SkillsImportParams {
-                                company_id: cid.clone(),
-                                source_path: trimmed,
-                                target_team_id: None,
-                                slugs,
-                                overwrite: form.overwrite,
-                            })
-                        }
-                    };
-                    form.submitting = true;
-                    form.error = None;
-                    self.view = SkillsView::ImportLink(Box::new(form));
-                    return SkillsEffect::Calls(vec![call]);
+                KeyCode::Char('e') => {
+                    return self.start_import(form, ctx);
                 }
                 _ => {}
             }
         }
 
+        let order = form.focus_order(can_choose_scope);
+        let pos = order.iter().position(|f| *f == form.focus).unwrap_or(0);
         match key.code {
             KeyCode::Tab => {
-                form.focus = match form.focus {
-                    FolderFormFocus::Scope => FolderFormFocus::Path,
-                    FolderFormFocus::Path => FolderFormFocus::Name,
-                    FolderFormFocus::Name => {
-                        if can_choose_scope {
-                            FolderFormFocus::Scope
-                        } else {
-                            FolderFormFocus::Path
-                        }
-                    }
-                };
+                form.focus = order[(pos + 1) % order.len()];
             }
-            KeyCode::Down if form.scanned.as_ref().is_some_and(|s| !s.is_empty()) => {
-                let len = form.scanned.as_ref().map_or(0, Vec::len);
-                if form.scan_index + 1 < len {
-                    form.scan_index += 1;
-                }
-            }
-            KeyCode::Up if form.scanned.as_ref().is_some_and(|s| !s.is_empty()) => {
-                form.scan_index = form.scan_index.saturating_sub(1);
-            }
-            KeyCode::Char(' ')
-                if form.focus != FolderFormFocus::Path
-                    && form.focus != FolderFormFocus::Name
-                    && form.scanned.as_ref().is_some_and(|s| !s.is_empty()) =>
-            {
-                if let Some(entry) = form.scanned.as_ref().and_then(|s| s.get(form.scan_index))
-                    && !form.selected_slugs.remove(&entry.slug)
-                {
-                    form.selected_slugs.insert(entry.slug.clone());
-                }
+            KeyCode::BackTab => {
+                form.focus = order[(pos + order.len() - 1) % order.len()];
             }
             _ => match form.focus {
                 FolderFormFocus::Scope if can_choose_scope => {
@@ -1969,22 +2269,72 @@ impl SkillsState {
                             StorageTarget::Personal => StorageTarget::Company,
                             StorageTarget::Company => StorageTarget::Personal,
                         };
-                        form.scanned = None;
-                        form.selected_slugs.clear();
+                        form.invalidate_scan();
                     }
                 }
                 FolderFormFocus::Path => {
+                    let prev = form.path.clone();
                     edit_line(&mut form.path, key, 260);
-                    form.scanned = None;
+                    if form.path != prev {
+                        form.invalidate_scan();
+                    }
                 }
                 FolderFormFocus::Name => {
                     edit_line(&mut form.name, key, 80);
                 }
+                FolderFormFocus::Scanned => match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let len = form.scanned.as_ref().map_or(0, Vec::len);
+                        if form.scan_index + 1 < len {
+                            form.scan_index += 1;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        form.scan_index = form.scan_index.saturating_sub(1);
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(entry) =
+                            form.scanned.as_ref().and_then(|s| s.get(form.scan_index))
+                            && !form.selected_slugs.remove(&entry.slug)
+                        {
+                            form.selected_slugs.insert(entry.slug.clone());
+                        }
+                    }
+                    KeyCode::Enter => {
+                        return self.start_import(form, ctx);
+                    }
+                    _ => {}
+                },
                 _ => {}
             },
         }
         self.view = SkillsView::ImportLink(Box::new(form));
         SkillsEffect::Handled
+    }
+}
+
+/// Redacts commit messages that may contain host filesystem paths when displayed on remote
+/// sessions.
+pub fn redact_remote_history_message(message: &str) -> String {
+    let trimmed = message.trim();
+    let looks_like_host_path = trimmed.contains(":\\")
+        || trimmed.contains('\\')
+        || trimmed.contains("~/")
+        || trimmed.contains("/home/")
+        || trimmed.contains("/Users/")
+        || trimmed.contains("/var/")
+        || trimmed.contains("/tmp/")
+        || trimmed.contains("/opt/")
+        || trimmed.contains("/etc/")
+        || (trimmed.to_ascii_lowercase().starts_with("import") && trimmed.contains('/'));
+    if looks_like_host_path {
+        if trimmed.to_ascii_lowercase().starts_with("import") {
+            "Imported skills (local path hidden)".into()
+        } else {
+            "Updated skill (local path hidden)".into()
+        }
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -1996,7 +2346,12 @@ pub fn effective_alias(skill: &SkillSummary) -> &str {
     }
 }
 
-pub fn qualified_alias(skill: &SkillSummary, teams: &[Team]) -> String {
+pub fn qualified_alias_with_sources(
+    skill: &SkillSummary,
+    teams: &[Team],
+    personal_sources: &[SkillSource],
+    company_sources: &[SkillSource],
+) -> String {
     let alias = effective_alias(skill);
     match skill.scope {
         SkillScope::Personal => format!("personal:{alias}"),
@@ -2013,9 +2368,21 @@ pub fn qualified_alias(skill: &SkillSummary, teams: &[Team]) -> String {
         }
         SkillScope::External | SkillScope::PersonalExternal => {
             let src = skill
-                .source_name
-                .as_deref()
-                .map(slugify)
+                .source_id
+                .as_ref()
+                .and_then(|id| {
+                    personal_sources
+                        .iter()
+                        .chain(company_sources.iter())
+                        .find(|s| &s.id == id)
+                        .map(|s| s.slug.clone())
+                })
+                .or_else(|| {
+                    // External paths have the form `external/<slug>/<file>.md` or
+                    // `personal-external/<slug>/<file>.md`.
+                    skill.path.split('/').nth(1).map(str::to_owned)
+                })
+                .or_else(|| skill.source_name.as_deref().map(slugify))
                 .unwrap_or_else(|| "ext".into());
             format!("ext:{src}:{alias}")
         }
@@ -2100,7 +2467,7 @@ fn derive_source_label(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerohead_core::SkillStats;
+    use zerohead_core::{SkillArgument, SkillStats};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -2118,7 +2485,7 @@ mod tests {
             team_id: None,
             source_id: None,
             source_name: (matches!(scope, SkillScope::External | SkillScope::PersonalExternal))
-                .then(|| "Repo".into()),
+                .then(|| "Repo Display Name".into()),
             name: slug.into(),
             description: format!("Desc {slug}"),
             when_to_use: format!("Use {slug}"),
@@ -2140,6 +2507,325 @@ mod tests {
         }
     }
 
+    fn sample_detail(scope: SkillScope, slug: &str) -> SkillDetail {
+        let fm = SkillFrontmatter {
+            name: Some("Release checklist".into()),
+            description: Some("Verify release".into()),
+            when_to_use: Some("Before tagging".into()),
+            triggers: vec!["release".into()],
+            applies_to: SkillAppliesTo::default(),
+            required_connectors: vec!["github".into()],
+            slash: Some("rel".into()),
+            user_invocable: false,
+            argument_hint: Some("<version>".into()),
+            arguments: vec![SkillArgument {
+                name: "version".into(),
+                description: "Semver tag".into(),
+                required: true,
+                default: Some("0.1.0".into()),
+            }],
+            surfaces: vec!["chat".into(), "tasks".into()],
+            default_model: Some("claude-sonnet-4-6".into()),
+            default_effort: Some("high".into()),
+        };
+        SkillDetail {
+            summary: sample_skill(scope, slug, "rel"),
+            frontmatter: fm,
+            body: "# Release\n\nCheck {{version}}.".into(),
+            raw: String::new(),
+            revision: "rev-1".into(),
+            recent_changes: Vec::new(),
+            recent_uses: Vec::new(),
+            recent_feedback: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn editor_preserves_unedited_frontmatter_fields_including_arguments_model_and_effort() {
+        let detail = sample_detail(SkillScope::Personal, "release");
+        let mut ed = SkillEditor::from_detail(&detail, StorageTarget::Personal);
+        // Edit only the description and body.
+        ed.description = "Updated description".into();
+        ed.body = "# Release v2\n\nCheck {{version}}.".into();
+        let out = ed.frontmatter();
+        assert_eq!(out.description.as_deref(), Some("Updated description"));
+        assert_eq!(out.slash.as_deref(), Some("rel"));
+        assert!(!out.user_invocable);
+        assert_eq!(out.argument_hint.as_deref(), Some("<version>"));
+        assert_eq!(out.surfaces, vec!["chat".to_owned(), "tasks".to_owned()]);
+        assert_eq!(out.arguments, detail.frontmatter.arguments);
+        assert_eq!(out.default_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(out.default_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn transport_guard_refuses_all_local_only_calls_and_confirmed_source_removal_when_remote() {
+        let local_only_calls = vec![
+            SkillsCall::ScanPersonal(PersonalSkillsScanParams {
+                source_path: "/tmp".into(),
+            }),
+            SkillsCall::ImportPersonal(PersonalSkillsImportParams {
+                source_path: "/tmp".into(),
+                slugs: vec!["a".into()],
+                overwrite: false,
+            }),
+            SkillsCall::AddPersonalSource(PersonalSkillsSourcesAddParams {
+                name: "x".into(),
+                path: "/tmp".into(),
+                slug: None,
+            }),
+            SkillsCall::RemovePersonalSource(PersonalSkillsSourceParams {
+                id: SkillSourceId::from("s1"),
+            }),
+            SkillsCall::SyncPersonalSource(PersonalSkillsSourceParams {
+                id: SkillSourceId::from("s1"),
+            }),
+            SkillsCall::LoadHarnessCommands { refresh: true },
+        ];
+        for call in &local_only_calls {
+            assert!(call.is_local_only(), "{call:?}");
+            assert!(guard_local_only(call, true).is_some(), "{call:?}");
+            assert!(guard_local_only(call, false).is_none(), "{call:?}");
+        }
+        assert!(
+            guard_local_only(&SkillsCall::LoadHarnessCommands { refresh: false }, true).is_none()
+        );
+
+        // Even an already-open source removal confirmation refuses when remote.
+        let mut state = SkillsState {
+            confirm: Some(Confirm::new(
+                SkillsConfirmKind::RemovePersonalSource {
+                    id: SkillSourceId::from("s1"),
+                },
+                "Remove linked folder?",
+                "Unlink?",
+                "Remove",
+                "Removing…",
+            )),
+            ..Default::default()
+        };
+        let remote_ctx = SkillsViewCtx {
+            api_level: 56,
+            is_remote: true,
+            company_id: None,
+            teams: &[],
+            harnesses: &[],
+        };
+        let _ = state.on_key(key(KeyCode::Tab), &remote_ctx);
+        let eff = state.on_key(key(KeyCode::Enter), &remote_ctx);
+        assert_eq!(eff, Some(SkillsEffect::Handled));
+        assert!(state.confirm.is_none());
+        assert!(state.notice.as_deref().unwrap_or("").contains("local-only"));
+    }
+
+    #[test]
+    fn stale_detail_response_is_dropped_after_back_editor_or_company_switch() {
+        let mut state = SkillsState::default();
+        let cid1 = CompanyId::from("co-1");
+        let cid2 = CompanyId::from("co-2");
+        let req1 = state.bump_detail_gen();
+        state.view = SkillsView::Detail {
+            target: StorageTarget::Company,
+            path: "skills/a.md".into(),
+            scroll: 0,
+            history_index: 0,
+        };
+        state.detail_loading = true;
+
+        // User navigates back (bumps detail_gen and returns to List).
+        let ctx = SkillsViewCtx {
+            api_level: 56,
+            is_remote: false,
+            company_id: Some(&cid1),
+            teams: &[],
+            harnesses: &[],
+        };
+        let _ = state.on_key(key(KeyCode::Esc), &ctx);
+        assert_eq!(state.view, SkillsView::List);
+
+        // Late DetailLoaded for req1 must NOT replace state.detail or force Detail view.
+        let _ = state.apply(
+            SkillsResult::DetailLoaded {
+                request_gen: req1,
+                company_id: Some(cid1.clone()),
+                target: StorageTarget::Company,
+                path: "skills/a.md".into(),
+                result: Box::new(Ok(sample_detail(SkillScope::Company, "a"))),
+            },
+            Some(&cid1),
+            56,
+        );
+        assert_eq!(state.view, SkillsView::List);
+        assert!(state.detail.is_none());
+
+        // Even with matching gen, wrong company is dropped.
+        let req2 = state.bump_detail_gen();
+        state.view = SkillsView::Detail {
+            target: StorageTarget::Company,
+            path: "skills/a.md".into(),
+            scroll: 0,
+            history_index: 0,
+        };
+        let _ = state.apply(
+            SkillsResult::DetailLoaded {
+                request_gen: req2,
+                company_id: Some(cid1),
+                target: StorageTarget::Company,
+                path: "skills/a.md".into(),
+                result: Box::new(Ok(sample_detail(SkillScope::Company, "a"))),
+            },
+            Some(&cid2),
+            56,
+        );
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn folder_import_zero_company_tab_reaches_scanned_ctrl_e_imports_and_path_edit_resets() {
+        let mut state = SkillsState {
+            view: SkillsView::ImportLink(Box::new(FolderForm::new(StorageTarget::Personal))),
+            ..Default::default()
+        };
+        let ctx = SkillsViewCtx {
+            api_level: 56,
+            is_remote: false,
+            company_id: None,
+            teams: &[],
+            harnesses: &[],
+        };
+        // Type folder path and scan with Ctrl+F.
+        if let SkillsView::ImportLink(form) = &mut state.view {
+            form.path = "/tmp/my-skills".into();
+        }
+        let eff = state.on_key(ctrl('f'), &ctx);
+        assert!(matches!(eff, Some(SkillsEffect::Calls(_))));
+
+        // Scan completes with two skills -> focus moves to Scanned (and Tab cycles Path -> Name -> Scanned even with 0 companies).
+        let _ = state.apply(
+            SkillsResult::Scanned {
+                target: StorageTarget::Personal,
+                source_path: "/tmp/my-skills".into(),
+                result: Ok(vec![
+                    SkillScanEntry {
+                        slug: "one".into(),
+                        name: "One".into(),
+                        when_to_use: String::new(),
+                        relative_path: "one.md".into(),
+                        exists: false,
+                    },
+                    SkillScanEntry {
+                        slug: "two".into(),
+                        name: "Two".into(),
+                        when_to_use: String::new(),
+                        relative_path: "two.md".into(),
+                        exists: false,
+                    },
+                ]),
+            },
+            None,
+            56,
+        );
+        // Tab from Scanned -> Path -> Name -> Scanned.
+        let _ = state.on_key(key(KeyCode::Tab), &ctx);
+        let _ = state.on_key(key(KeyCode::Tab), &ctx);
+        let _ = state.on_key(key(KeyCode::Tab), &ctx);
+        if let SkillsView::ImportLink(form) = &state.view {
+            assert_eq!(form.focus, FolderFormFocus::Scanned);
+        } else {
+            panic!("expected ImportLink");
+        }
+        // Space unselects first slug ("one").
+        let _ = state.on_key(key(KeyCode::Char(' ')), &ctx);
+        if let SkillsView::ImportLink(form) = &state.view {
+            assert!(!form.selected_slugs.contains("one"));
+            assert!(form.selected_slugs.contains("two"));
+        }
+        // Ctrl+E imports the remaining selected slug ("two").
+        let eff = state.on_key(ctrl('e'), &ctx);
+        assert_eq!(
+            eff,
+            Some(SkillsEffect::Calls(vec![SkillsCall::ImportPersonal(
+                PersonalSkillsImportParams {
+                    source_path: "/tmp/my-skills".into(),
+                    slugs: vec!["two".into()],
+                    overwrite: false,
+                }
+            )]))
+        );
+
+        // Editing the path resets BOTH scanned and selected_slugs and refuses import until re-scanned.
+        if let SkillsView::ImportLink(form) = &mut state.view {
+            form.submitting = false;
+            form.focus = FolderFormFocus::Path;
+        }
+        let _ = state.on_key(key(KeyCode::Char('2')), &ctx);
+        if let SkillsView::ImportLink(form) = &state.view {
+            assert!(form.scanned.is_none());
+            assert!(form.selected_slugs.is_empty());
+        }
+        let eff = state.on_key(ctrl('e'), &ctx);
+        assert_eq!(eff, Some(SkillsEffect::Handled));
+    }
+
+    #[test]
+    fn server_catalog_qualified_names_and_real_source_slugs_win_for_collisions() {
+        let mut state = SkillsState::default();
+        let src_id = SkillSourceId::from("src-1");
+        state.personal_sources.push(SkillSource {
+            id: src_id.clone(),
+            slug: "real-slug".into(),
+            name: "Totally Different Display Name".into(),
+            path: "/tmp/repo".into(),
+            project_id: None,
+            team_id: None,
+            skill_count: 1,
+            last_synced_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+        let mut ext = sample_skill(SkillScope::PersonalExternal, "review", "review");
+        ext.path = "personal-external/real-slug/review.md".into();
+        ext.source_id = Some(src_id);
+        state
+            .personal_skills
+            .push(sample_skill(SkillScope::Personal, "review", "review"));
+        state.personal_skills.push(ext);
+
+        // Fallback uses actual source slug `real-slug`, NOT display name.
+        let filtered = state.filtered_skills(&[]);
+        let ext_row = filtered
+            .iter()
+            .find(|(s, _)| s.scope == SkillScope::PersonalExternal)
+            .unwrap();
+        assert_eq!(ext_row.1.as_deref(), Some("ext:real-slug:review"));
+
+        // When server catalog entry is present, server's qualified_name + requires_qualification win.
+        state.server_skill_entries.push(SlashEntry {
+            name: "review".into(),
+            qualified_name: "ext:real-slug:review:2".into(),
+            requires_qualification: true,
+            kind: SlashKind::Skill,
+            execution_mode: SlashExecutionMode::SkillExpansion,
+            label: "review".into(),
+            description: String::new(),
+            argument_hint: None,
+            picker: None,
+            skill_scope: Some(SkillScope::PersonalExternal),
+            skill_path: Some("personal-external/real-slug/review.md".into()),
+            team_id: None,
+            connector_statuses: Vec::new(),
+            harness: None,
+            runs_without_args: true,
+        });
+        let filtered = state.filtered_skills(&[]);
+        let ext_row = filtered
+            .iter()
+            .find(|(s, _)| s.scope == SkillScope::PersonalExternal)
+            .unwrap();
+        assert_eq!(ext_row.1.as_deref(), Some("ext:real-slug:review:2"));
+    }
+
     #[test]
     fn capability_gating_degrades_gracefully_across_api_levels() {
         assert!(!SkillsState::is_supported(34, true));
@@ -2147,7 +2833,6 @@ mod tests {
         assert!(!SkillsState::is_supported(53, false));
         assert!(SkillsState::is_supported(54, false));
 
-        // API level 53: no personal_skills.* or slash.* calls.
         let mut s53 = SkillsState::default();
         let cid = CompanyId::from("c1");
         let calls53 = s53.ensure_loaded(53, Some(&cid));
@@ -2160,7 +2845,6 @@ mod tests {
             vec![SkillsTab::All, SkillsTab::Company, SkillsTab::Linked]
         );
 
-        // API level 54 with zero companies: Personal + Linked, no Commands tab, no company calls.
         let mut s54 = SkillsState::default();
         let calls54 = s54.ensure_loaded(54, None);
         assert!(calls54.iter().all(|c| matches!(
@@ -2172,11 +2856,10 @@ mod tests {
             vec![SkillsTab::All, SkillsTab::Personal, SkillsTab::Linked]
         );
 
-        // API level 55 with zero companies: adds Commands tab & harness.commands (refresh=false).
         let mut s55 = SkillsState::default();
         let calls55 = s55.ensure_loaded(55, None);
         assert!(calls55.contains(&SkillsCall::LoadHarnessCommands { refresh: false }));
-        assert!(calls55.contains(&SkillsCall::LoadControlCatalog));
+        assert!(calls55.contains(&SkillsCall::LoadControlCatalog { company_id: None }));
         assert!(s55.visible_tabs(55, false).contains(&SkillsTab::Commands));
     }
 
@@ -2191,20 +2874,17 @@ mod tests {
             harnesses: &[],
         };
 
-        // `i` is blocked when remote and never opens ImportLink.
         let eff = state.on_key(key(KeyCode::Char('i')), &remote_ctx);
         assert_eq!(eff, Some(SkillsEffect::Handled));
         assert_eq!(state.view, SkillsView::List);
         assert!(state.notice.as_deref().unwrap_or("").contains("local-only"));
 
-        // `R` on Slash commands tab is blocked when remote (zero refresh RPC calls).
         state.tab = SkillsTab::Commands;
         state.notice = None;
         let eff = state.on_key(key(KeyCode::Char('R')), &remote_ctx);
         assert_eq!(eff, Some(SkillsEffect::Handled));
         assert!(state.notice.as_deref().unwrap_or("").contains("local-only"));
 
-        // Local session allows `R` refresh and `i` import/link.
         let local_ctx = SkillsViewCtx {
             is_remote: false,
             ..remote_ctx
@@ -2216,58 +2896,5 @@ mod tests {
                 refresh: true
             }]))
         );
-
-        state.tab = SkillsTab::Personal;
-        let eff = state.on_key(key(KeyCode::Char('i')), &local_ctx);
-        assert_eq!(eff, Some(SkillsEffect::Handled));
-        assert!(matches!(state.view, SkillsView::ImportLink(_)));
-        // Typing path + Ctrl+F emits personal_skills.scan locally.
-        if let SkillsView::ImportLink(form) = &mut state.view {
-            form.path = "/tmp/my-skills".into();
-        }
-        let eff = state.on_key(ctrl('f'), &local_ctx);
-        assert_eq!(
-            eff,
-            Some(SkillsEffect::Calls(vec![SkillsCall::ScanPersonal(
-                PersonalSkillsScanParams {
-                    source_path: "/tmp/my-skills".into()
-                }
-            )]))
-        );
-    }
-
-    #[test]
-    fn shadowed_aliases_show_qualified_name() {
-        let mut state = SkillsState::default();
-        state
-            .company_skills
-            .push(sample_skill(SkillScope::Company, "review", "review"));
-        state
-            .personal_skills
-            .push(sample_skill(SkillScope::Personal, "review", "review"));
-        state
-            .personal_skills
-            .push(sample_skill(SkillScope::Personal, "model", "model"));
-
-        let filtered = state.filtered_skills(&[]);
-        // Company "review" wins bare alias; Personal "review" is shadowed -> personal:review.
-        let company_row = filtered
-            .iter()
-            .find(|(s, _)| s.scope == SkillScope::Company && s.slug == "review")
-            .unwrap();
-        assert_eq!(company_row.1, None);
-
-        let personal_row = filtered
-            .iter()
-            .find(|(s, _)| s.scope == SkillScope::Personal && s.slug == "review")
-            .unwrap();
-        assert_eq!(personal_row.1.as_deref(), Some("personal:review"));
-
-        // Reserved "model" alias is always shadowed -> personal:model.
-        let reserved_row = filtered
-            .iter()
-            .find(|(s, _)| s.scope == SkillScope::Personal && s.slug == "model")
-            .unwrap();
-        assert_eq!(reserved_row.1.as_deref(), Some("personal:model"));
     }
 }

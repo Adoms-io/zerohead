@@ -1797,9 +1797,19 @@ pub fn what_happened(input: &WhatHappenedInput<'_>) -> WhatHappened {
     let request_owned;
     let request = if let Some(inv) = input.task.invocation.as_ref() {
         let (badge, args) = crate::slash::format_invocation_user_text(inv);
-        request_owned = match args {
+        let head = match args.as_deref() {
             Some(a) => format!("{badge} {a}"),
             None => badge,
+        };
+        let desc = input.task.description.trim();
+        // Retain an independently authored task description alongside the invocation badge
+        // (never replacing it with raw expanded skill Markdown). Joining on the first line ensures
+        // the summary line shows both the badge and description immediately, while longer or
+        // multi-line descriptions remain expandable via `step.full`.
+        request_owned = if !desc.is_empty() && Some(desc) != args.as_deref() {
+            format!("{head} — {desc}")
+        } else {
+            head
         };
         request_owned.as_str()
     } else if input.task.description.trim().is_empty() {
@@ -2875,5 +2885,44 @@ mod tests {
         .iter()
         .map(step_text)
         .collect()
+    }
+
+    #[test]
+    fn task_with_invocation_retains_independent_description_alongside_badge() {
+        let mut task = sample_task();
+        task.title = "/triage bug-42".into();
+        task.description = "Check staging logs and reproduce with clean seed data.".into();
+        task.invocation = Some(zerohead_core::SlashInvocation {
+            kind: zerohead_core::SlashKind::Skill,
+            execution_mode: zerohead_core::SlashExecutionMode::SkillExpansion,
+            command: "/triage".into(),
+            label: "triage".into(),
+            surface: Some(zerohead_core::SlashSurface::Tasks),
+            args: Some("bug-42".into()),
+            skill_path: Some("skills/triage.md".into()),
+            skill_scope: Some(zerohead_core::SkillScope::Company),
+            scope_agent_id: None,
+            harness: None,
+        });
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: &[],
+            runs: Vec::new(),
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let owner_entry = history
+            .steps
+            .iter()
+            .map(step_text)
+            .find(|line| line.contains("/triage"))
+            .expect("expected owner step with invocation badge");
+        assert!(owner_entry.contains("bug-42"), "{owner_entry}");
+        assert!(
+            owner_entry.contains("Check staging logs and reproduce with clean seed data."),
+            "{owner_entry}"
+        );
     }
 }

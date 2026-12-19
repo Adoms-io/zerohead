@@ -127,7 +127,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let (control, _login, control_rx, _control_flags) =
         RpcClient::connect_local(&home, addr).await?;
 
-    let base = AppState {
+    let mut base = AppState {
         reduce_motion: options.reduce_motion
             || std::env::var("ZEROHEAD_NO_MOTION")
                 .ok()
@@ -135,6 +135,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
         local_zone: jiff::tz::TimeZone::system(),
         ..AppState::default()
     };
+    base.computers.direct_remote = !computers::is_loopback_addr(addr);
     let mut app = computers::state_for(&base, &opened, None);
     app.computers.local_api_level = opened.api_level;
     app.computers.held = false;
@@ -613,6 +614,34 @@ async fn event_loop(
                                         });
                                     }
                                 });
+                            }
+                            EventSideEffect::Calls(calls) => {
+                                for call in calls {
+                                    spawn_browse_call(
+                                        &s.client,
+                                        &s.control,
+                                        call,
+                                        &s.action_tx,
+                                        &s.note_tx,
+                                        s.generation,
+                                    );
+                                }
+                            }
+                            EventSideEffect::RefreshCompanyAndCalls(calls) => {
+                                request_refresh(
+                                    &s.client, app, s.api_level, s.generation, false, &s.note_tx,
+                                    &mut s.gate,
+                                );
+                                for call in calls {
+                                    spawn_browse_call(
+                                        &s.client,
+                                        &s.control,
+                                        call,
+                                        &s.action_tx,
+                                        &s.note_tx,
+                                        s.generation,
+                                    );
+                                }
                             }
                         }
                     }
