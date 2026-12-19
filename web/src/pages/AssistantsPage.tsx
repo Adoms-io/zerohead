@@ -1,3 +1,6 @@
+import { SlashComposer } from "../components/slash/SlashComposer";
+import { useSlashActions } from "../components/slash/useSlashActions";
+import { InvocationText } from "../components/slash/SlashInvocationChip";
 import {
   Archive,
   ArchiveRestore,
@@ -289,6 +292,8 @@ export function AssistantsPage() {
     if (paramAgentId || paramThreadId) setMobileView("chat");
   }, [paramAgentId, paramThreadId]);
 
+  const slash = useSlashActions({ surface: "assistants", company_id: activeCompanyId ?? undefined,
+    agent_id: selectedAgent?.id, task_id: selectedThreadId ?? undefined });
   const taskQuery = useTask(activeCompanyId, selectedThreadId);
   const commentsQuery = useTaskComments(activeCompanyId, selectedThreadId);
   const attachmentsQuery = useTaskAttachments(activeCompanyId, selectedThreadId);
@@ -457,13 +462,17 @@ export function AssistantsPage() {
     (activeThread.status === "done" || activeThread.status === "cancelled");
   const selectedStatus = selectedAgent ? statusByAgentId.get(selectedAgent.id) : undefined;
 
-  async function handleSend() {
+  async function handleSend(input = draft) {
     if (!activeCompanyId || !selectedAgent) return;
-    const body = draft.trim();
+    const body = input.trim();
     if (!body || sendingRef.current || isArchivedAgent || isArchivedThread) return;
     sendingRef.current = true;
     setSendError(null);
     try {
+      if (await slash.resolve(body)) {
+        setDraft("");
+        return;
+      }
       if (!selectedThreadId) {
         const res = await createThread.mutateAsync({
           company_id: activeCompanyId,
@@ -888,7 +897,7 @@ export function AssistantsPage() {
                             Turn into task
                           </button>
                         </div>
-                        <div className="assistants-turn-body">{entry.comment.body}</div>
+                        <div className="assistants-turn-body"><InvocationText invocation={entry.comment.invocation} text={entry.comment.body} /></div>
                         <AttachmentGallery
                           attachments={threadAttachments.filter(
                             (a) => a.comment_id === entry.comment.id,
@@ -971,8 +980,12 @@ export function AssistantsPage() {
                   ) : null}
                 </div>
 
+                {slash.feedback}
                 <div className="assistants-composer-row">
-                  <textarea
+                  <SlashComposer
+                    context={{ surface: "assistants", agent_id: selectedAgent.id, company_id: activeCompanyId }}
+                    agent={selectedAgent}
+                    onRun={text => void handleSend(text)}
                     className="assistants-composer-input"
                     rows={1}
                     placeholder={
@@ -985,7 +998,7 @@ export function AssistantsPage() {
                     aria-label={`Message ${selectedAgent.name}`}
                     disabled={isArchivedAgent || isArchivedThread}
                     value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
+                    onValueChange={setDraft}
                     onKeyDown={handleComposerKeyDown}
                   />
                   <Button

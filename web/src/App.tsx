@@ -234,7 +234,11 @@ function AuthenticatedShell() {
 
   // Ensure an active company is selected whenever companies are available
   useEffect(() => {
-    if (!companies || companies.length === 0) return;
+    if (!companies) return;
+    if (!companies.length) {
+      if (activeCompanyId) setActiveCompanyId(null);
+      return;
+    }
     if (!activeCompanyId || !companies.some((c) => c.id === activeCompanyId)) {
       const first = companies[0];
       if (first) {
@@ -353,11 +357,12 @@ function AuthenticatedShell() {
   }
 
   const zeroCompanyShellRoute =
-    hasStandaloneChat(connection.server) &&
-    (location.pathname === "/chat" ||
-      location.pathname.startsWith("/chat/") ||
-      location.pathname === "/settings" ||
-      location.pathname.startsWith("/settings/"));
+    /^\/skills(?:\/|$)/.test(location.pathname) ||
+    (hasStandaloneChat(connection.server) &&
+      (location.pathname === "/chat" ||
+        location.pathname.startsWith("/chat/") ||
+        location.pathname === "/settings" ||
+        location.pathname.startsWith("/settings/")));
 
   if (companies && companies.length === 0 && !zeroCompanyShellRoute) {
     return <FirstCompanyPage />;
@@ -398,6 +403,14 @@ export const appRoutes: RouteObject[] = [
             <InboxPage />
           </Suspense>
         ),
+      },
+      {
+        path: "skills",
+        element: <Suspense fallback={<RouteFallback />}><SkillsPage /></Suspense>,
+      },
+      {
+        path: "skills/*",
+        element: <Suspense fallback={<RouteFallback />}><SkillDetailPage /></Suspense>,
       },
       {
         path: "chat",

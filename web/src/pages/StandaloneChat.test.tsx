@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyStandaloneChatDelta, applyStandaloneChatUpdated, queryKeys } from "../api/events";
@@ -92,7 +92,9 @@ describe("StandaloneChatPage", () => {
       },
     });
     expect(await screen.findByText(/API level 42/i)).toBeInTheDocument();
-    expect(screen.queryByRole("navigation", { name: "Computer navigation" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("navigation", { name: "Computer navigation" }),
+    ).not.toBeInTheDocument();
     expect(calls).toEqual([]);
   });
 
@@ -147,7 +149,11 @@ describe("StandaloneChatPage", () => {
       handlers: {
         "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
         "standalone_chat.list": () => ({ chats: [currentChat] }),
-        "standalone_chat.get": () => ({ chat: currentChat, messages: [...messages], has_more: false }),
+        "standalone_chat.get": () => ({
+          chat: currentChat,
+          messages: [...messages],
+          has_more: false,
+        }),
         "standalone_chat.send": (params) => {
           sent.push(params as Record<string, unknown>);
           currentChat = { ...currentChat, is_running: true };
@@ -401,11 +407,94 @@ describe("StandaloneChatPage", () => {
     await user.click(loadBtn);
 
     expect(await screen.findByText("Earlier question")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Load earlier messages/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Load earlier messages/i }),
+    ).not.toBeInTheDocument();
     expect(getCalls).toContainEqual({
       chat_id: "sc-1",
       limit: 100,
       before_message_id: "msg-1",
     });
   });
+});
+
+it("merges a control response and skill turn with live messages by id and keeps expanded instructions private", async () => {
+  const chat = makeChat();
+  const notice = makeMessage({
+    id: "control",
+    role: "assistant",
+    message_kind: "command_notice",
+    content: "No usage yet",
+    invocation: {
+      kind: "session_command",
+      command: "/cost",
+      label: "Cost",
+      execution_mode: "control_plane",
+    },
+  });
+  const user = makeMessage({
+    id: "request",
+    content: "Private instructions",
+    invocation: {
+      kind: "skill",
+      command: "/review",
+      label: "Review",
+      execution_mode: "skill_expansion",
+      args: "the budget",
+    },
+  });
+  const reply = makeMessage({ id: "answer", role: "assistant", content: "All done" });
+  const { calls, emitInstall } = await renderInShell({
+    entry: "/chat/sc-1",
+    routes: [{ path: "chat/:chatId", element: <StandaloneChatPage /> }],
+    serverApiLevel: 56,
+    handlers: {
+      "companies.list": () => ({ companies: [] }),
+      "harness.list": () => ({ harnesses: CONNECTED_HARNESSES }),
+      "standalone_chat.list": () => ({ chats: [chat] }),
+      "standalone_chat.get": () => ({ chat, messages: [], has_more: false }),
+      "slash.catalog": () => ({ entries: [] }),
+      "slash.execute": (p) => ({
+        outcome:
+          p.input === "/cost"
+            ? {
+                kind: "control_notice",
+                notice: notice.content,
+                updated_chat: chat,
+                message: notice,
+              }
+            : {
+                kind: "dispatch_ready",
+                invocation: user.invocation,
+                expanded_prompt_preview: "Private instructions",
+              },
+      }),
+      "standalone_chat.send": (p) =>
+        p.content === "/notice"
+          ? { user_message: notice, assistant_message: notice }
+          : { user_message: user, assistant_message: reply },
+    },
+  });
+  const input = await screen.findByLabelText("Chat message");
+  function send(value: string) {
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+  send("/cost");
+  expect(await screen.findByText("No usage yet")).toHaveClass("slash-notice");
+  expect(calls.some((c) => c.method === "standalone_chat.send")).toBe(false);
+  send("/review the budget");
+  await screen.findByText("All done");
+  send("/notice");
+  await waitFor(() =>
+    expect(calls.filter((c) => c.method === "standalone_chat.send")).toHaveLength(2),
+  );
+  for (const message of [notice, user, reply])
+    await emitInstall("standalone_chat.updated", { chat, message });
+  expect(calls.find((c) => c.method === "standalone_chat.send")?.params.content).toBe(
+    "/review the budget",
+  );
+  for (const text of ["No usage yet", "/review", "the budget", "All done"])
+    expect(screen.getAllByText(text)).toHaveLength(1);
+  expect(screen.queryByText("Private instructions")).toBeNull();
 });

@@ -5,6 +5,8 @@ import type { MediaLibraryItem } from "../api/types";
  * belonging to the previous company or computer is never looked up on the next one.
  */
 export function listRouteForDetailPath(pathname: string): string | null {
+  if (pathname.startsWith("/skills/")) return "/skills";
+  if (pathname.startsWith("/memory/skills/")) return "/memory/skills";
   if (pathname.startsWith("/chat/")) return "/chat";
   if (pathname.startsWith("/assistants/")) return "/assistants";
   if (pathname.startsWith("/tasks/")) return "/tasks";

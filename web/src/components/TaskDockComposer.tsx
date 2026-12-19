@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { SlashComposer } from "./slash/SlashComposer";
 import { Link } from "react-router";
 import { CornerDownLeft, Loader2, SlidersHorizontal } from "lucide-react";
 import type { Agent, AgentId, CompanyId, Project, Task, TasksCreateParams, Team } from "../api/types";
@@ -9,6 +9,7 @@ import { AssigneeOptions } from "./task/TaskMetadataCard";
 
 export interface TaskDockComposerProps {
   companyId: CompanyId;
+  slashEnabled?: boolean;
   inputId: string;
   label: string;
   placeholder: string;
@@ -68,6 +69,7 @@ function resolveTargetName(
 
 export function TaskDockComposer({
   companyId,
+  slashEnabled,
   inputId,
   label,
   placeholder,
@@ -177,9 +179,8 @@ export function TaskDockComposer({
     !selectedTarget.startsWith(TEAM_ASSIGNEE) &&
     projectOptions.length > 0;
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    const trimmed = draft.trim();
+  async function handleSubmit(input = draft) {
+    const trimmed = input.trim();
     if (!trimmed) return;
     if (submittingRef.current || isPending) return;
 
@@ -281,11 +282,24 @@ export function TaskDockComposer({
           </div>
         ) : null}
 
-        <form className="write" onSubmit={handleSubmit}>
+        <form className="write" onSubmit={e => { e.preventDefault(); void handleSubmit(); }}>
           <label className="sr-only" htmlFor={inputId}>
             {label}
           </label>
-          <input
+          {slashEnabled ? <SlashComposer
+            context={{ surface: "home_dock", company_id: companyId,
+              agent_id: selectedTarget && !selectedTarget.startsWith(TEAM_ASSIGNEE) ? selectedTarget : undefined }}
+            id={inputId} rows={1} placeholder={placeholder} autoComplete="off"
+            value={draft} readOnly={isPending} aria-busy={isPending || undefined}
+            onValueChange={text => { setNotice(null); onDraftChange(text); }}
+            onKeyDown={e => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSubmit();
+              }
+            }}
+            onRun={text => void handleSubmit(text)}
+          /> : <input
             id={inputId}
             type="text"
             placeholder={placeholder}
@@ -297,7 +311,7 @@ export function TaskDockComposer({
               if (notice) setNotice(null);
               onDraftChange(e.target.value);
             }}
-          />
+          />}
           <button
             type="button"
             className="dock-details"

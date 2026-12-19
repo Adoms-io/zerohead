@@ -145,9 +145,12 @@ export async function renderInShell(options: {
   handlers: RpcHandlers;
   /** The computer's `api_level` in its answer to `auth.login` (default: 7; 8 has `update.*`). */
   serverApiLevel?: number;
+  companies?: Company[];
 }) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
-  window.localStorage.setItem("zerohead.active_company_id", COMPANY.id);
+  const companies = options.companies ?? [COMPANY];
+  if (companies[0]) window.localStorage.setItem("zerohead.active_company_id", companies[0].id);
+  else window.localStorage.removeItem("zerohead.active_company_id");
 
   const sockets: FakeWebSocket[] = [];
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -194,7 +197,7 @@ export async function renderInShell(options: {
     defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
   });
   const router = createMemoryRouter(
-    [{ element: <AppShell companies={[COMPANY]} />, children: options.routes }],
+    [{ element: <AppShell companies={companies} />, children: options.routes }],
     { initialEntries: [options.entry] },
   );
 

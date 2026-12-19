@@ -183,6 +183,9 @@ export const queryKeys = {
     companyId: CompanyId,
     filter?: { connector_id?: string; agent_id?: string },
   ) => ["connector-calls", companyId, filter ?? {}] as const,
+  personalSkills: ["personal-skills"] as const,
+  harnessCommands: ["harness-commands"] as const,
+  slashCatalog: ["slash-catalog"] as const,
   skillsAll: (companyId: CompanyId) => ["skills", companyId] as const,
   skills: (
     companyId: CompanyId,
@@ -348,6 +351,7 @@ export function applyEventToQueryCache(
 
     case "agent.created":
     case "agent.updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       const agent: Agent = frame.data.agent;
       // An archived agent leaves the team's list for the archive; a restored one comes back.
       // A deleted one is in neither: only its name stays, in the deleted list.
@@ -481,6 +485,7 @@ export function applyEventToQueryCache(
       const change: MemoryChange = frame.data.change;
       // Whose memory changed: an agent's own, or the company's when it is left out.
       const agentId = frame.data.agent_id ?? null;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: ["skill-detail", companyId] });
       const cachedFeeds = queryClient.getQueriesData<
@@ -604,6 +609,7 @@ export function applyEventToQueryCache(
 
     case "connector.created":
     case "connector.updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       const connector: Connector = frame.data.connector;
       queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
         upsertIfLoaded(prev, connector),
@@ -677,6 +683,7 @@ export function applyEventToQueryCache(
     }
 
     case "team.updated": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       const team = frame.data.team;
       queryClient.setQueryData<Team[]>(queryKeys.teams(companyId), (prev) => upsertIfLoaded(prev, team));
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
@@ -788,6 +795,7 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({
         queryKey: queryKeys.skillRunContext(companyId, feedback.run_id),
       });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: ["skill-detail", companyId] });
       return;
@@ -795,6 +803,7 @@ export function applyEventToQueryCache(
 
     case "skill.sources_updated": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillSources(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       void queryClient.invalidateQueries({ queryKey: queryKeys.skillsAll(companyId) });
       return;
     }
@@ -938,7 +947,9 @@ export function applyStandaloneChatUpdated(
     (prev) => {
       if (!prev) return prev;
       const messages = message ? mergeStandaloneChatMessage(prev.messages, message) : prev.messages;
-      return { ...prev, chat, messages };
+      const staleRunning = message?.status === "running" &&
+        messages.some(m => m.id === message.id && m.status !== "running");
+      return { ...prev, chat: staleRunning || chat.updated_at < prev.chat.updated_at ? prev.chat : chat, messages };
     },
   );
 }

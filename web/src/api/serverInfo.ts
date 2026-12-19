@@ -545,3 +545,18 @@ export const MEDIA_LIBRARY_API_LEVEL = 52;
 export function hasMediaLibrary(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= MEDIA_LIBRARY_API_LEVEL;
 }
+
+export const PERSONAL_SKILLS_API_LEVEL = 54;
+export function hasPersonalSkills(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= PERSONAL_SKILLS_API_LEVEL;
+}
+
+export const SLASH_COMMANDS_API_LEVEL = 55;
+export function hasSlashCommands(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SLASH_COMMANDS_API_LEVEL;
+}
+
+export const SLASH_DISPATCH_API_LEVEL = 56;
+export function hasSlashDispatch(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SLASH_DISPATCH_API_LEVEL;
+}

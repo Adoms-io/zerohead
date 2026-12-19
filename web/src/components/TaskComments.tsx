@@ -1,3 +1,4 @@
+import { InvocationText } from "./slash/SlashInvocationChip";
 import { useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { Bot, MessageSquare, Send, Terminal, User } from "lucide-react";
@@ -126,9 +127,9 @@ export function TaskComments({
                     {formatRelativeTime(comment.created_at)}
                   </time>
                 </div>
-                <p className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">
-                  {comment.body}
-                </p>
+                <div className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+                  <InvocationText invocation={comment.invocation} text={comment.body} />
+                </div>
                 {companyId ? (
                   <AttachmentGallery
                     attachments={attachments.filter((a) => a.comment_id === comment.id)}

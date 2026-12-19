@@ -1,3 +1,6 @@
+import { SlashComposer } from "../components/slash/SlashComposer";
+import { useSlashActions } from "../components/slash/useSlashActions";
+import { InvocationText } from "../components/slash/SlashInvocationChip";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -48,7 +51,7 @@ import type {
 import { ConfirmSheet } from "../components/ConfirmSheet";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import { AttachmentGallery } from "../components/attachments/AttachmentGallery";
-import { Button, InlineAlert, Textarea } from "../components/ui";
+import { Button, InlineAlert } from "../components/ui";
 import { agoWords } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS } from "../lib/format";
@@ -181,6 +184,7 @@ export function StandaloneChatPage() {
   const activeChat = chatId ? (activeChatQuery.data?.chat ?? null) : null;
   const messages = chatId ? (activeChatQuery.data?.messages ?? []) : [];
   const hasMore = chatId ? Boolean(activeChatQuery.data?.has_more) : false;
+  const slash = useSlashActions({ surface: "chat", chat_id: chatId });
   const isRunning = activeChat?.is_running ?? false;
 
   const isChatLoading = Boolean(chatId) && activeChatQuery.isLoading && !activeChat;
@@ -316,17 +320,22 @@ export function StandaloneChatPage() {
     );
   }
 
-  async function handleSend(overrideContent?: string) {
+  async function handleSend(overrideContent?: string, retry = false) {
     const text = (overrideContent ?? draft).trim();
     if (!text || sendingRef.current) return;
-    if (isRunning || isChatLoading || isChatNotFound) return;
+    if ((isRunning && !/^\/(stop|cancel|cost|usage|skills|help)$/.test(text)) || isChatLoading || isChatNotFound) return;
     const gen = chatGenRef.current;
     setActionError(null);
     nearBottomRef.current = true;
     sendingRef.current = true;
     try {
       if (activeChat) {
-        if (!overrideContent) setDraft("");
+        if (await slash.resolve(text)) {
+          if (chatGenRef.current === gen) setDraft("");
+          return;
+        }
+        if (chatGenRef.current !== gen) return;
+        if (!retry) setDraft("");
         await sendMessage.mutateAsync({ chat_id: activeChat.id, content: text });
       } else {
         const adapter = effectiveAdapter;
@@ -334,7 +343,7 @@ export function StandaloneChatPage() {
           setActionError("Connect an agent tool in Settings → Agent tools first.");
           return;
         }
-        if (!overrideContent) setDraft("");
+        if (!retry) setDraft("");
         const res = await createChat.mutateAsync({
           adapter,
           model: newModel.trim() || undefined,
@@ -344,13 +353,13 @@ export function StandaloneChatPage() {
         });
         if (chatGenRef.current === gen) {
           setMobilePane("chat");
-          void navigate(`/chat/${res.chat.id}`);
+          void navigate(/^\/(skills|help)(?:\s|$)/.test(text) && res.assistant_message?.invocation ? "/skills" : `/chat/${res.chat.id}`);
         }
       }
     } catch (err) {
       if (chatGenRef.current === gen) {
         setActionError(formatErrorMessage(err, "Could not send message."));
-        if (!overrideContent) setDraft(text);
+        if (!retry) setDraft(text);
       }
     } finally {
       sendingRef.current = false;
@@ -961,11 +970,18 @@ export function StandaloneChatPage() {
                 ) : null}
 
                 {messages.map((msg, idx) => {
+                  const previousCommand = messages[idx - 1]?.invocation?.command;
+                  const compacting = msg.status === "running" && (previousCommand === "/compact" || previousCommand === "/compress");
+                  if (msg.message_kind === "command_notice" || compacting) {
+                    return <div key={msg.id} className="slash-notice" role="status">
+                      {msg.status === "running" ? "Compacting earlier messages…" : msg.error || msg.content}
+                    </div>;
+                  }
                   if (msg.role === "user") {
                     return (
                       <div key={msg.id} className="flex justify-end">
                         <div className="chat-owner max-w-[85%] rounded-[var(--rounded-card)] border border-[var(--line)] bg-[var(--raised)] px-3.5 py-2.5 text-sm text-[var(--text)] whitespace-pre-wrap [overflow-wrap:anywhere]">
-                          <div>{msg.content}</div>
+                          <InvocationText invocation={msg.invocation} text={msg.content} />
                           <div className="mt-1 text-right text-[11px] text-[var(--text-muted)]">
                             {agoWords(msg.created_at, now)}
                           </div>
@@ -1027,7 +1043,7 @@ export function StandaloneChatPage() {
                             <Button
                               size="sm"
                               variant="ghost"
-                              onClick={() => void handleSend(prevUser.content)}
+                              onClick={() => void handleSend(prevUser.content, true)}
                             >
                               <RotateCcw className="h-3 w-3" aria-hidden="true" />
                               Retry
@@ -1058,10 +1074,14 @@ export function StandaloneChatPage() {
         {/* Docked composer */}
         {!isChatLoading && !isChatNotFound ? (
           <div className="border-t border-[var(--line)] bg-[var(--page)] px-4 py-3">
+            {slash.feedback}
             <div className="mx-auto flex w-full max-w-[var(--column-width)] items-end gap-2">
-              <Textarea
+              <SlashComposer
+                context={{ surface: "chat", chat_id: chatId, adapter: effectiveAdapter ?? undefined, company_id: selectedCompanyId ?? undefined }}
+                model={currentModelId}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onValueChange={setDraft}
+                onRun={text => void handleSend(text)}
                 onKeyDown={handleComposerKeyDown}
                 disabled={chatHarnessDisconnected || activeChat?.archived_at != null}
                 placeholder={
@@ -1071,7 +1091,7 @@ export function StandaloneChatPage() {
                 }
                 aria-label="Chat message"
                 rows={2}
-                className="flex-1 resize-none text-base sm:text-sm"
+                className="flex-1 resize-none rounded-control border border-[var(--line)] bg-[var(--raised)] p-2 text-base sm:text-sm"
               />
               {isRunning ? (
                 <Button

@@ -1,7 +1,7 @@
 import { ArrowLeft, ArrowRight, Building2 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
-import { hasStandaloneChat, hasTemplates } from "../api/serverInfo";
+import { hasPersonalSkills, hasStandaloneChat, hasTemplates } from "../api/serverInfo";
 import { NewCompanyFlow } from "../components/NewCompanyFlow";
 import { Button, Card } from "../components/ui";
 import { listRouteForDetailPath } from "../lib/routes";
@@ -59,7 +59,10 @@ export function FirstCompanyPage() {
         </Card>
 
         {hasStandaloneChat(connection.server) ? (
-          <div className="flex justify-center">
+          <div className="flex flex-wrap items-center justify-center gap-x-5">
+            {hasPersonalSkills(connection.server) && <Link to="/skills" className="inline-flex min-h-11 items-center gap-1.5 text-sm text-[var(--text-secondary)] hover:text-[var(--text)]">
+              Personal skills <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>}
             <Link
               to="/chat"
               className="inline-flex items-center gap-1.5 text-sm text-[var(--text-secondary)] hover:text-[var(--text)] transition-colors"

@@ -434,6 +434,11 @@ export function ApiProvider({
       if (frame.event === "chat.changed") {
         queryClient.setQueryData(queryKeys.chatBridgeStatus(), frame.data.status);
       }
+      if (frame.event === "personal_skills.changed" || frame.event === "harness.commands_updated") {
+        const queryKey = frame.event === "personal_skills.changed" ? queryKeys.personalSkills : queryKeys.harnessCommands;
+        void queryClient.invalidateQueries({ queryKey });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
+      }
       if (frame.event === "standalone_chat.updated") {
         applyStandaloneChatUpdated(queryClient, frame.data.chat, frame.data.message);
       }

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
+  BookMarked,
   Download,
   FolderGit2,
   Play,
@@ -29,7 +30,7 @@ import {
   useTeams,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAssistants, hasInbox, hasRemotes, hasStandaloneChat } from "../api/serverInfo";
+import { hasAssistants, hasInbox, hasRemotes, hasStandaloneChat, hasPersonalSkills } from "../api/serverInfo";
 import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
 import { formatMoneyE7 } from "../lib/money";
@@ -391,6 +392,12 @@ export function AppShell({ companies }: { companies: Company[] }) {
                   </span>
                 ) : null}
               </NavLink>
+              {hasPersonalSkills(connection.server) && (
+                <NavLink to="/skills" className="nav-item">
+                  <BookMarked className="icon" aria-hidden="true" />
+                  Skills
+                </NavLink>
+              )}
             </nav>
           ) : null}
           {hasCompanies ? (
